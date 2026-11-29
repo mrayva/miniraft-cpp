@@ -3193,7 +3193,13 @@ void TRaft::SendReadProbe(uint32_t nodeId, INode& node) {
     if (pending != VolatileState->PendingAppendRpcs.end() &&
         pending->second.size() >= TVolatileState::MaxReadProbeWindow) return;
     if (VolatileState->NextIndex[nodeId] <= State->SnapshotIndex) {
-        SendSnapshotOrProbe(nodeId, node);
+        // Snapshot replies never confirm reads, so resending the current chunk
+        // for every read only repeats up to a chunk of traffic. The transfer is
+        // left to the timer; a boundary probe is small and its success confirms.
+        const auto oversized = VolatileState->OversizedSnapshotIndex.find(nodeId);
+        if (PeerAcceptsSnapshot(nodeId) && (oversized == VolatileState->OversizedSnapshotIndex.end() ||
+                oversized->second != State->SnapshotIndex)) return;
+        (void)node.TrySend(CreateAppendEntries(nodeId, true));
     } else {
         (void)node.TrySend(CreateAppendEntries(nodeId));
     }

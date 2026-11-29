@@ -1936,6 +1936,12 @@ struct TCluster {
         }
         fail_msg("Missing packet %u -> %u type %u", src, dst, uint32_t(type)); return {};
     }
+    bool Has(uint32_t src, uint32_t dst, EMessageType type) {
+        return std::any_of(Packets.begin(), Packets.end(), [&](auto message) {
+            const auto header = message.template Cast<TMessageEx>();
+            return header->Src == src && header->Dst == dst && header->Type == uint32_t(type);
+        });
+    }
     TMessageHolder<TInstallSnapshotRequest> SendChunk() {
         Now += std::chrono::seconds(3);
         Nodes[0]->ProcessTimeout(Now);
@@ -2668,10 +2674,16 @@ void ExerciseDelayedSnapshotAcks(bool readTraffic) {
             // Every ACK arrives after several retries. Drop retry packets while
             // preserving the original successful reply, a valid lossy schedule.
             for (int retry = 0; retry < 3; ++retry) {
-                if (readTraffic) cluster.Nodes[0]->ApproveRead();
-                else { cluster.Now += std::chrono::seconds(3); cluster.Nodes[0]->ProcessTimeout(cluster.Now); }
-                auto retransmit = cluster.Take(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST).Cast<TInstallSnapshotRequest>();
-                assert_int_equal(retransmit->Offset, chunk->Offset);
+                if (readTraffic) {
+                    // A chunk reply cannot confirm a read, so reads leave the
+                    // transfer to the timer instead of resending the chunk.
+                    cluster.Nodes[0]->ApproveRead();
+                    assert_false(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
+                } else {
+                    cluster.Now += std::chrono::seconds(3); cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+                    auto retransmit = cluster.Take(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST).Cast<TInstallSnapshotRequest>();
+                    assert_int_equal(retransmit->Offset, chunk->Offset);
+                }
                 acknowledgeVoter2Heartbeat();
                 cluster.Packets.clear();
             }
@@ -2760,8 +2772,15 @@ void test_read_probe_requires_a_current_snapshot_capability(void**) {
     cluster.Take(1, 3, EMessageType::APPEND_ENTRIES_REQUEST);
     probe([](auto& capability) { --capability.Term; });
     cluster.Take(1, 3, EMessageType::APPEND_ENTRIES_REQUEST);
+    // A capable peer gets nothing: its snapshot replies cannot confirm the read.
     probe([](auto&) {});
-    cluster.Take(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST);
+    assert_false(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
+    assert_false(cluster.Has(1, 3, EMessageType::APPEND_ENTRIES_REQUEST));
+    cluster.Take(1, 2, EMessageType::APPEND_ENTRIES_REQUEST);
+    // Unless the image is too large for it, when it still gets the probe.
+    progress->OversizedSnapshotIndex[3] = cluster.Nodes[0]->GetState()->SnapshotIndex;
+    probe([](auto&) {});
+    cluster.Take(1, 3, EMessageType::APPEND_ENTRIES_REQUEST);
 }
 void test_stalled_snapshot_transfer_expires_and_releases_pinned_generation(void**) {
     TCluster cluster({4}, 4); cluster.Prepare();
@@ -2781,8 +2800,9 @@ void test_stalled_snapshot_transfer_expires_and_releases_pinned_generation(void*
 
     // Force the lagging learner to begin a transfer from the newer generation.
     progress->NextIndex[4] = 1;
+    progress->HeartbeatDue[4] = {};
     cluster.Packets.clear();
-    cluster.Nodes[0]->ApproveRead();
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
     auto secondChunk = cluster.Take(1, 4, EMessageType::INSTALL_SNAPSHOT_REQUEST).Cast<TInstallSnapshotRequest>();
     assert_int_equal(secondChunk->SnapshotIndex, second.Index);
     assert_int_equal(secondChunk->Offset, 0);
@@ -2958,7 +2978,8 @@ void test_partial_and_installed_snapshot_acks_do_not_confirm_strong_reads(void**
     auto read = NewHoldedMessage<TReadKv>(sizeof(TReadKv) + 1);
     read->KeySize = 1; read->Data[0] = 'a'; read->Flags = TCommandRequest::EConsistent;
     cluster.Processors[0]->OnCommandRequest(read, client);
-    auto chunk = cluster.Take(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST).Cast<TInstallSnapshotRequest>();
+    assert_false(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
+    auto chunk = cluster.SendChunk();
     while (true) {
         auto response = cluster.AckChunk(chunk);
         cluster.Processors[0]->ProcessWaiting(); assert_int_equal(replies, 0);
