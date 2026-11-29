@@ -1,6 +1,6 @@
 # Group commit and pipelined replication
 
-Status: accepted. Nothing described here is implemented yet.
+Status: accepted. Stage 1 is implemented; stages 2 and 3 are not.
 
 ## Summary
 
@@ -58,18 +58,30 @@ What this shows:
 ## Stage 1: completion notification
 
 The Raft worker signals an `eventfd` when a job finishes. One poller coroutine
-reads it, resumes the waiting coroutines and drains outbound queues. Other
-platforms keep the current polling.
+reads it and resumes the coroutines whose jobs are done. Other platforms, and
+sockets driven by their poller such as `io_uring`, keep polling.
 
-This also gives stage 2 a way to send messages that the worker produced outside
-any connection's job. Without it, replies queued after a deferred flush would
-wait for the next tick, up to 100 ms.
+Stage 2 builds on this to drain outbound queues for messages that the worker
+produces outside any connection's job. Without that, replies queued after a
+deferred flush would wait for the next tick, up to 100 ms.
 
 The shortened sleep above is evidence of the bottleneck, not a proposed fix: it
 busy-waits.
 
 Target: single-connection in-memory throughput at least that of the experiment,
 with no extra idle CPU.
+
+Result, same setup as above:
+
+| In-memory case | Before | After |
+| --- | ---: | ---: |
+| 1 client, 1 in flight | 289 writes/s | 2,844 writes/s |
+| 1 client, 100 in flight | 829 writes/s | 2,109 writes/s |
+| 32 clients, 1 in flight | 7,722 writes/s | 7,840 writes/s |
+
+Durable results did not change (34 to 36 and 87 to 84 writes/s), as expected
+while syncs dominate. Idle CPU over 30 s was 0.03–0.04 s per node before and
+0.04–0.06 s after, close to the 10 ms resolution of the measurement.
 
 ## Stage 2: group commit
 

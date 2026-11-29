@@ -426,6 +426,74 @@ void test_server_keeps_accepting_after_accept_failure(void**) {
 }
 #endif
 
+#ifdef __linux__
+// The poller must learn that worker jobs finished without waiting on a timer.
+// Polling in 1 ms steps would need at least 500 ms here.
+void test_worker_completion_does_not_wait_on_a_timer(void**) {
+    using namespace std::chrono_literals;
+    NNet::TLoop<NNet::TPoll> loop;
+    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+    listener.Bind();
+    listener.Listen();
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
+        std::make_shared<TDummyRsm>(), TNodeDict{}, std::make_shared<TTimeSource>());
+
+    constexpr int tasks = 500;
+    int completed = 0;
+    auto body = [&]() -> NNet::TVoidTask {
+        for (int i = 0; i < tasks; ++i) {
+            co_await server.RunSerializedRaftTask([](TRaft&) {});
+            ++completed;
+        }
+    };
+    const auto start = NNet::TClock::now();
+    auto task = body();
+    (void)task;
+    while (completed < tasks && NNet::TClock::now() < start + 5s) loop.Step();
+    const auto elapsed = NNet::TClock::now() - start;
+    assert_int_equal(completed, tasks);
+    assert_true(elapsed < 400ms);
+}
+#endif
+
+// A caller may drop a task before its job finishes. The job still runs and the
+// destroyed coroutine must not be resumed.
+void test_dropped_serialized_raft_task_is_not_resumed(void**) {
+    using namespace std::chrono_literals;
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+    listener.Bind();
+    listener.Listen();
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
+        std::make_shared<TDummyRsm>(), TNodeDict{}, std::make_shared<TTimeSource>());
+
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<int> jobs = 0;
+    {
+        auto dropped = server.RunSerializedRaftTask([&jobs, released](TRaft&) {
+            released.wait();
+            ++jobs;
+        });
+    }
+    // A later task queued behind the dropped one still completes.
+    bool laterCompleted = false;
+    auto body = [&]() -> NNet::TVoidTask {
+        co_await server.RunSerializedRaftTask([&jobs](TRaft&) { ++jobs; });
+        laterCompleted = true;
+    };
+    auto later = body();
+    (void)later;
+    release.set_value();
+    const auto deadline = NNet::TClock::now() + 3s;
+    while (!laterCompleted && NNet::TClock::now() < deadline) loop.Step();
+    assert_true(laterCompleted);
+    assert_int_equal(jobs.load(), 2);
+}
+
 void test_serialized_raft_task_keeps_poller_timers_running(void**) {
     using namespace std::chrono_literals;
     struct TGate {
@@ -1972,6 +2040,10 @@ int main() {
         cmocka_unit_test(test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation),
         cmocka_unit_test(test_client_connection_reply_burst_does_not_throw),
         cmocka_unit_test(test_server_tick_task_survives_a_failed_tick),
+        cmocka_unit_test(test_dropped_serialized_raft_task_is_not_resumed),
+#ifdef __linux__
+        cmocka_unit_test(test_worker_completion_does_not_wait_on_a_timer),
+#endif
 #ifdef __linux__
         cmocka_unit_test(test_server_keeps_accepting_after_accept_failure),
 #endif

@@ -16,6 +16,7 @@ install(FILES
     server.h
     node_impl.h
     retirable_ssl_socket.h
+    worker_completion.h
     idempotent_client_transport.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/miniraft/net
 )

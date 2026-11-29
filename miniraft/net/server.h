@@ -27,6 +27,7 @@
 
 #include <coroio/all.hpp>
 #include <miniraft/net/retirable_ssl_socket.h>
+#include <miniraft/net/worker_completion.h>
 
 #include <miniraft/timesource.h>
 #include <miniraft/messages.h>
@@ -108,7 +109,8 @@ private:
 
 // Executes stateful Raft work in FIFO order on one background thread. Futures
 // are observed by poller coroutines; the worker never resumes a coroutine or
-// calls the poller's non-thread-safe wakeup APIs.
+// calls the poller's non-thread-safe wakeup APIs. The optional afterJob callback
+// runs on the worker once a job's future is ready, and must not throw.
 class TSerializedRaftWorker {
     static size_t ValidateQueueLimit(size_t maxQueuedJobs) {
         if (!maxQueuedJobs)
@@ -118,9 +120,10 @@ class TSerializedRaftWorker {
 
 public:
     explicit TSerializedRaftWorker(std::recursive_mutex& accessMutex,
-            size_t maxQueuedJobs = 1024)
+            size_t maxQueuedJobs = 1024, std::function<void()> afterJob = {})
         : AccessMutex(accessMutex)
         , MaxQueuedJobs(ValidateQueueLimit(maxQueuedJobs))
+        , AfterJob(std::move(afterJob))
         , Thread([this] { Run(); }) { }
 
     TSerializedRaftWorker(const TSerializedRaftWorker&) = delete;
@@ -186,11 +189,13 @@ private:
                 PendingJobs.fetch_sub(1, std::memory_order_release);
             }
             Condition.notify_all();
+            if (AfterJob) AfterJob();
         }
     }
 
     std::recursive_mutex& AccessMutex;
     const size_t MaxQueuedJobs;
+    const std::function<void()> AfterJob;
     mutable std::mutex Mutex;
     std::mutex JoinMutex;
     mutable std::condition_variable Condition;
@@ -913,7 +918,8 @@ public:
         , ResolvePeerIdentity(peerIdentityResolver
             ? std::make_shared<const TPeerIdentityResolver>(std::move(peerIdentityResolver))
             : std::shared_ptr<const TPeerIdentityResolver>{})
-        , RaftWorker(RaftAccessMutex)
+        , Completion(CreateCompletion(poller))
+        , RaftWorker(RaftAccessMutex, 1024, CompletionSignal())
     {
         if ((processOutboundQueueBudget &&
                 !processOutboundQueueBudget->BindProcessMemoryBudget(ProcessMemoryBudget)) ||
@@ -1117,6 +1123,26 @@ private:
         WorkerTimeSource->Publish(now);
         return now;
     }
+#ifdef __linux__
+    // Readiness pollers can wait on an eventfd. Others keep polling.
+    static constexpr bool SupportsCompletionEvents =
+        std::is_same_v<typename TSocket::TPoller, NNet::TPollerBase>;
+    using TCompletionPointer = std::shared_ptr<TWorkerCompletion>;
+    static TCompletionPointer CreateCompletion(typename TSocket::TPoller& poller) {
+        if constexpr (SupportsCompletionEvents)
+            return std::make_shared<TWorkerCompletion>(poller);
+        else
+            return {};
+    }
+    std::function<void()> CompletionSignal() const {
+        if (!Completion) return {};
+        return [completion = Completion] { completion->Signal(); };
+    }
+#else
+    using TCompletionPointer = std::nullptr_t;
+    static TCompletionPointer CreateCompletion(typename TSocket::TPoller&) { return nullptr; }
+    std::function<void()> CompletionSignal() const { return {}; }
+#endif
     template<typename TFunction>
     auto RunOnRaftWorker(TFunction&& function)
             -> NNet::TValueTask<std::invoke_result_t<std::decay_t<TFunction>&>> {
@@ -1136,7 +1162,17 @@ private:
             if (!queueFull) break;
             co_await Poller.Sleep(std::chrono::milliseconds(1));
         }
-        while (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+        const auto ready = [&future] {
+            return future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        };
+        bool notified = false;
+#ifdef __linux__
+        if constexpr (SupportsCompletionEvents) {
+            co_await TWorkerCompletion::TAwaiter(Completion, ready);
+            notified = true;
+        }
+#endif
+        while (!notified && !ready())
             co_await Poller.Sleep(std::chrono::milliseconds(1));
         if constexpr (std::is_void_v<TResult>) {
             future.get();
@@ -1187,6 +1223,8 @@ private:
     TStateFields PersistentFields;
     TVolatileState VolatileFields;
     mutable std::recursive_mutex RaftAccessMutex;
+    // Must outlive the worker, which signals it.
+    TCompletionPointer Completion;
     TSerializedRaftWorker RaftWorker;
 };
 
