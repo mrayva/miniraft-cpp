@@ -440,6 +440,7 @@ template<typename TSocket>
 NNet::TVoidTask TRaftServer<TSocket>::InboundServe() {
     TTaskGuard taskGuard(*this);
     while (!Stopping) {
+        bool failed = false;
         try {
             auto client = co_await AcceptWithDeadline();
             if (Stopping) break;
@@ -450,8 +451,16 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundServe() {
         } catch (const std::system_error& ex) {
             if (Stopping) break;
             if (ex.code() == std::make_error_code(std::errc::timed_out)) continue;
-            throw;
+            std::cerr << "Accept: " << ex.what() << "\n";
+            failed = true;
+        } catch (const std::exception& ex) {
+            if (Stopping) break;
+            std::cerr << "Accept: " << ex.what() << "\n";
+            failed = true;
         }
+        // Conditions such as descriptor exhaustion leave the listener readable,
+        // so wait before trying again.
+        if (failed) co_await Poller.Sleep(std::chrono::milliseconds(100));
     }
     co_return;
 }

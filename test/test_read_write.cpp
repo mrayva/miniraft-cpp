@@ -23,6 +23,7 @@
 #include <miniraft/timesource.h>
 #include <coroio/all.hpp>
 #ifdef __linux__
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../coroio/tests/server.crt"
@@ -363,6 +364,67 @@ void test_server_tick_task_survives_a_failed_tick(void**) {
     assert_true(stopped);
     assert_true(commits >= 2);
 }
+
+#ifdef __linux__
+// accept() can fail transiently, for example when descriptors run out. The
+// listener must keep accepting once the condition clears.
+void test_server_keeps_accepting_after_accept_failure(void**) {
+    using namespace std::chrono_literals;
+    struct TCountingRsm final : TDummyRsm {
+        std::atomic<int> Requests = 0;
+        void Validate(TMessageHolder<TCommandRequest>) const override {
+            ++const_cast<TCountingRsm*>(this)->Requests;
+        }
+    };
+
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+    listener.Bind();
+    listener.Listen();
+    sockaddr_in bound{};
+    socklen_t boundSize = sizeof(bound);
+    assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
+    auto rsm = std::make_shared<TCountingRsm>();
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
+        rsm, TNodeDict{}, std::make_shared<TTimeSource>());
+    server.Serve();
+
+    NNet::TSocket client(address, loop.Poller());
+    auto sendRequest = [](NNet::TSocket& socket) -> NNet::TVoidTask {
+        co_await socket.Connect();
+        co_await TMessageWriter(socket).Write(NewHoldedMessage<TCommandRequest>());
+    };
+
+    rlimit limit{};
+    assert_int_equal(getrlimit(RLIMIT_NOFILE, &limit), 0);
+    const int lowestFree = ::dup(0);
+    assert_true(lowestFree >= 0);
+    ::close(lowestFree);
+    rlimit exhausted = limit;
+    exhausted.rlim_cur = lowestFree;
+    assert_int_equal(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
+    sendRequest(client);
+    const auto failureWindow = NNet::TClock::now() + 250ms;
+    while (NNet::TClock::now() < failureWindow) loop.Step();
+    const int requestsWhileExhausted = rsm->Requests;
+    assert_int_equal(setrlimit(RLIMIT_NOFILE, &limit), 0);
+
+    const auto deadline = NNet::TClock::now() + 3s;
+    while (!rsm->Requests && NNet::TClock::now() < deadline) loop.Step();
+    const int requests = rsm->Requests;
+
+    bool stopped = false;
+    StopServerAndMark(server, stopped);
+    const auto stopDeadline = NNet::TClock::now() + 3s;
+    while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
+    assert_true(stopped);
+    assert_int_equal(requestsWhileExhausted, 0);
+    assert_int_equal(requests, 1);
+}
+#endif
 
 void test_serialized_raft_task_keeps_poller_timers_running(void**) {
     using namespace std::chrono_literals;
@@ -1910,6 +1972,9 @@ int main() {
         cmocka_unit_test(test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation),
         cmocka_unit_test(test_client_connection_reply_burst_does_not_throw),
         cmocka_unit_test(test_server_tick_task_survives_a_failed_tick),
+#ifdef __linux__
+        cmocka_unit_test(test_server_keeps_accepting_after_accept_failure),
+#endif
         cmocka_unit_test(test_node_send_queue_bounds_data_and_coalesces_raft_retries),
         cmocka_unit_test(test_message_send_recv),
         cmocka_unit_test(test_read_write),
