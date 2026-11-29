@@ -1106,6 +1106,33 @@ public:
 private:
     static constexpr auto CapabilityNegotiationTimeout = std::chrono::seconds(5);
     static constexpr auto AcceptPollInterval = std::chrono::milliseconds(100);
+    // A connection reads further command requests while earlier ones are still
+    // queued, so that one flush can cover them. It may always have one job; the
+    // other limits keep pipelining clients from filling the worker queue, which
+    // Raft traffic shares.
+    static constexpr size_t MaxConnectionJobs = 64;
+    static constexpr uint64_t MaxConnectionJobBytes = 4 * 1024 * 1024;
+    static constexpr size_t MaxPipelinedJobs = 512;
+    struct TConnectionJobs {
+        size_t Count = 0;
+        uint64_t Bytes = 0;
+        // Read and written only by worker jobs. Once a job fails, later
+        // requests from the same connection must not run.
+        bool Failed = false;
+        std::coroutine_handle<> Reader;
+    };
+    bool HasJobSlot(const TConnectionJobs& jobs) const {
+        return !jobs.Count || (jobs.Count < MaxConnectionJobs &&
+            jobs.Bytes < MaxConnectionJobBytes && PipelinedJobs < MaxPipelinedJobs);
+    }
+    // Suspends a connection's reader until one of its own jobs finishes.
+    struct TJobSlotAwaiter {
+        const TRaftServer* Server;
+        TConnectionJobs* Jobs;
+        bool await_ready() const { return Server->HasJobSlot(*Jobs); }
+        void await_suspend(std::coroutine_handle<> reader) { Jobs->Reader = reader; }
+        void await_resume() const noexcept { }
+    };
     struct TTaskGuard {
         explicit TTaskGuard(TRaftServer& server) : Server(&server) { ++Server->ActiveTasks; }
         ~TTaskGuard() {
@@ -1116,6 +1143,9 @@ private:
     };
     NNet::TVoidTask InboundServe();
     NNet::TVoidTask InboundConnection(TSocket socket, std::shared_ptr<void> connectionReservation);
+    NNet::TVoidTask FinishPipelinedJob(std::future<bool> result,
+        std::shared_ptr<TNode<TSocket>> client, std::shared_ptr<TConnectionJobs> jobs,
+        uint64_t bytes);
     NNet::TVoidTask OutboundServe(std::shared_ptr<TNode<TSocket>>);
     NNet::TVoidTask Idle();
     // Group commit: flush staged entries in a worker job queued behind the work
@@ -1153,9 +1183,11 @@ private:
     static TCompletionPointer CreateCompletion(typename TSocket::TPoller&) { return nullptr; }
     std::function<void()> CompletionSignal() const { return {}; }
 #endif
+    // Completes without suspending unless the queue is full, so jobs are queued
+    // in the order a caller submits them.
     template<typename TFunction>
-    auto RunOnRaftWorker(TFunction&& function)
-            -> NNet::TValueTask<std::invoke_result_t<std::decay_t<TFunction>&>> {
+    auto SubmitToRaftWorker(TFunction&& function)
+            -> NNet::TValueTask<std::future<std::invoke_result_t<std::decay_t<TFunction>&>>> {
         using TResult = std::invoke_result_t<std::decay_t<TFunction>&>;
         auto callable = std::make_shared<std::decay_t<TFunction>>(
             std::forward<TFunction>(function));
@@ -1172,6 +1204,11 @@ private:
             if (!queueFull) break;
             co_await Poller.Sleep(std::chrono::milliseconds(1));
         }
+        co_return std::move(future);
+    }
+    // Await right after submitting, as TWorkerCompletion requires.
+    template<typename TResult>
+    NNet::TValueTask<TResult> AwaitRaftWorker(std::future<TResult> future) {
         const auto ready = [&future] {
             return future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
         };
@@ -1189,6 +1226,18 @@ private:
             co_return;
         } else {
             co_return future.get();
+        }
+    }
+    template<typename TFunction>
+    auto RunOnRaftWorker(TFunction&& function)
+            -> NNet::TValueTask<std::invoke_result_t<std::decay_t<TFunction>&>> {
+        using TResult = std::invoke_result_t<std::decay_t<TFunction>&>;
+        auto future = co_await SubmitToRaftWorker(std::forward<TFunction>(function));
+        if constexpr (std::is_void_v<TResult>) {
+            co_await AwaitRaftWorker(std::move(future));
+            co_return;
+        } else {
+            co_return co_await AwaitRaftWorker(std::move(future));
         }
     }
     NNet::TValueTask<TSocket> AcceptWithDeadline();
@@ -1228,6 +1277,7 @@ private:
     bool Serving = false;
     bool Stopping = false;
     bool Flushing = false;
+    size_t PipelinedJobs = 0;
     bool FlushRequested = false;
     size_t ActiveTasks = 0;
 

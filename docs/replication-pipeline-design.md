@@ -1,7 +1,7 @@
 # Group commit and pipelined replication
 
-Status: accepted. Stages 1 and 2 are implemented, with the differences and the
-open limitation noted under stage 2; stage 3 is not.
+Status: accepted. Stages 1 and 2 are implemented, with the differences noted
+under stage 2; stage 3 is not.
 
 ## Summary
 
@@ -151,18 +151,40 @@ Two expectations were not met:
 - **32 clients reached 455 writes/s, not 1,500.** Batches are smaller than
   assumed; 128 clients were needed to reach that rate.
 
-### Open limitation: one connection does not batch
+### Requests from one connection
 
-A connection waits for each message's job before reading the next, and the flush
-is queued in between. One client pipelining 100 writes only went from 47 to 57
-writes/s. The same applies to the single connection on which a follower forwards
-its clients' writes: with 128 clients connected to a follower, throughput went
-from 57 to 86 writes/s.
+At first a connection waited for each message's job before reading the next, with
+the flush queued in between, so one connection barely batched. That covered a
+pipelining client and the single connection on which a follower forwards its
+clients' writes.
 
-The proposed fix is to let a connection submit further command requests while
-earlier jobs are outstanding, up to a small window. Job order is preserved by
-the FIFO worker. A job failure would then have to retire the connection from
-outside its read loop.
+A connection now reads further command requests while earlier jobs are queued.
+Other messages are still handled one at a time.
+
+- At most 64 jobs or 4 MiB per connection, and 512 jobs across connections, plus
+  one per connection which is always allowed. This keeps pipelining clients from
+  filling the worker queue that Raft traffic shares.
+- Jobs are submitted in message order, and the reader waits if the queue is full.
+- Once a job fails, later jobs from that connection do nothing and the
+  connection is retired.
+- Sockets which cannot be retired keep the old behaviour.
+
+| Writes/s | Before | After |
+| --- | ---: | ---: |
+| `--durable`, 1 client, 100 in flight | 57 | 1,511–1,563 |
+| `--persist`, 1 client, 100 in flight | 61 | 1,385–1,542 |
+| In memory, 1 client, 100 in flight | 2,109 | 21,978 |
+| `--durable`, 32 clients via a follower | 88 | 373–411 |
+| `--durable`, 128 clients via a follower | 86 | 1,107–1,226 |
+
+"Before" is with stage 1 for the in-memory row and with group commit for the
+others.
+
+Clients of a follower still get less than clients of the leader (about 600 and
+1,850 writes/s for 32 and 128 clients). A follower also handles the leader's
+replies one job at a time, but pipelining them in a scratch build made no
+measurable difference, so that path is unchanged. The cause of the remaining gap
+has not been established.
 
 ## Stage 3: pipelining
 

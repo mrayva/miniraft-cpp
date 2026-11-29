@@ -28,8 +28,13 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
         InboundLastActivity.emplace(client, CurrentTime());
         bool peerIdentityResolved = false;
         std::optional<uint32_t> authenticatedPeerId;
+        auto jobs = std::make_shared<TConnectionJobs>();
         while (true) {
+            co_await TJobSlotAwaiter{this, jobs.get()};
+            if (client->IsRetired()) break;
             auto mes = co_await TMessageReader(client->Sock(), {}, InboundMessageBudget).Read();
+            // A shut down socket can still deliver what it had buffered.
+            if (client->IsRetired()) break;
             InboundLastActivity[client] = CurrentTime();
             if (ResolvePeerIdentity && !peerIdentityResolved) {
                 authenticatedPeerId = (*ResolvePeerIdentity)(client->Sock());
@@ -80,30 +85,55 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
             if (handledCapabilities) {
                 staged = co_await RunOnRaftWorker(processTick);
             } else {
-                staged = co_await RunOnRaftWorker([this, request = std::move(mes), client,
+                // Command requests need nothing from their job before the next
+                // message is read. Without retirement a later failure could not
+                // close the connection, so such sockets wait for every job.
+                const auto type = EMessageType(mes->Type);
+                const bool pipelined = client->SupportsRetirement() &&
+                    (type == EMessageType::COMMAND_REQUEST ||
+                     type == EMessageType::IDEMPOTENT_COMMAND_REQUEST ||
+                     type == EMessageType::FORWARDED_COMMAND_REQUEST ||
+                     type == EMessageType::SESSION_FORWARDED_COMMAND_REQUEST);
+                const uint64_t bytes = mes->Len;
+                auto job = [this, request = std::move(mes), client, jobs,
                         now, processTick = std::move(processTick)]() mutable {
-                    if (auto maybe = request.template Maybe<TSessionForwardedCommandRequest>()) {
-                        RequestProcessor->OnSessionForwardedCommandRequest(
-                            std::move(maybe.Cast()), client);
-                    } else if (auto maybe = request.template Maybe<TSessionForwardedCommandResponse>()) {
-                        RequestProcessor->OnSessionForwardedCommandResponse(
-                            std::move(maybe.Cast()), client);
-                    } else if (auto maybe = request.template Maybe<TForwardedCommandRequest>()) {
-                        RequestProcessor->OnForwardedCommandRequest(std::move(maybe.Cast()), client);
-                    } else if (auto maybe = request.template Maybe<TForwardedCommandResponse>()) {
-                        RequestProcessor->OnForwardedCommandResponse(std::move(maybe.Cast()), client);
-                    } else if (auto maybe = request.template Maybe<TIdempotentCommandRequest>()) {
-                        RequestProcessor->OnIdempotentCommandRequest(
-                            std::move(maybe.Cast()), client);
-                    } else if (auto maybe = request.template Maybe<TCommandRequest>()) {
-                        RequestProcessor->OnCommandRequest(std::move(maybe.Cast()), client);
-                    } else if (auto maybe = request.template Maybe<TCommandResponse>()) {
-                        RequestProcessor->OnCommandResponse(std::move(maybe.Cast()), client);
-                    } else {
-                        Raft->Process(now, std::move(request), client);
+                    if (jobs->Failed) return false;
+                    try {
+                        if (auto maybe = request.template Maybe<TSessionForwardedCommandRequest>()) {
+                            RequestProcessor->OnSessionForwardedCommandRequest(
+                                std::move(maybe.Cast()), client);
+                        } else if (auto maybe = request.template Maybe<TSessionForwardedCommandResponse>()) {
+                            RequestProcessor->OnSessionForwardedCommandResponse(
+                                std::move(maybe.Cast()), client);
+                        } else if (auto maybe = request.template Maybe<TForwardedCommandRequest>()) {
+                            RequestProcessor->OnForwardedCommandRequest(std::move(maybe.Cast()), client);
+                        } else if (auto maybe = request.template Maybe<TForwardedCommandResponse>()) {
+                            RequestProcessor->OnForwardedCommandResponse(std::move(maybe.Cast()), client);
+                        } else if (auto maybe = request.template Maybe<TIdempotentCommandRequest>()) {
+                            RequestProcessor->OnIdempotentCommandRequest(
+                                std::move(maybe.Cast()), client);
+                        } else if (auto maybe = request.template Maybe<TCommandRequest>()) {
+                            RequestProcessor->OnCommandRequest(std::move(maybe.Cast()), client);
+                        } else if (auto maybe = request.template Maybe<TCommandResponse>()) {
+                            RequestProcessor->OnCommandResponse(std::move(maybe.Cast()), client);
+                        } else {
+                            Raft->Process(now, std::move(request), client);
+                        }
+                        return processTick();
+                    } catch (...) {
+                        jobs->Failed = true;
+                        throw;
                     }
-                    return processTick();
-                });
+                };
+                if (pipelined) {
+                    auto result = co_await SubmitToRaftWorker(std::move(job));
+                    ++jobs->Count;
+                    jobs->Bytes += bytes;
+                    ++PipelinedJobs;
+                    FinishPipelinedJob(std::move(result), client, jobs, bytes);
+                    continue;
+                }
+                staged = co_await RunOnRaftWorker(std::move(job));
             }
             if (staged) ScheduleFlush();
             ReconcilePeerReaders();
@@ -450,6 +480,32 @@ NNet::TVoidTask TRaftServer<TSocket>::OutboundServe(std::shared_ptr<TNode<TSocke
         co_await RunOnRaftWorker([this, node] { RequestProcessor->OnPeerDisconnected(node); });
         DrainNodes();
     }
+    co_return;
+}
+
+template<typename TSocket>
+NNet::TVoidTask TRaftServer<TSocket>::FinishPipelinedJob(std::future<bool> result,
+        std::shared_ptr<TNode<TSocket>> client, std::shared_ptr<TConnectionJobs> jobs,
+        uint64_t bytes) {
+    TTaskGuard taskGuard(*this);
+    try {
+        if (co_await AwaitRaftWorker(std::move(result))) ScheduleFlush();
+        ReconcilePeerReaders();
+        DrainNodes();
+    } catch (const std::exception& ex) {
+        std::cerr << "Exception: " << ex.what() << "\n";
+        // Ends the pending read; the connection's task then cleans up.
+        try {
+            if (Nodes.contains(client)) client->Retire();
+        } catch (const std::exception& retireError) {
+            std::cerr << "Connection retirement: " << retireError.what() << "\n";
+        }
+    }
+    --jobs->Count;
+    jobs->Bytes -= bytes;
+    --PipelinedJobs;
+    // Last, because the reader may run until it ends.
+    if (jobs->Reader && HasJobSlot(*jobs)) std::exchange(jobs->Reader, {}).resume();
     co_return;
 }
 

@@ -8,6 +8,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -495,85 +496,213 @@ void test_dropped_serialized_raft_task_is_not_resumed(void**) {
 }
 
 #ifdef __linux__
-// Writes queued behind one another must share a log publication, and each still
-// gets its reply only after it is committed.
-void test_server_groups_concurrent_writes_into_one_publication(void**) {
-    using namespace std::chrono_literals;
+namespace {
+
+// A single-voter durable server which counts log publications and lets a test
+// hold the Raft worker while requests queue behind it.
+struct TGroupCommitServer {
+    static constexpr uint32_t RejectedCookie = 1000000;
     struct TDirectory {
         std::filesystem::path Path = std::filesystem::temp_directory_path() /
             ("miniraft-group-commit-" + std::to_string(getpid()));
         TDirectory() { std::filesystem::create_directory(Path); }
         ~TDirectory() { std::error_code ignored; std::filesystem::remove_all(Path, ignored); }
-    } directory;
-    struct TCountingRsm final : TDummyRsm {
+    };
+    struct TRsm final : TDummyRsm {
         TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest>) override {
             return NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4);
         }
         TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry>, uint64_t) override { return {}; }
-        void Validate(TMessageHolder<TCommandRequest>) const override {}
+        void Validate(TMessageHolder<TCommandRequest> command) const override {
+            if (command->Cookie == RejectedCookie) throw std::runtime_error("Rejected request");
+        }
     };
 
-    NNet::TLoop<NNet::TPoll> loop;
-    loop.Poller().SetMaxDuration(1ms);
-    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
-    listener.Bind();
-    listener.Listen();
-    sockaddr_in bound{};
-    socklen_t boundSize = sizeof(bound);
-    assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
-    const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
-    std::atomic<int> publications = 0;
-    auto state = std::make_shared<TDurableState>((directory.Path / "raft").string(), 1,
-        [&](TDurableState::EStage stage) { if (stage == TDurableState::EStage::Renamed) ++publications; });
-    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
-    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
-        std::make_shared<TCountingRsm>(), TNodeDict{}, std::make_shared<TTimeSource>());
-    server.Serve();
-    const auto runFor = [&](auto duration) {
+    TDirectory Directory;
+    NNet::TLoop<NNet::TPoll> Loop;
+    std::atomic<int> Publications = 0;
+    std::shared_ptr<TDurableState> State;
+    std::shared_ptr<TRaft> Raft;
+    std::unique_ptr<TRaftServer<NNet::TSocket>> Server;
+    std::optional<NNet::TAddress> Address;
+    std::promise<void> Release;
+    NNet::TValueTask<void> Held;
+
+    TGroupCommitServer() {
+        using namespace std::chrono_literals;
+        Loop.Poller().SetMaxDuration(1ms);
+        NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, Loop.Poller());
+        listener.Bind();
+        listener.Listen();
+        sockaddr_in bound{};
+        socklen_t boundSize = sizeof(bound);
+        assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+        Address.emplace(reinterpret_cast<sockaddr*>(&bound), boundSize);
+        State = std::make_shared<TDurableState>((Directory.Path / "raft").string(), 1,
+            [this](TDurableState::EStage stage) {
+                if (stage == TDurableState::EStage::Renamed) ++Publications;
+            });
+        Raft = std::make_shared<TRaft>(State, 1, TNodeDict{});
+        Server = std::make_unique<TRaftServer<NNet::TSocket>>(Loop.Poller(), std::move(listener),
+            Raft, std::make_shared<TRsm>(), TNodeDict{}, std::make_shared<TTimeSource>());
+        Server->Serve();
+        RunFor(300ms); // Elect the single voter.
+    }
+
+    void RunFor(std::chrono::milliseconds duration) {
         const auto until = NNet::TClock::now() + duration;
-        while (NNet::TClock::now() < until) loop.Step();
-    };
-    runFor(300ms); // Elect the single voter.
+        while (NNet::TClock::now() < until) Loop.Step();
+    }
 
+    template<typename TPredicate>
+    bool RunUntil(TPredicate done) {
+        const auto deadline = NNet::TClock::now() + std::chrono::seconds(5);
+        while (!done() && NNet::TClock::now() < deadline) Loop.Step();
+        return done();
+    }
+
+    void HoldWorker() {
+        Held = Server->RunSerializedRaftTask(
+            [released = Release.get_future().share()](TRaft&) { released.wait(); });
+    }
+
+    bool Stop() {
+        bool stopped = false;
+        StopServerAndMark(*Server, stopped);
+        return RunUntil([&] { return stopped; });
+    }
+};
+
+TMessageHolder<TCommandRequest> WriteRequest(uint32_t cookie) {
+    auto request = NewHoldedMessage<TCommandRequest>();
+    request->Flags = TCommandRequest::EWrite;
+    request->Cookie = cookie;
+    return request;
+}
+
+// Sends every request before reading the first reply.
+NNet::TVoidTask PipelineWrites(NNet::TSocket& socket, std::vector<uint32_t> cookies,
+        std::vector<uint32_t>& replies, bool& closed) {
+    try {
+        co_await socket.Connect();
+        for (const auto cookie : cookies)
+            co_await TMessageWriter(socket).Write(WriteRequest(cookie));
+        for (size_t i = 0; i < cookies.size(); ++i) {
+            auto reply = co_await TMessageReader(socket).Read();
+            auto response = reply.Cast<TCommandResponse>();
+            if (response->ErrorCode == TCommandResponse::Success) replies.push_back(response->Cookie);
+        }
+    } catch (const std::exception&) {
+        closed = true;
+    }
+}
+
+std::vector<uint32_t> Cookies(uint32_t count) {
+    std::vector<uint32_t> cookies(count);
+    for (uint32_t i = 0; i < count; ++i) cookies[i] = i + 1;
+    return cookies;
+}
+
+} // namespace
+
+// Writes queued behind one another must share a log publication, and each still
+// gets its reply only after it is committed.
+void test_server_groups_concurrent_writes_into_one_publication(void**) {
+    using namespace std::chrono_literals;
+    TGroupCommitServer fixture;
     constexpr int writers = 8;
     std::vector<std::unique_ptr<NNet::TSocket>> sockets;
-    int succeeded = 0;
-    auto write = [&](NNet::TSocket& socket) -> NNet::TVoidTask {
-        co_await socket.Connect();
-        auto request = NewHoldedMessage<TCommandRequest>();
-        request->Flags = TCommandRequest::EWrite;
-        co_await TMessageWriter(socket).Write(std::move(request));
-        auto reply = co_await TMessageReader(socket).Read();
-        if (reply.Cast<TCommandResponse>()->ErrorCode == TCommandResponse::Success) ++succeeded;
-    };
+    std::vector<uint32_t> replies;
+    bool closed = false;
 
-    // Hold the worker so that every write is queued before any of them runs.
-    std::promise<void> release;
-    auto released = release.get_future().share();
-    auto hold = [&]() -> NNet::TVoidTask {
-        co_await server.RunSerializedRaftTask([released](TRaft&) { released.wait(); });
-    };
-    auto held = hold();
-    (void)held;
-    const int before = publications;
+    // Every write is queued before any of them runs.
+    fixture.HoldWorker();
+    const int before = fixture.Publications;
     for (int i = 0; i < writers; ++i) {
-        sockets.push_back(std::make_unique<NNet::TSocket>(address, loop.Poller()));
-        write(*sockets.back());
+        sockets.push_back(std::make_unique<NNet::TSocket>(*fixture.Address, fixture.Loop.Poller()));
+        PipelineWrites(*sockets.back(), {static_cast<uint32_t>(i + 1)}, replies, closed);
     }
-    runFor(200ms);
-    release.set_value();
-    const auto deadline = NNet::TClock::now() + 3s;
-    while (succeeded < writers && NNet::TClock::now() < deadline) loop.Step();
-    const int used = publications - before;
-    const int replies = succeeded;
+    fixture.RunFor(200ms);
+    fixture.Release.set_value();
+    fixture.RunUntil([&] { return replies.size() == writers; });
+    const int used = fixture.Publications - before;
 
-    bool stopped = false;
-    StopServerAndMark(server, stopped);
-    const auto stopDeadline = NNet::TClock::now() + 3s;
-    while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-    assert_true(stopped);
-    assert_int_equal(replies, writers);
+    assert_true(fixture.Stop());
+    assert_int_equal(replies.size(), writers);
     assert_true(used >= 1 && used <= 2);
+}
+
+// One connection's writes share publications too, including more of them than a
+// connection may have queued at once, and replies keep the request order.
+void test_server_groups_pipelined_writes_from_one_connection(void**) {
+    using namespace std::chrono_literals;
+    TGroupCommitServer fixture;
+    constexpr uint32_t writes = 200;
+    NNet::TSocket socket(*fixture.Address, fixture.Loop.Poller());
+    std::vector<uint32_t> replies;
+    bool closed = false;
+
+    fixture.HoldWorker();
+    const int before = fixture.Publications;
+    PipelineWrites(socket, Cookies(writes), replies, closed);
+    fixture.RunFor(200ms);
+    fixture.Release.set_value();
+    fixture.RunUntil([&] { return replies.size() == writes || closed; });
+    const int used = fixture.Publications - before;
+
+    assert_true(fixture.Stop());
+    assert_false(closed);
+    assert_true(replies == Cookies(writes));
+    assert_true(used >= 1 && used <= 20);
+}
+
+// Requests already queued behind one which fails must not run.
+void test_server_stops_a_connection_at_its_first_failed_request(void**) {
+    using namespace std::chrono_literals;
+    TGroupCommitServer fixture;
+    NNet::TSocket socket(*fixture.Address, fixture.Loop.Poller());
+    std::vector<uint32_t> replies;
+    bool closed = false;
+
+    const auto before = fixture.State->LastLogIndex;
+    fixture.HoldWorker();
+    PipelineWrites(socket, {1, TGroupCommitServer::RejectedCookie, 3, 4}, replies, closed);
+    fixture.RunFor(200ms);
+    fixture.Release.set_value();
+    const bool sawClose = fixture.RunUntil([&] { return closed; });
+
+    // Other connections are unaffected.
+    NNet::TSocket other(*fixture.Address, fixture.Loop.Poller());
+    std::vector<uint32_t> otherReplies;
+    bool otherClosed = false;
+    PipelineWrites(other, {7}, otherReplies, otherClosed);
+    fixture.RunUntil([&] { return !otherReplies.empty() || otherClosed; });
+
+    assert_true(fixture.Stop());
+    assert_true(sawClose);
+    assert_true(otherReplies == std::vector<uint32_t>{7});
+    assert_int_equal(fixture.State->LastLogIndex, before + 2);
+}
+
+// Stopping with a full connection window must still drain every task.
+void test_server_stops_with_pipelined_requests_queued(void**) {
+    using namespace std::chrono_literals;
+    TGroupCommitServer fixture;
+    NNet::TSocket socket(*fixture.Address, fixture.Loop.Poller());
+    std::vector<uint32_t> replies;
+    bool closed = false;
+
+    fixture.HoldWorker();
+    PipelineWrites(socket, Cookies(200), replies, closed);
+    fixture.RunFor(200ms);
+    bool stopped = false;
+    StopServerAndMark(*fixture.Server, stopped);
+    fixture.RunFor(50ms);
+    const bool waitedForWorker = !stopped;
+    fixture.Release.set_value();
+
+    assert_true(fixture.RunUntil([&] { return stopped; }));
+    assert_true(waitedForWorker);
 }
 #endif
 
@@ -2127,6 +2256,9 @@ int main() {
 #ifdef __linux__
         cmocka_unit_test(test_worker_completion_does_not_wait_on_a_timer),
         cmocka_unit_test(test_server_groups_concurrent_writes_into_one_publication),
+        cmocka_unit_test(test_server_groups_pipelined_writes_from_one_connection),
+        cmocka_unit_test(test_server_stops_a_connection_at_its_first_failed_request),
+        cmocka_unit_test(test_server_stops_with_pipelined_requests_queued),
 #endif
 #ifdef __linux__
         cmocka_unit_test(test_server_keeps_accepting_after_accept_failure),
