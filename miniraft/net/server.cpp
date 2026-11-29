@@ -420,13 +420,27 @@ NNet::TVoidTask TRaftServer<TSocket>::OutboundServe(std::shared_ptr<TNode<TSocke
         }
         if (error) {
             if (node->IsRetired()) break;
-            if (wasConnected && node->IsCapabilityNegotiating())
-                node->FailCapabilityNegotiation(generation);
-            co_await RunOnRaftWorker([this, node] { RequestProcessor->OnPeerDisconnected(node); });
-            if (wasConnected) node->Disconnect(generation);
-            DrainNodes();
+            // A reader that ends here is never restarted, so report failures in
+            // its recovery steps and carry on.
+            try {
+                if (wasConnected && node->IsCapabilityNegotiating())
+                    node->FailCapabilityNegotiation(generation);
+                co_await RunOnRaftWorker([this, node] { RequestProcessor->OnPeerDisconnected(node); });
+            } catch (const std::exception& ex) {
+                std::cerr << "Peer disconnect: " << ex.what() << "\n";
+            }
+            try {
+                if (wasConnected) node->Disconnect(generation);
+                DrainNodes();
+            } catch (const std::exception& ex) {
+                std::cerr << "Peer reconnect: " << ex.what() << "\n";
+            }
             co_await Poller.Sleep(std::chrono::milliseconds(1000));
-            if (!node->IsRetired()) DrainNodes();
+            try {
+                if (!node->IsRetired()) DrainNodes();
+            } catch (const std::exception& ex) {
+                std::cerr << "Peer reconnect: " << ex.what() << "\n";
+            }
         }
     }
     if (node->IsRetired()) {

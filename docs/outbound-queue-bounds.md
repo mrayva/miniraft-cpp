@@ -32,9 +32,11 @@ have the larger message bound. When `Send` exceeds it, or the byte bound, on an
 accepted connection that can be retired, the connection is closed instead of
 throwing, so the client learns that outcomes are unknown and other clients'
 requests continue to be processed. Embedders that raise `MaxPendingRequests`
-above 4,096 can reach this bound. Otherwise `Send` throws `TNodeQueueFull`; the
-server's periodic task catches that specific exception so an outbound overload
-cannot terminate its loop.
+above 4,096 can reach this bound. Otherwise `Send` throws `TNodeQueueFull`.
+
+The server's periodic, accept and peer response-reader tasks report exceptions,
+including this one, and keep running. The accept task waits 100 ms after a
+failure. Storage failures still terminate the process.
 
 The limits apply per peer. Cluster-wide memory still scales with the number of
 configured peers, and this does not bound the Raft log, application request
