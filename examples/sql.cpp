@@ -143,6 +143,9 @@ int main(int argc, char** argv)
             snapshotStagingNamespace = argv[++i];
         } else if (!strcmp(argv[i], "--help")) {
             usage(argv[0]);
+        } else if (strcmp(argv[i], "--client")) { // Client mode is the default.
+            std::cerr << "Unknown or incomplete argument: " << argv[i] << "\n";
+            return 1;
         }
     }
 

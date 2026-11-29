@@ -39,6 +39,9 @@ int main(int argc, char** argv) {
             ssl = true;
         } else if (!strcmp(argv[i], "--help")) {
             usage(argv[0]);
+        } else {
+            std::cerr << "Unknown or incomplete argument: " << argv[i] << "\n";
+            return 1;
         }
     }
 

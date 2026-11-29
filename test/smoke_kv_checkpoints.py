@@ -102,6 +102,11 @@ def main():
                              ["--server", "--durable", "--learner", "3junk"]):
                     rejected = subprocess.run([binary, *args], cwd=root, stdout=log, stderr=log, timeout=5)
                     assert rejected.returncode != 0
+                # A misspelled option must not start a node without it.
+                typo = subprocess.run([binary, "--server", "--id", "1", "--node", f"127.0.0.1:{port()}:1",
+                                       "--durble"], cwd=root, capture_output=True, text=True,
+                                      timeout=5, preexec_fn=no_core)
+                assert typo.returncode == 1 and "Unknown argument: --durble" in typo.stderr, typo
                 process, endpoint = launch()
                 with connect(process, endpoint) as sock:
                     index, _ = request(sock, b"a", b"persisted")

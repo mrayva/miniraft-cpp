@@ -488,6 +488,9 @@ int main(int argc, char** argv) {
             flags |= TCommandRequest::EConsistent;
         } else if (!strcmp(argv[i], "--help")) {
             usage(argv[0]);
+        } else if (strcmp(argv[i], "--client")) { // Client mode is the default.
+            std::cerr << "Unknown argument: " << argv[i] << "\n";
+            return 1;
         }
     }
 

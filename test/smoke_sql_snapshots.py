@@ -70,6 +70,10 @@ def main():
                     assert rejected.returncode == 1, (options, rejected.returncode, rejected.stdout)
                 assert not (root / "sql_state.durable.1").exists(), \
                     "invalid staging namespace must be rejected before durable state creation"
+                # A misspelled option must not start a node on another backend.
+                typo = subprocess.run([binary, "--server", "--id", "1", "--node", node, "--durble"],
+                    cwd=root, capture_output=True, text=True, timeout=5, preexec_fn=no_core)
+                assert typo.returncode == 1 and "Unknown or incomplete argument: --durble" in typo.stderr, typo
 
                 process = start(periodic=True)
                 wait_ready(process)
