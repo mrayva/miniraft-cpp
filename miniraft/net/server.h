@@ -600,6 +600,9 @@ public:
     using TPeerIdentityResolver = std::function<std::optional<uint32_t>(const TSocket&)>;
     static constexpr size_t MaxQueuedDataMessages = 128;
     static constexpr uint64_t MaxQueuedDataBytes = 16 * 1024 * 1024;
+    // Accepted connections queue replies, and a whole admission window of them
+    // (1,024 requests by default) can come due before any is written.
+    static constexpr size_t MaxQueuedReplyMessages = 4096;
     // Four pending control messages; queued retries are coalesced by traffic
     // class. AppendEntries and snapshot chunks share the replication class.
     static constexpr size_t MaxQueuedRaftMessages = 4;
@@ -826,6 +829,9 @@ private:
     TSocket Socket;
     std::atomic<bool> Connected = false;
     std::atomic<bool> Retired = false;
+    // Set by Send() when an accepted connection exceeds its reply bound. The
+    // next Drain() retires it on the poller thread.
+    std::atomic<bool> ReplyOverflow = false;
     std::atomic<bool> CapabilityNegotiating = false;
     bool SkipNextCapabilityProbe = false;
     ITimeSource::Time CapabilityNegotiationStarted{};

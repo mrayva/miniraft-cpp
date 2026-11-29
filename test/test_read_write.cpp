@@ -667,6 +667,29 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
 }
 #endif
 
+// Replies for one client can all come due in a single tick, before the poller
+// has drained any of them. An accepted connection must hold a full admission
+// window, and a client beyond its bound must lose its connection rather than
+// have Send() throw through the request processor.
+void test_client_connection_reply_burst_does_not_throw(void**) {
+    NNet::TLoop<NNet::TPoll> loop;
+    auto& poller = loop.Poller();
+    auto timeSource = std::make_shared<TTimeSource>();
+    TNode<NNet::TSocket> client("client",
+        NNet::TSocket(NNet::TAddress{"127.0.0.1", 65534}, poller), timeSource);
+
+    const auto admitted = TRequestProcessor::TAdmissionLimits{}.MaxPendingRequests;
+    for (size_t i = 0; i < admitted; ++i)
+        client.Send(NewHoldedMessage<TCommandResponse>());
+    assert_false(client.IsRetired());
+
+    for (size_t i = 0; i < TNode<NNet::TSocket>::MaxQueuedReplyMessages; ++i)
+        client.Send(NewHoldedMessage<TCommandResponse>());
+    assert_false(client.TrySend(NewHoldedMessage<TCommandResponse>()));
+    client.Drain(); // Retirement happens on the poller thread.
+    assert_true(client.IsRetired());
+}
+
 void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
     NNet::TLoop<NNet::TPoll> loop;
     auto& poller = loop.Poller();
@@ -1850,6 +1873,7 @@ int main() {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_host_endpoint_parser_validates_all_fields),
         cmocka_unit_test(test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation),
+        cmocka_unit_test(test_client_connection_reply_burst_does_not_throw),
         cmocka_unit_test(test_node_send_queue_bounds_data_and_coalesces_raft_retries),
         cmocka_unit_test(test_message_send_recv),
         cmocka_unit_test(test_read_write),

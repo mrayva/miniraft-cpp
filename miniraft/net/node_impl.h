@@ -88,14 +88,23 @@ void TNode<TSocket>::CompletePendingMessage(EQueueClass queueClass, uint64_t byt
 
 template<typename TSocket>
 void TNode<TSocket>::Send(TMessageHolder<TMessage> message) {
-    if (Retired) return;
-    if (!TrySend(std::move(message))) throw TNodeQueueFull{};
+    if (Retired || ReplyOverflow) return;
+    const auto queueClass = message ? QueueClassFor(message->Type) : EQueueClass::Client;
+    if (TrySend(std::move(message)) || Retired) return;
+    // A reply that cannot be queued is lost, so close an accepted connection to
+    // tell its client. Throwing would interrupt the caller's other requests.
+    if (!Address && queueClass == EQueueClass::Client && SupportsRetirement()) {
+        if (!ReplyOverflow.exchange(true))
+            std::cerr << "Closing " << Name << ": outbound reply limit exceeded\n";
+        return;
+    }
+    throw TNodeQueueFull{};
 }
 
 template<typename TSocket>
 bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
     std::lock_guard lock(QueueMutex);
-    if (Retired) return false;
+    if (Retired || ReplyOverflow) return false;
     ValidateMessageTree(message);
 
     const auto queueClass = QueueClassFor(message->Type);
@@ -121,7 +130,8 @@ bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
             remainingBytes > MaxQueuedRaftBytes || bytes > MaxQueuedRaftBytes - remainingBytes)
             return false;
     } else {
-        if (PendingDataMessages >= MaxQueuedDataMessages || PendingDataBytes > MaxQueuedDataBytes ||
+        const auto maxDataMessages = Address ? MaxQueuedDataMessages : MaxQueuedReplyMessages;
+        if (PendingDataMessages >= maxDataMessages || PendingDataBytes > MaxQueuedDataBytes ||
             bytes > MaxQueuedDataBytes - PendingDataBytes)
             return false;
     }
@@ -167,6 +177,7 @@ bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
 
 template<typename TSocket>
 void TNode<TSocket>::Drain() {
+    if (ReplyOverflow && !Retired) Retire();
     if (Retired) {
         if (Drainer && Drainer.done()) { Drainer.destroy(); Drainer = {}; }
         if (Connector && Connector.done()) { Connector.destroy(); Connector = {}; }

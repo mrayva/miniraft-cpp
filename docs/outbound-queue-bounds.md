@@ -3,7 +3,8 @@
 Each bundled `TNode` limits retained outbound messages while its peer is slow or
 disconnected:
 
-* Data traffic: at most 128 messages and 16 MiB.
+* Data traffic: at most 128 messages and 16 MiB to a configured peer, or 4,096
+  messages and 16 MiB of replies on an accepted connection.
 * Raft control traffic: at most four messages and 64 MiB plus 4 KiB.
 
 These byte counts include the root frame and any payload children. The Raft
@@ -25,9 +26,15 @@ RPC retry path can regenerate it.
 `TNode::TrySend` returns `false` when a message cannot be admitted. `Send` keeps
 the existing `void` interface and throws `TNodeQueueFull` on that condition.
 Forwarded client commands use `TrySend`: rejection removes the forwarding route
-and replies with the existing error code. Direct `Send` calls throw
-`TNodeQueueFull`; the server's periodic task catches that specific exception so
-an outbound overload cannot terminate its loop.
+and replies with the existing error code. Replies use `Send`. A whole admission
+window of replies can come due before any is written, so accepted connections
+have the larger message bound. When `Send` exceeds it, or the byte bound, on an
+accepted connection that can be retired, the connection is closed instead of
+throwing, so the client learns that outcomes are unknown and other clients'
+requests continue to be processed. Embedders that raise `MaxPendingRequests`
+above 4,096 can reach this bound. Otherwise `Send` throws `TNodeQueueFull`; the
+server's periodic task catches that specific exception so an outbound overload
+cannot terminate its loop.
 
 The limits apply per peer. Cluster-wide memory still scales with the number of
 configured peers, and this does not bound the Raft log, application request
