@@ -565,6 +565,24 @@ void test_sql_oversized_value_is_consumed_without_partial_data(void**) {
     assert_true(ReadText(sql, "SELECT count(*) FROM t").find("\n1\n") != std::string::npos);
     assert_true(Apply(sql, "INSERT INTO t VALUES ('next')", 3).empty());
 }
+// An endless statement would stall the Raft thread of every replica.
+void test_sql_endless_write_is_stopped_without_partial_data(void**) {
+    const std::string endless = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) ";
+    TSql sql(":memory:", 1);
+    Seed(sql);
+    uint64_t index = 1;
+    for (const std::string select : {"SELECT n FROM c", "SELECT count(*) FROM c"}) {
+        const auto error = Apply(sql, "INSERT INTO t VALUES ('partial'); INSERT INTO t " + endless + select, ++index);
+        assert_false(error.empty());
+        assert_int_equal(sql.LastAppliedIndex, index);
+        assert_true(ReadText(sql, "SELECT count(*) FROM t").find("\n1\n") != std::string::npos);
+    }
+    // The budget is per write, and ordinary bulk writes stay well within it.
+    for (int i = 0; i < 2; ++i)
+        assert_true(Apply(sql, "INSERT INTO t WITH RECURSIVE c(n) AS "
+            "(SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<100000) SELECT n FROM c", ++index).empty());
+    assert_true(ReadText(sql, "SELECT count(*) FROM t").find("\n200001\n") != std::string::npos);
+}
 void test_sql_automatic_rollback_is_consumed_without_partial_data(void**) {
     TSql sql(":memory:", 1);
     assert_true(Apply(sql, "CREATE TABLE u (x INTEGER UNIQUE); INSERT INTO u VALUES (1)", 1).empty());
@@ -953,6 +971,7 @@ int main() {
         cmocka_unit_test(test_sql_failed_write_progress_survives_restart),
         cmocka_unit_test(test_sql_write_handles_trailing_comment_without_losing_progress),
         cmocka_unit_test(test_sql_oversized_value_is_consumed_without_partial_data),
+        cmocka_unit_test(test_sql_endless_write_is_stopped_without_partial_data),
         cmocka_unit_test(test_sql_automatic_rollback_is_consumed_without_partial_data),
         cmocka_unit_test(test_sql_metadata_failure_rolls_back_data_and_does_not_advance),
         cmocka_unit_test(test_sql_snapshot_roundtrip_and_rejection_are_atomic),

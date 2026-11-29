@@ -86,26 +86,31 @@ struct TTransactionCleanup {
         if (!sqlite3_get_autocommit(Db)) sqlite3_exec(Db, "ROLLBACK", nullptr, nullptr, nullptr);
     }
 };
-struct TReadBudget {
+// Interrupts statements with SQLITE_INTERRUPT once the budget is spent.
+struct TStepBudget {
     sqlite3* Db;
     uint32_t Remaining;
     const int Interval;
-    const int PreviousLength;
-    TReadBudget(sqlite3* db, uint32_t maxSteps)
-        : Db(db), Remaining(maxSteps), Interval(std::min<uint32_t>(maxSteps, 1000)),
-          PreviousLength(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, TMessageLimits{}.MaxFrameBytes)) {
+    TStepBudget(sqlite3* db, uint32_t maxSteps)
+        : Db(db), Remaining(maxSteps), Interval(std::min<uint32_t>(maxSteps, 1000)) {
         sqlite3_progress_handler(Db, Interval, Progress, this);
     }
-    ~TReadBudget() {
-        sqlite3_progress_handler(Db, 0, nullptr, nullptr);
-        sqlite3_limit(Db, SQLITE_LIMIT_LENGTH, PreviousLength);
-    }
+    ~TStepBudget() { sqlite3_progress_handler(Db, 0, nullptr, nullptr); }
+    TStepBudget(const TStepBudget&) = delete;
+    TStepBudget& operator=(const TStepBudget&) = delete;
     static int Progress(void* context) noexcept {
-        auto& budget = *static_cast<TReadBudget*>(context);
+        auto& budget = *static_cast<TStepBudget*>(context);
         if (budget.Remaining <= uint32_t(budget.Interval)) return 1;
         budget.Remaining -= budget.Interval;
         return 0;
     }
+};
+struct TReadBudget : TStepBudget {
+    const int PreviousLength;
+    TReadBudget(sqlite3* db, uint32_t maxSteps)
+        : TStepBudget(db, maxSteps),
+          PreviousLength(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, TMessageLimits{}.MaxFrameBytes)) { }
+    ~TReadBudget() { sqlite3_limit(Db, SQLITE_LIMIT_LENGTH, PreviousLength); }
 };
 using TStatement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 constexpr size_t SqlSnapshotMetadataHeadroom = 40 + 4 * TSnapshot::MaxVoters;
@@ -897,6 +902,9 @@ TMessageHolder<TMessage> TSql::Write(TMessageHolder<TLogEntry> message, uint64_t
         // Only the payload runs under this policy. It cannot end the transaction
         // or access the progress table, including through views and triggers.
         TSqlPolicy policy(Db, WriteAuthorization);
+        // Apply runs on the Raft thread, so an endless statement would stall
+        // every replica.
+        TStepBudget budget(Db, MaxWriteVmSteps);
         rc = Execute(query);
         error = LastError;
     }
@@ -904,7 +912,7 @@ TMessageHolder<TMessage> TSql::Write(TMessageHolder<TLogEntry> message, uint64_t
         if (!sqlite3_get_autocommit(Db)) RequireExecute("ROLLBACK");
         switch (rc & 0xff) {
         case SQLITE_ERROR: case SQLITE_AUTH: case SQLITE_CONSTRAINT: case SQLITE_MISMATCH:
-        case SQLITE_TOOBIG:
+        case SQLITE_TOOBIG: case SQLITE_INTERRUPT: // The step budget ran out.
             break; // SQL/application rejection: consume this entry without its effects.
         default:
             throw std::runtime_error("SQL application execution failed: " + error);

@@ -38,6 +38,18 @@ entry was consumed. The original SQL error text is returned using the existing
 write reply format. Memory advances only after COMMIT succeeds. An already applied
 index is skipped; original replies are not persisted for retry deduplication.
 
+## Statements which cannot succeed
+
+A value over SQLite's size limit (`SQLITE_TOOBIG`) is also a rejection. Each
+write may run about 50 million VM instructions (`TSql::MaxWriteVmSteps`), a few
+million rows of simple work; past that it is interrupted and rejected. Apply
+runs on the Raft thread, so without a limit one statement could stall every
+replica, and again on each replay.
+
+The instruction count depends on the SQLite build, so replicas must use the same
+one. Before upgrading a log which already holds a write larger than the budget,
+compact past it: older releases applied it, and replaying it now rejects it.
+
 Other execution errors, and any BEGIN, rollback, metadata or COMMIT failure, throw
 without advancing memory. The committed-entry handler terminates on such an
 exception, allowing restart/replay rather than acknowledging uncertain application.

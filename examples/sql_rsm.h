@@ -32,6 +32,11 @@ class TSql: public IRsm, public IStreamingSnapshotRsm, public IStagedSnapshotRsm
 #endif
         {
 public:
+    // Approximate SQLite VM instructions one replicated write may run, a few
+    // million rows of simple work. Deliberately not configurable per replica:
+    // replicas with different budgets would apply different results.
+    static constexpr uint32_t MaxWriteVmSteps = 50'000'000;
+
     void Validate(TMessageHolder<TCommandRequest> message) const override;
     TSql(const std::string& path, int serverId, TSqlReadLimits readLimits = {});
     ~TSql();
