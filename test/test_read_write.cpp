@@ -329,6 +329,41 @@ void test_server_poller_progresses_while_worker_callback_is_blocked(void**) {
     assert_true(callbackStillBlocked);
 }
 
+// One failed tick must not end the timer task: without later ticks this node
+// would never elect itself, send heartbeats or expire requests.
+void test_server_tick_task_survives_a_failed_tick(void**) {
+    using namespace std::chrono_literals;
+    struct TFailingState final : TState {
+        std::atomic<int> Commits = 0;
+        void Commit() override {
+            if (Commits++ == 0) throw std::runtime_error("injected tick failure");
+        }
+    };
+
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+    listener.Bind();
+    listener.Listen();
+    auto state = std::make_shared<TFailingState>();
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
+        std::make_shared<TDummyRsm>(), TNodeDict{}, std::make_shared<TTimeSource>());
+    server.Serve();
+
+    // The election commits its term; the first attempt throws and is retried.
+    const auto deadline = NNet::TClock::now() + 3s;
+    while (state->Commits < 2 && NNet::TClock::now() < deadline) loop.Step();
+    const int commits = state->Commits;
+
+    bool stopped = false;
+    StopServerAndMark(server, stopped);
+    const auto stopDeadline = NNet::TClock::now() + 3s;
+    while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
+    assert_true(stopped);
+    assert_true(commits >= 2);
+}
+
 void test_serialized_raft_task_keeps_poller_timers_running(void**) {
     using namespace std::chrono_literals;
     struct TGate {
@@ -1874,6 +1909,7 @@ int main() {
         cmocka_unit_test(test_host_endpoint_parser_validates_all_fields),
         cmocka_unit_test(test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation),
         cmocka_unit_test(test_client_connection_reply_burst_does_not_throw),
+        cmocka_unit_test(test_server_tick_task_survives_a_failed_tick),
         cmocka_unit_test(test_node_send_queue_bounds_data_and_coalesces_raft_retries),
         cmocka_unit_test(test_message_send_recv),
         cmocka_unit_test(test_read_write),
