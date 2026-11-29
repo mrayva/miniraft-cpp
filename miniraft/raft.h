@@ -250,6 +250,9 @@ struct IIdempotentRsm : IRsm {
         ValidateIdempotencySnapshotLimits(SnapshotLimits);
     }
 
+    // Checks the request itself. Any replica calls this, possibly behind, before
+    // forwarding or appending, and a throw closes the client's connection without
+    // a reply. Leave decisions which depend on session state to WriteIdempotent.
     virtual void ValidateIdempotent(TMessageHolder<TIdempotentCommandRequest>) const = 0;
     // Bound for cached response data, excluding the fixed response frame.
     virtual uint64_t CachedResponseDataUpperBound(

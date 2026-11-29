@@ -124,7 +124,7 @@ void test_idempotent_kv_application_snapshot_and_session_controls(void**) {
     auto decodedClose = DecodeIdempotencyControlLogEntry(
         EncodeIdempotencyControlLogEntry(close, std::move(closeEntry)));
     restored.ApplyIdempotencyControl(close, std::move(decodedClose.ApplicationEntry), 4);
-    Reject([&] { restored.ValidateIdempotent(Put(1, 7, 3, "key", "three")); });
+    restored.ValidateIdempotent(Put(1, 7, 3, "key", "three"));
 
     // Closed-session and active-session capacity are independent. A full
     // tombstone table must not block a different session from starting.
@@ -137,7 +137,14 @@ void test_idempotent_kv_application_snapshot_and_session_controls(void**) {
     const auto closedSnapshot = restored.SaveSnapshot();
     TIdempotentKvRsm recovered(limits);
     recovered.LoadSnapshot(closedSnapshot, 5);
-    Reject([&] { recovered.ValidateIdempotent(Put(1, 7, 3, "key", "three")); });
+    {
+        TIdempotentKvRsm replay(limits);
+        replay.LoadSnapshot(closedSnapshot, 5);
+        assert_int_equal(replay.ApplyIdempotentLogRecord(
+            EncodeWrite(replay, Put(1, 7, 3, "key", "three")), 6).ErrorCode,
+            TCommandResponse::SessionClosed);
+        assert_true(Read(replay, "key", 6) == "two");
+    }
 
     auto before = recovered.SaveSnapshot();
     auto invalid = recovered.CaptureIdempotencySnapshot();
@@ -291,9 +298,48 @@ void test_idempotent_kv_rejects_aggregate_response_cache_overflow(void**) {
     const auto before = rsm.SaveSnapshot();
 
     auto overLimit = Put(1, 2, 1, "two", "d");
-    Reject([&] { rsm.ValidateIdempotent(overLimit); });
-    assert_true(rsm.SaveSnapshot() == before);
+    assert_int_equal(rsm.ApplyIdempotentLogRecord(EncodeWrite(rsm, overLimit), 2).ErrorCode,
+        TCommandResponse::Overloaded);
+    auto sessions = rsm.CaptureIdempotencySnapshot().Sessions;
+    assert_int_equal(sessions.size(), 1);
     assert_true(Read(rsm, "one", 1) == "abc");
+}
+
+// A request which cannot apply is answered, not refused by closing its
+// connection, and a replica behind the client must not refuse a valid one.
+void test_idempotent_kv_answers_requests_which_cannot_apply(void**) {
+    TIdempotentKvRsm behind;
+    behind.ValidateIdempotent(Put(1, 7, 2, "key", "two"));
+
+    auto state = std::make_shared<TState>();
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+    TRequestProcessor processor(raft, std::make_shared<TIdempotentKvRsm>(), {});
+    auto now = std::chrono::steady_clock::now();
+    for (int i = 0; i < 3; ++i) {
+        now += std::chrono::seconds(30);
+        raft->ProcessTimeout(now);
+    }
+    processor.CheckStateChange();
+    processor.ProcessCommitted();
+
+    auto client = std::make_shared<TEndpoint>();
+    const auto send = [&](uint64_t epoch, uint64_t sequence) {
+        processor.OnIdempotentCommandRequest(Put(epoch, 7, sequence, "key", "value"), client);
+        processor.ProcessCommitted();
+        processor.ProcessWaiting();
+        const auto response = client->Messages.back().Cast<TIdempotentCommandResponse>();
+        assert_true(response->Index > 0);
+        return response->ErrorCode;
+    };
+    assert_int_equal(send(1, 2), TCommandResponse::SequenceGap);
+    assert_int_equal(send(1, 1), TCommandResponse::Success);
+    assert_int_equal(send(1, 2), TCommandResponse::Success);
+    assert_int_equal(send(1, 1), TCommandResponse::AlreadyCompleted);
+    processor.ProposeIdempotencyControl(
+        {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 1, .NewEpoch = 2});
+    processor.ProcessCommitted();
+    assert_int_equal(send(1, 3), TCommandResponse::StaleEpoch);
+    assert_int_equal(client->Messages.size(), 5);
 }
 
 void test_idempotent_snapshot_capture_uses_staging_budget(void**) {
@@ -376,6 +422,7 @@ int main() {
         cmocka_unit_test(test_idempotent_snapshot_source_install_avoids_wrapper_materialization),
         cmocka_unit_test(test_disk_staged_idempotent_install_uses_source_decoder),
         cmocka_unit_test(test_idempotent_kv_rejects_aggregate_response_cache_overflow),
+        cmocka_unit_test(test_idempotent_kv_answers_requests_which_cannot_apply),
         cmocka_unit_test(test_idempotent_snapshot_capture_uses_staging_budget),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);

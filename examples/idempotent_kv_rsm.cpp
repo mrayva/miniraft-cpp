@@ -107,41 +107,12 @@ TMessageHolder<TLogEntry> TIdempotentKvRsm::Prepare(
 
 void TIdempotentKvRsm::ValidateIdempotent(
         TMessageHolder<TIdempotentCommandRequest> request) const {
+    // Epoch, session and sequence are judged when the write applies: this
+    // replica can be behind the client, and the client needs the reply.
     ValidateIdempotentCommandRequest(request);
     const auto parsed = ParseKvWrite(RequestPayload(*request.Mes));
     if (parsed.Value.size() > SnapshotLimits.MaxResponseBytes)
         throw TMessageError("Idempotent KV response exceeds its configured limit");
-    if (request->Epoch != Epoch) throw std::invalid_argument("Stale idempotent KV epoch");
-
-    const auto session = FindSession(Sessions, request->SessionIdHigh, request->SessionIdLow);
-    if (session == Sessions.end()) {
-        if (request->Sequence != 1)
-            throw std::invalid_argument("New idempotent KV session must start at sequence one");
-        if (ActiveSessions(Sessions) >= SnapshotLimits.MaxActiveSessions)
-            throw std::invalid_argument("Idempotent KV active-session limit reached");
-        const auto cached = CachedResponseBytes(Sessions);
-        if (cached > SnapshotLimits.MaxCachedResponseBytes ||
-            parsed.Value.size() > SnapshotLimits.MaxCachedResponseBytes - cached)
-            throw std::invalid_argument("Idempotent KV response cache limit reached");
-        return;
-    }
-    if (session->Closed) throw std::invalid_argument("Idempotent KV session is closed");
-
-    const auto digest = ComputeIdempotentPayloadDigest(RequestPayload(*request.Mes));
-    if (request->Sequence == session->HighestSequence) {
-        if (digest != session->PayloadDigest)
-            throw std::invalid_argument("Idempotent KV sequence reused with another payload");
-        return;
-    }
-    if (request->Sequence < session->HighestSequence)
-        throw std::invalid_argument("Idempotent KV sequence is already completed");
-    if (request->Sequence - session->HighestSequence != 1)
-        throw std::invalid_argument("Gap in idempotent KV sequence");
-    const auto cached = CachedResponseBytes(Sessions);
-    const auto previousBytes = session->ResponseData.size();
-    if (cached < previousBytes || cached - previousBytes > SnapshotLimits.MaxCachedResponseBytes ||
-        parsed.Value.size() > SnapshotLimits.MaxCachedResponseBytes - (cached - previousBytes))
-        throw std::invalid_argument("Idempotent KV response cache limit reached");
 }
 
 uint64_t TIdempotentKvRsm::CachedResponseDataUpperBound(
