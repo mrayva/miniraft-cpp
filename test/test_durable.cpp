@@ -1301,6 +1301,34 @@ void test_split_legacy_disk_state_migration_requires_trusted_baselines(void**) {
     assert_false(fs::exists(missingLegacy + ".index.2"));
     assert_false(fs::exists(missingLegacy + ".state.2"));
 }
+void test_split_legacy_disk_state_migration_keeps_idempotency_records(void**) {
+    TFiles files;
+    const auto legacy = (files.Directory / "legacy").string();
+    const auto durable = (files.Directory / "durable").string();
+    const std::vector<uint32_t> voters{1, 2, 3};
+    const TIdempotentOperationIdentity identity{1, 1, 1, 1, ComputeIdempotentPayloadDigest("command")};
+    std::vector<TMessageHolder<TLogEntry>> entries{
+        EncodeIdempotentLogEntry(identity, Entry(2, "command")),
+        EncodeIdempotencyControlLogEntry(
+            {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 1, .NewEpoch = 2}, Entry(2, "command"))};
+    {
+        TDiskState source(legacy, 2);
+        source.CurrentTerm = 2;
+        source.Commit();
+        for (const auto& entry : entries) source.Append(entry);
+        source.CommitIndex = 1;
+        source.Commit();
+    }
+    assert_int_equal(CheckLegacyDiskStateMigration(legacy, 2, voters, 1).LastLogIndex, 2);
+    MigrateLegacyDiskState(legacy, durable, 2, voters, 1);
+    TDurableState state(durable, 2);
+    assert_int_equal(state.LastLogIndex, 2);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto migrated = state.Get(int64_t(i + 1));
+        assert_int_equal(migrated->Len, entries[i]->Len);
+        assert_memory_equal(migrated.Mes, entries[i].Mes, entries[i]->Len);
+    }
+}
 void test_compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix(void**) {
     TFiles files;
     const auto legacy = (files.Directory / "compacted-legacy").string();
@@ -2157,6 +2185,7 @@ int main() {
         cmocka_unit_test(test_missing_image_is_not_recreated),
         cmocka_unit_test(test_legacy_store_is_not_silently_migrated),
         cmocka_unit_test(test_split_legacy_disk_state_migration_requires_trusted_baselines),
+        cmocka_unit_test(test_split_legacy_disk_state_migration_keeps_idempotency_records),
         cmocka_unit_test(test_compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix),
         cmocka_unit_test(test_legacy_configuration_snapshot_migration_requires_complete_trusted_history),
         cmocka_unit_test(test_legacy_vote_cannot_be_justified_by_uncommitted_membership),

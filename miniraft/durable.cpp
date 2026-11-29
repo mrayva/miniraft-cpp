@@ -1352,6 +1352,10 @@ TLegacyDiskStateMigrationInfo InspectLegacyDiskState(const IState& source, uint3
         ValidateMessageTree(entry);
         if (entry->Flags == TLogEntry::EConfiguration) {
             (void)DecodeConfigurationEntry(entry);
+        } else if (entry->Flags == TLogEntry::EIdempotent) {
+            (void)DecodeIdempotentLogEntry(entry);
+        } else if (entry->Flags == TLogEntry::EIdempotencyControl) {
+            (void)DecodeIdempotencyControlLogEntry(entry);
         } else if (entry->Flags != TLogEntry::ENone && entry->Flags != TLogEntry::EStub) {
             throw std::invalid_argument("Legacy log contains unsupported entry flags");
         }
