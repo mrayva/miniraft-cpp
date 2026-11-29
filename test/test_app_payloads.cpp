@@ -57,6 +57,32 @@ void test_valid_kv_payload_roundtrip(void**) {
     kv.Write(kv.Prepare(command), 2);
     assert_int_equal(kv.Read(read, 2)->Len, sizeof(TCommandResponse));
 }
+// An entry with a short payload is smaller than TKvLogEntry, which is padded.
+void test_short_kv_writes_apply(void**) {
+    TKv kv;
+    uint64_t index = 0;
+    const auto write = [&](const std::string& key, const std::string& value) {
+        auto command = NewHoldedMessage<TWriteKv>(sizeof(TWriteKv) + key.size() + value.size());
+        command->KeySize = key.size();
+        command->ValSize = value.size();
+        memcpy(command->TKvEntry::Data, (key + value).data(), key.size() + value.size());
+        kv.Validate(command);
+        kv.Write(kv.Prepare(command), ++index);
+        assert_int_equal(kv.LastAppliedIndex, index);
+    };
+    const auto read = [&](char key) {
+        auto command = NewHoldedMessage<TReadKv>(sizeof(TReadKv) + 1);
+        command->KeySize = 1;
+        command->Data[0] = key;
+        auto reply = kv.Read(command, index).Cast<TCommandResponse>();
+        return std::string(reply->Data, reply->Len - sizeof(TCommandResponse));
+    };
+    write("a", "b");
+    assert_true(read('a') == "b");
+    write("a", "");
+    assert_true(read('a').empty());
+    write("", "");
+}
 void test_dummy_read_rejects_missing_index(void**) {
     TDummyRsm rsm;
     auto command = NewHoldedMessage<TCommandRequest>();
@@ -165,6 +191,7 @@ int main() {
         cmocka_unit_test(test_kv_read_rejects_short_key),
         cmocka_unit_test(test_kv_apply_rejects_before_state_mutation),
         cmocka_unit_test(test_valid_kv_payload_roundtrip),
+        cmocka_unit_test(test_short_kv_writes_apply),
         cmocka_unit_test(test_dummy_read_rejects_missing_index),
         cmocka_unit_test(test_dummy_read_copies_only_log_data),
         cmocka_unit_test(test_invalid_request_is_rejected_before_queue_or_forward),

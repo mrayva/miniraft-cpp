@@ -74,6 +74,15 @@ void test_sql_read_rejects_short_query(void**) {
     command->QuerySize = UINT32_MAX;
     Reject([&] { sql.Read(command, 0); });
 }
+// A statement under four bytes makes an entry smaller than TSqlLogEntry.
+void test_sql_short_statements_apply(void**) {
+    TSql sql(":memory:", 1);
+    uint64_t index = 0;
+    for (const std::string statement : {"", ";", "  ", "END"}) {
+        Apply(sql, statement, ++index);
+        assert_int_equal(sql.LastAppliedIndex, index);
+    }
+}
 void test_sql_apply_rejects_before_progress(void**) {
     TSql sql(":memory:", 1);
     auto entry = NewHoldedMessage<TSqlLogEntry>();
@@ -955,6 +964,7 @@ int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_sql_prepare_rejects_short_query),
         cmocka_unit_test(test_sql_read_rejects_short_query),
+        cmocka_unit_test(test_sql_short_statements_apply),
         cmocka_unit_test(test_sql_apply_rejects_before_progress),
         cmocka_unit_test(test_valid_sql_payload_roundtrip),
         cmocka_unit_test(test_sql_validation_runs_before_request_admission),

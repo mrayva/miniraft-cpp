@@ -889,9 +889,10 @@ TMessageHolder<TMessage> TSql::Read(TMessageHolder<TCommandRequest> message, uin
 
 TMessageHolder<TMessage> TSql::Write(TMessageHolder<TLogEntry> message, uint64_t index) {
     if (index <= LastAppliedIndex) return Reply({}, index);
-    auto entry = message.Cast<TSqlLogEntry>();
-    ValidatePayloadRange(message, entry->Query, entry->QuerySize);
-    const std::string query(entry->Query, entry->QuerySize);
+    const auto entry = ReadEntryHeader<TSqlEntry>(message);
+    const char* text = message->Data + sizeof(TSqlEntry);
+    ValidatePayloadRange(message, text, entry.QuerySize);
+    const std::string query(text, entry.QuerySize);
     if (query.find('\0') != std::string::npos) throw TMessageError("Invalid SQL write text");
     if (!sqlite3_get_autocommit(Db)) throw std::runtime_error("SQL application transaction already active");
     TTransactionCleanup transaction{Db};

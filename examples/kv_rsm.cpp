@@ -126,11 +126,12 @@ TMessageHolder<TMessage> TKv::Read(TMessageHolder<TCommandRequest> message, uint
 
 TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t index) {
     if (LastAppliedIndex < index) {
-        auto entry = message.Cast<TKvLogEntry>();
-        ValidatePayloadRange(message, entry->TKvEntry::Data, uint64_t(entry->KeySize) + entry->ValSize);
-        std::string_view k(entry->TKvEntry::Data, entry->KeySize);
-        if (entry->ValSize) {
-            std::string_view v(entry->TKvEntry::Data + entry->KeySize, entry->ValSize);
+        const auto entry = ReadEntryHeader<TKvEntry>(message);
+        const char* data = message->Data + sizeof(TKvEntry);
+        ValidatePayloadRange(message, data, uint64_t(entry.KeySize) + entry.ValSize);
+        std::string_view k(data, entry.KeySize);
+        if (entry.ValSize) {
+            std::string_view v(data + entry.KeySize, entry.ValSize);
             H[std::string(k)] = std::string(v);
         } else {
             H.erase(std::string(k));
