@@ -553,6 +553,18 @@ void test_sql_write_handles_trailing_comment_without_losing_progress(void**) {
     assert_int_equal(sql.LastAppliedIndex, 2);
     assert_true(ReadText(sql, "SELECT count(*) FROM t").find("\n2\n") != std::string::npos);
 }
+// Failing here would stop every replica, and again on each replay.
+void test_sql_oversized_value_is_consumed_without_partial_data(void**) {
+    TSql sql(":memory:", 1);
+    Seed(sql);
+    const std::string piece = "'" + std::string(1100, 'a') + "'";
+    const auto error = Apply(sql, "INSERT INTO t VALUES ('partial'); INSERT INTO t SELECT "
+        "replace(replace(" + piece + ",'a'," + piece + "),'a'," + piece + ")", 2);
+    assert_false(error.empty());
+    assert_int_equal(sql.LastAppliedIndex, 2);
+    assert_true(ReadText(sql, "SELECT count(*) FROM t").find("\n1\n") != std::string::npos);
+    assert_true(Apply(sql, "INSERT INTO t VALUES ('next')", 3).empty());
+}
 void test_sql_automatic_rollback_is_consumed_without_partial_data(void**) {
     TSql sql(":memory:", 1);
     assert_true(Apply(sql, "CREATE TABLE u (x INTEGER UNIQUE); INSERT INTO u VALUES (1)", 1).empty());
@@ -940,6 +952,7 @@ int main() {
         cmocka_unit_test(test_sql_write_cannot_modify_progress_metadata),
         cmocka_unit_test(test_sql_failed_write_progress_survives_restart),
         cmocka_unit_test(test_sql_write_handles_trailing_comment_without_losing_progress),
+        cmocka_unit_test(test_sql_oversized_value_is_consumed_without_partial_data),
         cmocka_unit_test(test_sql_automatic_rollback_is_consumed_without_partial_data),
         cmocka_unit_test(test_sql_metadata_failure_rolls_back_data_and_does_not_advance),
         cmocka_unit_test(test_sql_snapshot_roundtrip_and_rejection_are_atomic),

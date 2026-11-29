@@ -904,6 +904,7 @@ TMessageHolder<TMessage> TSql::Write(TMessageHolder<TLogEntry> message, uint64_t
         if (!sqlite3_get_autocommit(Db)) RequireExecute("ROLLBACK");
         switch (rc & 0xff) {
         case SQLITE_ERROR: case SQLITE_AUTH: case SQLITE_CONSTRAINT: case SQLITE_MISMATCH:
+        case SQLITE_TOOBIG:
             break; // SQL/application rejection: consume this entry without its effects.
         default:
             throw std::runtime_error("SQL application execution failed: " + error);
