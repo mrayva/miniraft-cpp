@@ -342,6 +342,40 @@ void test_idempotent_kv_answers_requests_which_cannot_apply(void**) {
     assert_int_equal(client->Messages.size(), 5);
 }
 
+// Raft's own entries advance applied progress without touching the KV data.
+void test_idempotent_kv_compacts_after_raft_only_entries(void**) {
+    auto state = std::make_shared<TState>();
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+    auto application = std::make_shared<TIdempotentKvRsm>();
+    TRequestProcessor processor(raft, application, {});
+    auto now = std::chrono::steady_clock::now();
+    for (int i = 0; i < 3; ++i) {
+        now += std::chrono::seconds(30);
+        raft->ProcessTimeout(now);
+    }
+    processor.CheckStateChange();
+    const auto compact = [&] {
+        processor.ProcessCommitted();
+        const auto snapshot = raft->CompactShared();
+        assert_int_equal(snapshot->Index, application->LastAppliedIndex);
+        TIdempotentKvRsm restored;
+        restored.LoadSnapshot(snapshot->MaterializeData(), snapshot->Index);
+        assert_true(restored.CaptureIdempotencySnapshot() == application->CaptureIdempotencySnapshot());
+        return snapshot->Index;
+    };
+    const auto noop = compact(); // Only the leader's no-op has applied.
+
+    auto client = std::make_shared<TEndpoint>();
+    processor.OnIdempotentCommandRequest(Put(1, 7, 1, "key", "one"), client);
+    assert_true(compact() > noop);
+    processor.ProposeIdempotencyControl(
+        {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 1, .NewEpoch = 2});
+    processor.ProposeIdempotencyControl(
+        {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 1, .NewEpoch = 2});
+    compact(); // The last entry was skipped.
+    assert_true(Read(*application, "key", application->LastAppliedIndex) == "one");
+}
+
 void test_idempotent_snapshot_capture_uses_staging_budget(void**) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-idempotent-capture-XXXXXX";
@@ -423,6 +457,7 @@ int main() {
         cmocka_unit_test(test_disk_staged_idempotent_install_uses_source_decoder),
         cmocka_unit_test(test_idempotent_kv_rejects_aggregate_response_cache_overflow),
         cmocka_unit_test(test_idempotent_kv_answers_requests_which_cannot_apply),
+        cmocka_unit_test(test_idempotent_kv_compacts_after_raft_only_entries),
         cmocka_unit_test(test_idempotent_snapshot_capture_uses_staging_budget),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);

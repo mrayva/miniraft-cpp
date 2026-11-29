@@ -141,7 +141,6 @@ TIdempotentWriteResult TIdempotentKvRsm::WriteIdempotent(
     const auto existing = FindSession(Sessions, identity.SessionIdHigh, identity.SessionIdLow);
 
     auto advanceWithoutMutation = [&](uint32_t error, uint64_t responseIndex = 0) {
-        Kv->LastAppliedIndex = index;
         LastAppliedIndex = index;
         return TIdempotentWriteResult{.Index = responseIndex ? responseIndex : index,
             .ErrorCode = error};
@@ -153,7 +152,6 @@ TIdempotentWriteResult TIdempotentKvRsm::WriteIdempotent(
         if (existing->Closed) return advanceWithoutMutation(TCommandResponse::SessionClosed);
         if (identity.Sequence == existing->HighestSequence) {
             if (identity.PayloadDigest == existing->PayloadDigest) {
-                Kv->LastAppliedIndex = index;
                 LastAppliedIndex = index;
                 return {.Index = existing->LogIndex, .ErrorCode = existing->ErrorCode,
                     .Data = existing->ResponseData};
@@ -248,13 +246,12 @@ void TIdempotentKvRsm::ApplyIdempotencyControl(
         Sessions.clear();
         Epoch = operation.NewEpoch;
     }
-    Kv->LastAppliedIndex = index;
     LastAppliedIndex = index;
 }
 
 TIdempotencySnapshot TIdempotentKvRsm::CaptureIdempotencySnapshot() const {
-    if (Kv->LastAppliedIndex != LastAppliedIndex)
-        throw std::logic_error("KV and idempotency progress diverged");
+    // The KV image holds no index. Raft's own entries advance LastAppliedIndex
+    // without reaching it.
     return {.LastAppliedIndex = LastAppliedIndex,
         .Epoch = Epoch,
         .ApplicationData = Kv->SaveSnapshot(),
