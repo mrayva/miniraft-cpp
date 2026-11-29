@@ -23,11 +23,13 @@ jobs:
     - name: Install packages
       run: sudo apt-get install libcmocka-dev liburing-dev cmake ninja-build
     - name: configure
-      run: |        
-        mkdir build 
-        echo 'add_compile_options(-fsanitize=address)' > build/local.cmake
-        echo 'add_link_options(-fsanitize=address)' >> build/local.cmake
+      # Pass ASan through the cache flags, not local.cmake: test_install_package
+      # builds a consumer against the installed libraries with these flags.
+      run: >-
         cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+        -DCMAKE_C_FLAGS=-fsanitize=address
+        -DCMAKE_CXX_FLAGS=-fsanitize=address
+        -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address
     - name: make
       run: cmake --build build
     - name: test
