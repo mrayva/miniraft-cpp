@@ -5,6 +5,12 @@ if (EXISTS ${CMAKE_BINARY_DIR}/local.cmake)
 include(${CMAKE_BINARY_DIR}/local.cmake)
 endif ()
 
+# An unset build type compiles without optimization.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES AND
+    CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
 include(CTest)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
