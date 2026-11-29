@@ -64,6 +64,10 @@ public:
     uint64_t RetainedLogTerm(int64_t index) const override;
     uint64_t RetainedLogFlags(int64_t index) const override;
     void Commit() override;
+    bool SupportsDeferredSync() const override { return true; }
+    void AppendDeferred(TMessageHolder<TLogEntry> entry) override;
+    uint64_t DurableIndex() const override;
+    void Flush() override;
     bool SupportsCommitIndexPersistence() const override { return true; }
     bool SupportsSnapshots() const override { return true; }
     bool SupportsInstallSnapshot() const override { return true; }
@@ -125,4 +129,5 @@ private:
     struct TImpl;
     std::unique_ptr<TImpl> Impl;
     void Publish();
+    void Stage(TMessageHolder<TLogEntry> entry);
 };

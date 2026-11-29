@@ -78,6 +78,16 @@ struct IState: TStateFields {
         return entry->Flags;
     }
     virtual void Commit() = 0;
+    // Optional deferred durability, used for group commit. A backend that
+    // returns true from SupportsDeferredSync() may hold AppendDeferred()
+    // entries without making them durable until Flush() or Commit(); Commit()
+    // and every other mutation must also make staged entries durable. Get(),
+    // LastLogIndex and LastLogTerm include staged entries.
+    virtual bool SupportsDeferredSync() const { return false; }
+    virtual void AppendDeferred(TMessageHolder<TLogEntry> entry) { Append(std::move(entry)); }
+    // Last log index which would survive a crash now.
+    virtual uint64_t DurableIndex() const { return LastLogIndex; }
+    virtual void Flush() {}
     // True only when Commit() durably records CommitIndex and recovery restores
     // it. Membership protocols can require this before trusting recovered history.
     virtual bool SupportsCommitIndexPersistence() const { return false; }

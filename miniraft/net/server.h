@@ -921,6 +921,7 @@ public:
         , Completion(CreateCompletion(poller))
         , RaftWorker(RaftAccessMutex, 1024, CompletionSignal())
     {
+        Raft->EnableGroupCommitByDefault();
         if ((processOutboundQueueBudget &&
                 !processOutboundQueueBudget->BindProcessMemoryBudget(ProcessMemoryBudget)) ||
             (processInboundMessageBudget &&
@@ -1117,6 +1118,15 @@ private:
     NNet::TVoidTask InboundConnection(TSocket socket, std::shared_ptr<void> connectionReservation);
     NNet::TVoidTask OutboundServe(std::shared_ptr<TNode<TSocket>>);
     NNet::TVoidTask Idle();
+    // Group commit: flush staged entries in a worker job queued behind the work
+    // already submitted, so that one flush covers all of it.
+    void ScheduleFlush() {
+        FlushRequested = true;
+        if (Flushing) return;
+        Flushing = true;
+        FlushStagedEntries();
+    }
+    NNet::TVoidTask FlushStagedEntries();
     ITimeSource::Time CurrentTime() {
         std::lock_guard lock(TimeSourceMutex);
         const auto now = TimeSource->Now();
@@ -1217,6 +1227,8 @@ private:
     std::shared_ptr<const TPeerIdentityResolver> ResolvePeerIdentity;
     bool Serving = false;
     bool Stopping = false;
+    bool Flushing = false;
+    bool FlushRequested = false;
     size_t ActiveTasks = 0;
 
     // for debug

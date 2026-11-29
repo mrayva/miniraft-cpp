@@ -1234,6 +1234,79 @@ void test_disk_suffix_generation_crashes_recover_old_or_new_complete_log(void**)
     }
 }
 #endif
+// Staged entries share one publication and are absent after recovery until then.
+void test_tdiskstate_staged_entries_publish_together(void**) {
+    TFiles files;
+    int publications = 0;
+    const auto entry = [](uint64_t term) {
+        auto value = NewHoldedMessage<TLogEntry>();
+        value->Term = term;
+        return value;
+    };
+    const auto hook = [&](auto stage) { if (stage == TDiskState::ECommitStage::MetadataRenamed) ++publications; };
+    {
+        TDiskState state(files.Name, 1, hook);
+        state.CurrentTerm = 3;
+        state.Append(entry(1));
+        publications = 0;
+        assert_true(state.SupportsDeferredSync());
+        for (uint64_t term : {2, 2, 3}) state.AppendDeferred(entry(term));
+        assert_int_equal(publications, 0);
+        assert_int_equal(state.LastLogIndex, 4);
+        assert_int_equal(state.DurableIndex(), 1);
+        assert_int_equal(state.Get(4)->Term, 3);
+    }
+    {
+        TDiskState state(files.Name, 1, hook);
+        assert_int_equal(state.LastLogIndex, 1);
+        assert_int_equal(state.DurableIndex(), 1);
+        for (uint64_t term : {2, 2, 3}) state.AppendDeferred(entry(term));
+        publications = 0;
+        state.Flush();
+        state.Flush();
+        assert_int_equal(publications, 1);
+        assert_int_equal(state.DurableIndex(), 4);
+        state.AppendDeferred(entry(3));
+        state.CommitIndex = 2;
+        state.Commit(); // A commit publication also makes staged entries durable.
+        assert_int_equal(state.DurableIndex(), 5);
+    }
+    TDiskState recovered(files.Name, 1);
+    assert_int_equal(recovered.LastLogIndex, 5);
+    assert_int_equal(recovered.CommitIndex, 2);
+    assert_int_equal(recovered.Get(4)->Term, 3);
+}
+
+void test_tdiskstate_crash_during_flush_keeps_complete_log(void**) {
+    for (const auto crashAt : {TDiskState::ECommitStage::MetadataFileSynced, TDiskState::ECommitStage::MetadataRenamed}) {
+        TFiles files;
+        {
+            TDiskState state(files.Name, 1);
+            state.CurrentTerm = 3;
+            state.Commit();
+        }
+        const auto child = fork();
+        assert_true(child >= 0);
+        if (child == 0) {
+            bool flushing = false;
+            TDiskState state(files.Name, 1, [&](auto stage) { if (flushing && stage == crashAt) _exit(77); });
+            for (int i = 0; i < 3; ++i) {
+                auto value = NewHoldedMessage<TLogEntry>();
+                value->Term = 3;
+                state.AppendDeferred(value);
+            }
+            flushing = true;
+            state.Flush();
+            _exit(1);
+        }
+        int status = 0;
+        assert_int_equal(waitpid(child, &status, 0), child);
+        assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 77);
+        TDiskState recovered(files.Name, 1);
+        assert_int_equal(recovered.LastLogIndex, crashAt == TDiskState::ECommitStage::MetadataRenamed ? 3 : 0);
+    }
+}
+
 void test_missing_storage_is_not_recreated(void**) {
     for (const std::string kind : {"state", "index", "entries"}) {
         TFiles files;
@@ -1800,6 +1873,8 @@ void test_live_invalid_log_term_is_fatal(void**) {
 
 int main() {
     const CMUnitTest tests[] = {
+        cmocka_unit_test(test_tdiskstate_staged_entries_publish_together),
+        cmocka_unit_test(test_tdiskstate_crash_during_flush_keeps_complete_log),
         cmocka_unit_test(test_disk_append_at_log_end_does_not_rewrite_generation),
         cmocka_unit_test(test_truncated_metadata_is_not_reset),
         cmocka_unit_test(test_oversized_metadata_is_rejected),

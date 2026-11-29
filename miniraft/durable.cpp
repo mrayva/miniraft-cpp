@@ -881,6 +881,28 @@ void TDurableState::Commit()
 
 void TDurableState::Append(TMessageHolder<TLogEntry> entry)
 {
+    Stage(std::move(entry));
+    Commit();
+}
+
+void TDurableState::AppendDeferred(TMessageHolder<TLogEntry> entry)
+{
+    // Publish() appends every record past PublishedLogCount with one sync.
+    Stage(std::move(entry));
+}
+
+uint64_t TDurableState::DurableIndex() const
+{
+    return std::min<uint64_t>(SnapshotIndex + Impl->PublishedLogCount, LastLogIndex);
+}
+
+void TDurableState::Flush()
+{
+    if (DurableIndex() < LastLogIndex) Commit();
+}
+
+void TDurableState::Stage(TMessageHolder<TLogEntry> entry)
+{
     if (LastLogIndex >= uint64_t(INT64_MAX)) throw std::overflow_error("Raft log index exhausted");
     auto cloned = Clone(std::move(entry));
     if (!cloned->Term || cloned->Term < LastLogTerm || cloned->Term > CurrentTerm)
@@ -888,7 +910,6 @@ void TDurableState::Append(TMessageHolder<TLogEntry> entry)
     Impl->Log.push_back(std::move(cloned));
     LastLogIndex = SnapshotIndex + Impl->Log.size();
     LastLogTerm = Impl->Log.back()->Term;
-    Commit();
 }
 
 void TDurableState::AppendBatch(const std::vector<TMessageHolder<TLogEntry>>& entries)

@@ -1,6 +1,7 @@
 # Group commit and pipelined replication
 
-Status: accepted. Stage 1 is implemented; stages 2 and 3 are not.
+Status: accepted. Stages 1 and 2 are implemented, with the differences and the
+open limitation noted under stage 2; stage 3 is not.
 
 ## Summary
 
@@ -87,89 +88,81 @@ while syncs dominate. Idle CPU over 30 s was 0.03–0.04 s per node before and
 
 ### Shape
 
-Client entries are appended to the leader's log without syncing. The worker
-flushes once when its queue empties, or after a bounded batch (start with 256
-jobs or 4 MiB), then advances the commit index, applies and replies.
-
-```
-job: append (staged) ─ job: append (staged) ─ ... queue empty
-  ├─ AppendEntries leave for followers   (network thread)
-  └─ flush: one log sync + one publication   (worker)
-then: advance commit → publish commit index → apply → reply
-```
-
-There is no added timer delay. A lone write flushes immediately, and batches
-form only while a flush is in progress.
+The leader appends client entries without syncing them. The server then queues a
+flush as an ordinary worker job. Because the worker is FIFO, one flush covers
+every entry appended by the jobs ahead of it. Entries go to followers while the
+leader is still syncing. There is no added timer delay.
 
 ### Interface
 
-Additions to `IState`, with defaults that keep existing backends unchanged:
+`IState` gains these, with defaults which leave other backends unchanged:
 
 ```cpp
-// Default: Append() is already durable, so these do nothing.
+virtual bool SupportsDeferredSync() const { return false; }
 virtual void AppendDeferred(TMessageHolder<TLogEntry> e) { Append(std::move(e)); }
 virtual uint64_t DurableIndex() const { return LastLogIndex; }
 virtual void Flush() {}
 ```
 
-`TRaft` gets `TLogLimits::GroupCommit`, off by default, and `FlushLog()`.
-Code that drives `TRaft` directly is unaffected unless it opts in. `TRaftServer`
-opts in.
+A backend with deferred sync must make staged entries durable in `Flush()`,
+`Commit()` and every other mutation. `TDurableState` and `TDiskState` support it;
+`TState` does not, so in-memory behaviour is unchanged.
 
-- `TDurableState`: `Publish()` already writes every record after
-  `PublishedLogCount` with one `fdatasync`, so deferring is mostly a matter of
-  not calling it.
-- `TDiskState`: skip `Commit()` in the deferred path; `Commit()` already flushes
-  and syncs everything written so far.
+`TLogLimits::GroupCommit` is unset by default: off when driving `TRaft`
+directly, on under `TRaftServer`. Set it to `false` to opt out of either. A
+caller which enables it without the server must call `TRaft::FlushLog()`.
 
-Only client commands are deferred. Term and vote changes, configuration entries,
-the new leader's no-op, suffix replacement and snapshot installation stay
-synchronous, and each of them also flushes whatever is staged.
+Only client appends are deferred. Under the server, an append made outside a
+connection's job, such as through `RunSerializedRaftTask`, is flushed by the
+next tick, so it can wait up to 100 ms.
 
 ### Safety rules
 
-1. **The leader counts itself toward a quorum only up to `DurableIndex()`.**
-   `CommitAdvance`, and the joint-election fence check in
-   `AdvanceLeaderCommit`, use `LastLogIndex` for the local replica today; both
-   must change. Followers alone may still form a majority, which Raft permits.
-2. **A follower never acknowledges an entry it has not synced.** Followers keep
-   syncing inside `OnAppendEntries`. One case is new: a deposed leader can hold
-   staged entries that match the new leader's `AppendEntries`. It must flush
-   before replying success.
-3. **Nothing is applied before its commit index is published.**
-   `ProcessCommitted` must stop at the persisted boundary itself, rather than
-   rely on callers to order the calls.
-4. **A failed flush terminates the process**, as a failed `Commit()` does now.
+1. The leader counts its own copy toward a quorum only up to `DurableIndex()`,
+   including in the joint-election fence check. Followers alone may still form a
+   majority, which Raft permits.
+2. A follower flushes before acknowledging any entry it holds only staged.
+3. Nothing is applied before its commit index is published. `AdvanceCommitIndex`
+   still publishes synchronously, which also makes staged entries durable, so no
+   separate guard was needed.
+4. A failed flush terminates the process, as a failed `Commit()` does.
 
 The leader may send an entry before syncing it. If it crashes first, it restarts
-as a follower with a shorter log. It cannot reuse that index in the same term,
-because leading again requires a new term.
+with a shorter log. It cannot reuse that index in the same term, because leading
+again requires a new term.
 
-### Expected result
+### Results
 
-These are estimates from the sync times above, not measurements. With 32
-clients, one leader flush and one follower publication could cover about 32
-entries every 15–20 ms, or roughly 1,500 writes/s or more, against 71–90 today.
-A lone write should roughly halve its latency, because the leader and follower
-syncs overlap.
+Same setup as the measurements above:
 
-### Not included
+| Clients, each with 1 write in flight | `--durable` before | after | `--persist` before | after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 34 | 34 | 28 | 33 |
+| 32 | 90 | 455 | 76 | 463 |
+| 128 | 98 | 1,521 | 79 | 1,425 |
 
-- **Persisting the commit index less often.** It costs the second publication
-  for a lone write. Raft does not need it, but this code relies on it for
-  membership recovery and to protect committed entries from truncation. Under
-  load it shares the next flush anyway.
-- **Deferred follower acknowledgements.** Followers already batch.
+With 32 clients the leader went from 3.12 to 0.32 syncs per write.
 
-### Tests
+Two expectations were not met:
 
-- A state double that discards staged entries on "restart", run through the
-  existing partition and restart schedules.
-- Commit does not advance on the leader's staged copy alone, including the
-  single-voter case.
-- A deposed leader flushes before acknowledging.
-- Crash hooks between staging and each publication stage, for both backends.
-- The benchmark above, plus syncs per write.
+- **A lone write is no faster.** Leader and follower syncs now overlap, but all
+  three replicas shared one disk, where concurrent syncs each take longer. Faster
+  results on separate disks are plausible and unmeasured.
+- **32 clients reached 455 writes/s, not 1,500.** Batches are smaller than
+  assumed; 128 clients were needed to reach that rate.
+
+### Open limitation: one connection does not batch
+
+A connection waits for each message's job before reading the next, and the flush
+is queued in between. One client pipelining 100 writes only went from 47 to 57
+writes/s. The same applies to the single connection on which a follower forwards
+its clients' writes: with 128 clients connected to a follower, throughput went
+from 57 to 86 writes/s.
+
+The proposed fix is to let a connection submit further command requests while
+earlier jobs are outstanding, up to a small window. Job order is preserved by
+the FIFO worker. A job failure would then have to retire the connection from
+outside its read loop.
 
 ## Stage 3: pipelining
 

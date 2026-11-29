@@ -687,6 +687,11 @@ public:
         // Throws std::invalid_argument for unusable timing settings. The TRaft
         // constructor calls this.
         void ValidateTiming() const;
+        // Leader group commit: Append() stages client entries and FlushLog()
+        // makes them durable together. Needs storage which supports deferred
+        // sync. Unset means off when driving TRaft directly, and on under
+        // TRaftServer. A caller enabling it must call FlushLog().
+        std::optional<bool> GroupCommit;
         // The default budget is shared by Raft instances in this process.
         // A custom budget sets the Raft snapshot-local limit; process-root
         // category limits still apply to its reservations. The advertised
@@ -779,6 +784,12 @@ public:
     // its election timeout.
     void TransferLeadership(uint32_t target, ITimeSource::Time now);
     uint32_t GetLeaderId() const;
+    void EnableGroupCommitByDefault() noexcept {
+        if (!LogLimits.GroupCommit) LogLimits.GroupCommit = true;
+    }
+    bool HasStagedEntries() const { return State->DurableIndex() < State->LastLogIndex; }
+    // Make staged entries durable and advance the leader's commit index.
+    void FlushLog();
     // Callers of ProcessTimeout should tick more often than this.
     std::chrono::milliseconds HeartbeatInterval() const noexcept {
         return LogLimits.HeartbeatInterval;
@@ -926,6 +937,8 @@ private:
         uint32_t nodeId, bool snapshotBoundaryProbe = false);
     ITimeSource::Time MakeElection(ITimeSource::Time now);
     uint64_t NextSeqno();
+    // A stable one-voter configuration naming this replica.
+    bool IsSoleVoter() const;
     void SendReadProbe(uint32_t nodeId, INode& node);
     void AdvanceTerm(ITimeSource::Time now, uint64_t term, bool preserveIncomingSnapshot = false);
     bool ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer = false) const;

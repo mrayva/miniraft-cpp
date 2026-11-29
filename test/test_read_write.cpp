@@ -494,6 +494,89 @@ void test_dropped_serialized_raft_task_is_not_resumed(void**) {
     assert_int_equal(jobs.load(), 2);
 }
 
+#ifdef __linux__
+// Writes queued behind one another must share a log publication, and each still
+// gets its reply only after it is committed.
+void test_server_groups_concurrent_writes_into_one_publication(void**) {
+    using namespace std::chrono_literals;
+    struct TDirectory {
+        std::filesystem::path Path = std::filesystem::temp_directory_path() /
+            ("miniraft-group-commit-" + std::to_string(getpid()));
+        TDirectory() { std::filesystem::create_directory(Path); }
+        ~TDirectory() { std::error_code ignored; std::filesystem::remove_all(Path, ignored); }
+    } directory;
+    struct TCountingRsm final : TDummyRsm {
+        TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest>) override {
+            return NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4);
+        }
+        TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry>, uint64_t) override { return {}; }
+        void Validate(TMessageHolder<TCommandRequest>) const override {}
+    };
+
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+    listener.Bind();
+    listener.Listen();
+    sockaddr_in bound{};
+    socklen_t boundSize = sizeof(bound);
+    assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
+    std::atomic<int> publications = 0;
+    auto state = std::make_shared<TDurableState>((directory.Path / "raft").string(), 1,
+        [&](TDurableState::EStage stage) { if (stage == TDurableState::EStage::Renamed) ++publications; });
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
+        std::make_shared<TCountingRsm>(), TNodeDict{}, std::make_shared<TTimeSource>());
+    server.Serve();
+    const auto runFor = [&](auto duration) {
+        const auto until = NNet::TClock::now() + duration;
+        while (NNet::TClock::now() < until) loop.Step();
+    };
+    runFor(300ms); // Elect the single voter.
+
+    constexpr int writers = 8;
+    std::vector<std::unique_ptr<NNet::TSocket>> sockets;
+    int succeeded = 0;
+    auto write = [&](NNet::TSocket& socket) -> NNet::TVoidTask {
+        co_await socket.Connect();
+        auto request = NewHoldedMessage<TCommandRequest>();
+        request->Flags = TCommandRequest::EWrite;
+        co_await TMessageWriter(socket).Write(std::move(request));
+        auto reply = co_await TMessageReader(socket).Read();
+        if (reply.Cast<TCommandResponse>()->ErrorCode == TCommandResponse::Success) ++succeeded;
+    };
+
+    // Hold the worker so that every write is queued before any of them runs.
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    auto hold = [&]() -> NNet::TVoidTask {
+        co_await server.RunSerializedRaftTask([released](TRaft&) { released.wait(); });
+    };
+    auto held = hold();
+    (void)held;
+    const int before = publications;
+    for (int i = 0; i < writers; ++i) {
+        sockets.push_back(std::make_unique<NNet::TSocket>(address, loop.Poller()));
+        write(*sockets.back());
+    }
+    runFor(200ms);
+    release.set_value();
+    const auto deadline = NNet::TClock::now() + 3s;
+    while (succeeded < writers && NNet::TClock::now() < deadline) loop.Step();
+    const int used = publications - before;
+    const int replies = succeeded;
+
+    bool stopped = false;
+    StopServerAndMark(server, stopped);
+    const auto stopDeadline = NNet::TClock::now() + 3s;
+    while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
+    assert_true(stopped);
+    assert_int_equal(replies, writers);
+    assert_true(used >= 1 && used <= 2);
+}
+#endif
+
 void test_serialized_raft_task_keeps_poller_timers_running(void**) {
     using namespace std::chrono_literals;
     struct TGate {
@@ -2043,6 +2126,7 @@ int main() {
         cmocka_unit_test(test_dropped_serialized_raft_task_is_not_resumed),
 #ifdef __linux__
         cmocka_unit_test(test_worker_completion_does_not_wait_on_a_timer),
+        cmocka_unit_test(test_server_groups_concurrent_writes_into_one_publication),
 #endif
 #ifdef __linux__
         cmocka_unit_test(test_server_keeps_accepting_after_accept_failure),

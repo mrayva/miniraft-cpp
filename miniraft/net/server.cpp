@@ -74,11 +74,13 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                 RequestProcessor->CheckStateChange();
                 RequestProcessor->ProcessCommitted();
                 RequestProcessor->ProcessWaiting();
+                return Raft->HasStagedEntries();
             };
+            bool staged = false;
             if (handledCapabilities) {
-                co_await RunOnRaftWorker(processTick);
+                staged = co_await RunOnRaftWorker(processTick);
             } else {
-                co_await RunOnRaftWorker([this, request = std::move(mes), client,
+                staged = co_await RunOnRaftWorker([this, request = std::move(mes), client,
                         now, processTick = std::move(processTick)]() mutable {
                     if (auto maybe = request.template Maybe<TSessionForwardedCommandRequest>()) {
                         RequestProcessor->OnSessionForwardedCommandRequest(
@@ -100,9 +102,10 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                     } else {
                         Raft->Process(now, std::move(request), client);
                     }
-                    processTick();
+                    return processTick();
                 });
             }
+            if (staged) ScheduleFlush();
             ReconcilePeerReaders();
             DrainNodes();
         }
@@ -522,6 +525,30 @@ void TRaftServer<TSocket>::DebugPrint() {
 }
 
 template<typename TSocket>
+NNet::TVoidTask TRaftServer<TSocket>::FlushStagedEntries() {
+    TTaskGuard taskGuard(*this);
+    try {
+        bool staged = false;
+        do {
+            FlushRequested = false;
+            staged = co_await RunOnRaftWorker([this] {
+                Raft->FlushLog();
+                RequestProcessor->CheckStateChange();
+                RequestProcessor->ProcessCommitted();
+                RequestProcessor->ProcessWaiting();
+                return Raft->HasStagedEntries();
+            });
+            DrainNodes();
+        } while (staged || FlushRequested);
+    } catch (const std::exception& ex) {
+        // The next tick sees the staged entries and schedules another flush.
+        std::cerr << "Log flush: " << ex.what() << "\n";
+    }
+    Flushing = false;
+    co_return;
+}
+
+template<typename TSocket>
 NNet::TVoidTask TRaftServer<TSocket>::Idle() {
     TTaskGuard taskGuard(*this);
     auto t0 = CurrentTime();
@@ -547,14 +574,17 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
                 if (node->ExpireCapabilityNegotiation(now, CapabilityNegotiationTimeout))
                     disconnectedPeers.push_back(node);
             }
-            co_await RunOnRaftWorker([this, now, disconnectedPeers = std::move(disconnectedPeers)] {
+            const bool staged = co_await RunOnRaftWorker([this, now, disconnectedPeers = std::move(disconnectedPeers)] {
                 for (const auto& peer : disconnectedPeers)
                     RequestProcessor->OnPeerDisconnected(peer);
                 Raft->ProcessTimeout(now);
                 RequestProcessor->CheckStateChange();
                 RequestProcessor->ProcessCommitted();
                 RequestProcessor->ProcessWaiting();
+                return Raft->HasStagedEntries();
             });
+            // Covers entries appended outside a connection's job.
+            if (staged) ScheduleFlush();
         } catch (const std::exception& ex) {
             std::cerr << "Raft tick: " << ex.what() << "\n";
         }

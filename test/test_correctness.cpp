@@ -29,7 +29,8 @@ struct TCluster {
     std::vector<std::shared_ptr<TRaft>> Nodes;
     std::deque<TMessageHolder<TMessage>> Packets;
     std::set<uint32_t> Isolated;
-    explicit TCluster(uint32_t count, TRaft::TLogLimits limits = {})
+    explicit TCluster(uint32_t count, TRaft::TLogLimits limits = {},
+            std::function<std::shared_ptr<IState>()> makeState = [] { return std::make_shared<TState>(); })
         : Limits(std::move(limits)) {
         for (uint32_t id = 1; id <= count; ++id) {
             TNodeDict peers;
@@ -38,7 +39,7 @@ struct TCluster {
                     Packets.push_back(std::move(m));
                 });
             }
-            Nodes.push_back(std::make_shared<TRaft>(std::make_shared<TState>(), id, peers,
+            Nodes.push_back(std::make_shared<TRaft>(makeState(), id, peers,
                 std::vector<uint32_t>{}, Limits));
         }
     }
@@ -771,6 +772,131 @@ void test_invalid_timing_is_rejected(void**) {
     // Transfers are retried by the heartbeat, so they must outlive one.
     assert_true(rejected([](auto& l) { l.SnapshotTransferIdle = l.HeartbeatInterval; }));
     assert_true(rejected([](auto& l) { l.LeadershipExpiration = l.HeartbeatInterval; }));
+}
+
+// In-memory stand-in for a backend with deferred sync. Everything except
+// AppendDeferred() is durable at once; Crash() drops what was only staged.
+struct TStagedState : TState {
+    uint64_t Durable = 0;
+    int Flushes = 0;
+    bool SupportsDeferredSync() const override { return true; }
+    void Append(TMessageHolder<TLogEntry> entry) override {
+        TState::Append(std::move(entry));
+        Durable = LastLogIndex;
+    }
+    void AppendDeferred(TMessageHolder<TLogEntry> entry) override { TState::Append(std::move(entry)); }
+    void ReplaceSuffixAndAppendBatch(uint64_t first,
+            const std::vector<TMessageHolder<TLogEntry>>& entries, uint64_t commit) override {
+        TState::ReplaceSuffixAndAppendBatch(first, entries, commit);
+        Durable = LastLogIndex;
+    }
+    uint64_t DurableIndex() const override { return std::min(Durable, LastLogIndex); }
+    void Flush() override { ++Flushes; Durable = LastLogIndex; }
+    void Commit() override { Durable = LastLogIndex; }
+    void Crash() {
+        Log.resize(DurableIndex() - SnapshotIndex);
+        LastLogIndex = SnapshotIndex + Log.size();
+        LastLogTerm = Log.empty() ? SnapshotTerm : Log.back()->Term;
+    }
+};
+
+TCluster GroupCommitCluster(uint32_t count) {
+    TRaft::TLogLimits limits;
+    limits.GroupCommit = true;
+    return TCluster(count, limits, [] { return std::make_shared<TStagedState>(); });
+}
+
+std::shared_ptr<TStagedState> Staged(TCluster& cluster, uint32_t id) {
+    return std::static_pointer_cast<TStagedState>(cluster.Nodes.at(id - 1)->GetState());
+}
+
+TMessageHolder<TLogEntry> ClientEntry() { return NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4); }
+
+void ElectWithCommittedNoop(TCluster& cluster) {
+    cluster.Elect(1);
+    cluster.Replicate(1);
+}
+
+void test_leader_copy_counts_toward_quorum_only_when_durable(void**) {
+    auto cluster = GroupCommitCluster(3);
+    ElectWithCommittedNoop(cluster);
+    auto& leader = cluster.Nodes[0];
+    cluster.Isolated.insert(3); // One follower and the leader form a quorum.
+    const auto index = leader->Append(ClientEntry());
+    assert_int_equal(Staged(cluster, 1)->DurableIndex(), index - 1);
+    cluster.Replicate(1);
+    assert_int_equal(Staged(cluster, 2)->DurableIndex(), index);
+    assert_int_equal(leader->GetVolatileState()->CommitIndex, index - 1);
+    assert_true(leader->HasStagedEntries());
+
+    leader->FlushLog();
+    assert_false(leader->HasStagedEntries());
+    assert_int_equal(leader->GetVolatileState()->CommitIndex, index);
+}
+
+void test_durable_follower_majority_commits_staged_leader_entry(void**) {
+    auto cluster = GroupCommitCluster(3);
+    ElectWithCommittedNoop(cluster);
+    auto& leader = cluster.Nodes[0];
+    const auto index = leader->Append(ClientEntry());
+    cluster.Replicate(1);
+    assert_int_equal(leader->GetVolatileState()->CommitIndex, index);
+    // Publishing the commit boundary also made the leader's copy durable.
+    assert_false(leader->HasStagedEntries());
+}
+
+void test_sole_voter_commits_group_on_flush(void**) {
+    auto cluster = GroupCommitCluster(1);
+    cluster.Elect(1);
+    auto& leader = cluster.Nodes[0];
+    const auto committed = leader->GetVolatileState()->CommitIndex;
+    leader->Append(ClientEntry());
+    const auto last = leader->Append(ClientEntry());
+    leader->ProcessTimeout(cluster.Now);
+    assert_int_equal(leader->GetVolatileState()->CommitIndex, committed);
+    leader->FlushLog();
+    assert_int_equal(leader->GetVolatileState()->CommitIndex, last);
+    assert_int_equal(leader->GetState()->CommitIndex, last);
+    assert_int_equal(Staged(cluster, 1)->Flushes, 1);
+}
+
+void test_direct_raft_users_stay_durable_on_append(void**) {
+    TCluster cluster(3, {}, [] { return std::make_shared<TStagedState>(); });
+    ElectWithCommittedNoop(cluster);
+    cluster.Nodes[0]->Append(ClientEntry());
+    assert_false(cluster.Nodes[0]->HasStagedEntries());
+}
+
+void test_follower_flushes_staged_entries_before_acknowledging(void**) {
+    auto cluster = GroupCommitCluster(3);
+    ElectWithCommittedNoop(cluster);
+    auto& leader = cluster.Nodes[0];
+    const auto index = leader->Append(ClientEntry());
+    auto state = Staged(cluster, 2);
+    state->AppendDeferred(leader->GetState()->Get(index)); // Already held, not yet durable.
+    assert_int_equal(state->DurableIndex(), index - 1);
+    cluster.Now += std::chrono::seconds(5);
+    leader->ProcessTimeout(cluster.Now);
+    auto request = cluster.DeliverOne(1, 2);
+    assert_true(bool(request));
+    assert_int_equal(state->DurableIndex(), index);
+}
+
+void test_crashed_leader_loses_only_uncommitted_staged_entries(void**) {
+    auto cluster = GroupCommitCluster(3);
+    ElectWithCommittedNoop(cluster);
+    const auto committed = cluster.Nodes[0]->Append(ClientEntry());
+    cluster.Replicate(1);
+    cluster.Isolated.insert(1);
+    cluster.Nodes[0]->Append(ClientEntry()); // Staged and never sent.
+    Staged(cluster, 1)->Crash();
+    cluster.Restart(1);
+    cluster.Isolated.clear();
+    assert_int_equal(cluster.Nodes[0]->GetState()->LastLogIndex, committed);
+    cluster.Elect(2);
+    cluster.Replicate(2);
+    assert_true(cluster.Nodes[0]->GetVolatileState()->CommitIndex > committed);
+    cluster.AssertSafety();
 }
 
 void test_leader_initial_expiration_uses_configured_timeout(void**) {
@@ -1821,6 +1947,12 @@ void test_strong_read_burst_does_not_starve_acknowledgements(void**) {
 
 int main() {
     const CMUnitTest tests[] = {
+        cmocka_unit_test(test_leader_copy_counts_toward_quorum_only_when_durable),
+        cmocka_unit_test(test_durable_follower_majority_commits_staged_leader_entry),
+        cmocka_unit_test(test_sole_voter_commits_group_on_flush),
+        cmocka_unit_test(test_direct_raft_users_stay_durable_on_append),
+        cmocka_unit_test(test_follower_flushes_staged_entries_before_acknowledging),
+        cmocka_unit_test(test_crashed_leader_loses_only_uncommitted_staged_entries),
         cmocka_unit_test(test_election_timeout_is_configurable),
         cmocka_unit_test(test_heartbeat_interval_is_configurable),
         cmocka_unit_test(test_rpc_timeout_is_configurable),

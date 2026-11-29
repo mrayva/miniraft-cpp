@@ -505,6 +505,79 @@ void test_legacy_vote_cannot_be_justified_by_uncommitted_membership(void**) {
         assert_true(persisted == legacy);
     }
 }
+// Staged entries share one publication and are absent after recovery until then.
+void test_tdurablestate_staged_entries_publish_together(void**) {
+    TFiles files;
+    int publications = 0;
+    const auto entry = [](uint64_t term) {
+        auto value = NewHoldedMessage<TLogEntry>();
+        value->Term = term;
+        return value;
+    };
+    const auto hook = [&](auto stage) { if (stage == TDurableState::EStage::Renamed) ++publications; };
+    {
+        TDurableState state(files.Name, 1, hook);
+        state.CurrentTerm = 3;
+        state.Append(entry(1));
+        publications = 0;
+        assert_true(state.SupportsDeferredSync());
+        for (uint64_t term : {2, 2, 3}) state.AppendDeferred(entry(term));
+        assert_int_equal(publications, 0);
+        assert_int_equal(state.LastLogIndex, 4);
+        assert_int_equal(state.DurableIndex(), 1);
+        assert_int_equal(state.Get(4)->Term, 3);
+    }
+    {
+        TDurableState state(files.Name, 1, hook);
+        assert_int_equal(state.LastLogIndex, 1);
+        assert_int_equal(state.DurableIndex(), 1);
+        for (uint64_t term : {2, 2, 3}) state.AppendDeferred(entry(term));
+        publications = 0;
+        state.Flush();
+        state.Flush();
+        assert_int_equal(publications, 1);
+        assert_int_equal(state.DurableIndex(), 4);
+        state.AppendDeferred(entry(3));
+        state.CommitIndex = 2;
+        state.Commit(); // A commit publication also makes staged entries durable.
+        assert_int_equal(state.DurableIndex(), 5);
+    }
+    TDurableState recovered(files.Name, 1);
+    assert_int_equal(recovered.LastLogIndex, 5);
+    assert_int_equal(recovered.CommitIndex, 2);
+    assert_int_equal(recovered.Get(4)->Term, 3);
+}
+
+void test_tdurablestate_crash_during_flush_keeps_complete_log(void**) {
+    for (const auto crashAt : {TDurableState::EStage::FileSynced, TDurableState::EStage::Renamed}) {
+        TFiles files;
+        {
+            TDurableState state(files.Name, 1);
+            state.CurrentTerm = 3;
+            state.Commit();
+        }
+        const auto child = fork();
+        assert_true(child >= 0);
+        if (child == 0) {
+            bool flushing = false;
+            TDurableState state(files.Name, 1, [&](auto stage) { if (flushing && stage == crashAt) _exit(77); });
+            for (int i = 0; i < 3; ++i) {
+                auto value = NewHoldedMessage<TLogEntry>();
+                value->Term = 3;
+                state.AppendDeferred(value);
+            }
+            flushing = true;
+            state.Flush();
+            _exit(1);
+        }
+        int status = 0;
+        assert_int_equal(waitpid(child, &status, 0), child);
+        assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 77);
+        TDurableState recovered(files.Name, 1);
+        assert_int_equal(recovered.LastLogIndex, crashAt == TDurableState::EStage::Renamed ? 3 : 0);
+    }
+}
+
 void TFiles::Seed() {
     TDurableState state(Name, 1);
     state.CurrentTerm = 3;
@@ -2058,6 +2131,8 @@ void test_reference_kv_idempotency_replays_from_durable_snapshot_and_log(void**)
 
 int main() {
     const CMUnitTest tests[] = {
+        cmocka_unit_test(test_tdurablestate_staged_entries_publish_together),
+        cmocka_unit_test(test_tdurablestate_crash_during_flush_keeps_complete_log),
         cmocka_unit_test(test_crash_at_every_publication_boundary),
         cmocka_unit_test(test_snapshot_install_crash_at_every_publication_boundary),
         cmocka_unit_test(test_crash_before_manifest_publication_discards_unpublished_log_changes),

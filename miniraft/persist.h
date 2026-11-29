@@ -40,6 +40,10 @@ struct TDiskState : IState {
         const std::vector<TMessageHolder<TLogEntry>>& entries, uint64_t commitIndex) override;
     TMessageHolder<TLogEntry> Get(int64_t index) const override;
     void Commit() override;
+    bool SupportsDeferredSync() const override { return true; }
+    void AppendDeferred(TMessageHolder<TLogEntry> entry) override;
+    uint64_t DurableIndex() const override { return std::min(PublishedLastIndex, LastLogIndex); }
+    void Flush() override;
     bool SupportsCommitIndexPersistence() const override { return true; }
     bool HasTrustedCommitIndex() const override { return CommitIndexTrusted; }
     bool SupportsSnapshots() const override { return true; }
@@ -106,6 +110,8 @@ private:
     std::fstream Open(const std::string& name, bool create);
     TMessageHolder<TMessage> Read() const;
     void Write(TMessageHolder<TMessage>);
+    // Writes records past the log end without publishing metadata for them.
+    void WriteEntries(const std::vector<TMessageHolder<TLogEntry>>& entries);
     uint64_t ReadOffset(uint64_t index) const;
     void WriteOffset(uint64_t index, uint64_t offset);
     uint64_t IndexRecordSize() const { return ChecksummedRecords ? 12 : sizeof(uint64_t); }
@@ -138,6 +144,8 @@ private:
     uint64_t EntriesGeneration = 0;
     uint64_t IndexGeneration = 0;
     uint64_t IndexBaseIndex = 1;
+    // Log end selected by the last published metadata.
+    uint64_t PublishedLastIndex = 0;
     mutable std::fstream Entries;
     mutable std::fstream Index;
     std::fstream State;

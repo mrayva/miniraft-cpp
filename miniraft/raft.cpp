@@ -1492,7 +1492,7 @@ TVolatileState& TVolatileState::Vote(uint32_t nodeId)
 
 TVolatileState& TVolatileState::CommitAdvance(int nservers, const IState& state)
 {
-    auto lastIndex = state.LastLogIndex;
+    auto lastIndex = state.DurableIndex();
     Indices.clear(); Indices.reserve(nservers);
     for (auto [_, index] : MatchIndex) {
         Indices.push_back(index);
@@ -1518,7 +1518,8 @@ TVolatileState& TVolatileState::CommitAdvance(const std::vector<uint32_t>& voter
 TVolatileState& TVolatileState::CommitAdvance(const TQuorum& quorum, uint32_t self, const IState& state) {
     const auto quorumIndex = quorum.Value([&](uint32_t id) {
         auto match = MatchIndex.find(id);
-        return id == self ? state.LastLogIndex : match == MatchIndex.end() ? uint64_t(0) : match->second;
+        // The leader counts its own copy only once it would survive a crash.
+        return id == self ? state.DurableIndex() : match == MatchIndex.end() ? uint64_t(0) : match->second;
     }, &Indices);
     const auto index = std::max(CommitIndex, quorumIndex);
     if (state.LogTerm(index) == state.CurrentTerm) CommitIndex = index;
@@ -2093,6 +2094,9 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
             }
 
             matchIndex = index;
+            // Never acknowledge entries which are only staged, for example by
+            // this replica's earlier leadership.
+            if (State->DurableIndex() < matchIndex) State->Flush();
             commitIndex = std::max(commitIndex,
                 std::min(AppendLeaderCommitIndex(message->LeaderCommit), matchIndex));
         }
@@ -3389,12 +3393,10 @@ uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
     EnsureProposalLogCapacity(entry->Len, 1);
     entry->Term = State->CurrentTerm;
     const auto bytes = entry->Len;
-    const bool singleVoterConfiguration = Configuration &&
-        !Configuration->HasUncommittedConfiguration() &&
-        !Configuration->Committed.IsJoint() &&
-        Configuration->Committed.OldVoters().size() == 1 &&
-        Configuration->Committed.OldVoters().front() == Id;
-    if (singleVoterConfiguration) {
+    if (LogLimits.GroupCommit.value_or(false) && State->SupportsDeferredSync()) {
+        State->AppendDeferred(std::move(entry));
+        RecordUncommittedLogEntry(State->LastLogIndex, bytes);
+    } else if (IsSoleVoter()) {
         // A stable one-voter quorum is satisfied locally. Publish the entry and
         // its commit boundary together so durable backends need only one update.
         const auto index = State->LastLogIndex + 1;
@@ -3407,6 +3409,22 @@ uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
         RecordUncommittedLogEntry(State->LastLogIndex, bytes);
     }
     return State->LastLogIndex;
+}
+
+bool TRaft::IsSoleVoter() const {
+    return Configuration && !Configuration->HasUncommittedConfiguration() &&
+        !Configuration->Committed.IsJoint() &&
+        Configuration->Committed.OldVoters().size() == 1 &&
+        Configuration->Committed.OldVoters().front() == Id;
+}
+
+void TRaft::FlushLog() {
+    if (HasStagedEntries()) {
+        // As in Append, one publication covers both for a single voter.
+        if (StateName == EState::LEADER && IsSoleVoter()) State->CommitIndex = State->LastLogIndex;
+        State->Flush();
+    }
+    if (StateName == EState::LEADER) AdvanceLeaderCommit();
 }
 
 bool TRaft::CanAppendIdempotentLogEntries() const {
@@ -5091,7 +5109,7 @@ void TRaft::AdvanceLeaderCommit() {
         const auto jointIndex = Configuration->Latest.ConfigurationIndex();
         const TQuorum oldVoters(Configuration->Latest.OldVoters());
         const auto fenceAcknowledgementIndex = oldVoters.Value([&](uint32_t id) {
-            if (id == Id) return State->LastLogIndex;
+            if (id == Id) return State->DurableIndex();
             const auto capability = VolatileState->PeerCapabilities.find(id);
             if (capability == VolatileState->PeerCapabilities.end() ||
                 capability->second.Term != State->CurrentTerm || !capability->second.JointConsensus ||

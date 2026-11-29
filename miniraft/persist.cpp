@@ -605,6 +605,7 @@ TDiskState::TDiskState(const std::string& name, uint32_t id, TCommitHook commitH
         LastLogTerm = entry->Term;
     }
     ValidateStoredVoteMembershipHistory();
+    PublishedLastIndex = LastLogIndex;
     Recovering = false;
     if (ReclaimUnselectedGenerationsOnRecovery) {
         ReclaimUncommittedGeneration();
@@ -801,6 +802,29 @@ void TDiskState::AppendBatchAndCommit(
     if (commitIndex < commitFloor || commitIndex > newLastLogIndex)
         throw std::logic_error("Invalid batched Raft commit boundary");
 
+    if (entries.empty() && commitIndex == CommitIndex) return;
+    WriteEntries(entries);
+    CommitIndex = commitIndex;
+    Commit();
+}
+
+void TDiskState::AppendDeferred(TMessageHolder<TLogEntry> entry)
+{
+    std::vector<TMessageHolder<TLogEntry>> entries;
+    entries.push_back(std::move(entry));
+    WriteEntries(entries);
+}
+
+void TDiskState::Flush()
+{
+    if (DurableIndex() < LastLogIndex) Commit();
+}
+
+void TDiskState::WriteEntries(const std::vector<TMessageHolder<TLogEntry>>& entries)
+{
+    if (LastLogIndex > uint64_t(INT64_MAX) ||
+        entries.size() > uint64_t(INT64_MAX) - LastLogIndex)
+        throw std::overflow_error("Raft log index exhausted");
     auto previousTerm = LastLogTerm;
     for (const auto& entry : entries) {
         if (!entry.HasValidExtent() || entry->Type != uint32_t(EMessageType::LOG_ENTRY) ||
@@ -810,8 +834,6 @@ void TDiskState::AppendBatchAndCommit(
             throw std::invalid_argument("Raft log entry term outside current log range");
         previousTerm = entry->Term;
     }
-    if (entries.empty() && commitIndex == CommitIndex) return;
-
     uint64_t offset = 0;
     if (!entries.empty()) {
         if (LastLogIndex > SnapshotIndex && Get(LastLogIndex)) {
@@ -841,10 +863,8 @@ void TDiskState::AppendBatchAndCommit(
         }
     }
 
-    LastLogIndex = newLastLogIndex;
+    LastLogIndex += entries.size();
     LastLogTerm = previousTerm;
-    CommitIndex = commitIndex;
-    Commit();
 }
 
 void TDiskState::ReplaceSuffixAndAppendBatch(uint64_t firstIndex,
@@ -1195,6 +1215,7 @@ void TDiskState::Commit()
     if (!ReplaceFile(tempPath, StatePath)) Fail("Cannot atomically publish Raft metadata");
     if (CommitHook) CommitHook(ECommitStage::MetadataRenamed);
     if (!SyncDirectory(StatePath)) Fail("Cannot sync Raft metadata directory");
+    PublishedLastIndex = LastLogIndex;
     if (CommitHook) CommitHook(ECommitStage::DirectorySynced);
 }
 
