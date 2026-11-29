@@ -687,6 +687,48 @@ void test_disk_suffix_replacement_publishes_one_generation(void**) {
     assert_int_equal(recovered.Get(3)->Term, 7);
     assert_false(bool(recovered.GetSnapshot()));
 }
+// A follower's ordinary append arrives as a replacement starting at the log end.
+// It removes nothing, so it must not rewrite the retained log or snapshot.
+void test_disk_append_at_log_end_does_not_rewrite_generation(void**) {
+    for (const bool compacted : {false, true}) {
+        TFiles files;
+        std::array<size_t, 7> stageCounts{};
+        bool counting = false;
+        {
+            TDiskState state(files.Name, 1, [&](TDiskState::ECommitStage stage) {
+                if (counting) ++stageCounts.at(static_cast<size_t>(stage));
+            });
+            state.CurrentTerm = 7;
+            for (uint64_t term : {2, 5}) {
+                auto entry = NewHoldedMessage<TLogEntry>();
+                entry->Term = term;
+                state.Append(entry);
+            }
+            if (compacted) {
+                state.CommitIndex = 1;
+                state.Commit();
+                state.InstallSnapshot(TSnapshot{1, 2, {1, 2}, "retained checkpoint"});
+            }
+            counting = true;
+            auto entry = NewHoldedMessage<TLogEntry>();
+            entry->Term = 7;
+            state.ReplaceSuffixAndAppendBatch(3, {entry}, 2);
+            assert_int_equal(state.LastLogIndex, 3);
+            assert_int_equal(state.CommitIndex, 2);
+        }
+        assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::EntriesPublished)], 0);
+        assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::SnapshotImagePublished)], 0);
+        assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::DirectorySynced)], 1);
+
+        TDiskState recovered(files.Name, 1);
+        assert_int_equal(recovered.LastLogIndex, 3);
+        assert_int_equal(recovered.LastLogTerm, 7);
+        assert_int_equal(recovered.CommitIndex, 2);
+        assert_int_equal(recovered.Get(2)->Term, 5);
+        assert_int_equal(recovered.Get(3)->Term, 7);
+        assert_int_equal(bool(recovered.GetSnapshot()), compacted);
+    }
+}
 void test_disk_suffix_replacement_preserves_installed_snapshot(void**) {
     TFiles files;
     {
@@ -1758,6 +1800,7 @@ void test_live_invalid_log_term_is_fatal(void**) {
 
 int main() {
     const CMUnitTest tests[] = {
+        cmocka_unit_test(test_disk_append_at_log_end_does_not_rewrite_generation),
         cmocka_unit_test(test_truncated_metadata_is_not_reset),
         cmocka_unit_test(test_oversized_metadata_is_rejected),
         cmocka_unit_test(test_versioned_metadata_checksum_is_verified),

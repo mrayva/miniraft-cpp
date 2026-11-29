@@ -861,6 +861,12 @@ void TDiskState::ReplaceSuffixAndAppendBatch(uint64_t firstIndex,
     const auto newLastLogIndex = retainedLastIndex + entries.size();
     if (commitIndex < commitFloor || commitIndex > newLastLogIndex)
         throw std::logic_error("Invalid Raft suffix replacement commit boundary");
+    // An ordinary replicated append starts at the log end and removes nothing,
+    // so it does not need a replacement generation of the whole log.
+    if (firstIndex == LastLogIndex + 1) {
+        AppendBatchAndCommit(entries, commitIndex);
+        return;
+    }
     if (EntriesGeneration && EntriesGeneration != IndexGeneration)
         throw std::logic_error("Inconsistent Raft log generations");
     const auto currentGeneration = std::max(EntriesGeneration, IndexGeneration);
