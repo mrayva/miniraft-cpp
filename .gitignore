@@ -1,6 +1,9 @@
 build/**
 .cache/**
 
+# Left by tests run from the source directory
+/test_disk_state*
+
 # Prerequisites
 *.d
 
