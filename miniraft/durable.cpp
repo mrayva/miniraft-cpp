@@ -38,6 +38,9 @@ using TSnapshotDigest = std::array<uint8_t, 32>;
 std::string SnapshotImageName(const std::string& stateFile, uint64_t index, uint64_t term) {
     return stateFile + ".snapshot." + std::to_string(index) + "." + std::to_string(term);
 }
+// A snapshot replaced at an unchanged boundary takes the other of two names,
+// so that the published manifest's image survives until the new manifest does.
+constexpr std::string_view AlternateSuffix = ".alt";
 std::string LogImageName(const std::string& stateFile, uint64_t generation) {
     return stateFile + ".log." + std::to_string(generation);
 }
@@ -150,6 +153,7 @@ bool IsSnapshotSidecarOrTemp(std::string_view name, std::string_view prefix) {
     if (!name.starts_with(prefix)) return false;
     auto identity = name.substr(prefix.size());
     if (identity.ends_with(".tmp")) identity.remove_suffix(4);
+    if (identity.ends_with(AlternateSuffix)) identity.remove_suffix(AlternateSuffix.size());
     const auto separator = identity.find('.');
     return separator != std::string_view::npos &&
         identity.find('.', separator + 1) == std::string_view::npos &&
@@ -308,6 +312,17 @@ private:
     void* Address = MAP_FAILED;
     size_t SizeBytes = 0;
 };
+bool HasImage(int directory, const std::string& name, uint64_t bytes, const TSnapshotDigest& digest) {
+    TFd file(openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (file.Value < 0) {
+        Require(errno == ENOENT, "open external durable snapshot");
+        return false;
+    }
+    TReadOnlyMap map(file.Value);
+    const auto image = map.Bytes();
+    return image.size() == bytes && ComputeIdempotentPayloadDigest(std::string_view(
+        reinterpret_cast<const char*>(image.data()), image.size())) == digest;
+}
 #endif
 }
 
@@ -325,6 +340,8 @@ struct TDurableState::TImpl {
     uint64_t PublishedSnapshotBytes = 0;
     TSnapshotDigest PublishedSnapshotDigest{};
     std::string PublishedSnapshotFile;
+    // The snapshot changed without moving its boundary.
+    bool ReplaceSnapshotImage = false;
     // Original trusted voter set; configuration snapshots can carry a later
     // active set without rewriting this binding.
     std::vector<uint32_t> Voters;
@@ -459,7 +476,10 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
             }
         }
         if (SnapshotIndex) {
-            const auto snapshotFileName = SnapshotImageName(Impl->File, SnapshotIndex, SnapshotTerm);
+            auto snapshotFileName = SnapshotImageName(Impl->File, SnapshotIndex, SnapshotTerm);
+            const auto alternateName = snapshotFileName + std::string(AlternateSuffix);
+            if (boundSnapshot && HasImage(Impl->Directory.Value, alternateName, expectedBytes, expectedDigest))
+                snapshotFileName = alternateName;
             TFd snapshotFile(openat(Impl->Directory.Value, snapshotFileName.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
             Require(snapshotFile.Value >= 0, "open external durable snapshot");
             auto snapshotMap = std::make_shared<TReadOnlyMap>(snapshotFile.Value);
@@ -649,8 +669,18 @@ void TDurableState::Publish()
     // Rechecking the whole suffix here would make each normal append linear in
     // the log length.
     const auto previousSnapshotFile = Impl->PublishedSnapshotFile;
-    const auto snapshotFile = Impl->Snapshot
-        ? SnapshotImageName(Impl->File, SnapshotIndex, SnapshotTerm) : std::string{};
+    std::string snapshotFile;
+    if (Impl->Snapshot) {
+        const auto primary = SnapshotImageName(Impl->File, SnapshotIndex, SnapshotTerm);
+        const auto alternate = primary + std::string(AlternateSuffix);
+        snapshotFile = primary;
+        // An unchanged boundary keeps its image unless the content changed.
+        if (previousSnapshotFile == primary || previousSnapshotFile == alternate) {
+            snapshotFile = previousSnapshotFile;
+            if (Impl->ReplaceSnapshotImage)
+                snapshotFile = previousSnapshotFile == primary ? alternate : primary;
+        }
+    }
     uint64_t imageBytes = Impl->PublishedSnapshotBytes;
     auto imageDigest = Impl->PublishedSnapshotDigest;
     bool snapshotDirectoryChanged = false;
@@ -853,6 +883,7 @@ void TDurableState::Publish()
     Sync(Impl->Directory.Value);
     Impl->Stage(EStage::DirectorySynced);
     Impl->PublishedSnapshotFile = snapshotFile;
+    Impl->ReplaceSnapshotImage = false;
     Impl->PublishedSnapshotBytes = imageBytes;
     Impl->PublishedSnapshotDigest = imageDigest;
     Impl->LogGeneration = logGeneration;
@@ -1299,6 +1330,7 @@ void TDurableState::BindVotersFromTrustedHistory(const std::vector<uint32_t>& vo
     ValidateTrustedLegacyVoterHistory(voters, commitIndex, &history);
     auto enriched = SnapshotWithTrustedConfigurationHistory(*Impl->Snapshot, voters, history);
     Impl->Snapshot = std::make_shared<const TSnapshot>(std::move(enriched));
+    Impl->ReplaceSnapshotImage = true;
     Impl->Voters = voters;
     CommitIndex = commitIndex;
     Commit();

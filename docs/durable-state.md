@@ -37,7 +37,11 @@ Snapshot sidecars are immutable and named
 `NAME.durable.ID.snapshot.INDEX.TERM`; without a generation resolver they
 contain the encoded snapshot, and with one they contain only snapshot metadata
 when a nonempty application payload is generation-backed. Ordinary log, term,
-vote and commit updates do not rewrite the sidecar. A changed snapshot is
+vote and commit updates do not rewrite the sidecar. A snapshot replaced at
+an unchanged index and term, as when trusted history is attached to it, is
+written under that name with `.alt` appended (or back without it), and recovery
+selects the image which matches the manifest. Releases before this change cannot
+open a store whose manifest selects an `.alt` image. A changed snapshot is
 written and synced to a temporary sidecar, renamed and directory-synced before
 the manifest references it. Tail appends extend and fsync the selected log
 generation before publishing the small manifest. Suffix replacement,

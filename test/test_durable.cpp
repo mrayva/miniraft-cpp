@@ -1301,6 +1301,84 @@ void test_split_legacy_disk_state_migration_requires_trusted_baselines(void**) {
     assert_false(fs::exists(missingLegacy + ".index.2"));
     assert_false(fs::exists(missingLegacy + ".state.2"));
 }
+// Binding attaches history to a snapshot whose boundary does not change. The
+// replacement image must survive restarts, and a crash while publishing it
+// must leave the old or the new store.
+void test_external_history_binding_republishes_the_snapshot(void**) {
+    const std::vector<uint32_t> original{1, 2, 3}, active{2, 3, 4};
+    auto history = TConfigurationHistory::Stable(original, 0, 0, 0, 0);
+    history = history.Advance(1, EncodeConfigurationEntry({
+        EConfigurationPhase::Joint, 2, 0, 0, original, active}));
+    history = history.Advance(2, EncodeConfigurationEntry({
+        EConfigurationPhase::Stable, 3, 1, 2, original, active}));
+    const auto seed = [&](const std::string& name) {
+        TDurableState state(name, 1);
+        state.CurrentTerm = 3;
+        state.InstallSnapshot(TSnapshot{2, 3, original, "legacy image"});
+    };
+    const auto bound = [&](const TDurableState& state) {
+        assert_true(state.GetBoundVoters() == original);
+        assert_true(state.GetSnapshot()->Voters == active);
+        assert_true(state.GetSnapshot()->ConfigurationTransitions == history.ConfigurationTransitions());
+        assert_true(state.GetSnapshot()->MaterializeData() == "legacy image");
+    };
+    {
+        TFiles files;
+        seed(files.Name);
+        {
+            TDurableState state(files.Name, 1);
+            state.BindVotersFromTrustedHistory(original, 2, history);
+            bound(state);
+        }
+        {
+            TDurableState state(files.Name, 1);
+            bound(state);
+            state.VotedFor = 2;
+            state.Commit(); // Later publications keep the selected image.
+        }
+        TDurableState state(files.Name, 1);
+        bound(state);
+        size_t images = 0;
+        for (const auto& file : fs::directory_iterator(files.Directory))
+            images += file.path().filename().string().find(".snapshot.") != std::string::npos;
+        assert_int_equal(images, 1);
+    }
+#ifdef __linux__
+    using EStage = TDurableState::EStage;
+    for (const auto crashAt : {EStage::SnapshotTempCreated, EStage::SnapshotRenamed,
+            EStage::SnapshotDirectorySynced, EStage::FileSynced, EStage::Renamed}) {
+        TFiles files;
+        seed(files.Name);
+        const auto child = fork();
+        assert_true(child >= 0);
+        if (child == 0) {
+            bool armed = false;
+            TDurableState state(files.Name, 1, [&](auto stage) { if (armed && stage == crashAt) _exit(77); });
+            armed = true;
+            state.BindVotersFromTrustedHistory(original, 2, history);
+            _exit(1);
+        }
+        int status = 0;
+        assert_int_equal(waitpid(child, &status, 0), child);
+        assert_true(WIFEXITED(status));
+        assert_int_equal(WEXITSTATUS(status), 77);
+        {
+            TDurableState state(files.Name, 1);
+            if (crashAt == EStage::Renamed) bound(state);
+            else {
+                // Recovery reclaims the unreferenced replacement image.
+                for (const auto& file : fs::directory_iterator(files.Directory))
+                    assert_true(file.path().filename().string().find(".alt") == std::string::npos);
+                assert_true(state.GetBoundVoters().empty());
+                assert_true(state.GetSnapshot()->Voters == original);
+                state.BindVotersFromTrustedHistory(original, 2, history);
+            }
+        }
+        TDurableState state(files.Name, 1);
+        bound(state);
+    }
+#endif
+}
 void test_split_legacy_disk_state_migration_keeps_idempotency_records(void**) {
     TFiles files;
     const auto legacy = (files.Directory / "legacy").string();
@@ -2185,6 +2263,7 @@ int main() {
         cmocka_unit_test(test_missing_image_is_not_recreated),
         cmocka_unit_test(test_legacy_store_is_not_silently_migrated),
         cmocka_unit_test(test_split_legacy_disk_state_migration_requires_trusted_baselines),
+        cmocka_unit_test(test_external_history_binding_republishes_the_snapshot),
         cmocka_unit_test(test_split_legacy_disk_state_migration_keeps_idempotency_records),
         cmocka_unit_test(test_compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix),
         cmocka_unit_test(test_legacy_configuration_snapshot_migration_requires_complete_trusted_history),
