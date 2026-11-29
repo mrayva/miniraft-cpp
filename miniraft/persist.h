@@ -39,6 +39,8 @@ struct TDiskState : IState {
     void ReplaceSuffixAndAppendBatch(uint64_t firstIndex,
         const std::vector<TMessageHolder<TLogEntry>>& entries, uint64_t commitIndex) override;
     TMessageHolder<TLogEntry> Get(int64_t index) const override;
+    // Answered from memory; Get() still verifies the stored record.
+    uint64_t RetainedLogTerm(int64_t index) const override;
     void Commit() override;
     bool SupportsDeferredSync() const override { return true; }
     void AppendDeferred(TMessageHolder<TLogEntry> entry) override;
@@ -112,6 +114,7 @@ private:
     void Write(TMessageHolder<TMessage>);
     // Writes records past the log end without publishing metadata for them.
     void WriteEntries(const std::vector<TMessageHolder<TLogEntry>>& entries);
+    void RecordTerm(uint64_t index, uint64_t term);
     uint64_t ReadOffset(uint64_t index) const;
     void WriteOffset(uint64_t index, uint64_t offset);
     uint64_t IndexRecordSize() const { return ChecksummedRecords ? 12 : sizeof(uint64_t); }
@@ -146,6 +149,9 @@ private:
     uint64_t IndexBaseIndex = 1;
     // Log end selected by the last published metadata.
     uint64_t PublishedLastIndex = 0;
+    // First index of each run of equal terms, in index order. Runs past
+    // LastLogIndex are left until the next write at that position.
+    std::vector<std::pair<uint64_t, uint64_t>> TermRuns;
     mutable std::fstream Entries;
     mutable std::fstream Index;
     std::fstream State;

@@ -1846,6 +1846,64 @@ void test_live_storage_failure_is_fatal(void**) {
     assert_true(WIFEXITED(status));
     assert_int_equal(WEXITSTATUS(status), 73);
 }
+// Term lookups are answered from memory, so every log change must update them.
+void test_disk_term_lookups_follow_log_changes(void**) {
+    TFiles files;
+    const auto entry = [](uint64_t term) {
+        auto value = NewHoldedMessage<TLogEntry>();
+        value->Term = term;
+        return value;
+    };
+    const auto check = [](const TDiskState& state, const std::vector<uint64_t>& terms) {
+        assert_int_equal(state.LastLogIndex, state.SnapshotIndex + terms.size());
+        for (size_t i = 0; i < terms.size(); ++i) {
+            const auto index = state.SnapshotIndex + 1 + i;
+            assert_int_equal(state.LogTerm(index), terms[i]);
+            assert_int_equal(state.Get(index)->Term, terms[i]);
+        }
+        assert_int_equal(state.LogTerm(state.LastLogIndex + 1), 0);
+    };
+    {
+        TDiskState state(files.Name, 1);
+        state.CurrentTerm = 9;
+        state.AppendBatch({entry(1), entry(1), entry(2), entry(3)});
+        state.AppendDeferred(entry(3));
+        check(state, {1, 1, 2, 3, 3});
+        state.ReplaceSuffixAndAppendBatch(3, {entry(4), entry(5)}, 0);
+        check(state, {1, 1, 4, 5});
+        state.RemoveLast();
+        state.RemoveLast();
+        check(state, {1, 1});
+        state.Append(entry(6));
+        check(state, {1, 1, 6});
+        state.ReplaceSuffixAndAppendBatch(2, {}, 0);
+        state.AppendBatch({entry(7), entry(7), entry(8)});
+        check(state, {1, 7, 7, 8});
+    }
+    {
+        TDiskState state(files.Name, 1);
+        check(state, {1, 7, 7, 8});
+        state.InstallSnapshot(TSnapshot{2, 7, {1}, "retains the suffix"});
+        check(state, {7, 8});
+        assert_int_equal(state.LogTerm(2), 7);
+        state.InstallSnapshot(TSnapshot{3, 9, {1}, "discards the suffix"});
+        check(state, {});
+        state.Append(entry(9));
+        check(state, {9});
+    }
+    {
+        TDiskState state(files.Name, 1);
+        check(state, {9});
+    }
+    // A lookup does not touch the stored record.
+    TFiles fresh;
+    TDiskState state(fresh.Name, 1);
+    state.CurrentTerm = 2;
+    state.Append(entry(2));
+    fresh.OverwriteEntry(0, sizeof(TMessage), uint64_t(0));
+    assert_int_equal(state.LogTerm(1), 2);
+}
+
 void test_live_invalid_log_term_is_fatal(void**) {
     for (uint64_t term : {uint64_t(0), uint64_t(8)}) {
         TFiles files;
@@ -1927,6 +1985,7 @@ int main() {
         cmocka_unit_test(test_disk_snapshot_image_rename_failure_preserves_previous_generation),
         cmocka_unit_test(test_live_storage_failure_is_fatal),
         cmocka_unit_test(test_live_invalid_log_term_is_fatal),
+        cmocka_unit_test(test_disk_term_lookups_follow_log_changes),
 #endif
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);

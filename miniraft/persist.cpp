@@ -603,6 +603,7 @@ TDiskState::TDiskState(const std::string& name, uint32_t id, TCommitHook commitH
         }
         expectedOffset += entry->Len + (ChecksummedRecords ? sizeof(uint32_t) : 0);
         LastLogTerm = entry->Term;
+        RecordTerm(i, entry->Term);
     }
     ValidateStoredVoteMembershipHistory();
     PublishedLastIndex = LastLogIndex;
@@ -863,7 +864,7 @@ void TDiskState::WriteEntries(const std::vector<TMessageHolder<TLogEntry>>& entr
         }
     }
 
-    LastLogIndex += entries.size();
+    for (const auto& entry : entries) RecordTerm(++LastLogIndex, entry->Term);
     LastLogTerm = previousTerm;
 }
 
@@ -940,9 +941,27 @@ void TDiskState::ReplaceSuffixAndAppendBatch(uint64_t firstIndex,
     if (LastLogIndex != newLastLogIndex)
         Fail("Replacement Raft log generation has an invalid length");
     LastLogTerm = nextLastTerm;
+    // Retained entries keep their terms; only the new suffix changes.
+    auto appendedIndex = retainedLastIndex;
+    for (const auto& entry : entries) RecordTerm(++appendedIndex, entry->Term);
     CommitIndex = commitIndex;
     Commit();
     ReclaimPreviousGeneration(previousEntriesGeneration, previousIndexGeneration);
+}
+
+void TDiskState::RecordTerm(uint64_t index, uint64_t term)
+{
+    while (!TermRuns.empty() && TermRuns.back().first >= index) TermRuns.pop_back();
+    if (TermRuns.empty() || TermRuns.back().second != term) TermRuns.emplace_back(index, term);
+}
+
+uint64_t TDiskState::RetainedLogTerm(int64_t index) const
+{
+    if (index > LastLogIndex || index < 1 || uint64_t(index) <= SnapshotIndex) return 0;
+    const auto after = std::upper_bound(TermRuns.begin(), TermRuns.end(), uint64_t(index),
+        [](uint64_t wanted, const auto& run) { return wanted < run.first; });
+    if (after == TermRuns.begin()) Fail("Missing Raft log term");
+    return std::prev(after)->second;
 }
 
 TMessageHolder<TLogEntry> TDiskState::Get(int64_t index) const
