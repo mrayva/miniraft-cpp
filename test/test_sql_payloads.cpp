@@ -50,7 +50,12 @@ std::string Apply(TSql& sql, const std::string& query, uint64_t index) {
     auto command = Query(query);
     command->Flags = TCommandRequest::EWrite;
     auto reply = sql.Write(sql.Prepare(command), index).Cast<TCommandResponse>();
-    return std::string(reply->Data, reply->Len - sizeof(TCommandResponse));
+    std::string text(reply->Data, reply->Len - sizeof(TCommandResponse));
+    // A rejection carries its reason and a distinct code; success carries neither.
+    assert_int_equal(reply->ErrorCode, text.empty()
+        ? TCommandResponse::Success : TCommandResponse::ApplicationRejected);
+    assert_int_equal(reply->Index, index);
+    return text;
 }
 void Seed(TSql& sql) { Apply(sql, "CREATE TABLE t (value TEXT); INSERT INTO t VALUES ('original');", 1); }
 template<class F> void Reject(F action) {

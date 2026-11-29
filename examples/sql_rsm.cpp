@@ -899,6 +899,7 @@ TMessageHolder<TMessage> TSql::Write(TMessageHolder<TLogEntry> message, uint64_t
     RequireExecute("BEGIN IMMEDIATE");
     int rc;
     std::string error;
+    bool rejected = false;
     {
         // Only the payload runs under this policy. It cannot end the transaction
         // or access the progress table, including through views and triggers.
@@ -914,7 +915,8 @@ TMessageHolder<TMessage> TSql::Write(TMessageHolder<TLogEntry> message, uint64_t
         switch (rc & 0xff) {
         case SQLITE_ERROR: case SQLITE_AUTH: case SQLITE_CONSTRAINT: case SQLITE_MISMATCH:
         case SQLITE_TOOBIG: case SQLITE_INTERRUPT: // The step budget ran out.
-            break; // SQL/application rejection: consume this entry without its effects.
+            rejected = true; // SQL/application rejection: consume this entry without its effects.
+            break;
         default:
             throw std::runtime_error("SQL application execution failed: " + error);
         }
@@ -925,15 +927,17 @@ TMessageHolder<TMessage> TSql::Write(TMessageHolder<TLogEntry> message, uint64_t
     RequireExecute(AppliedIndexUpdate(index));
     RequireExecute("COMMIT");
     LastAppliedIndex = index;
-    return Reply(error, index);
+    // The entry is consumed either way; only a rejection reports an error.
+    return rejected ? Reply(error, index, TCommandResponse::ApplicationRejected) : Reply({}, index);
 }
 
-TMessageHolder<TMessage> TSql::Reply(const std::string& ans, uint64_t index)
+TMessageHolder<TMessage> TSql::Reply(const std::string& ans, uint64_t index, uint32_t errorCode)
 {
     if (ans.size() > TMessageLimits{}.MaxFrameBytes - sizeof(TCommandResponse))
         throw TMessageError("SQL response exceeds frame limit");
     auto res = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse)+ans.size());
     res->Index = index;
+    res->ErrorCode = errorCode;
     memcpy(res->Data, ans.data(), ans.size());
     return res;
 }

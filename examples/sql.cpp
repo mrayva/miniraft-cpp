@@ -56,7 +56,10 @@ NNet::TFuture<void> Client(TPoller& poller, TSocket socket) {
             auto res = reply.template Cast<TCommandResponse>();
             auto len = res->Len - sizeof(TCommandResponse);
             std::string_view data(res->Data, len);
-            if (res->ErrorCode) {
+            if (res->ErrorCode == TCommandResponse::ApplicationRejected) {
+                // Committed and consumed, with no effect: the outcome is certain.
+                std::cout << "Rejected at commitIndex " << res->Index << ": " << data << "\n";
+            } else if (res->ErrorCode) {
                 std::cout << "Request failed (error " << res->ErrorCode
                           << "). A write may still have committed.\n";
             } else {

@@ -74,7 +74,8 @@ private:
     int Execute(const std::string& q);
     void RequireExecute(const std::string& q);
     std::string ExecuteRead(const std::string& q);
-    TMessageHolder<TMessage> Reply(const std::string& ans, uint64_t index);
+    TMessageHolder<TMessage> Reply(const std::string& ans, uint64_t index,
+        uint32_t errorCode = TCommandResponse::Success);
 
     TSqlReadLimits ReadLimits;
     std::string LastError;

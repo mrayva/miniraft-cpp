@@ -34,9 +34,15 @@ are disabled even when called with constant arguments.
 Successful data changes and their progress marker commit in the same transaction.
 SQLITE_ERROR, AUTH, CONSTRAINT and MISMATCH are treated as application rejections:
 all payload effects are rolled back, then a checked transaction records that the
-entry was consumed. The original SQL error text is returned using the existing
-write reply format. Memory advances only after COMMIT succeeds. An already applied
-index is skipped; original replies are not persisted for retry deduplication.
+entry was consumed. The reply carries ErrorCode=11 (`ApplicationRejected`), the
+entry's index and the original SQL error text; a successful write replies with
+ErrorCode=0 and no text. Earlier releases returned the error text with
+ErrorCode=0, so a client could not tell a rejection from success without
+parsing it. Unlike ErrorCode=1, a rejection is a certain outcome: the write
+committed, consumed its index and changed nothing. Clients which treat any
+non-zero code as a failure keep working; the bundled client prints the reason.
+Memory advances only after COMMIT succeeds. An already applied index is
+skipped; original replies are not persisted for retry deduplication.
 
 ## Statements which cannot succeed
 

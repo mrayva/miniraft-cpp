@@ -313,6 +313,9 @@ struct TCommandResponse: public TMessage {
         StaleEpoch = 8,
         SessionClosed = 9,
         AlreadyCompleted = 10,
+        // The write committed and its index was consumed, but the application
+        // rejected it without effects; Data may carry the reason.
+        ApplicationRejected = 11,
     };
     uint64_t Index = 0;
     uint32_t Cookie = 0;
