@@ -22,12 +22,18 @@ struct TLegacyDiskStateMigrationInfo {
 // independently verified original voter set and commit boundary. Retained
 // configuration entries and compacted snapshot history are validated from
 // that voter-set baseline.
+//
+// A snapshot whose payload lives in an application generation needs that
+// application's resolver to be read. Migration keeps the generation reference,
+// and with a resolver writes the same metadata-only image a live store would.
 TLegacyDiskStateMigrationInfo CheckLegacyDiskStateMigration(
     const std::string& legacyBase, uint32_t nodeId,
-    const std::vector<uint32_t>& trustedVoters, uint64_t commitIndex);
+    const std::vector<uint32_t>& trustedVoters, uint64_t commitIndex,
+    TApplicationSnapshotGenerationResolver generationResolver = {});
 TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(
     const std::string& legacyBase, const std::string& durableBase, uint32_t nodeId,
-    const std::vector<uint32_t>& trustedVoters, uint64_t commitIndex);
+    const std::vector<uint32_t>& trustedVoters, uint64_t commitIndex,
+    TApplicationSnapshotGenerationResolver generationResolver = {});
 
 // Linux: atomic hard-state + snapshot + suffix replacement, with file/directory
 // fsync. Snapshot sidecars are immutable between snapshots, so ordinary
@@ -115,7 +121,7 @@ public:
 private:
     friend TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(
         const std::string&, const std::string&, uint32_t,
-        const std::vector<uint32_t>&, uint64_t);
+        const std::vector<uint32_t>&, uint64_t, TApplicationSnapshotGenerationResolver);
     void ValidateTrustedLegacyVoterBaseline(const std::vector<uint32_t>& voters) const;
     void ValidateTrustedLegacyVoterHistory(const std::vector<uint32_t>& voters,
         uint64_t commitIndex) const;

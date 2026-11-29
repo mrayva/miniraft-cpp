@@ -1429,16 +1429,18 @@ std::filesystem::path NormalizedBase(const std::string& base) {
 }
 
 TLegacyDiskStateMigrationInfo CheckLegacyDiskStateMigration(const std::string& legacyBase,
-        uint32_t nodeId, const std::vector<uint32_t>& trustedVoters, uint64_t commitIndex) {
+        uint32_t nodeId, const std::vector<uint32_t>& trustedVoters, uint64_t commitIndex,
+        TApplicationSnapshotGenerationResolver generationResolver) {
     (void)NormalizedBase(legacyBase);
     RequireExistingLegacyDiskFiles(legacyBase, nodeId);
-    TDiskState source(legacyBase, nodeId, {}, false);
+    TDiskState source(legacyBase, nodeId, {}, false, std::move(generationResolver));
     return InspectLegacyDiskState(source, nodeId, trustedVoters, commitIndex);
 }
 
 TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(const std::string& legacyBase,
         const std::string& durableBase, uint32_t nodeId,
-        const std::vector<uint32_t>& trustedVoters, uint64_t commitIndex) {
+        const std::vector<uint32_t>& trustedVoters, uint64_t commitIndex,
+        TApplicationSnapshotGenerationResolver generationResolver) {
     const auto finalBase = NormalizedBase(durableBase);
     if (NormalizedBase(legacyBase) == finalBase)
         throw std::invalid_argument("Legacy and durable stores must use different base paths");
@@ -1448,8 +1450,9 @@ TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(const std::string& legacyBa
             throw std::runtime_error("Legacy storage exists at the migration destination");
 
     RequireExistingLegacyDiskFiles(legacyBase, nodeId);
-    TDiskState source(legacyBase, nodeId, {}, false);
+    TDiskState source(legacyBase, nodeId, {}, false, generationResolver);
     const auto info = InspectLegacyDiskState(source, nodeId, trustedVoters, commitIndex);
+    const auto generation = source.GetApplicationSnapshotGenerationReference();
     std::vector<TMessageHolder<TLogEntry>> entries;
     const auto retainedCount = info.LastLogIndex - info.SnapshotIndex;
     if (retainedCount > entries.max_size())
@@ -1480,7 +1483,7 @@ TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(const std::string& legacyBa
 
     uint64_t stagingLogGeneration = 0;
     {
-        TDurableState destination(stagingBase, nodeId);
+        TDurableState destination(stagingBase, nodeId, {}, generationResolver);
         if (destination.Impl->Recovered || !destination.Impl->Log.empty() ||
             destination.Impl->Snapshot || !destination.Impl->Voters.empty() ||
             destination.LastLogIndex || destination.SnapshotIndex || destination.CommitIndex ||
@@ -1488,6 +1491,7 @@ TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(const std::string& legacyBa
             throw std::invalid_argument("Migration destination is not a fresh durable store");
         destination.Impl->Voters = trustedVoters;
         destination.Impl->Snapshot = source.GetSnapshot();
+        destination.Impl->SnapshotGenerationReference = generation;
         destination.SnapshotIndex = info.SnapshotIndex;
         destination.SnapshotTerm = info.SnapshotTerm;
         destination.Impl->Log = std::move(entries);
@@ -1500,8 +1504,9 @@ TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(const std::string& legacyBa
         stagingLogGeneration = destination.Impl->LogGeneration;
     }
     {
-        TDurableState verified(stagingBase, nodeId);
-        if (verified.CurrentTerm != info.CurrentTerm || verified.VotedFor != info.VotedFor ||
+        TDurableState verified(stagingBase, nodeId, {}, generationResolver);
+        if (verified.GetApplicationSnapshotGenerationReference() != generation ||
+            verified.CurrentTerm != info.CurrentTerm || verified.VotedFor != info.VotedFor ||
             verified.LastLogIndex != info.LastLogIndex || verified.LastLogTerm != info.LastLogTerm ||
             verified.CommitIndex != info.CommitIndex || verified.GetBoundVoters() != trustedVoters ||
             verified.SnapshotIndex != info.SnapshotIndex || verified.SnapshotTerm != info.SnapshotTerm ||

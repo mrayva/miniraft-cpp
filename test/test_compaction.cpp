@@ -1291,6 +1291,109 @@ void test_versioned_disk_application_generation_replaces_snapshot_payload(void**
     }
 #endif
 }
+// A legacy store whose snapshot payload is an application generation migrates
+// with that generation's reference and without copying the payload. An empty
+// payload needs no resolver, but its reference must survive too.
+void ExerciseGenerationMigration(size_t PayloadBytes) {
+#ifdef __linux__
+    char directoryTemplate[] = "/tmp/miniraft-generation-migration-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+
+    const auto root = std::filesystem::path(createdDirectory);
+    const auto applicationDirectory = root / "application";
+    assert_true(std::filesystem::create_directory(applicationDirectory));
+    const auto legacy = (root / "legacy").string();
+    const auto durable = (root / "durable").string();
+    auto resolver = [applicationDirectory](const TApplicationSnapshotGenerationReference& reference)
+            -> std::shared_ptr<const TSnapshotDataSource> {
+        std::ifstream input(applicationDirectory / reference.Id, std::ios::binary);
+        if (!input) return {};
+        std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        return std::make_shared<TStringSnapshotDataSource>(std::move(bytes));
+    };
+
+    auto catalog = std::make_shared<TApplicationGenerationCatalog>();
+    catalog->Directory = applicationDirectory;
+    TApplicationSnapshotGenerationReference reference;
+    std::string expectedWireImage;
+    {
+        auto state = std::make_shared<TDiskState>(legacy, 1,
+            [catalog](TDiskState::ECommitStage stage) {
+                if (stage == TDiskState::ECommitStage::DirectorySynced &&
+                    !catalog->LastPreparedId.empty())
+                    catalog->RaftManifestSynced = true;
+            }, true, resolver);
+        state->CurrentTerm = 1;
+        state->BindVoters({1});
+        auto entry = NewHoldedMessage<TLogEntry>();
+        entry->Term = 1;
+        state->Append(entry);
+        state->CommitIndex = 1;
+        state->Commit();
+
+        auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+        auto application = std::make_shared<TGenerationAwareSnapshotApplication>(catalog);
+        application->Payload.assign(PayloadBytes, 'm');
+        application->LastAppliedIndex = 1;
+        TRequestProcessor processor(raft, application, {});
+        const auto snapshot = raft->CompactShared();
+        reference = state->GetApplicationSnapshotGenerationReference().value();
+        expectedWireImage = EncodeSnapshot(*snapshot);
+    }
+
+    assert_int_equal(reference.DataBytes, PayloadBytes);
+    if (PayloadBytes) {
+        // The payload cannot be read, so neither checking nor migrating succeeds.
+        Reject([&] { CheckLegacyDiskStateMigration(legacy, 1, {1}, 1); });
+        Reject([&] { MigrateLegacyDiskState(legacy, durable, 1, {1}, 1); });
+        assert_false(std::filesystem::exists(durable + ".durable.1"));
+        const auto info = CheckLegacyDiskStateMigration(legacy, 1, {1}, 1, resolver);
+        assert_int_equal(info.SnapshotIndex, reference.SnapshotIndex);
+        MigrateLegacyDiskState(legacy, durable, 1, {1}, 1, resolver);
+        Reject([&] { TDurableState missingResolver(durable, 1); });
+    } else {
+        MigrateLegacyDiskState(legacy, durable, 1, {1}, 1);
+    }
+    {
+        TDurableState recovered(durable, 1, {}, resolver);
+        assert_true(recovered.GetApplicationSnapshotGenerationReference() == reference);
+        const auto snapshot = recovered.GetSnapshot();
+        assert_non_null(snapshot.get());
+        assert_int_equal(snapshot->DataSize(), PayloadBytes);
+        assert_true(EncodeSnapshot(*snapshot) == expectedWireImage);
+        // Only metadata was written; the payload stays in the application generation.
+        uint64_t snapshotFileBytes = 0;
+        for (const auto& file : std::filesystem::directory_iterator(root))
+            if (file.path().filename().string().starts_with("durable.durable.1.snapshot"))
+                snapshotFileBytes += file.file_size();
+        assert_true(snapshotFileBytes > 0);
+        if (PayloadBytes) assert_true(snapshotFileBytes < reference.DataBytes);
+    }
+
+    auto recoveredCatalog = std::make_shared<TApplicationGenerationCatalog>();
+    recoveredCatalog->Directory = applicationDirectory;
+    auto state = std::make_shared<TDurableState>(durable, 1, TDurableState::THook{}, resolver);
+    auto application = std::make_shared<TGenerationAwareSnapshotApplication>(recoveredCatalog);
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+    TRequestProcessor processor(raft, application, {});
+    assert_int_equal(application->LastAppliedIndex, reference.SnapshotIndex);
+    assert_true(recoveredCatalog->ActiveId == reference.Id);
+#endif
+}
+void test_legacy_migration_keeps_application_snapshot_generation(void**) {
+    ExerciseGenerationMigration(1024 * 1024);
+}
+void test_legacy_migration_keeps_empty_application_snapshot_generation(void**) {
+    ExerciseGenerationMigration(0);
+}
 void test_split_application_snapshot_generation_crash_boundaries(void**) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-split-generation-crash-XXXXXX";
@@ -6203,6 +6306,8 @@ int main() {
         cmocka_unit_test(test_remote_snapshot_install_publishes_and_activates_local_generation),
         cmocka_unit_test(test_durable_application_generation_replaces_snapshot_sidecar_payload),
         cmocka_unit_test(test_versioned_disk_application_generation_replaces_snapshot_payload),
+        cmocka_unit_test(test_legacy_migration_keeps_application_snapshot_generation),
+        cmocka_unit_test(test_legacy_migration_keeps_empty_application_snapshot_generation),
         cmocka_unit_test(test_split_application_snapshot_generation_crash_boundaries),
         cmocka_unit_test(test_remote_application_snapshot_generation_crash_boundaries),
         cmocka_unit_test(test_range_snapshot_source_uses_disk_staging_quota),
