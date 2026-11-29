@@ -6065,11 +6065,25 @@ void TRequestProcessor::ProcessCommitted() {
                 if (!idempotentRsm)
                     throw std::logic_error("Idempotency control record requires an idempotent RSM");
                 auto decoded = DecodeIdempotencyControlLogEntry(entry);
-                idempotentRsm->ValidateIdempotencyControl(decoded.Operation);
-                idempotentRsm->ApplyIdempotencyControl(
-                    decoded.Operation, std::move(decoded.ApplicationEntry), i);
-                if (Rsm->LastAppliedIndex != i)
-                    throw std::logic_error("Idempotency control apply did not advance application progress");
+                // An operation validated when proposed can be overtaken by an
+                // earlier entry. Every replica sees that at the same index, so
+                // all of them skip it.
+                bool applies = true;
+                try {
+                    idempotentRsm->ValidateIdempotencyControl(decoded.Operation);
+                } catch (const std::invalid_argument& error) {
+                    applies = false;
+                    std::cerr << "Skipping idempotency control at index " << i << ": "
+                              << error.what() << '\n';
+                }
+                if (applies) {
+                    idempotentRsm->ApplyIdempotencyControl(
+                        decoded.Operation, std::move(decoded.ApplicationEntry), i);
+                    if (Rsm->LastAppliedIndex != i)
+                        throw std::logic_error("Idempotency control apply did not advance application progress");
+                } else {
+                    Rsm->LastAppliedIndex = i;
+                }
             } catch (...) { std::terminate(); }
             continue;
         }

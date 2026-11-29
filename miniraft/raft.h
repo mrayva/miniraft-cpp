@@ -282,8 +282,11 @@ struct IIdempotentRsm : IRsm {
         return result;
     }
     // Validation is read-only and checks the operation against the state
-    // preceding its log index. Preparation returns a deterministic command
-    // without publishing application or session state before commit.
+    // preceding its log index. It throws std::invalid_argument, identically on
+    // every replica, when the operation does not apply: a committed entry is then
+    // skipped, and any other exception is fatal. Preparation returns a
+    // deterministic command without publishing application or session state
+    // before commit.
     virtual void ValidateIdempotencyControl(
         const TIdempotencyControlOperation&) const = 0;
     virtual TMessageHolder<TLogEntry> PrepareIdempotencyControl(

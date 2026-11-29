@@ -557,6 +557,29 @@ void test_idempotency_control_is_proposed_and_atomically_applied_after_commit(vo
     assert_int_equal(restored.LastAppliedIndex, index);
 }
 
+// Both proposals pass validation before either applies. The second no longer
+// applies when its turn comes, which must not stop the replica.
+void test_idempotency_control_which_no_longer_applies_is_skipped(void**) {
+    auto state = std::make_shared<TState>();
+    state->CurrentTerm = 1;
+    state->BindVoters({1});
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+    auto rsm = std::make_shared<TSnapshotRsm>();
+    rsm->State.Epoch = 2;
+    TRequestProcessor processor(raft, rsm, {});
+    raft->Become(EState::LEADER);
+
+    const TIdempotencyControlOperation operation{
+        .Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 2, .NewEpoch = 3};
+    processor.ProposeIdempotencyControl(operation);
+    const auto repeated = processor.ProposeIdempotencyControl(operation);
+    const_cast<TVolatileState*>(raft->GetVolatileState())->CommitIndex = repeated;
+    processor.ProcessCommitted();
+    assert_int_equal(rsm->ControlWrites, 1);
+    assert_int_equal(rsm->State.Epoch, 3);
+    assert_int_equal(rsm->LastAppliedIndex, repeated);
+}
+
 void test_committed_idempotent_log_replay_uses_identity_and_application_entry(void**) {
     auto prepared = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4);
     prepared->Term = 1;
@@ -1292,6 +1315,7 @@ int main() {
         cmocka_unit_test(test_idempotency_control_log_record_roundtrip_and_rejects_corruption),
         cmocka_unit_test(test_configuration_history_accepts_valid_idempotency_control_entries),
         cmocka_unit_test(test_idempotency_control_is_proposed_and_atomically_applied_after_commit),
+        cmocka_unit_test(test_idempotency_control_which_no_longer_applies_is_skipped),
         cmocka_unit_test(test_committed_idempotent_log_replay_uses_identity_and_application_entry),
         cmocka_unit_test(test_idempotent_request_is_proposed_and_replied_after_application),
         cmocka_unit_test(test_idempotent_request_forwards_through_sessionized_route),
