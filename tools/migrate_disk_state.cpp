@@ -6,10 +6,18 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 void Usage(std::ostream& out) {
@@ -26,7 +34,68 @@ void Usage(std::ostream& out) {
         << "Usage: miniraft-migrate-disk-state --bind-disk-state --disk-base PREFIX "
            "--node-id ID --voters ID,ID,... --commit-index INDEX [--dry-run]\n"
         << "Split-format stores require a trusted commit index; retained membership "
-           "history and compacted snapshot history are validated before binding.\n";
+           "history and compacted snapshot history are validated before binding.\n"
+        << "Every mode accepts --generation-directory DIR [--generation-suffix SUFFIX] for a "
+           "snapshot whose payload is an application generation, read from DIR/ID SUFFIX; "
+           "for the SQL example use DIR = DATABASE.generations and SUFFIX = .sqlite.\n";
+}
+
+#ifdef __linux__
+// An application generation file, read in place. Its reference's size and
+// digest are checked against these bytes before any store uses them.
+class TGenerationFile final : public TSnapshotDataSource {
+public:
+    explicit TGenerationFile(const std::string& path) {
+        File = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (File < 0) throw std::runtime_error("Cannot open application snapshot generation: " + path);
+        struct stat info{};
+        if (fstat(File, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0) {
+            close(File);
+            throw std::runtime_error("Application snapshot generation is not a regular file: " + path);
+        }
+        SizeBytes = uint64_t(info.st_size);
+    }
+    ~TGenerationFile() override { close(File); }
+    TGenerationFile(const TGenerationFile&) = delete;
+    TGenerationFile& operator=(const TGenerationFile&) = delete;
+    uint64_t Size() const override { return SizeBytes; }
+    size_t Read(uint64_t offset, std::span<char> destination) const override {
+        if (offset >= SizeBytes || destination.empty()) return 0;
+        const auto count = size_t(std::min<uint64_t>(destination.size(), SizeBytes - offset));
+        const auto read = pread(File, destination.data(), count, off_t(offset));
+        if (read <= 0) throw std::runtime_error("Cannot read application snapshot generation");
+        return size_t(read);
+    }
+
+private:
+    int File = -1;
+    uint64_t SizeBytes = 0;
+};
+#endif
+
+TApplicationSnapshotGenerationResolver GenerationResolver(
+        const std::map<std::string, std::string>& values) {
+    if (!values.contains("--generation-directory")) {
+        if (values.contains("--generation-suffix"))
+            throw std::invalid_argument("--generation-suffix requires --generation-directory");
+        return {};
+    }
+#ifndef __linux__
+    throw std::invalid_argument("Application snapshot generations currently require Linux");
+#else
+    const std::filesystem::path directory = values.at("--generation-directory");
+    if (directory.empty()) throw std::invalid_argument("Generation directory must not be empty");
+    const auto suffix = values.contains("--generation-suffix")
+        ? values.at("--generation-suffix") : std::string{};
+    if (suffix.find('/') != std::string::npos)
+        throw std::invalid_argument("Generation suffix must not contain '/'");
+    return [directory, suffix](const TApplicationSnapshotGenerationReference& reference)
+            -> std::shared_ptr<const TSnapshotDataSource> {
+        if (!reference.IsValid())
+            throw std::invalid_argument("Invalid application snapshot generation reference");
+        return std::make_shared<TGenerationFile>((directory / (reference.Id + suffix)).string());
+    };
+#endif
 }
 
 uint64_t ParseUnsigned(std::string_view text, const char* name) {
@@ -108,7 +177,8 @@ int main(int argc, char** argv) {
             }
             if (option != "--input-base" && option != "--output-base" && option != "--node-id" &&
                 option != "--voters" && option != "--commit-index" && option != "--durable-base" &&
-                option != "--disk-base")
+                option != "--disk-base" && option != "--generation-directory" &&
+                option != "--generation-suffix")
                 throw std::invalid_argument("Unknown option: " + option);
             if (i + 1 == argc) throw std::invalid_argument("Missing value for " + option);
             if (!values.emplace(option, argv[++i]).second)
@@ -141,6 +211,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Node ID must be a positive 32-bit integer");
         const auto voters = ParseVoters(values.at("--voters"));
         const auto nodeId = uint32_t(rawNodeId);
+        const auto resolver = GenerationResolver(values);
 
         TLegacyDiskStateMigrationInfo info;
         if (bindDurable) {
@@ -152,7 +223,7 @@ int main(int argc, char** argv) {
             uint64_t snapshotIndex = 0;
             uint64_t snapshotTerm = 0;
             {
-                TDurableState state(values.at("--durable-base"), nodeId);
+                TDurableState state(values.at("--durable-base"), nodeId, {}, resolver);
                 info = {state.CurrentTerm, state.VotedFor, state.LastLogIndex,
                     state.LastLogTerm, state.CommitIndex, state.SnapshotIndex, state.SnapshotTerm};
                 snapshotIndex = state.SnapshotIndex;
@@ -168,7 +239,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (!dryRun) {
-                TDurableState verified(values.at("--durable-base"), nodeId);
+                TDurableState verified(values.at("--durable-base"), nodeId, {}, resolver);
                 const auto expectedCommitIndex = useTrustedHistory ? commitIndex : info.CommitIndex;
                 if (verified.GetBoundVoters() != voters || verified.CurrentTerm != info.CurrentTerm ||
                     verified.VotedFor != info.VotedFor || verified.LastLogIndex != info.LastLogIndex ||
@@ -195,7 +266,7 @@ int main(int argc, char** argv) {
                 // Opening split stores can reclaim a previous generation. Keep
                 // validation read-only; successful publication is verified by
                 // a normal reopen after the metadata commit.
-                TDiskState state(base, nodeId, {}, false);
+                TDiskState state(base, nodeId, {}, false, resolver);
                 info = {state.CurrentTerm, state.VotedFor, state.LastLogIndex,
                     state.LastLogTerm, state.CommitIndex, state.SnapshotIndex, state.SnapshotTerm};
                 snapshotIndex = state.SnapshotIndex;
@@ -207,7 +278,7 @@ int main(int argc, char** argv) {
                 if (!dryRun) state.BindVotersFromTrustedHistory(voters, commitIndex);
             }
             if (!dryRun) {
-                TDiskState verified(values.at("--disk-base"), nodeId);
+                TDiskState verified(values.at("--disk-base"), nodeId, {}, true, resolver);
                 const auto verifiedSnapshot = verified.GetSnapshot();
                 if (verified.GetBoundVoters() != voters || verified.CurrentTerm != info.CurrentTerm ||
                     verified.VotedFor != info.VotedFor || verified.LastLogIndex != info.LastLogIndex ||
@@ -226,11 +297,12 @@ int main(int argc, char** argv) {
         } else {
             const auto commitIndex = ParseUnsigned(values.at("--commit-index"), "commit index");
             if (dryRun) {
-                info = CheckLegacyDiskStateMigration(values.at("--input-base"), nodeId, voters, commitIndex);
+                info = CheckLegacyDiskStateMigration(values.at("--input-base"), nodeId, voters,
+                    commitIndex, resolver);
                 std::cout << "dry run passed; no store was written\n";
             } else {
                 info = MigrateLegacyDiskState(values.at("--input-base"), values.at("--output-base"),
-                    nodeId, voters, commitIndex);
+                    nodeId, voters, commitIndex, resolver);
                 std::cout << "migration completed to " << values.at("--output-base") << "\n";
             }
         }

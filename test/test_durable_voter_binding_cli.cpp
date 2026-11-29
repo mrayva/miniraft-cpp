@@ -1,8 +1,11 @@
 #include <miniraft/durable.h>
 #include <miniraft/persist.h>
+#include <miniraft/raft.h>
+#include <miniraft/idempotency.h>
 #include <miniraft/configuration.h>
 #include <miniraft/snapshot_codec.h>
 #include "durable_snapshot_fixture.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -173,6 +176,89 @@ TSnapshot SeedConfigurationSnapshotStore(const std::string& base) {
     ReplaceDurableSnapshot(base + ".durable.7", snapshot);
     return snapshot;
 }
+}
+
+// Keeps its snapshot payload as a file named after the generation, the way the
+// SQL example does, so the legacy store holds only snapshot metadata.
+struct TFileGenerationRsm : IRsm, IApplicationSnapshotGenerationRsm {
+    struct TGeneration : IStagedApplicationSnapshotGeneration {
+        TApplicationSnapshotGenerationReference Ref;
+        const TApplicationSnapshotGenerationReference& Reference() const override { return Ref; }
+        void Publish() override {}
+        void Activate() override {}
+    };
+    fs::path Directory;
+    std::string Payload;
+    TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest>, uint64_t) override { return {}; }
+    TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry>, uint64_t index) override {
+        LastAppliedIndex = index;
+        return {};
+    }
+    TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest>) override { return {}; }
+    std::string SaveSnapshot() const override { return Payload; }
+    bool SupportsApplicationSnapshotInstall() const override { return true; }
+    void ValidateSnapshot(std::string_view, uint64_t) const override {}
+    void LoadSnapshot(std::string_view data, uint64_t index) override {
+        Payload = std::string(data);
+        LastAppliedIndex = index;
+    }
+    std::unique_ptr<IStagedApplicationSnapshotGeneration>
+    PrepareSnapshotGeneration(const TSnapshot& snapshot) override {
+        auto generation = std::make_unique<TGeneration>();
+        generation->Ref.Id = "generation-" + std::to_string(snapshot.Index);
+        generation->Ref.SnapshotIndex = snapshot.Index;
+        generation->Ref.DataBytes = Payload.size();
+        TSha256DigestBuilder digest;
+        digest.Update(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(Payload.data()), Payload.size()));
+        generation->Ref.DataSha256 = digest.Finish();
+        std::ofstream output(Directory / (generation->Ref.Id + ".gen"), std::ios::binary);
+        output.write(Payload.data(), std::streamsize(Payload.size()));
+        Require(bool(output), "cannot write application generation fixture");
+        return generation;
+    }
+    void ValidateSnapshotGeneration(const TApplicationSnapshotGenerationReference&, uint64_t) const override {}
+    void RestoreSnapshotGeneration(const TApplicationSnapshotGenerationReference&, uint64_t index) override {
+        LastAppliedIndex = index;
+    }
+};
+
+struct TStringSnapshotDataSource final : TSnapshotDataSource {
+    explicit TStringSnapshotDataSource(std::string bytes) : Bytes(std::move(bytes)) {}
+    uint64_t Size() const override { return Bytes.size(); }
+    size_t Read(uint64_t offset, std::span<char> destination) const override {
+        if (offset >= Bytes.size()) return 0;
+        const auto count = std::min<size_t>(destination.size(), Bytes.size() - size_t(offset));
+        std::memcpy(destination.data(), Bytes.data() + offset, count);
+        return count;
+    }
+    std::string Bytes;
+};
+
+TApplicationSnapshotGenerationResolver FileGenerationResolver(const fs::path& directory) {
+    return [directory](const TApplicationSnapshotGenerationReference& reference)
+            -> std::shared_ptr<const TSnapshotDataSource> {
+        return std::make_shared<TStringSnapshotDataSource>(ReadFile(directory / (reference.Id + ".gen")));
+    };
+}
+
+TApplicationSnapshotGenerationReference SeedGenerationLegacyStore(
+        const std::string& base, const fs::path& generations, const std::string& payload) {
+    auto state = std::make_shared<TDiskState>(base, 7, TDiskState::TCommitHook{}, true,
+        FileGenerationResolver(generations));
+    state->CurrentTerm = 1;
+    state->BindVoters({7});
+    state->Append(MakeEntry(1, "applied"));
+    state->CommitIndex = 1;
+    state->Commit();
+    auto raft = std::make_shared<TRaft>(state, 7, TNodeDict{});
+    auto application = std::make_shared<TFileGenerationRsm>();
+    application->Directory = generations;
+    application->Payload = payload;
+    application->LastAppliedIndex = 1;
+    TRequestProcessor processor(raft, application, {});
+    raft->CompactShared();
+    return state->GetApplicationSnapshotGenerationReference().value();
 }
 
 int main(int argc, char** argv) {
@@ -400,6 +486,46 @@ int main(int argc, char** argv) {
             Require(suffix && std::string(suffix->Data, suffix->Len - sizeof(TLogEntry)) ==
                 "retained CLI suffix", "compacted migration changed the retained suffix");
         }
+
+        // A snapshot payload kept as an application generation is migrated by
+        // reference once the tool is told where the generation files are.
+        const auto generations = directory / "generations";
+        fs::create_directories(generations);
+        const auto generationLegacy = (directory / "generation-legacy").string();
+        const auto generationOutput = (directory / "generation-output").string();
+        const std::string payload(256 * 1024, 'g');
+        const auto reference = SeedGenerationLegacyStore(generationLegacy, generations, payload);
+        auto invokeGenerationMigration = [&](const std::string& extra, bool dryRun) {
+            auto command = Quote(argv[1]) + " --input-base " + Quote(generationLegacy) +
+                " --output-base " + Quote(generationOutput) + " --node-id 7 --voters 7 --commit-index 1" +
+                extra;
+            if (dryRun) command += " --dry-run";
+            command += " > /dev/null 2>&1";
+            return std::system(command.c_str());
+        };
+        const auto generationOptions = " --generation-directory " + Quote(generations.string()) +
+            " --generation-suffix .gen";
+        Require(invokeGenerationMigration("", true) != 0 && invokeGenerationMigration("", false) != 0 &&
+            !fs::exists(generationOutput + ".durable.7"),
+            "migration accepted a snapshot whose payload it cannot read");
+        Require(invokeGenerationMigration(" --generation-suffix .gen", false) != 0,
+            "a generation suffix was accepted without a directory");
+        Require(invokeGenerationMigration(generationOptions, true) == 0 &&
+            !fs::exists(generationOutput + ".durable.7"), "generation migration dry run failed");
+        Require(invokeGenerationMigration(generationOptions, false) == 0, "generation migration failed");
+        {
+            TDurableState recovered(generationOutput, 7, {}, FileGenerationResolver(generations));
+            const auto snapshot = recovered.GetSnapshot();
+            Require(recovered.GetApplicationSnapshotGenerationReference() == reference &&
+                snapshot && snapshot->DataSize() == payload.size() &&
+                snapshot->MaterializeData() == payload && recovered.CommitIndex == 1,
+                "generation migration did not keep the snapshot generation");
+        }
+        bool readableWithoutGenerations = true;
+        try { TDurableState missing(generationOutput, 7); } catch (const std::exception&) {
+            readableWithoutGenerations = false;
+        }
+        Require(!readableWithoutGenerations, "migrated store copied the generation payload");
 
         const auto invalidBase = (directory / "invalid").string();
         SeedUnboundDurableStore(invalidBase, 4);

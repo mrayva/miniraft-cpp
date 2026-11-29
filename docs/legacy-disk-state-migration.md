@@ -43,6 +43,27 @@ commit boundary. The converter refuses unanchored history, unknown entry flags,
 malformed terms and commit indices beyond the retained log. Raft resumes from
 the preserved snapshot and suffix after migration.
 
+## Snapshots kept as application generations
+
+An application can keep its snapshot payload outside the Raft store, as the
+SQL example does in `DATABASE.generations/ID.sqlite`; the legacy snapshot file
+then holds only metadata and a reference to that generation. The converter needs
+to read the payload to check it, so pass the generation location:
+
+```sh
+build/tools/miniraft-migrate-disk-state ... \
+  --generation-directory /var/lib/miniraft/sql_file.db.generations \
+  --generation-suffix .sqlite
+```
+
+The payload is read from `DIRECTORY/ID SUFFIX` and must match the size and
+SHA-256 digest recorded in the reference. The new durable store keeps the same
+reference and writes only snapshot metadata, so the generation files stay where
+they are and must remain there; the node then opens the durable store with the
+application's own resolver. Without these options such a store is refused. The
+voter binding modes accept the same options. Library callers pass the resolver
+to `CheckLegacyDiskStateMigration` and `MigrateLegacyDiskState`.
+
 The dry run proves only that the files are internally consistent with the
 values supplied. It cannot prove that the voter set is historically complete
 or that the commit index matches the application's durable state. If either
