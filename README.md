@@ -20,6 +20,8 @@ adds checksummed atomic publication with file and directory synchronization.
 The KV example selects it with `--durable`.
 The [strong-read follow-up](docs/strong-reads.md) requires a fresh majority for
 `--consistent` reads and rejects pending reads when their leadership term ends.
+Election, heartbeat, RPC and transfer intervals are configurable per instance;
+see [Raft timing](docs/timing.md).
 The [leadership-expiration follow-up](docs/leadership-expiration.md) makes a
 leader yield after it stops hearing from a fresh quorum of active voters.
 The [pre-vote follow-up](docs/pre-vote.md) probes the active stable or joint

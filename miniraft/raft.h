@@ -673,6 +673,20 @@ public:
         size_t ReservedControlEntries = 1;
         // Yield leadership after this long without a fresh voter quorum.
         std::chrono::milliseconds LeadershipExpiration = TTimeout::LeadershipExpiration;
+        // Timing. Use the same election timeout and heartbeat interval on every
+        // replica. A follower campaigns after a randomized delay between
+        // ElectionTimeout and twice that without leader contact.
+        std::chrono::milliseconds ElectionTimeout = TTimeout::Election;
+        std::chrono::milliseconds HeartbeatInterval = TTimeout::Heartbeat;
+        // Retry an unanswered vote, replication or barrier request.
+        std::chrono::milliseconds RpcTimeout = TTimeout::Rpc;
+        std::chrono::milliseconds LeadershipTransferRetry = TTimeout::LeadershipTransferRetry;
+        // Release a snapshot transfer which has made no progress for this long.
+        std::chrono::milliseconds SnapshotTransferIdle = TTimeout::SnapshotTransferIdle;
+        std::chrono::milliseconds ConfigurationBarrierRefresh = TTimeout::ConfigurationBarrierRefresh;
+        // Throws std::invalid_argument for unusable timing settings. The TRaft
+        // constructor calls this.
+        void ValidateTiming() const;
         // The default budget is shared by Raft instances in this process.
         // A custom budget sets the Raft snapshot-local limit; process-root
         // category limits still apply to its reservations. The advertised
@@ -765,6 +779,10 @@ public:
     // its election timeout.
     void TransferLeadership(uint32_t target, ITimeSource::Time now);
     uint32_t GetLeaderId() const;
+    // Callers of ProcessTimeout should tick more often than this.
+    std::chrono::milliseconds HeartbeatInterval() const noexcept {
+        return LogLimits.HeartbeatInterval;
+    }
     uint64_t GetLastIndex() const;
     std::vector<uint32_t> GetVoterIds() const;
     // Snapshot of validated committed and latest log configurations. This

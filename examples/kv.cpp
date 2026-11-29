@@ -407,6 +407,8 @@ void usage(const char* prog) {
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
         "[--persist|--durable] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
+        "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
+        "[--leadership-expiration-ms n] "
         "[--idempotent [--client-state path]] [--stale] [--consistent]\n";
     exit(0);
 }
@@ -424,6 +426,8 @@ int main(int argc, char** argv) {
     bool idempotent = false;
     std::string peerConfig;
     TRaft::TLogLimits logLimits;
+    // Zero keeps the default, or derives it from --election-timeout-ms.
+    uint32_t electionMs = 0, heartbeatMs = 0, rpcMs = 0, expirationMs = 0;
     std::string clientStatePath;
     uint64_t snapshotInterval = 0;
     uint32_t flags = 0;
@@ -466,6 +470,17 @@ int main(int argc, char** argv) {
                 std::cerr << "--snapshot-staging-namespace requires one stable group name\n"; return 1;
             }
             logLimits.SnapshotStagingNamespace = argv[++i];
+        } else if (!strcmp(argv[i], "--election-timeout-ms") || !strcmp(argv[i], "--heartbeat-ms") ||
+                   !strcmp(argv[i], "--rpc-timeout-ms") || !strcmp(argv[i], "--leadership-expiration-ms")) {
+            const std::string_view name(argv[i]);
+            auto& target = name == "--election-timeout-ms" ? electionMs
+                : name == "--heartbeat-ms" ? heartbeatMs
+                : name == "--rpc-timeout-ms" ? rpcMs : expirationMs;
+            const std::string_view value(i + 1 < argc ? argv[++i] : "");
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), target);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || !target) {
+                std::cerr << name << " requires a positive number of milliseconds\n"; return 1;
+            }
         } else if (!strcmp(argv[i], "--snapshots")) {
             if (i + 1 >= argc) { std::cerr << "--snapshots requires a positive entry interval\n"; return 1; }
             const std::string_view value(argv[++i]);
@@ -522,6 +537,23 @@ int main(int argc, char** argv) {
 #endif
     } else if (!logLimits.SnapshotStagingNamespace.empty()) {
         std::cerr << "--snapshot-staging-namespace requires --snapshot-staging-dir\n"; return 1;
+    }
+    if (electionMs || heartbeatMs || rpcMs || expirationMs) {
+        if (!server) { std::cerr << "Timing options require --server\n"; return 1; }
+        using std::chrono::milliseconds;
+        if (electionMs) {
+            // Scale the related settings with the election timeout, keeping the
+            // ratios of the defaults.
+            logLimits.ElectionTimeout = milliseconds(electionMs);
+            logLimits.HeartbeatInterval = milliseconds(electionMs) / 2;
+            logLimits.RpcTimeout = milliseconds(electionMs) * 2;
+            logLimits.LeadershipExpiration = milliseconds(electionMs) * 4;
+        }
+        if (heartbeatMs) logLimits.HeartbeatInterval = milliseconds(heartbeatMs);
+        if (rpcMs) logLimits.RpcTimeout = milliseconds(rpcMs);
+        if (expirationMs) logLimits.LeadershipExpiration = milliseconds(expirationMs);
+        try { logLimits.ValidateTiming(); }
+        catch (const std::invalid_argument& error) { std::cerr << error.what() << "\n"; return 1; }
     }
     if (!learners.empty() && (!server || !durable)) {
         std::cerr << "--learner requires --server --durable\n"; return 1;

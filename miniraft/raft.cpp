@@ -1571,6 +1571,24 @@ TVolatileState& TVolatileState::SetCommitIndex(uint64_t index)
     return *this;
 }
 
+void TRaft::TLogLimits::ValidateTiming() const {
+    // The upper bound keeps deadlines well inside the clock's range.
+    constexpr std::chrono::milliseconds maximum = std::chrono::hours(24);
+    for (const auto value : {ElectionTimeout, HeartbeatInterval, RpcTimeout,
+            LeadershipTransferRetry, SnapshotTransferIdle, ConfigurationBarrierRefresh}) {
+        if (value <= std::chrono::milliseconds::zero() || value > maximum)
+            throw std::invalid_argument("Raft timing settings must be positive and at most 24 hours");
+    }
+    if (HeartbeatInterval >= ElectionTimeout)
+        throw std::invalid_argument("Heartbeat interval must be shorter than the election timeout");
+    if (SnapshotTransferIdle <= HeartbeatInterval)
+        throw std::invalid_argument("Snapshot transfer idle limit must exceed the heartbeat interval");
+    if (LeadershipExpiration <= HeartbeatInterval ||
+        LeadershipExpiration > std::chrono::duration_cast<std::chrono::milliseconds>(
+            ITimeSource::Time::duration::max()))
+        throw std::invalid_argument("Leadership expiration must exceed the heartbeat interval");
+}
+
 TRaft::TRaft(std::shared_ptr<IState> state, int node, const TNodeDict& nodes,
         std::vector<uint32_t> learners)
     : TRaft(std::move(state), node, nodes, std::move(learners), TLogLimits{})
@@ -1644,10 +1662,7 @@ TRaft::TRaft(std::shared_ptr<IState> state, uint32_t node, const TNodeDict& node
         LogLimits.ReservedControlBytes > LogLimits.MaxUncommittedBytes ||
         LogLimits.ReservedControlEntries > LogLimits.MaxUncommittedEntries)
         throw std::invalid_argument("Raft uncommitted-log limits must be positive");
-    if (LogLimits.LeadershipExpiration <= TTimeout::Election / 2 ||
-        LogLimits.LeadershipExpiration > std::chrono::duration_cast<std::chrono::milliseconds>(
-            ITimeSource::Time::duration::max()))
-        throw std::invalid_argument("Leadership expiration must exceed the heartbeat interval");
+    LogLimits.ValidateTiming();
     // Equal seeds make simultaneously started voters campaign in lockstep.
     // An odd multiplier gives every nonzero node ID a distinct stream.
     Seed = Id * 0x9e3779b9u;
@@ -3000,7 +3015,7 @@ void TRaft::FollowerTimeout(ITimeSource::Time now) {
     if (VolatileState->LeadershipTransfer && now >= VolatileState->LeadershipTransfer->RetryDue &&
         now < VolatileState->ElectionDue) {
         auto& transfer = *VolatileState->LeadershipTransfer;
-        transfer.RetryDue = now + TTimeout::LeadershipTransferRetry;
+        transfer.RetryDue = now + LogLimits.LeadershipTransferRetry;
         (void)Nodes.at(transfer.TargetId)->TrySend(NewHoldedMessage(
             TMessageEx{.Src = Id, .Dst = transfer.TargetId, .Term = State->CurrentTerm},
             TTimeoutNowRequest{
@@ -3020,7 +3035,7 @@ void TRaft::CandidateTimeout(ITimeSource::Time now) {
     for (auto& [id, node] : Nodes) {
         if (!IsVoter(id)) continue;
         if (VolatileState->RpcDue[id] <= now) {
-            VolatileState->RpcDue[id] = now + TTimeout::Rpc;
+            VolatileState->RpcDue[id] = now + LogLimits.RpcTimeout;
             if (VolatileState->PreVoting) (void)node->TrySend(CreatePreVote(id));
             else (void)node->TrySend(CreateVote(id));
         }
@@ -3073,8 +3088,8 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
             || (VolatileState->NextIndex[id] <= State->LastLogIndex &&
             VolatileState->RpcDue[id] <= now))
         {
-            VolatileState->HeartbeatDue[id] = now + TTimeout::Election / 2;
-            VolatileState->RpcDue[id] = now + TTimeout::Rpc;
+            VolatileState->HeartbeatDue[id] = now + LogLimits.HeartbeatInterval;
+            VolatileState->RpcDue[id] = now + LogLimits.RpcTimeout;
             if (VolatileState->NextIndex[id] <= State->SnapshotIndex) {
                 const auto capability = VolatileState->PeerCapabilities.find(id);
                 if (capability != VolatileState->PeerCapabilities.end() &&
@@ -3202,12 +3217,12 @@ void TRaft::ProcessTimeout(ITimeSource::Time now) {
     // reclaim an interrupted InstallSnapshot transfer. Expire partial images
     // independently of role and ordinary heartbeat activity.
     if (IncomingSnapshot && now >= IncomingSnapshot->LastProgress &&
-        now - IncomingSnapshot->LastProgress >= TTimeout::SnapshotTransferIdle)
+        now - IncomingSnapshot->LastProgress >= LogLimits.SnapshotTransferIdle)
         DiscardIncomingSnapshot();
     if (!IncomingSnapshot) {
         AccountDormantSnapshotStage(now);
         if (DurableStageLastProgress && now >= *DurableStageLastProgress &&
-            now - *DurableStageLastProgress >= TTimeout::SnapshotTransferIdle)
+            now - *DurableStageLastProgress >= LogLimits.SnapshotTransferIdle)
             DiscardIncomingSnapshot();
     }
     if (!IsVoter(Id)) return;
@@ -3295,7 +3310,7 @@ void TRaft::ProcessTimeout(ITimeSource::Time now) {
                 rpc.LastProgress = now;
                 ++it;
             } else if (now >= *rpc.LastProgress &&
-                    now - *rpc.LastProgress >= TTimeout::SnapshotTransferIdle) {
+                    now - *rpc.LastProgress >= LogLimits.SnapshotTransferIdle) {
                 it = VolatileState->SnapshotRpcs.erase(it);
             } else {
                 ++it;
@@ -3305,7 +3320,7 @@ void TRaft::ProcessTimeout(ITimeSource::Time now) {
 }
 
 ITimeSource::Time TRaft::MakeElection(ITimeSource::Time now) {
-    uint64_t delta = (uint64_t)((1.0 + (double)rand_(&Seed) / (double)UINT_MAX) * TTimeout::Election.count());
+    uint64_t delta = (uint64_t)((1.0 + (double)rand_(&Seed) / (double)UINT_MAX) * LogLimits.ElectionTimeout.count());
     return now + std::chrono::milliseconds(delta);
 }
 
@@ -3665,7 +3680,7 @@ void TRaft::TransferLeadership(uint32_t target, ITimeSource::Time now) {
         .CommitTerm = State->LogTerm(VolatileState->CommitIndex),
         .ConfigurationIndex = joint.ConfigurationIndex(),
         .ConfigurationTerm = joint.ConfigurationTerm(),
-        .RetryDue = now + TTimeout::LeadershipTransferRetry,
+        .RetryDue = now + LogLimits.LeadershipTransferRetry,
     };
     VolatileState->SnapshotRpcs.clear();
     VolatileState->PendingAppendRpcs.clear();
@@ -3736,7 +3751,7 @@ void TRaft::OnConfigurationBarrier(ITimeSource::Time now,
         VolatileState->ConfigurationBarrierAckIndex[response->Src] = std::max(
             VolatileState->ConfigurationBarrierAckIndex[response->Src], response->ConfigurationIndex);
         VolatileState->ConfigurationBarrierAckDue[response->Src] =
-            now + TTimeout::ConfigurationBarrierRefresh;
+            now + LogLimits.ConfigurationBarrierRefresh;
     } else {
         VolatileState->ConfigurationBarrierAckIndex.erase(response->Src);
         VolatileState->ConfigurationBarrierAckDue.erase(response->Src);
@@ -3805,7 +3820,7 @@ void TRaft::MaybeDistributeConfigurationBarrier(ITimeSource::Time now) {
                 .ConfigurationTerm = term,
             });
         VolatileState->ConfigurationBarrierRpcs[voter] = {
-            seqno, index, term, now + TTimeout::Rpc};
+            seqno, index, term, now + LogLimits.RpcTimeout};
         (void)Nodes.at(voter)->TrySend(std::move(request));
     }
 }

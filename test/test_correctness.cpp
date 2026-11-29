@@ -682,6 +682,97 @@ void test_leader_expiration_uses_configured_timeout(void**) {
     assert_int_equal(leader->GetLeaderId(), 0);
 }
 
+TRaft::TLogLimits FastTiming() {
+    TRaft::TLogLimits limits;
+    limits.ElectionTimeout = std::chrono::milliseconds(100);
+    limits.HeartbeatInterval = std::chrono::milliseconds(20);
+    limits.RpcTimeout = std::chrono::milliseconds(50);
+    limits.LeadershipExpiration = std::chrono::milliseconds(400);
+    return limits;
+}
+
+void test_election_timeout_is_configurable(void**) {
+    using std::chrono::milliseconds;
+    TCluster cluster(3, FastTiming());
+    cluster.Elect(1);
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+    cluster.Drain(); // The followers' last contact is at cluster.Now.
+    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    auto& follower = cluster.Nodes[1];
+    const auto contact = cluster.Now;
+
+    // The randomized election timeout lies within [ElectionTimeout, twice it].
+    follower->ProcessTimeout(contact + milliseconds(99));
+    assert_int_equal(follower->CurrentStateName(), EState::FOLLOWER);
+    follower->ProcessTimeout(contact + milliseconds(201));
+    assert_int_equal(follower->CurrentStateName(), EState::CANDIDATE);
+}
+
+void test_heartbeat_interval_is_configurable(void**) {
+    using std::chrono::milliseconds;
+    TCluster cluster(3, FastTiming());
+    cluster.Elect(1);
+    auto& leader = cluster.Nodes[0];
+    // Replicate the new leader's no-op so that only heartbeats remain.
+    for (int round = 0; round < 3; ++round) {
+        leader->ProcessTimeout(cluster.Now);
+        cluster.Drain();
+        cluster.Now += milliseconds(20);
+    }
+    leader->ProcessTimeout(cluster.Now); // Anchor the next heartbeat.
+    cluster.Drain();
+    cluster.Now += milliseconds(20);
+    leader->ProcessTimeout(cluster.Now);
+    assert_int_equal(cluster.Packets.size(), 2);
+    cluster.Drain();
+    leader->ProcessTimeout(cluster.Now + milliseconds(19));
+    assert_true(cluster.Packets.empty());
+    leader->ProcessTimeout(cluster.Now + milliseconds(20));
+    assert_int_equal(cluster.Packets.size(), 2);
+}
+
+void test_rpc_timeout_is_configurable(void**) {
+    using std::chrono::milliseconds;
+    TCluster cluster(3, FastTiming());
+    auto& candidate = cluster.Nodes[0];
+    cluster.Now += std::chrono::seconds(30);
+    candidate->ProcessTimeout(cluster.Now);
+    assert_int_equal(cluster.Packets.size(), 2); // Pre-vote requests.
+    cluster.Packets.clear();                     // Both are lost.
+    candidate->ProcessTimeout(cluster.Now + milliseconds(49));
+    assert_true(cluster.Packets.empty());
+    candidate->ProcessTimeout(cluster.Now + milliseconds(50));
+    assert_int_equal(cluster.Packets.size(), 2);
+}
+
+void test_invalid_timing_is_rejected(void**) {
+    using std::chrono::milliseconds;
+    const auto rejected = [](auto change) {
+        TRaft::TLogLimits limits;
+        change(limits);
+        try {
+            TRaft raft(std::make_shared<TState>(), 1, TNodeDict{}, {}, limits);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    assert_false(rejected([](auto&) {}));
+    for (const auto bad : {milliseconds(0), milliseconds(-1), milliseconds(std::chrono::hours(25))}) {
+        assert_true(rejected([&](auto& l) { l.ElectionTimeout = bad; }));
+        assert_true(rejected([&](auto& l) { l.HeartbeatInterval = bad; }));
+        assert_true(rejected([&](auto& l) { l.RpcTimeout = bad; }));
+        assert_true(rejected([&](auto& l) { l.LeadershipTransferRetry = bad; }));
+        assert_true(rejected([&](auto& l) { l.SnapshotTransferIdle = bad; }));
+        assert_true(rejected([&](auto& l) { l.ConfigurationBarrierRefresh = bad; }));
+    }
+    // A follower must not time out between two heartbeats.
+    assert_true(rejected([](auto& l) { l.HeartbeatInterval = l.ElectionTimeout; }));
+    // Transfers are retried by the heartbeat, so they must outlive one.
+    assert_true(rejected([](auto& l) { l.SnapshotTransferIdle = l.HeartbeatInterval; }));
+    assert_true(rejected([](auto& l) { l.LeadershipExpiration = l.HeartbeatInterval; }));
+}
+
 void test_leader_initial_expiration_uses_configured_timeout(void**) {
     for (const auto timeout : {std::chrono::seconds(4), std::chrono::seconds(25)}) {
         TCluster cluster(3, TRaft::TLogLimits{.LeadershipExpiration = timeout});
@@ -1730,6 +1821,10 @@ void test_strong_read_burst_does_not_starve_acknowledgements(void**) {
 
 int main() {
     const CMUnitTest tests[] = {
+        cmocka_unit_test(test_election_timeout_is_configurable),
+        cmocka_unit_test(test_heartbeat_interval_is_configurable),
+        cmocka_unit_test(test_rpc_timeout_is_configurable),
+        cmocka_unit_test(test_invalid_timing_is_rejected),
         cmocka_unit_test(test_batched_appends_grow_log_capacity_geometrically),
         cmocka_unit_test(test_strong_read_burst_does_not_starve_acknowledgements),
         cmocka_unit_test(test_nonleader_proposal_rejection_preserves_store_and_input),

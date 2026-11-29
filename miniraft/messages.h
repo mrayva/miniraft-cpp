@@ -414,12 +414,13 @@ struct TPeerCapabilitiesResponse: public TMessage {
 };
 static_assert(sizeof(TPeerCapabilitiesResponse) == sizeof(TMessage) + 24);
 
+// Default Raft timing. TRaft::TLogLimits overrides it per instance.
 struct TTimeout {
     static constexpr std::chrono::milliseconds Election = std::chrono::milliseconds(5000);
-    static constexpr std::chrono::milliseconds Heartbeat = std::chrono::milliseconds(1000);
-    // Yield stale leaders after twenty heartbeat intervals without a fresh
-    // quorum of voter responses.
-    static constexpr std::chrono::milliseconds LeadershipExpiration = Heartbeat * 20;
+    static constexpr std::chrono::milliseconds Heartbeat = Election / 2;
+    // Yield stale leaders after this long without a fresh quorum of voter
+    // responses.
+    static constexpr std::chrono::milliseconds LeadershipExpiration = Election * 4;
     static constexpr std::chrono::milliseconds LeadershipTransferRetry = std::chrono::milliseconds(1000);
     static constexpr std::chrono::milliseconds Rpc = std::chrono::milliseconds(10000);
     // Keep snapshot transfers across normal RPC retries, but expire sender pins

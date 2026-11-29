@@ -19,9 +19,10 @@ volatile replication-transfer state, and starts an ordinary randomized
 election timeout. Expiration does not increment or persist the term. A
 single-voter cluster remains leader because its local voter is available.
 
-The timeout is configured per Raft instance and must exceed the fixed heartbeat
-interval (`TTimeout::Election / 2`, currently 2.5 seconds), so a healthy leader
-can receive a response before expiration. It is a liveness measure, not a
+The timeout is configured per Raft instance and must exceed
+`TRaft::TLogLimits::HeartbeatInterval` (2.5 seconds by default; see
+[timing](timing.md)), so a healthy leader can receive a response before
+expiration. It is a liveness measure, not a
 leadership lease: it does not guarantee that an old leader and a newly elected
 leader never overlap during a partition. Pre-vote reduces term disruption from
 isolated candidates, but does not provide that lease guarantee. Strong reads

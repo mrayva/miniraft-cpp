@@ -526,7 +526,9 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
     TTaskGuard taskGuard(*this);
     auto t0 = CurrentTime();
     auto dt = std::chrono::milliseconds(2000);
-    auto sleep = std::chrono::milliseconds(100);
+    // Heartbeats and elections are only acted on by a tick.
+    const auto sleep = std::clamp(Raft->HeartbeatInterval() / 2,
+        std::chrono::milliseconds(1), std::chrono::milliseconds(100));
     // A failure must not end this task: elections, heartbeats and request
     // expiry all depend on later ticks. Periodic Raft requests are regenerated
     // by their retry timers. Storage failures terminate the process instead.

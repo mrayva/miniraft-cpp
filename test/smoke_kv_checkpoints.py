@@ -107,6 +107,23 @@ def main():
                                        "--durble"], cwd=root, capture_output=True, text=True,
                                       timeout=5, preexec_fn=no_core)
                 assert typo.returncode == 1 and "Unknown argument: --durble" in typo.stderr, typo
+                node = ["--server", "--id", "1", "--node", f"127.0.0.1:{port()}:1"]
+                for options, diagnostic in (
+                        (["--election-timeout-ms", "0"], "--election-timeout-ms requires"),
+                        (["--heartbeat-ms", "5junk"], "--heartbeat-ms requires"),
+                        (["--rpc-timeout-ms"], "--rpc-timeout-ms requires"),
+                        (["--election-timeout-ms", "300", "--heartbeat-ms", "300"],
+                         "Heartbeat interval must be shorter than the election timeout")):
+                    result = subprocess.run([binary, *node, *options], cwd=root, capture_output=True,
+                                            text=True, timeout=5, preexec_fn=no_core)
+                    assert result.returncode == 1 and diagnostic in result.stderr, (options, result)
+                # A short election timeout alone derives the related settings.
+                process, endpoint = launch(["--election-timeout-ms", "200"], periodic=False)
+                with connect(process, endpoint) as sock:
+                    request(sock, b"timing", b"configured")
+                stop(process)
+                for leftover in root.glob("state.*"):
+                    leftover.unlink()
                 process, endpoint = launch()
                 with connect(process, endpoint) as sock:
                     index, _ = request(sock, b"a", b"persisted")
