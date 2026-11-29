@@ -3570,6 +3570,63 @@ void test_snapshot_install_budget_releases_after_conflicting_duplicate(void**) {
     assert_true(retried->Success); assert_int_equal(retried->NextOffset, FirstChunkBytes);
     assert_int_equal(budget->UsedBytes(), image.size());
 }
+// Replication may commit past a snapshot's boundary while its transfer is
+// partly received. The next chunk must then be answered from the metadata.
+void test_snapshot_chunk_after_its_boundary_is_committed(void**) {
+    for (const bool staged : {false, true}) {
+#ifndef __linux__
+        if (staged) continue;
+#endif
+        std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
+        auto peer = std::make_shared<TEndpoint>([&](auto message) {
+            if (message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE))
+                replies.push_back(message.template Cast<TInstallSnapshotResponse>());
+        });
+        auto state = std::make_shared<TState>();
+        state->BindVoters({1, 2, 3});
+        const TNodeDict nodes{{2, peer}, {3, peer}};
+        TRaft::TLogLimits limits;
+        if (staged) {
+            limits.SnapshotStagingDirectory = std::filesystem::temp_directory_path().string();
+            limits.SnapshotStagingNamespace = "test-covered-chunk";
+        }
+        auto raft = std::make_shared<TRaft>(state, 1, nodes, std::vector<uint32_t>{}, limits);
+        TRequestProcessor processor(raft, std::make_shared<TApplication>(), nodes);
+
+        const auto image = EncodeSnapshot(TSnapshot{5, 1, {1, 2, 3}, std::string(4000, 'x')});
+        uint64_t seqno = 0;
+        constexpr size_t chunkBytes = 1000; // Well past the metadata.
+        const auto chunk = [&](size_t offset) {
+            auto request = NewHoldedMessage<TInstallSnapshotRequest>(
+                sizeof(TInstallSnapshotRequest) + chunkBytes);
+            request->Src = 2; request->Dst = 1; request->Term = 1; request->Seqno = ++seqno;
+            request->SnapshotIndex = 5; request->SnapshotTerm = 1; request->LeaderId = 2;
+            request->TotalBytes = image.size(); request->Offset = offset;
+            memcpy(request->Data, image.data() + offset, chunkBytes);
+            raft->Process({}, request);
+        };
+        chunk(0);
+        assert_int_equal(replies.size(), 1);
+        assert_int_equal(replies.back()->NextOffset, chunkBytes);
+
+        auto append = NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = 1, .Seqno = ++seqno},
+            TAppendEntriesRequest{.LeaderCommit = 5, .LeaderId = 2, .Nentries = 5});
+        append.InitPayload(5);
+        for (int i = 0; i < 5; ++i) {
+            auto entry = NewHoldedMessage<TLogEntry>();
+            entry->Term = 1;
+            append.Payload[i] = entry;
+        }
+        raft->Process({}, append);
+        assert_int_equal(raft->GetVolatileState()->CommitIndex, 5);
+
+        chunk(chunkBytes);
+        assert_int_equal(replies.size(), 2);
+        assert_true(replies.back()->Success && replies.back()->Installed);
+        assert_int_equal(replies.back()->NextOffset, image.size());
+        assert_int_equal(state->LastLogIndex, 5);
+    }
+}
 void test_covered_snapshot_metadata_uses_shared_install_budget(void**) {
     auto budget = std::make_shared<TSnapshotInstallBudget>(60);
     TRaft::TLogLimits limits;
@@ -6024,6 +6081,7 @@ int main() {
         cmocka_unit_test(test_snapshot_install_budget_is_shared_and_reclaimed_after_idle_expiry),
         cmocka_unit_test(test_snapshot_install_budget_releases_after_application_validation_failure),
         cmocka_unit_test(test_snapshot_install_budget_releases_after_conflicting_duplicate),
+        cmocka_unit_test(test_snapshot_chunk_after_its_boundary_is_committed),
         cmocka_unit_test(test_covered_snapshot_metadata_uses_shared_install_budget),
         cmocka_unit_test(test_snapshot_install_accepts_every_small_fixed_chunk_size),
         cmocka_unit_test(test_snapshot_manifest_ranges_install_with_separate_payload_staging),

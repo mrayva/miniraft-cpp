@@ -4454,7 +4454,11 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
             if (probe.Complete && !probe.Supported) {
                 DiscardIncomingSnapshot(); reply(false, false, 0); return;
             }
-            const auto bufferedCount = probe.Complete ? probe.Need - receivedBytes : count;
+            // An assembly begun before this boundary committed can already
+            // hold more than the metadata, which leaves nothing to add.
+            const auto bufferedCount = probe.Complete
+                ? size_t(std::max<uint64_t>(probe.Need, receivedBytes) - receivedBytes)
+                : size_t(count);
             const auto needed = size_t(receivedBytes) + bufferedCount;
             if (!incoming.Preallocated && needed > incoming.CoveredPrefixCapacity) {
                 // Charge both allocations while moving the prefix. Try an exact
