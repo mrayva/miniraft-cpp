@@ -3101,10 +3101,7 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
             VolatileState->HeartbeatDue[id] = now + LogLimits.HeartbeatInterval;
             VolatileState->RpcDue[id] = now + LogLimits.RpcTimeout;
             if (VolatileState->NextIndex[id] <= State->SnapshotIndex) {
-                const auto capability = VolatileState->PeerCapabilities.find(id);
-                if (capability != VolatileState->PeerCapabilities.end() &&
-                    capability->second.Term == State->CurrentTerm && capability->second.InstallSnapshot &&
-                    capability->second.ApplicationSnapshotInstall) {
+                if (PeerAcceptsSnapshot(id)) {
                     if (auto snapshot = CreateInstallSnapshot(id))
                         (void)node->TrySend(std::move(snapshot));
                 } else {
@@ -3189,13 +3186,19 @@ uint64_t TRaft::ApproveRead() {
     return seqno;
 }
 
+bool TRaft::PeerAcceptsSnapshot(uint32_t nodeId) const {
+    const auto capability = VolatileState->PeerCapabilities.find(nodeId);
+    return capability != VolatileState->PeerCapabilities.end() &&
+        capability->second.Term == State->CurrentTerm && capability->second.InstallSnapshot &&
+        capability->second.ApplicationSnapshotInstall;
+}
+
 void TRaft::SendReadProbe(uint32_t nodeId, INode& node) {
     const auto pending = VolatileState->PendingAppendRpcs.find(nodeId);
     if (pending != VolatileState->PendingAppendRpcs.end() &&
         pending->second.size() >= TVolatileState::MaxReadProbeWindow) return;
     if (VolatileState->NextIndex[nodeId] <= State->SnapshotIndex) {
-        const auto capability = VolatileState->PeerCapabilities.find(nodeId);
-        if (capability != VolatileState->PeerCapabilities.end() && capability->second.InstallSnapshot) {
+        if (PeerAcceptsSnapshot(nodeId)) {
             if (auto snapshot = CreateInstallSnapshot(nodeId))
                 (void)node.TrySend(std::move(snapshot));
         } else {

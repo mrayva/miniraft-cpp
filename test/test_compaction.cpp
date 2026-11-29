@@ -2741,6 +2741,28 @@ void test_compaction_during_each_chunk_cannot_restart_snapshot_catchup(void**) {
         if (!learners.empty()) assert_true(cluster.Nodes[0]->IsLearnerCaughtUp(3));
     }
 }
+// Read probes and heartbeats must agree on when a peer can take a snapshot.
+void test_read_probe_requires_a_current_snapshot_capability(void**) {
+    TCluster cluster; cluster.Prepare();
+    auto* progress = const_cast<TVolatileState*>(cluster.Nodes[0]->GetVolatileState());
+    const auto current = progress->PeerCapabilities.at(3);
+    const auto probe = [&](auto change) {
+        auto capability = current;
+        change(capability);
+        progress->PeerCapabilities[3] = capability;
+        progress->NextIndex[3] = 1;
+        progress->PendingAppendRpcs[3].clear();
+        cluster.Packets.clear();
+        cluster.Nodes[0]->ApproveRead();
+    };
+
+    probe([](auto& capability) { capability.ApplicationSnapshotInstall = false; });
+    cluster.Take(1, 3, EMessageType::APPEND_ENTRIES_REQUEST);
+    probe([](auto& capability) { --capability.Term; });
+    cluster.Take(1, 3, EMessageType::APPEND_ENTRIES_REQUEST);
+    probe([](auto&) {});
+    cluster.Take(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST);
+}
 void test_stalled_snapshot_transfer_expires_and_releases_pinned_generation(void**) {
     TCluster cluster({4}, 4); cluster.Prepare();
     auto firstChunk = cluster.SendChunk();
@@ -6019,6 +6041,7 @@ int main() {
         cmocka_unit_test(test_snapshot_timeout_retries_do_not_starve_delayed_acks),
         cmocka_unit_test(test_snapshot_read_traffic_does_not_starve_delayed_acks),
         cmocka_unit_test(test_compaction_during_each_chunk_cannot_restart_snapshot_catchup),
+        cmocka_unit_test(test_read_probe_requires_a_current_snapshot_capability),
         cmocka_unit_test(test_stalled_snapshot_transfer_expires_and_releases_pinned_generation),
         cmocka_unit_test(test_rejected_snapshot_reprobes_peer_capabilities_before_retry),
         cmocka_unit_test(test_leader_change_mid_snapshot_rejects_old_chunks),

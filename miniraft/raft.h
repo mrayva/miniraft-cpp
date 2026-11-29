@@ -939,6 +939,8 @@ private:
     uint64_t NextSeqno();
     // A stable one-voter configuration naming this replica.
     bool IsSoleVoter() const;
+    // Whether this term's responses show that the peer can install a snapshot.
+    bool PeerAcceptsSnapshot(uint32_t nodeId) const;
     void SendReadProbe(uint32_t nodeId, INode& node);
     void AdvanceTerm(ITimeSource::Time now, uint64_t term, bool preserveIncomingSnapshot = false);
     bool ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer = false) const;
