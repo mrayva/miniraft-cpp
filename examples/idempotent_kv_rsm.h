@@ -5,9 +5,9 @@
 #include <vector>
 
 // A small reference IIdempotentRsm for the KV example. It keeps application
-// data and deduplication metadata in the same MiniRaft snapshot. Writes use a
-// copy-then-publish step so allocation or validation failures cannot publish
-// only one half of the application/session update.
+// data and deduplication metadata in the same MiniRaft snapshot. A write does
+// everything which can fail before changing either, so allocation or validation
+// failures cannot publish only one half of the application/session update.
 class TIdempotentKvRsm final : public IIdempotentRsm {
 public:
     explicit TIdempotentKvRsm(TIdempotencySnapshotLimits limits = {});

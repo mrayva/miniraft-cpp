@@ -6,6 +6,8 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 namespace {
 struct TParsedKvWrite {
@@ -66,14 +68,6 @@ uint64_t CachedResponseBytes(const std::vector<TIdempotencySessionRecord>& sessi
     }
     return total;
 }
-
-void SortSessions(std::vector<TIdempotencySessionRecord>& sessions) {
-    std::sort(sessions.begin(), sessions.end(), [](const auto& left, const auto& right) {
-        if (left.SessionIdHigh != right.SessionIdHigh)
-            return left.SessionIdHigh < right.SessionIdHigh;
-        return left.SessionIdLow < right.SessionIdLow;
-    });
-}
 }
 
 TIdempotentKvRsm::TIdempotentKvRsm(TIdempotencySnapshotLimits limits)
@@ -91,11 +85,10 @@ TMessageHolder<TMessage> TIdempotentKvRsm::Read(
 TMessageHolder<TMessage> TIdempotentKvRsm::Write(
         TMessageHolder<TLogEntry> message, uint64_t index) {
     if (index <= LastAppliedIndex) return {};
-    auto candidate = std::make_shared<TKv>(*Kv);
-    auto response = candidate->Write(std::move(message), index);
-    if (candidate->LastAppliedIndex != index)
+    // TKv::Write changes nothing when it throws, so no copy is needed.
+    auto response = Kv->Write(std::move(message), index);
+    if (Kv->LastAppliedIndex != index)
         throw std::logic_error("KV application did not advance to the committed index");
-    Kv.swap(candidate);
     LastAppliedIndex = index;
     return response;
 }
@@ -178,10 +171,15 @@ TIdempotentWriteResult TIdempotentKvRsm::WriteIdempotent(
         response.size() > SnapshotLimits.MaxCachedResponseBytes - (cached - previousBytes))
         return advanceWithoutMutation(TCommandResponse::Overloaded);
 
-    auto candidateKv = std::make_shared<TKv>(*Kv);
-    auto candidateSessions = Sessions;
-    auto candidateSession = FindSession(candidateSessions,
-        identity.SessionIdHigh, identity.SessionIdLow);
+    // Everything which can throw happens before the first change: the record,
+    // the reply, room for a new session and then TKv::Write, which changes
+    // nothing when it throws. Publishing the record afterwards cannot fail.
+    const bool isNew = existing == Sessions.end();
+    const auto position = isNew ? std::lower_bound(Sessions.begin(), Sessions.end(),
+        std::pair(identity.SessionIdHigh, identity.SessionIdLow),
+        [](const auto& session, const auto& id) {
+            return std::pair(session.SessionIdHigh, session.SessionIdLow) < id;
+        }) - Sessions.begin() : existing - Sessions.begin();
     TIdempotencySessionRecord record{
         .SessionIdHigh = identity.SessionIdHigh,
         .SessionIdLow = identity.SessionIdLow,
@@ -191,21 +189,19 @@ TIdempotentWriteResult TIdempotentKvRsm::WriteIdempotent(
         .ErrorCode = TCommandResponse::Success,
         .ResponseData = response,
     };
-    if (candidateSession == candidateSessions.end())
-        candidateSessions.push_back(std::move(record));
-    else
-        *candidateSession = std::move(record);
-    SortSessions(candidateSessions);
+    TIdempotentWriteResult result{.Index = index, .ErrorCode = TCommandResponse::Success, .Data = response};
+    if (isNew) ReserveForAppend(Sessions, Sessions.size() + 1);
 
-    auto applicationResponse = candidateKv->Write(std::move(command), index);
-    (void)applicationResponse;
-    if (candidateKv->LastAppliedIndex != index)
+    (void)Kv->Write(std::move(command), index);
+    if (Kv->LastAppliedIndex != index)
         throw std::logic_error("Idempotent KV application did not advance its progress");
 
-    Kv.swap(candidateKv);
-    Sessions.swap(candidateSessions);
+    static_assert(std::is_nothrow_move_constructible_v<TIdempotencySessionRecord> &&
+        std::is_nothrow_move_assignable_v<TIdempotencySessionRecord>);
+    if (isNew) Sessions.insert(Sessions.begin() + position, std::move(record));
+    else Sessions[position] = std::move(record);
     LastAppliedIndex = index;
-    return {.Index = index, .ErrorCode = TCommandResponse::Success, .Data = response};
+    return result;
 }
 
 void TIdempotentKvRsm::ValidateIdempotencyControl(

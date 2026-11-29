@@ -130,6 +130,8 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
         const char* data = message->Data + sizeof(TKvEntry);
         ValidatePayloadRange(message, data, uint64_t(entry.KeySize) + entry.ValSize);
         std::string_view k(data, entry.KeySize);
+        // Changes nothing if it throws, which TIdempotentKvRsm relies on. The
+        // value is built before the map is touched.
         if (entry.ValSize) {
             std::string_view v(data + entry.KeySize, entry.ValSize);
             H[std::string(k)] = std::string(v);

@@ -6,10 +6,23 @@
 #include <cstring>
 #include <cmocka.h>
 #include <cstdlib>
+#include <new>
 #include <filesystem>
 #ifdef __linux__
 #include <unistd.h>
 #endif
+
+// Lets a test fail one chosen allocation. Negative leaves allocation alone.
+namespace {
+thread_local long AllocationsUntilFailure = -1;
+}
+void* operator new(std::size_t size) {
+    if (AllocationsUntilFailure >= 0 && AllocationsUntilFailure-- == 0) throw std::bad_alloc();
+    if (void* memory = std::malloc(size ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 template<class F> void Reject(F&& f) {
@@ -376,6 +389,53 @@ void test_idempotent_kv_compacts_after_raft_only_entries(void**) {
     assert_true(Read(*application, "key", application->LastAppliedIndex) == "one");
 }
 
+// A write which runs out of memory must publish neither the data nor the
+// session record, wherever the allocation fails.
+void test_idempotent_kv_write_is_atomic_when_allocation_fails(void**) {
+    TIdempotentKvRsm rsm;
+    uint64_t index = 0;
+    size_t failures = 0;
+    // New sessions and keys grow the containers; later writes replace and erase.
+    const auto write = [&](uint64_t session, uint64_t sequence, const std::string& key,
+            const std::string& value, bool idempotent) {
+        auto request = Put(1, session, sequence, key, value);
+        auto entry = EncodeWrite(rsm, request);
+        auto plain = rsm.PrepareIdempotent(request);
+        ++index;
+        for (long allowed = 0;; ++allowed) {
+            const auto before = rsm.CaptureIdempotencySnapshot();
+            bool failed = false;
+            uint32_t error = TCommandResponse::Success;
+            AllocationsUntilFailure = allowed;
+            try {
+                if (idempotent) error = rsm.ApplyIdempotentLogRecord(entry, index).ErrorCode;
+                else rsm.Write(plain, index);
+            } catch (const std::bad_alloc&) { failed = true; }
+            AllocationsUntilFailure = -1;
+            if (!failed) {
+                assert_int_equal(error, TCommandResponse::Success);
+                break;
+            }
+            ++failures;
+            assert_true(rsm.CaptureIdempotencySnapshot() == before);
+        }
+        assert_int_equal(rsm.LastAppliedIndex, index);
+    };
+    const std::string longText(64, 'x'); // Beyond the small string buffer.
+    for (uint64_t session = 40; session > 0; --session)
+        write(session, 1, longText + std::to_string(session), longText, true);
+    write(7, 2, longText + "7", longText + "again", true);
+    write(8, 2, longText + "8", "", true);
+    write(41, 1, longText + "plain", longText, false);
+    assert_true(failures > 100);
+    assert_true(Read(rsm, longText + "7", index) == longText + "again");
+    assert_true(Read(rsm, longText + "8", index).empty());
+    assert_true(Read(rsm, longText + "plain", index) == longText);
+    const auto sessions = rsm.CaptureIdempotencySnapshot().Sessions;
+    assert_int_equal(sessions.size(), 40);
+    for (size_t i = 0; i < sessions.size(); ++i) assert_int_equal(sessions[i].SessionIdLow, i + 1);
+}
+
 void test_idempotent_snapshot_capture_uses_staging_budget(void**) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-idempotent-capture-XXXXXX";
@@ -458,6 +518,7 @@ int main() {
         cmocka_unit_test(test_idempotent_kv_rejects_aggregate_response_cache_overflow),
         cmocka_unit_test(test_idempotent_kv_answers_requests_which_cannot_apply),
         cmocka_unit_test(test_idempotent_kv_compacts_after_raft_only_entries),
+        cmocka_unit_test(test_idempotent_kv_write_is_atomic_when_allocation_fails),
         cmocka_unit_test(test_idempotent_snapshot_capture_uses_staging_budget),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
