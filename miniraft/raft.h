@@ -512,6 +512,10 @@ public:
 struct TVolatileState {
     struct TAppendRpc { uint64_t Seqno, LastIndex, LeaderCommit; };
     static constexpr size_t MaxPendingAppendRpcs = 256;
+    // Reads stop adding probes to a peer's window at this size. The rest of the
+    // window is left to replication and heartbeats, so that reads cannot evict
+    // requests which the peer is still going to answer.
+    static constexpr size_t MaxReadProbeWindow = MaxPendingAppendRpcs / 2;
     // Distinct snapshot images retained by active peer transfers. New
     // compaction is deferred when this many generations are already pinned.
     static constexpr size_t MaxPinnedSnapshotGenerations = 2;
@@ -519,6 +523,9 @@ struct TVolatileState {
     // Successful current-term RPC acknowledgements, separately from log indices.
     std::unordered_map<uint32_t, uint64_t> ReadAckSeqno;
     std::unordered_map<uint32_t, uint64_t> LastSentSeqno;
+    // Newest read barrier. A peer whose probe was deferred because its window
+    // was full gets one as soon as it answers.
+    uint64_t ReadBarrierSeqno = 0;
     std::unordered_map<uint32_t, std::deque<TAppendRpc>> PendingAppendRpcs;
     struct TSnapshotRpc {
         // Pinned for this transfer even if the local store compacts again.
@@ -901,6 +908,7 @@ private:
         uint32_t nodeId, bool snapshotBoundaryProbe = false);
     ITimeSource::Time MakeElection(ITimeSource::Time now);
     uint64_t NextSeqno();
+    void SendReadProbe(uint32_t nodeId, INode& node);
     void AdvanceTerm(ITimeSource::Time now, uint64_t term, bool preserveIncomingSnapshot = false);
     bool ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer = false) const;
     bool ValidateAppendConfiguration(TMessageHolder<TAppendEntriesRequest> message) const;

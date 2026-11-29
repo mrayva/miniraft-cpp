@@ -1678,9 +1678,60 @@ void test_batched_appends_grow_log_capacity_geometrically(void**) {
     }
 }
 
+// Many reads can be issued within one round trip. Their probes must not push
+// every request a peer is still going to answer out of the correlation window.
+void test_strong_read_burst_does_not_starve_acknowledgements(void**) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto& leader = cluster.Nodes[0];
+    for (const size_t readsPerRoundTrip : {300, 1000}) {
+        std::deque<TMessageHolder<TMessage>> wire;
+        const auto collect = [&] {
+            while (!cluster.Packets.empty()) {
+                wire.push_back(cluster.Packets.front());
+                cluster.Packets.pop_front();
+            }
+        };
+        std::vector<uint64_t> barriers;
+        size_t reads = 0;
+        // Node 3 never answers, so node 2's acknowledgements decide the quorum.
+        for (size_t step = 0; step < 4 * readsPerRoundTrip; ++step) {
+            barriers.push_back(leader->ApproveRead());
+            ++reads;
+            collect();
+            if (reads < readsPerRoundTrip) continue;
+            // One round trip's worth of time has passed: answer the oldest probe.
+            while (!wire.empty() && wire.front().Cast<TMessageEx>()->Dst != 2) wire.pop_front();
+            if (wire.empty()) continue;
+            auto request = wire.front();
+            wire.pop_front();
+            cluster.Nodes[1]->Process(cluster.Now, request);
+            auto reply = cluster.Packets.back();
+            cluster.Packets.pop_back();
+            leader->Process(cluster.Now, reply);
+            collect();
+        }
+        assert_true(leader->CommitSeqno() >= barriers.front());
+        // Once the network drains, every read is confirmed without a timer tick.
+        while (!wire.empty()) {
+            auto request = wire.front();
+            wire.pop_front();
+            if (request.Cast<TMessageEx>()->Dst != 2) continue;
+            cluster.Nodes[1]->Process(cluster.Now, request);
+            auto reply = cluster.Packets.back();
+            cluster.Packets.pop_back();
+            leader->Process(cluster.Now, reply);
+            collect();
+        }
+        assert_true(leader->CommitSeqno() >= barriers.back());
+    }
+}
+
 int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_batched_appends_grow_log_capacity_geometrically),
+        cmocka_unit_test(test_strong_read_burst_does_not_starve_acknowledgements),
         cmocka_unit_test(test_nonleader_proposal_rejection_preserves_store_and_input),
         cmocka_unit_test(test_mutating_proposal_after_append_cannot_change_committed_command),
         cmocka_unit_test(test_follower_proposal_cannot_diverge_same_term_committed_command),

@@ -2191,6 +2191,12 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
             .SetBatchSize(nodeId, 1)
             .SetBackOff(nodeId, std::min(32768, backOff << 1));
     }
+    // Probe again for reads which arrived while this peer's window was full.
+    // A peer behind the snapshot boundary is left to the timer-driven transfer.
+    if (StateName == EState::LEADER &&
+        VolatileState->LastSentSeqno[nodeId] < VolatileState->ReadBarrierSeqno &&
+        VolatileState->NextIndex[nodeId] > State->SnapshotIndex)
+        SendReadProbe(nodeId, *Nodes.at(nodeId));
     MaybeDistributeConfigurationBarrier(now);
 }
 
@@ -3153,20 +3159,26 @@ uint64_t TRaft::ApproveRead() {
     // Reserve a unique barrier even for a single-node cluster. Every request
     // emitted below is newer than this barrier; old replies cannot satisfy it.
     const uint64_t seqno = NextSeqno();
-    for (auto& [id, node] : Nodes) {
-        if (VolatileState->NextIndex[id] <= State->SnapshotIndex) {
-            const auto capability = VolatileState->PeerCapabilities.find(id);
-            if (capability != VolatileState->PeerCapabilities.end() && capability->second.InstallSnapshot) {
-                if (auto snapshot = CreateInstallSnapshot(id))
-                    (void)node->TrySend(std::move(snapshot));
-            } else {
-                (void)node->TrySend(CreateAppendEntries(id, true));
-            }
-        } else {
-            (void)node->TrySend(CreateAppendEntries(id));
-        }
-    }
+    VolatileState->ReadBarrierSeqno = seqno;
+    for (auto& [id, node] : Nodes) SendReadProbe(id, *node);
     return seqno;
+}
+
+void TRaft::SendReadProbe(uint32_t nodeId, INode& node) {
+    const auto pending = VolatileState->PendingAppendRpcs.find(nodeId);
+    if (pending != VolatileState->PendingAppendRpcs.end() &&
+        pending->second.size() >= TVolatileState::MaxReadProbeWindow) return;
+    if (VolatileState->NextIndex[nodeId] <= State->SnapshotIndex) {
+        const auto capability = VolatileState->PeerCapabilities.find(nodeId);
+        if (capability != VolatileState->PeerCapabilities.end() && capability->second.InstallSnapshot) {
+            if (auto snapshot = CreateInstallSnapshot(nodeId))
+                (void)node.TrySend(std::move(snapshot));
+        } else {
+            (void)node.TrySend(CreateAppendEntries(nodeId, true));
+        }
+    } else {
+        (void)node.TrySend(CreateAppendEntries(nodeId));
+    }
 }
 
 uint64_t TRaft::CommitSeqno() const {
