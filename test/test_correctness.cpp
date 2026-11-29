@@ -1657,8 +1657,30 @@ void test_generated_partition_restart_schedules_preserve_committed_application_h
 
 }
 
+// Exact-size reserve() on every batch would reallocate (and move) the whole log
+// each time, making a growing log quadratic.
+void test_batched_appends_grow_log_capacity_geometrically(void**) {
+    for (const bool replace : {false, true}) {
+        TState state;
+        size_t reallocations = 0, capacity = 0;
+        for (int i = 0; i < 1024; ++i) {
+            auto entry = NewHoldedMessage<TLogEntry>();
+            entry->Term = 1;
+            if (replace) state.ReplaceSuffixAndAppendBatch(state.LastLogIndex + 1, {entry}, 0);
+            else state.AppendBatch({entry});
+            if (state.Log.capacity() != capacity) {
+                capacity = state.Log.capacity();
+                ++reallocations;
+            }
+        }
+        assert_int_equal(state.LastLogIndex, 1024);
+        assert_true(reallocations <= 16);
+    }
+}
+
 int main() {
     const CMUnitTest tests[] = {
+        cmocka_unit_test(test_batched_appends_grow_log_capacity_geometrically),
         cmocka_unit_test(test_nonleader_proposal_rejection_preserves_store_and_input),
         cmocka_unit_test(test_mutating_proposal_after_append_cannot_change_committed_command),
         cmocka_unit_test(test_follower_proposal_cannot_diverge_same_term_committed_command),

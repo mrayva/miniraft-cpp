@@ -178,6 +178,17 @@ inline bool SnapshotCompatibleWithVoterBinding(const TSnapshot& snapshot,
     return voters.empty() || snapshot.Voters == voters;
 }
 
+// reserve() allocates exactly what is asked, so calling it for every batch would
+// reallocate the whole log each time. Grow geometrically, while still reserving
+// up front so that the following push_backs cannot throw.
+template<typename T>
+void ReserveForAppend(std::vector<T>& values, size_t size) {
+    if (size <= values.capacity()) return;
+    const auto doubled = values.capacity() <= values.max_size() / 2
+        ? values.capacity() * 2 : values.max_size();
+    values.reserve(std::max(size, doubled));
+}
+
 struct TState: IState {
     static TMessageHolder<TLogEntry> CloneEntry(const TMessageHolder<TLogEntry>& entry) {
         if (!entry.HasValidExtent() || entry->Type != uint32_t(EMessageType::LOG_ENTRY) || entry->Len < sizeof(TLogEntry))
@@ -257,7 +268,7 @@ struct TState: IState {
         if (entries.size() > Log.max_size() - Log.size())
             throw std::length_error("In-memory log is too large for this platform");
         auto cloned = CloneEntries(entries, LastLogTerm);
-        Log.reserve(Log.size() + cloned.size());
+        ReserveForAppend(Log, Log.size() + cloned.size());
         for (auto& entry : cloned) Log.push_back(std::move(entry));
         LastLogIndex = SnapshotIndex + Log.size();
         if (!cloned.empty()) LastLogTerm = Log.back()->Term;
@@ -284,7 +295,7 @@ struct TState: IState {
             throw std::length_error("In-memory log is too large for this platform");
         const auto previousTerm = prefixSize ? Log[prefixSize - 1]->Term : SnapshotTerm;
         auto cloned = CloneEntries(entries, previousTerm);
-        Log.reserve(prefixSize + cloned.size());
+        ReserveForAppend(Log, prefixSize + cloned.size());
         Log.resize(prefixSize);
         for (auto& entry : cloned) Log.push_back(std::move(entry));
         LastLogIndex = SnapshotIndex + Log.size();

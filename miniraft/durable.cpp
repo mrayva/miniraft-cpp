@@ -936,7 +936,7 @@ void TDurableState::ReplaceSuffixAndAppendBatch(uint64_t firstIndex,
         previousTerm = copy->Term;
         cloned.push_back(std::move(copy));
     }
-    Impl->Log.reserve(prefixSize + cloned.size());
+    ReserveForAppend(Impl->Log, prefixSize + cloned.size());
     Impl->Log.resize(prefixSize);
     for (auto& entry : cloned) Impl->Log.push_back(std::move(entry));
 
