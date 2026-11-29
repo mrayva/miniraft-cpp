@@ -102,6 +102,13 @@ outcomes, invalidates every request from the old epoch and permits the bounded
 session table and tombstones to be reclaimed. Configuration must bound active
 sessions, tombstones, cached reply bytes and maximum request/response sizes;
 when a bound is reached, new sessions or writes fail closed until safe cleanup.
+A control operation is validated when proposed and again when it applies. An
+earlier entry can make it inapplicable in between, for example a second close
+of the same session; every replica then skips it at the same index.
+`ProposeIdempotencyControl` takes an optional callback which reports `Applied`,
+`Skipped` with the validation error, or `LeadershipLost` when the proposing
+leader's term ends first. As for a pending write, `LeadershipLost` means the
+outcome is unknown: the record may still commit under the next leader.
 The optional state-machine contract must provide a pre-append upper bound for
 the cached response. Admission reserves that space before logging; an
 application response that exceeds its declared bound is a contract violation.

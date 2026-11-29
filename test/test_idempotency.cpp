@@ -571,13 +571,60 @@ void test_idempotency_control_which_no_longer_applies_is_skipped(void**) {
 
     const TIdempotencyControlOperation operation{
         .Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 2, .NewEpoch = 3};
-    processor.ProposeIdempotencyControl(operation);
-    const auto repeated = processor.ProposeIdempotencyControl(operation);
+    using EOutcome = TRequestProcessor::EIdempotencyControlOutcome;
+    std::vector<TRequestProcessor::TIdempotencyControlResult> results;
+    const auto record = [&](const auto& result) { results.push_back(result); };
+    const auto first = processor.ProposeIdempotencyControl(operation, record);
+    const auto repeated = processor.ProposeIdempotencyControl(operation, record);
+    assert_true(results.empty());
     const_cast<TVolatileState*>(raft->GetVolatileState())->CommitIndex = repeated;
     processor.ProcessCommitted();
     assert_int_equal(rsm->ControlWrites, 1);
     assert_int_equal(rsm->State.Epoch, 3);
     assert_int_equal(rsm->LastAppliedIndex, repeated);
+
+    // The proposer learns which one took effect, and why the other did not.
+    assert_int_equal(results.size(), 2);
+    assert_int_equal(results[0].Index, first);
+    assert_true(results[0].Outcome == EOutcome::Applied);
+    assert_true(results[0].Reason.empty());
+    assert_int_equal(results[1].Index, repeated);
+    assert_true(results[1].Outcome == EOutcome::Skipped);
+    assert_false(results[1].Reason.empty());
+    processor.ProcessCommitted();
+    assert_int_equal(results.size(), 2);
+}
+
+// Like a pending write, a control proposal whose leader steps down has an
+// unknown outcome. It is reported once, even if the record commits later.
+void test_idempotency_control_reports_lost_leadership(void**) {
+    auto state = std::make_shared<TState>();
+    state->CurrentTerm = 1;
+    state->BindVoters({1});
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+    auto rsm = std::make_shared<TSnapshotRsm>();
+    rsm->State.Epoch = 2;
+    TRequestProcessor processor(raft, rsm, {});
+    raft->Become(EState::LEADER);
+    processor.CheckStateChange();
+
+    std::vector<TRequestProcessor::TIdempotencyControlResult> results;
+    const auto index = processor.ProposeIdempotencyControl(
+        {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 2, .NewEpoch = 3},
+        [&](const auto& result) { results.push_back(result); });
+    assert_true(results.empty());
+
+    // A sole voter commits on append; stepping down first leaves the record
+    // committed but no longer owned by this term.
+    raft->Become(EState::FOLLOWER);
+    processor.ProcessCommitted();
+    assert_int_equal(results.size(), 1);
+    assert_int_equal(results[0].Index, index);
+    assert_true(results[0].Outcome == TRequestProcessor::EIdempotencyControlOutcome::LeadershipLost);
+    assert_true(results[0].Reason.empty());
+    assert_int_equal(rsm->LastAppliedIndex, index);
+    assert_int_equal(rsm->State.Epoch, 3);
+    assert_int_equal(results.size(), 1);
 }
 
 void test_committed_idempotent_log_replay_uses_identity_and_application_entry(void**) {
@@ -1316,6 +1363,7 @@ int main() {
         cmocka_unit_test(test_configuration_history_accepts_valid_idempotency_control_entries),
         cmocka_unit_test(test_idempotency_control_is_proposed_and_atomically_applied_after_commit),
         cmocka_unit_test(test_idempotency_control_which_no_longer_applies_is_skipped),
+        cmocka_unit_test(test_idempotency_control_reports_lost_leadership),
         cmocka_unit_test(test_committed_idempotent_log_replay_uses_identity_and_application_entry),
         cmocka_unit_test(test_idempotent_request_is_proposed_and_replied_after_application),
         cmocka_unit_test(test_idempotent_request_forwards_through_sessionized_route),

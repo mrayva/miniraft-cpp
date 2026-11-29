@@ -1078,9 +1078,28 @@ public:
     // sessionized route; the leader also gates on RSM and replica support.
     void OnIdempotentCommandRequest(TMessageHolder<TIdempotentCommandRequest> message,
                                     const std::shared_ptr<INode>& replyTo);
+    enum class EIdempotencyControlOutcome {
+        Applied,
+        // Committed, but an earlier entry made it inapplicable on every replica;
+        // Reason carries the validation error.
+        Skipped,
+        // This leader lost its term first. The record may still commit under
+        // the next leader, so the outcome is unknown, as for a pending write.
+        LeadershipLost,
+    };
+    struct TIdempotencyControlResult {
+        uint64_t Index = 0;
+        EIdempotencyControlOutcome Outcome = EIdempotencyControlOutcome::Applied;
+        std::string Reason;
+    };
+    using TIdempotencyControlCallback = std::function<void(const TIdempotencyControlResult&)>;
     // Replicate a session close or epoch advance. The returned index identifies
     // the control record; application state changes only when it is applied.
-    uint64_t ProposeIdempotencyControl(TIdempotencyControlOperation operation);
+    // onDone, when given, runs once with the outcome, from ProcessCommitted or
+    // when request pruning sees the term end. It must not throw: like a failed
+    // apply, an exception from it terminates the process.
+    uint64_t ProposeIdempotencyControl(TIdempotencyControlOperation operation,
+        TIdempotencyControlCallback onDone = {});
     void OnForwardedCommandRequest(TMessageHolder<TForwardedCommandRequest> message,
                                    const std::shared_ptr<INode>& peer);
     void OnSessionForwardedCommandRequest(TMessageHolder<TSessionForwardedCommandRequest> message,
@@ -1170,6 +1189,11 @@ private:
         uint64_t ReservedReplyBytes = 0;
     };
     std::unordered_map<uint64_t, TIdempotentPending> PendingIdempotentWrites;
+    struct TIdempotencyControlPending {
+        uint64_t Term = 0;
+        TIdempotencyControlCallback OnDone;
+    };
+    std::unordered_map<uint64_t, TIdempotencyControlPending> PendingIdempotencyControls;
     uint64_t RequestsTerm = 0;
     EState RequestsState = EState::NONE;
     uint32_t RequestsLeaderId = 0;

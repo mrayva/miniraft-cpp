@@ -5568,6 +5568,14 @@ void TRequestProcessor::PruneRequests(const std::shared_ptr<INode>& disconnected
         if (!disconnected && pending.ReplyTo)
             rejectedIdempotent.push_back({pending.ReplyTo, pending.Identity, pending.Cookie});
     }
+    std::vector<std::pair<uint64_t, TIdempotencyControlCallback>> lostControls;
+    if (!disconnected) {
+        for (auto it = PendingIdempotencyControls.begin(); it != PendingIdempotencyControls.end();) {
+            if (leader && it->second.Term == term) { ++it; continue; }
+            lostControls.emplace_back(it->first, std::move(it->second.OnDone));
+            it = PendingIdempotencyControls.erase(it);
+        }
+    }
     CancelForwarded(disconnected);
     for (auto& [replyTo, cookie] : rejected)
         replyTo->Send(NewHoldedMessage(TCommandResponse{
@@ -5575,6 +5583,12 @@ void TRequestProcessor::PruneRequests(const std::shared_ptr<INode>& disconnected
     for (auto& pending : rejectedIdempotent)
         pending.ReplyTo->Send(MakeIdempotentResponse(pending.Identity, pending.Cookie,
             0, TCommandResponse::Failed));
+    for (auto& [index, onDone] : lostControls) {
+        try {
+            onDone(TIdempotencyControlResult{
+                .Index = index, .Outcome = EIdempotencyControlOutcome::LeadershipLost});
+        } catch (...) { std::terminate(); }
+    }
 }
 
 void TRequestProcessor::ExpireRequests(ITimeSource::Time now,
@@ -5741,7 +5755,8 @@ void TRequestProcessor::OnIdempotentCommandRequest(
     OnIdempotentCommandRequestInternal(std::move(command), replyTo, false);
 }
 
-uint64_t TRequestProcessor::ProposeIdempotencyControl(TIdempotencyControlOperation operation) {
+uint64_t TRequestProcessor::ProposeIdempotencyControl(TIdempotencyControlOperation operation,
+        TIdempotencyControlCallback onDone) {
     if (Raft->CurrentStateName() != EState::LEADER)
         throw std::logic_error("Only a leader can propose idempotency control entries");
     auto* idempotentRsm = dynamic_cast<IIdempotentRsm*>(Rsm.get());
@@ -5759,7 +5774,18 @@ uint64_t TRequestProcessor::ProposeIdempotencyControl(TIdempotencyControlOperati
         throw TMessageError("Idempotent RSM prepared an invalid control application entry");
     applicationEntry->Term = Raft->GetState()->CurrentTerm;
     auto controlEntry = EncodeIdempotencyControlLogEntry(operation, std::move(applicationEntry));
-    return Raft->Append(std::move(controlEntry));
+    if (!onDone) return Raft->Append(std::move(controlEntry));
+    // Allocate the record first so that keeping it cannot fail after the append.
+    PendingIdempotencyControls.reserve(PendingIdempotencyControls.size() + 1);
+    decltype(PendingIdempotencyControls) staging;
+    staging.emplace(0, TIdempotencyControlPending{
+        .Term = Raft->GetState()->CurrentTerm, .OnDone = std::move(onDone)});
+    auto record = staging.extract(staging.begin());
+    const auto index = Raft->Append(std::move(controlEntry));
+    record.key() = index;
+    PendingIdempotencyControls.erase(index);
+    PendingIdempotencyControls.insert(std::move(record));
+    return index;
 }
 
 void TRequestProcessor::OnIdempotentCommandRequestInternal(
@@ -6083,6 +6109,8 @@ void TRequestProcessor::ProcessCommitted() {
             continue;
         }
         if (entry->Flags == TLogEntry::EIdempotencyControl) {
+            std::string skipReason;
+            bool skipped = false;
             try {
                 auto* idempotentRsm = dynamic_cast<IIdempotentRsm*>(Rsm.get());
                 if (!idempotentRsm)
@@ -6096,8 +6124,9 @@ void TRequestProcessor::ProcessCommitted() {
                     idempotentRsm->ValidateIdempotencyControl(decoded.Operation);
                 } catch (const std::invalid_argument& error) {
                     applies = false;
+                    skipReason = error.what();
                     std::cerr << "Skipping idempotency control at index " << i << ": "
-                              << error.what() << '\n';
+                              << skipReason << '\n';
                 }
                 if (applies) {
                     idempotentRsm->ApplyIdempotencyControl(
@@ -6106,8 +6135,22 @@ void TRequestProcessor::ProcessCommitted() {
                         throw std::logic_error("Idempotency control apply did not advance application progress");
                 } else {
                     Rsm->LastAppliedIndex = i;
+                    skipped = true;
                 }
             } catch (...) { std::terminate(); }
+            auto pending = PendingIdempotencyControls.find(i);
+            if (pending != PendingIdempotencyControls.end()) {
+                auto done = std::move(pending->second);
+                PendingIdempotencyControls.erase(pending);
+                // A different term here means the proposal was overwritten.
+                try { done.OnDone(TIdempotencyControlResult{
+                    .Index = i,
+                    .Outcome = done.Term != entry->Term ? EIdempotencyControlOutcome::LeadershipLost
+                        : skipped ? EIdempotencyControlOutcome::Skipped
+                        : EIdempotencyControlOutcome::Applied,
+                    .Reason = done.Term != entry->Term ? std::string{} : std::move(skipReason),
+                }); } catch (...) { std::terminate(); }
+            }
             continue;
         }
         if (entry->Flags & TLogEntry::EIdempotent) {
