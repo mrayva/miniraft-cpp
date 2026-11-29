@@ -3101,12 +3101,7 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
             VolatileState->HeartbeatDue[id] = now + LogLimits.HeartbeatInterval;
             VolatileState->RpcDue[id] = now + LogLimits.RpcTimeout;
             if (VolatileState->NextIndex[id] <= State->SnapshotIndex) {
-                if (PeerAcceptsSnapshot(id)) {
-                    if (auto snapshot = CreateInstallSnapshot(id))
-                        (void)node->TrySend(std::move(snapshot));
-                } else {
-                    (void)node->TrySend(CreateAppendEntries(id, true));
-                }
+                SendSnapshotOrProbe(id, *node);
             } else {
                 (void)node->TrySend(CreateAppendEntries(id));
             }
@@ -3198,15 +3193,27 @@ void TRaft::SendReadProbe(uint32_t nodeId, INode& node) {
     if (pending != VolatileState->PendingAppendRpcs.end() &&
         pending->second.size() >= TVolatileState::MaxReadProbeWindow) return;
     if (VolatileState->NextIndex[nodeId] <= State->SnapshotIndex) {
-        if (PeerAcceptsSnapshot(nodeId)) {
-            if (auto snapshot = CreateInstallSnapshot(nodeId))
-                (void)node.TrySend(std::move(snapshot));
-        } else {
-            (void)node.TrySend(CreateAppendEntries(nodeId, true));
-        }
+        SendSnapshotOrProbe(nodeId, node);
     } else {
         (void)node.TrySend(CreateAppendEntries(nodeId));
     }
+}
+
+void TRaft::SendSnapshotOrProbe(uint32_t nodeId, INode& node) {
+    if (PeerAcceptsSnapshot(nodeId)) {
+        if (auto snapshot = CreateInstallSnapshot(nodeId)) {
+            (void)node.TrySend(std::move(snapshot));
+            return;
+        }
+        // Nothing to send this round: the budget is exhausted or a chunk awaits
+        // its reply. Only a peer that cannot take the image needs a probe.
+        const auto oversized = VolatileState->OversizedSnapshotIndex.find(nodeId);
+        if (oversized == VolatileState->OversizedSnapshotIndex.end() ||
+            oversized->second != State->SnapshotIndex) return;
+    }
+    // Without leader contact the peer would start elections it cannot win, and
+    // its response is how the leader learns about a raised limit.
+    (void)node.TrySend(CreateAppendEntries(nodeId, true));
 }
 
 uint64_t TRaft::CommitSeqno() const {
@@ -4209,9 +4216,19 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
         node->second->SupportsSnapshotTransferManifest();
     if (totalBytes > maxSnapshotBytes ||
         (totalBytes > TSnapshot::MaxBytes && !useManifestProtocol)) {
+        const auto [reported, first] = VolatileState->OversizedSnapshotIndex.try_emplace(nodeId, snapshot->Index);
+        if (first || reported->second != snapshot->Index) {
+            reported->second = snapshot->Index;
+            std::cerr << "Snapshot at index " << snapshot->Index << " is " << totalBytes
+                << " bytes, more than peer " << nodeId << " accepts ("
+                << (useManifestProtocol ? maxSnapshotBytes
+                    : std::min<uint64_t>(maxSnapshotBytes, TSnapshot::MaxBytes))
+                << " bytes); sending it heartbeats until its limit rises\n";
+        }
         VolatileState->SnapshotRpcs.erase(nodeId);
         return {};
     }
+    VolatileState->OversizedSnapshotIndex.erase(nodeId);
     if (rpc.Offset >= totalBytes) return {};
     const auto metadataBytes = uint64_t(rpc.Manifest.Metadata.size());
     const auto payloadEnd = metadataBytes + rpc.Manifest.PayloadBytes;

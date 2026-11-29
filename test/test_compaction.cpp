@@ -2901,6 +2901,42 @@ void test_rejected_snapshot_reprobes_peer_capabilities_before_retry(void**) {
     assert_int_equal(retry->SnapshotIndex, chunk->SnapshotIndex);
     assert_int_equal(retry->Offset, 0);
 }
+void test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises(void**) {
+    TCluster cluster; cluster.Prepare();
+    const auto boundary = cluster.Nodes[0]->GetState()->SnapshotIndex;
+    const auto term = cluster.Nodes[0]->GetState()->CurrentTerm;
+    // The lagging voter restarts with a receive limit below the leader's image.
+    cluster.MaxSnapshotImageBytes = 128 * 1024;
+    cluster.Restart(3);
+
+    size_t heartbeats = 0;
+    for (int i = 0; i < 300; ++i) {
+        cluster.Now += std::chrono::milliseconds(100);
+        cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+        cluster.Nodes[2]->ProcessTimeout(cluster.Now);
+        for (auto packet : cluster.Packets) {
+            const auto header = packet.Cast<TMessageEx>();
+            if (header->Src == 1 && header->Dst == 3 &&
+                    header->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST))
+                ++heartbeats;
+        }
+        cluster.Drain();
+    }
+    // Leader contact keeps the peer from starting elections it cannot win.
+    assert_true(heartbeats > 0);
+    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    assert_int_equal(cluster.Nodes[2]->CurrentStateName(), EState::FOLLOWER);
+    assert_int_equal(cluster.Nodes[2]->GetState()->CurrentTerm, term);
+    assert_int_equal(cluster.Apps[2]->Loads, 0);
+
+    // The probes refresh the peer's limit, so raising it lets the transfer run.
+    cluster.MaxSnapshotImageBytes = TSnapshot::MaxBytes;
+    cluster.Restart(3);
+    cluster.Pump(1, 80);
+    assert_int_equal(cluster.Apps[2]->Loads, 1);
+    assert_int_equal(cluster.Nodes[2]->GetState()->SnapshotIndex, boundary);
+    assert_int_equal(cluster.Nodes[2]->GetState()->CurrentTerm, term);
+}
 void test_leader_change_mid_snapshot_rejects_old_chunks(void**) {
     TCluster cluster; cluster.Prepare();
     auto old = cluster.SendChunk(); cluster.AckChunk(old);
@@ -6102,6 +6138,7 @@ int main() {
         cmocka_unit_test(test_read_probe_requires_a_current_snapshot_capability),
         cmocka_unit_test(test_stalled_snapshot_transfer_expires_and_releases_pinned_generation),
         cmocka_unit_test(test_rejected_snapshot_reprobes_peer_capabilities_before_retry),
+        cmocka_unit_test(test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises),
         cmocka_unit_test(test_leader_change_mid_snapshot_rejects_old_chunks),
         cmocka_unit_test(test_partial_and_installed_snapshot_acks_do_not_confirm_strong_reads),
         cmocka_unit_test(test_compacted_follower_hint_requires_boundary_probe_before_match),

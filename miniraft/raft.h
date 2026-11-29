@@ -546,6 +546,10 @@ struct TVolatileState {
         std::optional<ITimeSource::Time> LastProgress;
     };
     std::unordered_map<uint32_t, TSnapshotRpc> SnapshotRpcs;
+    // Snapshot index whose image the peer's advertised limit could not take on
+    // the last attempt. The leader probes such a peer instead, so it still has
+    // leader contact and can report a raised limit.
+    std::unordered_map<uint32_t, uint64_t> OversizedSnapshotIndex;
     struct TConfigurationBarrierRpc {
         uint64_t Seqno = 0, ConfigurationIndex = 0, ConfigurationTerm = 0;
         ITimeSource::Time Due{};
@@ -948,6 +952,9 @@ private:
     // Whether this term's responses show that the peer can install a snapshot.
     bool PeerAcceptsSnapshot(uint32_t nodeId) const;
     void SendReadProbe(uint32_t nodeId, INode& node);
+    // Replication for a peer below the snapshot boundary: the next snapshot
+    // chunk, or a boundary probe when the peer cannot install the image.
+    void SendSnapshotOrProbe(uint32_t nodeId, INode& node);
     void AdvanceTerm(ITimeSource::Time now, uint64_t term, bool preserveIncomingSnapshot = false);
     bool ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer = false) const;
     bool ValidateAppendConfiguration(TMessageHolder<TAppendEntriesRequest> message) const;
