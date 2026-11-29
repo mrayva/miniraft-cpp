@@ -1097,7 +1097,9 @@ void test_follower_log_budget_counts_only_post_commit_suffix(void**) {
         const bool fits = advertisedCommit >= 2;
         assert_non_null(response);
         assert_int_equal(response->Success, fits);
-        assert_int_equal(response->MatchIndex, fits ? 3 : 0);
+        // A capacity rejection still names the matching entry, so the leader
+        // does not treat this follower's log as diverged.
+        assert_int_equal(response->MatchIndex, fits ? 3 : 1);
         assert_int_equal(state->LastLogIndex, fits ? 3 : 1);
         assert_int_equal(state->CommitIndex, fits ? advertisedCommit : 0);
     }

@@ -2028,6 +2028,7 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
         const auto batchCommitIndex = std::max(commitFloor,
             std::min(AppendLeaderCommitIndex(message->LeaderCommit), requestLastIndex));
         bool fits = supportsIncomingEntries;
+        bool overCapacity = false;
         if (conflictIndex) {
             // Refuse a conflicting leader suffix at or below a commit boundary
             // before touching storage. Storage removal methods also guard this,
@@ -2059,8 +2060,13 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
                     incomingBytes <= LogLimits.MaxUncommittedBytes - retainedBytes &&
                     retainedEntries <= LogLimits.MaxUncommittedEntries &&
                     incomingEntries <= LogLimits.MaxUncommittedEntries - retainedEntries;
+                overCapacity = supportsIncomingEntries && !fits;
             }
         }
+
+        // The log matched, so name the last matching entry. Without it the
+        // leader would treat a full follower as diverged and back up.
+        if (overCapacity) matchIndex = conflictIndex - 1;
 
         if (fits) {
             success = true;
