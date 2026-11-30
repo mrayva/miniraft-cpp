@@ -1,0 +1,47 @@
+name: Maelstrom linearizability
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      time_limit:
+        description: Seconds of client operations per run
+        default: "60"
+permissions:
+  contents: read
+jobs:
+  lin-kv:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        reads: [consistent, log]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev gnuplot-nox
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Cache Maelstrom
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/miniraft-maelstrom
+          key: maelstrom-0.2.4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - run: cmake --build build --target maelstrom --parallel 2
+      - name: lin-kv with ${{ matrix.reads }} reads under partitions
+        run: >-
+          tools/maelstrom/run.sh --reads ${{ matrix.reads }}
+          -- --time-limit ${{ inputs.time_limit || '60' }}
+      - name: Upload the Maelstrom store
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: maelstrom-${{ matrix.reads }}
+          path: |
+            build/maelstrom/store
+            build/maelstrom/maelstrom.log
+          if-no-files-found: ignore
