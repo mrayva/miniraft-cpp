@@ -211,6 +211,8 @@ behind a durably installed Raft snapshot.
 The [Maelstrom checks](docs/maelstrom.md) run a miniraft node under Jepsen's
 Maelstrom workbench and check its `lin-kv` history for linearizability under
 network partitions.
+The [KV fault harness](docs/kv-linearizability.md) checks five durable KV
+servers for linearizability while it kills, pauses and partitions them.
 The [upstream sync record](docs/upstream-sync.md) lists which upstream
 miniraft-cpp and coroio commits were ported, are already covered, or do not
 apply, as of the last review.
