@@ -74,8 +74,14 @@ types 15 and 16 after UINT32_MAX. Legacy peers use the original command
 messages through UINT32_MAX.
 
 A legacy peer rejects the initial capability probe; the connector retries once
-without a probe and keeps using the legacy wire format for that connection. The
-next reconnect probes again. Requests queued during the rejected probe
+without a probe and keeps using the legacy wire format for that connection. A
+probe also fails when the peer is down, paused or partitioned at that moment,
+so the legacy connection does not last: once it has run for the capability
+negotiation timeout (5 s), `ExpireCapabilityNegotiation` shuts it down and the
+reconnect probes again. Until then a follower refuses idempotent writes it
+would have to forward over that connection with Unsupported (5), which clients
+retry; the KV fault harness found such connections lasting tens of seconds
+before this. An old peer is re-probed every timeout as a result. Requests queued during the rejected probe
 connection may receive Failed and must be retried; no forwarded command is
 written on that probe connection. Correlations beyond UINT32_MAX fail safely
 when the active leader has not advertised extended-forwarding support.

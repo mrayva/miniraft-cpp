@@ -571,7 +571,7 @@ async def run(args):
     for i in cluster.ports:
         cluster.start(i)
     await asyncio.sleep(2)  # First election.
-    log(f"servers up in {workdir}")
+    log(f"servers up in {workdir} (monotonic {started:.3f})")
 
     ops, stats = [], Stats()
     start = time.monotonic()

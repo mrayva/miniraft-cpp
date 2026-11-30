@@ -743,6 +743,17 @@ public:
             ITimeSource::Time now, ITimeSource::Time::duration timeout) {
         if (timeout <= ITimeSource::Time::duration::zero())
             throw std::invalid_argument("Capability negotiation timeout must be positive");
+        if (LegacyFallback && Connected && !Retired && now >= LegacyFallbackStarted &&
+                now - LegacyFallbackStarted >= timeout) {
+            // A failed negotiation made this connection skip its probe. That is
+            // usually a fault (the peer was down, paused or partitioned), not an
+            // old peer, and the connection would otherwise stay without
+            // sessionized forwarding for its whole life. Shut it down: its reader
+            // fails, and the reconnect probes again.
+            LegacyFallback = false;
+            ShutdownSocket();
+            return false;
+        }
         if (!CapabilityNegotiating || now < CapabilityNegotiationStarted ||
             now - CapabilityNegotiationStarted < timeout)
             return false;
@@ -859,6 +870,9 @@ private:
     std::atomic<bool> ReplyOverflow = false;
     std::atomic<bool> CapabilityNegotiating = false;
     bool SkipNextCapabilityProbe = false;
+    // The current connection skipped its probe after a failed negotiation.
+    bool LegacyFallback = false;
+    ITimeSource::Time LegacyFallbackStarted{};
     ITimeSource::Time CapabilityNegotiationStarted{};
     uint64_t TimedOutCapabilityGeneration = 0;
     std::atomic<uint64_t> PeerFeatures = 0;

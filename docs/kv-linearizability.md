@@ -106,9 +106,16 @@ leader down, writes now succeed about 0.4 s after the kill. Over the same four
 seeds, throughput rose from 7 222-9 528 to 9 951-11 768 successful operations,
 and `Unsupported` retries fell to 122-870 per run; the rest are `Failed` (no
 leader yet, or a forward that failed) and refused connections to killed
-servers. Followers still answer `Unsupported` briefly while their link to a new
-leader renegotiates sessionized forwarding; that is a refusal before the log,
-so retrying the same sequence is correct.
+servers. Followers also answered `Unsupported` while their connection to the leader
+had no sessionized forwarding. Logging the link state showed most of these on
+connections that had skipped their capability probe after a failed one (the
+peer was killed, paused or partitioned during negotiation) and kept the legacy
+format for their whole life, up to the end of a run. Such a connection is now
+shut down and re-probed after the negotiation timeout
+(`test_legacy_fallback_connection_is_reprobed_after_the_timeout`). On seed 41
+this cut `Unsupported` retries from 1 072 to 340 and raised successful
+operations from 11 263 to 13 171; the rest come from the window before the
+re-probe and from negotiations in progress.
 
 Idempotent runs also found a server crash, about one run in fifteen to twenty:
 SIGSEGV in `TPollerBase::WakeupReadyHandles`, resuming a freed coroutine frame

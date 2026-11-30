@@ -269,6 +269,7 @@ void TNode<TSocket>::Disconnect(uint64_t generation) {
     if (CapabilityNegotiating) FailCapabilityNegotiation(generation);
     DiscardForwardedCommands();
     Connected = false;
+    LegacyFallback = false;
     PeerFeatures = 0;
     if (Drainer) { Drainer.destroy(); Drainer = {}; }
     RecountPendingMessages();
@@ -330,6 +331,8 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
             if constexpr (requires(TSocket& socket, char* buffer) { socket.ReadSome(buffer, size_t{}); }) {
                 const bool skipProbe = SkipNextCapabilityProbe;
                 SkipNextCapabilityProbe = false;
+                LegacyFallback = skipProbe;
+                if (skipProbe) LegacyFallbackStarted = TimeSource->Now();
                 if (!skipProbe) {
                     CapabilityNegotiating = true;
                     CapabilityNegotiationStarted = TimeSource->Now();

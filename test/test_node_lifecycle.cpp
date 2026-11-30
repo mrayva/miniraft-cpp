@@ -246,6 +246,7 @@ struct TCapabilitySocketState {
     uint64_t ProbeFeatures = 0;
     size_t SessionForwardWrites = 0;
     size_t CommandWrites = 0;
+    size_t Shutdowns = 0;
 };
 struct TCapabilitySocket {
     struct TConnectAwaiter {
@@ -271,6 +272,7 @@ struct TCapabilitySocket {
         co_return ssize_t(size);
     }
     NNet::TValueTask<ssize_t> ReadSome(void*, size_t) { co_return 0; }
+    void Shutdown() noexcept { ++State->Shutdowns; }
 };
 void test_disconnect_during_pending_connect_does_not_destroy_timer_target(void**) {
     TPoller poller;
@@ -347,6 +349,46 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     node.Drain(); poller.Tick();
     assert_true(node.IsCapabilityNegotiating());
     assert_int_equal(state->ProbeWrites, 3);
+    node.Disconnect();
+}
+// A negotiation that fails, usually because the peer was down, paused or
+// partitioned, makes the next connection skip its probe. That legacy
+// connection must not keep sessionized forwarding off for its whole life: once
+// it has run for the negotiation timeout it is shut down, and the reconnect
+// probes again (found by the KV fault harness as long runs of Unsupported
+// answers to idempotent writes forwarded by followers).
+void test_legacy_fallback_connection_is_reprobed_after_the_timeout(void**) {
+    using namespace std::chrono_literals;
+    TPoller poller;
+    auto state = std::make_shared<TCapabilitySocketState>();
+    state->Owner = &poller;
+    TNode<TCapabilitySocket> node([&](const auto&) { return TCapabilitySocket{state}; }, "peer",
+        NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
+    node.Drain(); poller.Tick();
+    auto generation = node.GetConnectionGeneration();
+    assert_true(node.IsCapabilityNegotiating());
+    assert_int_equal(state->ProbeWrites, 1);
+    node.FailCapabilityNegotiation(generation);
+    node.Disconnect(generation);
+    node.Drain(); poller.Tick();
+    assert_true(node.IsConnected());
+    assert_false(node.IsCapabilityNegotiating());
+    assert_false(node.SupportsSessionizedForwarding());
+    assert_int_equal(state->ProbeWrites, 1);
+
+    const auto now = std::chrono::steady_clock::now();
+    assert_false(node.ExpireCapabilityNegotiation(now, 60s));
+    assert_int_equal(state->Shutdowns, 0);
+    assert_false(node.ExpireCapabilityNegotiation(now + 120s, 60s));
+    assert_int_equal(state->Shutdowns, 1);
+    assert_false(node.ExpireCapabilityNegotiation(now + 240s, 60s)); // Once per connection.
+    assert_int_equal(state->Shutdowns, 1);
+
+    // The shut down connection's reader fails; the reconnect probes again.
+    node.Disconnect(node.GetConnectionGeneration());
+    node.Drain(); poller.Tick();
+    assert_true(node.IsCapabilityNegotiating());
+    assert_int_equal(state->ProbeWrites, 2);
     node.Disconnect();
 }
 void test_capability_negotiation_timeout_unblocks_queue_and_accepts_late_response(void**) {
@@ -870,6 +912,7 @@ int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_disconnect_during_pending_connect_does_not_destroy_timer_target),
         cmocka_unit_test(test_peer_capability_probe_and_legacy_fallback),
+        cmocka_unit_test(test_legacy_fallback_connection_is_reprobed_after_the_timeout),
         cmocka_unit_test(test_capability_negotiation_timeout_unblocks_queue_and_accepts_late_response),
         cmocka_unit_test(test_queued_sessionized_request_is_dropped_on_legacy_fallback),
         cmocka_unit_test(test_old_reader_failure_cannot_disconnect_writer_reconnect),
