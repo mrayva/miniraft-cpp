@@ -208,6 +208,9 @@ and batch extents before accepting locally constructed frames.
 The [SQL snapshot follow-up](docs/sql-snapshots.md) adds bounded SQLite snapshot
 capture, validated restore and recovery from an application checkpoint left
 behind a durably installed Raft snapshot.
+The [Maelstrom checks](docs/maelstrom.md) run a miniraft node under Jepsen's
+Maelstrom workbench and check its `lin-kv` history for linearizability under
+network partitions.
 The [upstream sync record](docs/upstream-sync.md) lists which upstream
 miniraft-cpp and coroio commits were ported, are already covered, or do not
 apply, as of the last review.
