@@ -7,6 +7,8 @@ clients, and a nemesis that
 
 - kills one or two servers with SIGKILL and restarts them from disk,
 - pauses a server with SIGSTOP and resumes it,
+- pauses the current leader for 0.4-2 s (found from the servers' line-buffered
+  `Leader, Term:` output), the classic stale-read schedule,
 - partitions one or two servers from the rest.
 
 Every server reaches every peer through its own TCP proxy (each server's
@@ -47,6 +49,26 @@ schedule. Server logs are uploaded when it fails.
 A direct check confirmed that partitions bite: with server 1 isolated, a
 write through it timed out while one through the majority committed, and after
 healing writes through server 1 committed again.
+
+## Read modes and stale reads
+
+`--reads` picks the read flags: `consistent` (4, the default) confirms
+leadership with a quorum, `leader` (0) reads on the leader without that check,
+and `stale` (2) lets followers answer from their own state.
+
+- `stale` reads are reported as not linearizable on every key (seeds 1 and 2,
+  about 17 000 operations each): followers apply each write slightly after the
+  leader. This shows the harness catches stale reads end to end, not only in
+  the checker's self-check.
+- `leader` reads passed with seeds 1-10, including 14 leader pauses. A staged
+  version of the scenario explains it: twenty times, a read was queued on a
+  paused leader while a successor committed a newer value; whenever the
+  successor committed (17 times) the old leader answered `Failed` (error 1)
+  after resuming, never the old value, and otherwise it answered with the
+  newer value. The read is dropped when the resumed leader learns it was
+  deposed. The library still documents this path as possibly stale, so these
+  runs are evidence for the schedules tried, not a guarantee.
+- `consistent` reads passed with seeds 1-4 and 9-10, including leader pauses.
 
 ## Limits
 

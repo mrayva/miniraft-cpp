@@ -9,7 +9,13 @@ history is checked for linearizability with a Wing-Gong/Lowe search, the
 algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
-        [--seed N] [--workdir DIR] [--keep]
+        [--seed N] [--reads consistent|leader|stale] [--workdir DIR] [--keep]
+
+--reads leader sends reads without quorum confirmation (flags 0), which the
+library documents as possibly stale while two leaders overlap; it is there to
+probe that window, chiefly after pause-leader. --reads stale lets followers
+answer from their own state (flags 2), which is not linearizable; the harness
+must report it, which shows that it detects stale reads end to end.
 
 Exit status 0 means every key was linearizable and no server crashed.
 Writes whose outcome is unknown (timeout, connection loss, an error that may
@@ -19,6 +25,7 @@ import argparse
 import asyncio
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -48,14 +55,15 @@ class Link:
     """A one-way TCP proxy from one server to a peer's listening port."""
 
     def __init__(self, target_port):
-        self.port = free_port()
+        self.port = None  # Assigned by the kernel when the proxy starts.
         self.target_port = target_port
         self.cut = False
         self.pairs = set()
         self.server = None
 
     async def start(self):
-        self.server = await asyncio.start_server(self.accept, "127.0.0.1", self.port)
+        self.server = await asyncio.start_server(self.accept, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
 
     async def accept(self, reader, writer):
         if self.cut:
@@ -123,9 +131,31 @@ class Cluster:
         directory = os.path.join(self.workdir, f"n{i}")
         os.makedirs(directory, exist_ok=True)
         log = open(os.path.join(directory, "server.log"), "ab")
+        # Line-buffered, so the leader can be found from the log. stdbuf
+        # preloads a library, which sanitizer builds must allow.
+        env = dict(os.environ)
+        env["ASAN_OPTIONS"] = ":".join(filter(None, [env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"]))
         self.procs[i] = subprocess.Popen(
-            self.args(i), cwd=directory, stdout=log, stderr=log)
+            ["stdbuf", "-oL", "-eL", *self.args(i)], cwd=directory, stdout=log, stderr=log, env=env)
         self.expected_down.discard(i)
+
+    def leader(self):
+        """The running, unpaused server whose last state line says Leader with
+        the highest term, or None."""
+        best = None
+        for i, proc in self.procs.items():
+            if proc.poll() is not None or i in self.paused:
+                continue
+            path = os.path.join(self.workdir, f"n{i}", "server.log")
+            with open(path, "rb") as handle:
+                handle.seek(max(0, os.path.getsize(path) - 65536))
+                tail = handle.read().decode(errors="replace")
+            states = re.findall(r"^(Leader|Follower|Candidate), Term: (\d+)", tail, re.M)
+            if states and states[-1][0] == "Leader":
+                term = int(states[-1][1])
+                if best is None or term > best[1]:
+                    best = (i, term)
+        return best[0] if best else None
 
     def kill(self, i):
         self.expected_down.add(i)
@@ -199,7 +229,7 @@ async def exchange(reader, writer, frame):
     return cookie, error, body[16:]
 
 
-async def client(number, cluster, ops, stats, deadline, start):
+async def client(number, cluster, ops, stats, deadline, start, read_flags):
     rng = random.Random(number * 7919)
     connection = None
     cookie = 0
@@ -220,7 +250,7 @@ async def client(number, cluster, ops, stats, deadline, start):
         cookie = (cookie + 1) & 0xffffffff
         if rng.random() < 0.5:
             kind, value = "r", None
-            frame = struct.pack("<IIIIH", 8, 24 + len(kb), 4, cookie, len(kb)) + kb + bytes(6)
+            frame = struct.pack("<IIIIH", 8, 24 + len(kb), read_flags, cookie, len(kb)) + kb + bytes(6)
         else:
             sequence += 1
             kind, value = "w", f"c{number}-{sequence}"
@@ -263,7 +293,7 @@ async def client(number, cluster, ops, stats, deadline, start):
 async def nemesis(cluster, stats, deadline, rng, log):
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(2, 4))
-        fault = rng.choice(["kill", "pause", "partition", "partition", "kill-two"])
+        fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"])
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
         nodes = list(cluster.ports)
         if fault == "kill":
@@ -280,6 +310,22 @@ async def nemesis(cluster, stats, deadline, rng, log):
             await asyncio.sleep(rng.uniform(1, 3))
             for v in victims:
                 cluster.start(v)
+        elif fault == "pause-leader":
+            # The classic stale-read schedule: the leader stops, a successor is
+            # elected and accepts writes, then the old leader resumes and may
+            # answer requests queued on its sockets before it hears the news.
+            victim = cluster.leader()
+            if victim is None:
+                log("pause-leader: no leader found")
+                continue
+            # Shorter than the clients' timeout, so their requests are still
+            # queued, and often shorter than the leadership expiration (four
+            # election timeouts), so the old leader may not yet have stepped down.
+            pause = rng.uniform(0.4, 2.0)
+            log(f"SIGSTOP leader n{victim} for {pause:.1f}s")
+            cluster.pause(victim)
+            await asyncio.sleep(pause)
+            cluster.resume(victim)
         elif fault == "pause":
             victim = rng.choice(nodes)
             log(f"SIGSTOP n{victim}")
@@ -391,7 +437,9 @@ async def run(args):
     ops, stats = [], Stats()
     start = time.monotonic()
     deadline = start + args.seconds
-    tasks = [asyncio.create_task(client(n, cluster, ops, stats, deadline, start)) for n in range(CLIENTS)]
+    read_flags = {"consistent": 4, "leader": 0, "stale": 2}[args.reads]
+    tasks = [asyncio.create_task(client(n, cluster, ops, stats, deadline, start, read_flags))
+             for n in range(CLIENTS)]
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
     await asyncio.gather(*tasks)
     cluster.check_alive()
@@ -453,6 +501,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--workdir")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--reads", choices=["consistent", "leader", "stale"], default="consistent")
     args = parser.parse_args()
     sys.exit(asyncio.run(run(args)))
 
