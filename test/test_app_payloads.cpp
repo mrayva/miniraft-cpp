@@ -162,19 +162,42 @@ void test_read_application_error_does_not_stop_completion(void**) {
     assert_int_equal(endpoint->Cookies[1], 11);
     assert_int_equal(raft->CurrentStateName(), EState::LEADER);
 }
+// A committed entry the application rejects without applying it is reported
+// for a retry; nothing is counted as applied.
+void test_invalid_committed_application_is_reported(void**) {
+    auto state = std::make_shared<TState>();
+    auto entry = NewHoldedMessage<TKvLogEntry>();
+    entry->KeySize = UINT16_MAX;
+    state->Append(entry);
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+    const_cast<TVolatileState*>(raft->GetVolatileState())->CommitIndex = 1;
+    auto kv = std::make_shared<TKv>();
+    TRequestProcessor processor(raft, kv, {});
+    bool reported = false;
+    try { processor.ProcessCommitted(); }
+    catch (const TApplicationWriteError& error) { reported = error.Index == 1; }
+    assert_true(reported);
+    assert_int_equal(kv->LastAppliedIndex, 0);
+}
 #ifndef _WIN32
-void test_invalid_committed_application_is_fatal(void**) {
+// An application that throws after advancing LastAppliedIndex may have half
+// applied the entry; that still terminates the process.
+void test_half_applied_committed_application_is_fatal(void**) {
+    struct THalfApplyingKv : TKv {
+        TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry>, uint64_t index) override {
+            LastAppliedIndex = index;
+            throw std::runtime_error("failed after applying");
+        }
+    };
     const auto child = fork();
     assert_true(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         auto state = std::make_shared<TState>();
-        auto entry = NewHoldedMessage<TKvLogEntry>();
-        entry->KeySize = UINT16_MAX;
-        state->Append(entry);
+        state->Append(NewHoldedMessage<TKvLogEntry>());
         auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
         const_cast<TVolatileState*>(raft->GetVolatileState())->CommitIndex = 1;
-        TRequestProcessor processor(raft, std::make_shared<TKv>(), {});
+        TRequestProcessor processor(raft, std::make_shared<THalfApplyingKv>(), {});
         try { processor.ProcessCommitted(); } catch (...) { _exit(74); }
         _exit(75);
     }
@@ -197,8 +220,9 @@ int main() {
         cmocka_unit_test(test_invalid_request_is_rejected_before_queue_or_forward),
         cmocka_unit_test(test_oversized_factory_argument_is_not_truncated),
         cmocka_unit_test(test_read_application_error_does_not_stop_completion),
+        cmocka_unit_test(test_invalid_committed_application_is_reported),
 #ifndef _WIN32
-        cmocka_unit_test(test_invalid_committed_application_is_fatal),
+        cmocka_unit_test(test_half_applied_committed_application_is_fatal),
 #endif
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);

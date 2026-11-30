@@ -56,14 +56,15 @@ as `563fcc1`, `419fe24`, `01c1ffd`, `e9cfb89`, `e9e2fd5`, `d2258b2`, `ec5f849`,
 - `619d810`: a CI job that checks text and commit messages. Worth adding only
   before sending more pull requests upstream.
 
-### Open choice
+### Reporting application failures
 
-`e537bc9`, `0a458cc` and `cb80b17` report storage and application failures to
-the embedder instead of terminating the process. This fork still terminates
-(for example on an `IRsm::Write` exception in `TRequestProcessor`). That is a
-policy choice, not a bug: terminating keeps a replica from continuing past a
-write it could not apply; reporting lets an embedder retry or shut down
-cleanly.
+`0a458cc` reports an `IRsm::Write` failure to the embedder instead of
+terminating; this fork adopted it (2026-11-30). `ProcessCommitted` throws
+`TApplicationWriteError` and applies the entry again on its next call, and
+`TRaftServer` logs it once and retries on each tick without closing the
+connection that triggered it. Unlike upstream, an application that throws after
+advancing `LastAppliedIndex` still terminates, since the entry may be half
+applied. Storage failures (`e537bc9`, `cb80b17`) still terminate here.
 
 ## coroio
 

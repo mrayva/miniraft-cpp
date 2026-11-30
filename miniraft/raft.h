@@ -117,6 +117,10 @@ struct IRsm {
     // Check application wire shape before queueing/forwarding; must not mutate state.
     virtual void Validate(TMessageHolder<TCommandRequest>) const {}
     virtual TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest> message, uint64_t index) = 0;
+    // Applies a committed entry and advances LastAppliedIndex to index. If it
+    // throws it must leave the entry unapplied, LastAppliedIndex included:
+    // TRequestProcessor::ProcessCommitted then throws TApplicationWriteError
+    // and applies the entry again on its next call.
     virtual TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry> message, uint64_t index) = 0;
     virtual TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest> message) = 0;
     virtual std::string SaveSnapshot() const { throw std::logic_error("Application snapshots are unsupported"); }
@@ -1088,6 +1092,18 @@ private:
 
     EState StateName;
     uint32_t Seed = 31337;
+};
+
+// The application threw while applying the committed entry at Index and left
+// it unapplied. TRequestProcessor::ProcessCommitted retries it on its next call;
+// TRaftServer logs the failure and retries on each tick. An application that
+// throws after advancing LastAppliedIndex terminates the process instead, since
+// the entry may be half applied.
+struct TApplicationWriteError : std::runtime_error {
+    TApplicationWriteError(uint64_t index, const std::string& reason)
+        : std::runtime_error("Application write at index " + std::to_string(index) + " failed: " + reason)
+        , Index(index) { }
+    uint64_t Index;
 };
 
 struct TRequestProcessorTestAccess;

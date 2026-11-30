@@ -77,7 +77,7 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
             auto processTick = [this, now] {
                 Raft->ProcessTimeout(now);
                 RequestProcessor->CheckStateChange();
-                RequestProcessor->ProcessCommitted();
+                ApplyCommitted();
                 RequestProcessor->ProcessWaiting();
                 return Raft->HasStagedEntries();
             };
@@ -539,6 +539,21 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundServe() {
 }
 
 template<typename TSocket>
+void TRaftServer<TSocket>::ApplyCommitted() {
+    try {
+        RequestProcessor->ProcessCommitted();
+        LastApplicationWriteError.clear();
+    } catch (const TApplicationWriteError& error) {
+        // The entry stays unapplied and later ticks retry it, for example an
+        // SQL write that found the database busy. Report each failure once.
+        if (LastApplicationWriteError != error.what()) {
+            LastApplicationWriteError = error.what();
+            std::cerr << error.what() << "; retrying\n";
+        }
+    }
+}
+
+template<typename TSocket>
 void TRaftServer<TSocket>::DebugPrint() {
     const TStateFields& state = *Raft->GetState();
     const TVolatileState& volatileState = *Raft->GetVolatileState();
@@ -590,7 +605,7 @@ NNet::TVoidTask TRaftServer<TSocket>::FlushStagedEntries() {
             staged = co_await RunOnRaftWorker([this] {
                 Raft->FlushLog();
                 RequestProcessor->CheckStateChange();
-                RequestProcessor->ProcessCommitted();
+                ApplyCommitted();
                 RequestProcessor->ProcessWaiting();
                 return Raft->HasStagedEntries();
             });
@@ -614,7 +629,8 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
         std::chrono::milliseconds(1), std::chrono::milliseconds(100));
     // A failure must not end this task: elections, heartbeats and request
     // expiry all depend on later ticks. Periodic Raft requests are regenerated
-    // by their retry timers. Storage failures terminate the process instead.
+    // by their retry timers. Storage failures terminate the process instead;
+    // a failed application write is logged and retried (ApplyCommitted).
     while (!Stopping) {
         try {
             const auto now = CurrentTime();
@@ -635,7 +651,7 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
                     RequestProcessor->OnPeerDisconnected(peer);
                 Raft->ProcessTimeout(now);
                 RequestProcessor->CheckStateChange();
-                RequestProcessor->ProcessCommitted();
+                ApplyCommitted();
                 RequestProcessor->ProcessWaiting();
                 return Raft->HasStagedEntries();
             });

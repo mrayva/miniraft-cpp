@@ -512,7 +512,16 @@ struct TGroupCommitServer {
         TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest>) override {
             return NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4);
         }
-        TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry>, uint64_t) override { return {}; }
+        // Each failure leaves the entry unapplied, like an SQL write that
+        // found the database busy.
+        inline static std::atomic<int> WriteFailures = 0;
+        TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry>, uint64_t) override {
+            if (WriteFailures > 0) {
+                --WriteFailures;
+                throw std::runtime_error("injected busy database");
+            }
+            return {};
+        }
         void Validate(TMessageHolder<TCommandRequest> command) const override {
             if (command->Cookie == RejectedCookie) throw std::runtime_error("Rejected request");
         }
@@ -528,7 +537,9 @@ struct TGroupCommitServer {
     std::promise<void> Release;
     NNet::TValueTask<void> Held;
 
-    TGroupCommitServer() {
+    // Without group commit a single voter commits each write while handling
+    // its request, inside the connection's job.
+    explicit TGroupCommitServer(bool groupCommit = true) {
         using namespace std::chrono_literals;
         Loop.Poller().SetMaxDuration(1ms);
         NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, Loop.Poller());
@@ -542,7 +553,9 @@ struct TGroupCommitServer {
             [this](TDurableState::EStage stage) {
                 if (stage == TDurableState::EStage::Renamed) ++Publications;
             });
-        Raft = std::make_shared<TRaft>(State, 1, TNodeDict{});
+        TRaft::TLogLimits limits;
+        limits.GroupCommit = groupCommit;
+        Raft = std::make_shared<TRaft>(State, 1, TNodeDict{}, std::vector<uint32_t>{}, limits);
         Server = std::make_unique<TRaftServer<NNet::TSocket>>(Loop.Poller(), std::move(listener),
             Raft, std::make_shared<TRsm>(), TNodeDict{}, std::make_shared<TTimeSource>());
         Server->Serve();
@@ -654,6 +667,31 @@ void test_server_groups_pipelined_writes_from_one_connection(void**) {
     assert_false(closed);
     assert_true(replies == Cookies(writes));
     assert_true(used >= 1 && used <= 20);
+}
+
+// An application write that throws is left unapplied and retried on later
+// ticks. The failure is not the connection's: it stays open and every write
+// on it is answered.
+void test_server_retries_a_failed_application_write(void**) {
+    // With group commit the write is applied after a flush; without it, while
+    // its connection's request is handled.
+    for (const bool groupCommit : {true, false}) {
+        TGroupCommitServer fixture(groupCommit);
+        NNet::TSocket socket(*fixture.Address, fixture.Loop.Poller());
+        std::vector<uint32_t> replies;
+        bool closed = false;
+
+        TGroupCommitServer::TRsm::WriteFailures = 3;
+        PipelineWrites(socket, {1, 2}, replies, closed);
+        fixture.RunUntil([&] { return replies.size() == 2 || closed; });
+        const int remaining = TGroupCommitServer::TRsm::WriteFailures;
+        TGroupCommitServer::TRsm::WriteFailures = 0;
+
+        assert_true(fixture.Stop());
+        assert_false(closed);
+        assert_true(replies == (std::vector<uint32_t>{1, 2}));
+        assert_int_equal(remaining, 0);
+    }
 }
 
 // Requests already queued behind one which fails must not run.
@@ -2258,6 +2296,7 @@ int main() {
         cmocka_unit_test(test_server_groups_concurrent_writes_into_one_publication),
         cmocka_unit_test(test_server_groups_pipelined_writes_from_one_connection),
         cmocka_unit_test(test_server_stops_a_connection_at_its_first_failed_request),
+        cmocka_unit_test(test_server_retries_a_failed_application_write),
         cmocka_unit_test(test_server_stops_with_pipelined_requests_queued),
 #endif
 #ifdef __linux__

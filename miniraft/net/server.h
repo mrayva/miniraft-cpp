@@ -1247,6 +1247,10 @@ private:
     void ReconcilePeerReaders();
     void DrainNodes();
     void DebugPrint();
+    // Applies committed entries. An application write that fails is logged
+    // once and retried on later ticks, without failing the caller's connection.
+    void ApplyCommitted();
+    std::string LastApplicationWriteError;
     void RegisterPeerTargetImpl(uint32_t id, std::shared_ptr<TNode<TSocket>> node, bool stageLearner);
     std::shared_ptr<TNode<TSocket>> UnregisterPeerTargetImpl(uint32_t id, bool requireLeader);
     void ValidatePeerIdentity(uint32_t id, const std::shared_ptr<TNode<TSocket>>& node) const {

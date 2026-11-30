@@ -57,8 +57,9 @@ one. Before upgrading a log which already holds a write larger than the budget,
 compact past it: older releases applied it, and replaying it now rejects it.
 
 Other execution errors, and any BEGIN, rollback, metadata or COMMIT failure, throw
-without advancing memory. The committed-entry handler terminates on such an
-exception, allowing restart/replay rather than acknowledging uncertain application.
+without advancing memory. The entry stays unapplied: `TRaftServer` logs the
+`TApplicationWriteError` and retries it on later ticks, so a busy or locked
+database recovers without a restart, and nothing uncertain is acknowledged.
 A scope guard attempts rollback during unwinding. SQLite can itself roll back a
 transaction, so cleanup checks [autocommit state](https://www.sqlite.org/c3ref/get_autocommit.html)
 before issuing ROLLBACK. A crash between rolling back a rejected payload and

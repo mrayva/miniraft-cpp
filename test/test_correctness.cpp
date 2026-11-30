@@ -1709,6 +1709,67 @@ void test_refused_entries_do_not_reset_follower_progress(void**) {
     assert_int_equal(progress.MatchIndex.at(3), last);
     assert_true(progress.NextIndex.at(3) > last);
 }
+// An application write that throws leaves its entry unapplied:
+// ProcessCommitted reports it and applies it again on the next call, and the
+// client is answered once it succeeds.
+void test_failed_application_write_is_reported_and_retried(void**) {
+    struct TFlakyRsm : TDummyRsm {
+        int Failures = 2;
+        int Applied = 0;
+        TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry> entry, uint64_t index) override {
+            if (Failures > 0) {
+                --Failures;
+                throw std::runtime_error("database is busy");
+            }
+            ++Applied;
+            return TDummyRsm::Write(std::move(entry), index);
+        }
+    };
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto rsm = std::make_shared<TFlakyRsm>();
+    std::vector<std::pair<uint32_t, uint32_t>> replies;
+    auto endpoint = std::make_shared<TEndpoint>([&](auto message) {
+        auto response = message.template Cast<TCommandResponse>();
+        replies.emplace_back(response->Cookie, response->ErrorCode);
+    });
+    TRequestProcessor processor(cluster.Nodes[0], rsm, {});
+    processor.ProcessCommitted();
+    const auto applied = rsm->LastAppliedIndex;
+
+    auto command = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + 5);
+    command->Cookie = 21;
+    command->Flags = TCommandRequest::EWrite;
+    memcpy(command->Data, "value", 5);
+    processor.OnCommandRequest(command, endpoint);
+    cluster.Replicate(1);
+    const auto index = cluster.Nodes[0]->GetVolatileState()->CommitIndex;
+    assert_true(index > applied);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool reported = false;
+        try {
+            processor.ProcessCommitted();
+        } catch (const TApplicationWriteError& error) {
+            reported = true;
+            assert_int_equal(error.Index, index);
+            assert_non_null(strstr(error.what(), "database is busy"));
+        }
+        assert_true(reported);
+        assert_int_equal(rsm->LastAppliedIndex, index - 1);
+        processor.ProcessWaiting();
+        assert_true(replies.empty());
+    }
+    processor.ProcessCommitted();
+    processor.ProcessWaiting();
+    assert_int_equal(rsm->Applied, 1);
+    assert_int_equal(rsm->LastAppliedIndex, index);
+    assert_int_equal(replies.size(), 1);
+    assert_int_equal(replies[0].first, 21);
+    assert_int_equal(replies[0].second, TCommandResponse::Success);
+}
+
 void test_even_cluster_partition_requires_majority(void**) {
     TCluster cluster(4);
     cluster.Elect(1);
@@ -2042,6 +2103,7 @@ int main() {
         cmocka_unit_test(test_partition_leader_replacement_and_heal),
         cmocka_unit_test(test_stale_isolated_candidate_cannot_raise_live_voter_terms),
         cmocka_unit_test(test_even_cluster_partition_requires_majority),
+        cmocka_unit_test(test_failed_application_write_is_reported_and_retried),
         cmocka_unit_test(test_follower_restarted_without_storage_catches_up),
         cmocka_unit_test(test_refused_entries_do_not_reset_follower_progress),
         cmocka_unit_test(test_strong_reads_require_fresh_majority_in_all_cluster_sizes),

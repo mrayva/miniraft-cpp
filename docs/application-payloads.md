@@ -14,10 +14,14 @@ Admission validation exceptions propagate to the inbound handler, closing that
 client connection before the invalid operation is admitted.
 
 Read-time standard exceptions are returned as ErrorCode=2 with the original
-cookie, allowing other requests and timer processing to continue. Exceptions
-while applying a committed entry terminate the process: continuing after a
-partial or invalid committed application is unsafe. This is an intentional
-behavioral change for embedders whose Write callback throws.
+cookie, allowing other requests and timer processing to continue. A Write
+callback that throws must leave the entry unapplied, LastAppliedIndex included.
+`TRequestProcessor::ProcessCommitted` then throws `TApplicationWriteError` with
+the entry's index and applies it again on its next call; `TRaftServer` logs each
+distinct failure once and retries on every tick without closing the connection
+that triggered it. A callback that throws after advancing LastAppliedIndex may
+have half applied the entry, so that still terminates the process. Idempotent
+log records follow the same rule.
 
 The dummy RSM requires a complete read index and copies only the log entry's
 data into its reply, fixing a header-size error that overread by 16 bytes.

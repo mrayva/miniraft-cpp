@@ -127,6 +127,20 @@ std::shared_ptr<void> AcquireSnapshotStagingNamespace(
 }
 #endif
 
+// Called from a catch block around an application write of the entry at
+// index. A write that left LastAppliedIndex unchanged is reported for a retry;
+// one that moved it may be half applied, which is not recoverable.
+[[noreturn]] void ReportApplicationWriteFailure(const IRsm& rsm, uint64_t index) {
+    if (rsm.LastAppliedIndex != index - 1) std::terminate();
+    try {
+        throw;
+    } catch (const std::exception& error) {
+        throw TApplicationWriteError(index, error.what());
+    } catch (...) {
+        throw TApplicationWriteError(index, "unknown exception");
+    }
+}
+
 // The transport refuses a reply that fails ValidateMessageTree, for example one
 // larger than a frame, and the refusal would leave its client unanswered. Send
 // a small failure with the same index and cookie instead.
@@ -6334,7 +6348,7 @@ void TRequestProcessor::ProcessCommitted() {
                 if (!idempotentRsm)
                     throw std::logic_error("Idempotent log record requires an idempotent RSM");
                 result = idempotentRsm->ApplyIdempotentLogRecord(entry, i);
-            } catch (...) { std::terminate(); }
+            } catch (...) { ReportApplicationWriteFailure(*Rsm, i); }
             auto pending = PendingIdempotentWrites.find(i);
             if (pending != PendingIdempotentWrites.end() && pending->second.Term == entry->Term) {
                 if (pending->second.ReservedReplyBytes < sizeof(TIdempotentCommandResponse) ||
@@ -6353,7 +6367,7 @@ void TRequestProcessor::ProcessCommitted() {
         }
         TMessageHolder<TMessage> reply;
         try { reply = Rsm->Write(entry, i); }
-        catch (...) { std::terminate(); }
+        catch (...) { ReportApplicationWriteFailure(*Rsm, i); }
         Rsm->LastAppliedIndex = i;
         auto pending = PendingWriteTerms.find(i);
         if (pending != PendingWriteTerms.end() && pending->second == entry->Term) {
