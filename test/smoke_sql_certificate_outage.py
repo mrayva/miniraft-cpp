@@ -1,6 +1,10 @@
 """Five durable SQL nodes lose their leader and one follower; the new leader
 still compacts because every voter was certified while it was up
-(docs/compaction-certificate-design.md). Fault schedules live in C++ tests."""
+(docs/compaction-certificate-design.md). The three survivors are then
+restarted from disk without the other two, and the next leader compacts on
+the certificate it recovered. Here a carried-forward copy is always back in
+the log by the time a node stops; the narrower case where only the snapshot
+boundary (MRFTD009) holds it, and other fault schedules, live in C++ tests."""
 import os
 import pathlib
 import re
@@ -28,6 +32,8 @@ def main():
 
         def start(i):
             directory(i).mkdir(exist_ok=True)
+            if i in logs:
+                logs[i].close()
             logs[i] = (directory(i) / "server.log").open("a")
             # Line-buffered, so state changes reach the log as they happen.
             # stdbuf preloads a library, which sanitizer builds must allow.
@@ -49,6 +55,9 @@ def main():
         def boundary(i):
             path = directory(i) / f"sql_state.durable.{i}"
             return snapshot_boundary(path) if path.exists() else 0
+
+        def blocked(i, since=0):
+            return BLOCKED in log(i)[since:]
 
         def leader(after_term=0):
             for i in procs:
@@ -97,19 +106,36 @@ def main():
             follower = next(i for i in procs if i != first_leader)
             stop(follower)
             stop(first_leader)
-            new_leader, _ = wait("a new leader", lambda: leader(first_term), 40)
+            new_leader, new_term = wait("a new leader", lambda: leader(first_term), 40)
             before = boundary(new_leader)
             written = insert(new_leader, 1000, 60)
             # Two voters are down and have not answered in this term; only the
             # certificate lets the new leader compact.
             wait("the new leader to compact past the new writes",
                 lambda: boundary(new_leader) > before and boundary(new_leader) >= written - 20, 20)
-            assert BLOCKED not in log(new_leader), log(new_leader)
+            assert not blocked(new_leader), log(new_leader)
+            phase_one = f"leader {new_leader} compacted {before} -> {boundary(new_leader)}"
+
+            # Restart the three survivors from disk; the two stopped voters stay
+            # down, so they never answer in the new term either.
+            survivors = sorted(procs)
+            for i in survivors:
+                stop(i)
+            offsets = {i: len(log(i)) for i in survivors}
+            for i in survivors:
+                start(i)
+            restarted_leader, _ = wait("a leader after the restart", lambda: leader(new_term), 40)
+            before = boundary(restarted_leader)
+            written = insert(restarted_leader, 2000, 60)
+            wait("the restarted leader to compact past the new writes",
+                lambda: boundary(restarted_leader) > before and boundary(restarted_leader) >= written - 20, 20)
+            assert not blocked(restarted_leader, offsets[restarted_leader]), log(restarted_leader)
 
             output = "".join(log(i) for i in logs)
             assert "ERROR: AddressSanitizer" not in output and "runtime error:" not in output, output
-            print(f"SQL certificate CLI: leader {new_leader} compacted {before} -> "
-                  f"{boundary(new_leader)} with voters {follower} and {first_leader} down")
+            print(f"SQL certificate CLI: with voters {follower} and {first_leader} down, {phase_one}; "
+                  f"after restarting {survivors}, leader {restarted_leader} compacted {before} -> "
+                  f"{boundary(restarted_leader)}")
         except Exception:
             for i in logs:
                 print(f"--- node {i} ---\n{log(i)}", file=sys.stderr)
