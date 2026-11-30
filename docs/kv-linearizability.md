@@ -61,11 +61,13 @@ and `stale` (2) lets followers answer from their own state.
   leader. This shows the harness catches stale reads end to end, not only in
   the checker's self-check.
 - `leader` reads passed with seeds 1-10, including 14 leader pauses, but they
-  are not safe. A deterministic check (a 3-node `TCluster`: the leader is cut
-  off without ticking, the others elect a successor and commit an entry, then
-  the old leader receives a flags-0 read before any other message) gets a
-  successful answer from the deposed leader's older state. The library does
-  not prevent it, as the comment on `TCommandRequest::EFlags` says. With real
+  are not safe. `test_default_leader_read_is_stale_on_a_deposed_leader` (a
+  3-node `TCluster`: the leader is cut off without ticking, the others elect a
+  successor and commit an entry, then the old leader receives a flags-0 read
+  before any other message) gets a successful answer from the deposed leader's
+  older state. This is the documented semantics of default reads (see
+  [strong reads](strong-reads.md)); they stay a fast path, and the same test
+  checks that a consistent read in that position fails instead. With real
   servers the window is narrow: in twenty staged runs, a read queued on a
   paused leader while a successor committed a newer value was answered
   `Failed` (error 1) whenever the successor committed, because the resumed

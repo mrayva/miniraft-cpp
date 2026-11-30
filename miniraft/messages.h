@@ -273,9 +273,12 @@ struct TCommandRequest: public TMessage {
         ENone = 0,
         EWrite = 1, //
 
-        // read semantics, default: read from leader w/o ping check, possible stale reads if there are 2 leaders
+        // Read semantics. The default (no flag) reads on the node that believes it
+        // leads, without confirming that belief: a deposed leader that has not yet
+        // heard of its successor answers from its older state, so default reads
+        // are not linearizable (test_default_leader_read_is_stale_on_a_deposed_leader).
         EStale = 2, // stale read, can read from follower
-        EConsistent = 4, // strong consistent read (wait for pings, low latency, no stale read)
+        EConsistent = 4, // linearizable read: a quorum confirms leadership after the read arrives
         EForwarded = 8, // internal one-hop marker, independent of client cookies
     };
     uint32_t Flags = ENone;

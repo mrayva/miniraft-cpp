@@ -2,7 +2,13 @@
 
 This milestone fixes a reproduced stale-leader read bug in EConsistent and the
 KV example's --consistent mode. Default reads and explicit stale reads keep
-their previous weaker semantics.
+their previous weaker semantics: neither is linearizable. A default read is
+answered by whichever node believes it leads, without confirming that belief,
+so a deposed leader that has not yet heard of its successor answers from its
+older state (`test_default_leader_read_is_stale_on_a_deposed_leader`). The KV
+client sends default reads unless `--consistent` is given. Use consistent reads
+where linearizability matters; see also the
+[KV fault harness](kv-linearizability.md).
 
 ## Reproduced failure
 

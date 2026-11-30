@@ -1850,6 +1850,46 @@ void test_reordered_append_replies_keep_follower_progress(void**) {
     }
 }
 
+// Default (flags 0) reads are a documented fast path, not linearizable: the
+// leader answers without confirming it still leads. Leader 1 is cut off
+// without ticking while nodes 2 and 3 elect node 2, which commits a later
+// entry. A default read reaching node 1 before any other message is answered
+// from node 1's older state. A consistent read in the same position waits for
+// a quorum and fails once node 1 hears of the higher term.
+void test_default_leader_read_is_stale_on_a_deposed_leader(void**) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    const auto oldLast = cluster.Nodes[0]->GetLastIndex();
+    cluster.Isolated = {1};
+    cluster.Elect(2);
+    const auto latest = cluster.Nodes[1]->Append(NewHoldedMessage<TLogEntry>());
+    cluster.Replicate(2);
+    assert_true(cluster.Nodes[1]->GetVolatileState()->CommitIndex >= latest);
+    assert_true(latest > oldLast);
+    cluster.Packets.clear();
+    cluster.Isolated.clear();
+
+    TReadClient client(cluster.Nodes[0]);
+    client.Poll();
+    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    client.Read(11, TCommandRequest::ENone);
+    client.Poll();
+    assert_int_equal(client.Replies.size(), 1);
+    assert_int_equal(client.Replies[0].Cookie, 11);
+    assert_int_equal(client.Replies[0].Error, TCommandResponse::Success); // Stale: index 3 is committed.
+    assert_int_equal(client.Rsm->LastAppliedIndex, oldLast);
+
+    client.Read(12, TCommandRequest::EConsistent);
+    client.Poll();
+    assert_int_equal(client.Replies.size(), 1);
+    cluster.RoundTrip(1, 2);
+    client.Poll();
+    assert_int_equal(client.Replies.size(), 2);
+    assert_int_equal(client.Replies[1].Cookie, 12);
+    assert_true(client.Replies[1].Error != TCommandResponse::Success);
+}
+
 void test_even_cluster_partition_requires_majority(void**) {
     TCluster cluster(4);
     cluster.Elect(1);
@@ -2183,6 +2223,7 @@ int main() {
         cmocka_unit_test(test_partition_leader_replacement_and_heal),
         cmocka_unit_test(test_stale_isolated_candidate_cannot_raise_live_voter_terms),
         cmocka_unit_test(test_even_cluster_partition_requires_majority),
+        cmocka_unit_test(test_default_leader_read_is_stale_on_a_deposed_leader),
         cmocka_unit_test(test_reordered_append_replies_keep_follower_progress),
         cmocka_unit_test(test_failed_application_write_is_reported_and_retried),
         cmocka_unit_test(test_follower_restarted_without_storage_catches_up),
