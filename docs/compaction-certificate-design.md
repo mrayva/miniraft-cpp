@@ -197,7 +197,8 @@ leader stops after compacting and before its copy commits. Such a node, once
 leader, falls back to the rules before this change until it hears from every
 voter in its term and writes a fresh certificate
 (`test_restart_after_compacting_past_the_certificate_falls_back`). Closing the
-window needs the certificate in snapshot metadata (see above).
+window needs the certificate to be stored with the snapshot; see "Closing the
+restart window".
 
 ### Failure behaviour
 
@@ -209,6 +210,84 @@ Everything new fails towards today's behaviour:
 - a leader change before a new certificate commits: the previous one is still
   usable from the log or from memory, unless the nodes restarted after
   compacting past it.
+
+## Closing the restart window (proposal, not implemented)
+
+The fix is to store the newest committed certificate at or below the snapshot
+index together with the snapshot, and to seed `TRaft`'s in-memory certificate
+from it when a node starts. Earlier releases need not interoperate, so neither
+option below needs capability negotiation. There are two ways to do it.
+
+### Option A: in the snapshot image
+
+Add the certificate to `TSnapshot` and its encoding, so that every path that
+moves a snapshot carries it: local compaction, InstallSnapshot transfer,
+manifest transfer, and both durable stores' sidecars.
+
+What changes:
+
+- `miniraft/snapshot.h` and `.cpp`: a `TSnapshot` field, kept by
+  `operator==`, `SnapshotMetadataOnly`, `PreserveStableSnapshotIdentity` and
+  `Validate`; `EncodeSnapshotMetadata` and `DecodeSnapshotImpl` write and read
+  it. `CaptureSnapshot` fills it from
+  `TRaft::GetNewestCompactionCertificate()`.
+- Format identifiers. A format is named by its 8-byte magic, and the 22
+  `MRFTS001` to `MRFTS022` values are combinations of configuration kind
+  (legacy, stable or joint), lineage or history size (none, lineage, 32, 256 or
+  1024 transitions) and streamed or not. An optional certificate doubles that
+  to 44 magics. Alternatively, one new versioned container (for example
+  `MRFTS100`) could carry those choices as flag bits plus optional sections.
+  The second is cleaner but rewrites the encoder and decoder.
+- `miniraft/raft.cpp`: `IsSupportedSnapshotMagicPrefix` and
+  `SnapshotNeedsJointElectionFence` list every magic and need the new ones.
+  `CreateInstallSnapshot` keeps one cached encoding per history limit, so no
+  new cache is needed. The constructor and the snapshot install path seed the
+  in-memory certificate.
+- `miniraft/durable.cpp` and `miniraft/persist.cpp`: no format change. The
+  sidecars store the encoded snapshot, or only its metadata when an application
+  generation is used, and both go through the same encoder. The size-checked
+  minimum image (44 bytes) is unaffected.
+- Tests that assert magics or exact encoded sizes: `test_configuration.cpp`
+  (28 references), `test_compaction.cpp` (9), `test_snapshots.cpp` (7) and
+  `test_learners.cpp` (6).
+
+A snapshot from the leader also brings its certificate with it, so a follower
+does not depend on the leader's next copy. With this option, carrying copies
+forward after compaction could be dropped.
+
+### Option B: in each node's storage, beside the snapshot boundary
+
+Leave snapshot images alone. When a node installs a snapshot, it hands its
+newest certificate to storage, and storage persists the encoded entry
+atomically with the snapshot boundary.
+
+What changes:
+
+- `IState` (`miniraft/state.h`): the three `InstallRaftSnapshot` overloads
+  take an optional certificate entry, and a new getter returns it.
+  `TState` keeps it in memory.
+- `miniraft/durable.cpp`: a new snapshot record version after
+  `MRFTD008` (`ApplicationGenerationMagic`), written and recovered with the
+  boundary, and the corresponding updates to `test_durable.cpp` (16 references
+  to `MRFTD` and `MRFTL` magics).
+- `miniraft/persist.cpp`: `MRFTL007` metadata after `MRFTL006`, plus
+  `test_persist_recovery.cpp` (13 references).
+- `miniraft/raft.cpp`: pass the certificate at both `InstallRaftSnapshot`
+  calls and seed from storage in the constructor.
+
+A follower that installs the leader's snapshot persists only the certificate
+it had already seen. The leader's next copy, written after its compaction,
+still brings the newest one. Leaders keep carrying copies forward.
+
+### Recommendation
+
+Option B. It closes the restart window with two storage version bumps and an
+`IState` change, and touches no wire or snapshot format. Option A is
+structurally nicer, since a snapshot would describe all Raft state through its
+index, but its cost is the snapshot format: 22 more magics or a new container.
+The only additional gap it closes is a follower that installs a snapshot and
+restarts before the leader's next copy commits. Choose A if the snapshot format
+is going to be reworked anyway.
 
 ## Remaining risk
 
