@@ -60,14 +60,17 @@ and `stale` (2) lets followers answer from their own state.
   about 17 000 operations each): followers apply each write slightly after the
   leader. This shows the harness catches stale reads end to end, not only in
   the checker's self-check.
-- `leader` reads passed with seeds 1-10, including 14 leader pauses. A staged
-  version of the scenario explains it: twenty times, a read was queued on a
-  paused leader while a successor committed a newer value; whenever the
-  successor committed (17 times) the old leader answered `Failed` (error 1)
-  after resuming, never the old value, and otherwise it answered with the
-  newer value. The read is dropped when the resumed leader learns it was
-  deposed. The library still documents this path as possibly stale, so these
-  runs are evidence for the schedules tried, not a guarantee.
+- `leader` reads passed with seeds 1-10, including 14 leader pauses, but they
+  are not safe. A deterministic check (a 3-node `TCluster`: the leader is cut
+  off without ticking, the others elect a successor and commit an entry, then
+  the old leader receives a flags-0 read before any other message) gets a
+  successful answer from the deposed leader's older state. The library does
+  not prevent it, as the comment on `TCommandRequest::EFlags` says. With real
+  servers the window is narrow: in twenty staged runs, a read queued on a
+  paused leader while a successor committed a newer value was answered
+  `Failed` (error 1) whenever the successor committed, because the resumed
+  server handled the successor's traffic or a tick before the read. Use
+  `consistent` reads where linearizability matters.
 - `consistent` reads passed with seeds 1-4 and 9-10, including leader pauses.
 
 ## Limits
