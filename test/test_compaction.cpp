@@ -6526,6 +6526,54 @@ void test_compaction_certificate_survives_durable_restart(void**) {
     (void)cluster.Nodes[0]->Compact();
 }
 
+// The documented window: every node compacts past the certificate and the
+// leader stops before its carried-forward copy commits. After a restart no node
+// holds one, compaction falls back to the old rules, and the next leader
+// certifies afresh once every voter answers.
+void test_restart_after_compacting_past_the_certificate_falls_back(void**) {
+    TFiles files;
+    TCluster cluster({}, 5);
+    const auto name = [&](uint32_t id) { return files.Name + "-" + std::to_string(id); };
+    for (uint32_t id = 1; id <= 5; ++id) cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
+    cluster.Elect(1); cluster.Pump(1);
+    const auto original = CommitCertificate(cluster, 1);
+    cluster.Write(1, "past", "certificate"); cluster.Pump(1);
+    // Followers compact on the leader's barrier, then the leader compacts and
+    // stops before it ticks again, so no copy is appended.
+    for (uint32_t id = 2; id <= 5; ++id) {
+        assert_true(cluster.Nodes[id - 1]->CheckCompactionMembershipReadiness().Ready());
+        (void)cluster.Nodes[id - 1]->Compact();
+    }
+    (void)cluster.Nodes[0]->Compact();
+    for (uint32_t id = 1; id <= 5; ++id)
+        assert_true(cluster.Nodes[id - 1]->GetState()->SnapshotIndex >= original.first);
+    cluster.Packets.clear();
+    for (uint32_t id = 1; id <= 5; ++id) { cluster.Processors[id - 1].reset(); cluster.Nodes[id - 1].reset(); }
+    for (uint32_t id = 1; id <= 5; ++id) cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
+    for (uint32_t id = 1; id <= 5; ++id)
+        assert_false(cluster.Nodes[id - 1]->GetNewestCompactionCertificate().has_value());
+
+    // Voter 5 is down: today's rule blocks compaction and nothing is certified.
+    cluster.Isolated = {5};
+    cluster.Elect(2); cluster.Pump(2);
+    cluster.Write(2, "after", "restart");
+    assert_false(cluster.Nodes[1]->GetNewestCompactionCertificate().has_value());
+    const auto readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
+    assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{5}));
+    Reject([&] { (void)cluster.Nodes[1]->Compact(); });
+
+    // Voter 5 answers: the leader certifies every voter in its own term.
+    cluster.Isolated.clear(); cluster.Pump(2); cluster.Pump(2);
+    const auto fresh = cluster.Nodes[1]->GetNewestCompactionCertificate();
+    assert_true(fresh && fresh->second.Voters.size() == 5);
+    assert_int_equal(fresh->second.ObservedTerm, cluster.Nodes[1]->GetState()->CurrentTerm);
+    assert_true(fresh->first <= cluster.Nodes[1]->GetVolatileState()->CommitIndex);
+    for (uint32_t id = 1; id <= 5; ++id)
+        assert_true(cluster.Nodes[id - 1]->GetNewestCompactionCertificate() == fresh);
+    assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+    (void)cluster.Nodes[1]->Compact();
+}
+
 // 8. Certificates are Raft metadata only.
 void test_application_never_sees_a_compaction_certificate(void**) {
     TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
@@ -6663,6 +6711,7 @@ int main() {
         cmocka_unit_test(test_compaction_certificate_codec),
         cmocka_unit_test(test_compaction_certificate_for_another_configuration_or_malformed_is_not_used),
         cmocka_unit_test(test_compaction_certificate_survives_durable_restart),
+        cmocka_unit_test(test_restart_after_compacting_past_the_certificate_falls_back),
         cmocka_unit_test(test_application_never_sees_a_compaction_certificate),
         cmocka_unit_test(test_compaction_certificate_expires_after_its_term_age),
         cmocka_unit_test(test_leader_change_mid_snapshot_rejects_old_chunks),

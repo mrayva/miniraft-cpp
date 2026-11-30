@@ -189,7 +189,9 @@ durable sidecar and transfer handling.
 
 The window this leaves: if the leader stops after compacting and before its new
 certificate commits, followers that have also compacted past the old one lose
-it on restart. They then fall back to the rules before this change.
+it on restart. They then fall back to the rules before this change, until a
+leader hears from every voter in its term and writes a fresh certificate
+(`test_restart_after_compacting_past_the_certificate_falls_back`).
 
 ### Failure behaviour
 
@@ -246,7 +248,9 @@ Deterministic `TCluster` cases in `test/test_compaction.cpp` (tests 3 and 7 use
 6. Encoding round trips and every corruption is detected; a certificate for
    another configuration is ignored; a malformed one is refused by
    `TRaft::Append` and by followers.
-7. Durable restart of every node keeps the certificate usable.
+7. Durable restart of every node keeps the certificate usable; a restart
+   after every node compacted past it, before a copy committed, falls back and
+   recovers once every voter answers.
 8. The application never sees a certificate entry, and idempotency decoders
    still reject the flag.
 9. Expiry: at exactly its age limit the certificate still counts, and one term
