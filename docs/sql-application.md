@@ -60,6 +60,9 @@ Other execution errors, and any BEGIN, rollback, metadata or COMMIT failure, thr
 without advancing memory. The entry stays unapplied: `TRaftServer` logs the
 `TApplicationWriteError` and retries it on later ticks, so a busy or locked
 database recovers without a restart, and nothing uncertain is acknowledged.
+`test/smoke_sql_busy_retry.py` locks a running server's database from another
+connection, then checks that the write is reported once, the server keeps
+running, and the write applies and reads back once the lock is released.
 A scope guard attempts rollback during unwinding. SQLite can itself roll back a
 transaction, so cleanup checks [autocommit state](https://www.sqlite.org/c3ref/get_autocommit.html)
 before issuing ROLLBACK. A crash between rolling back a rejected payload and
