@@ -6,7 +6,7 @@ This fork and `resetius/miniraft-cpp` diverged at `a2848b8` ("Index starts from
 This page records the last review of both, so the next one starts where it
 stopped.
 
-Last reviewed (2026-11-30):
+Last reviewed (2026-11-30, updated later that day):
 
 | Repository | Upstream head | Upstream commits since the fork point | Fork commits |
 |---|---|---|---|
@@ -56,6 +56,18 @@ as `563fcc1`, `419fe24`, `01c1ffd`, `e9cfb89`, `e9e2fd5`, `d2258b2`, `ec5f849`,
 - `619d810`: a CI job that checks text and commit messages. Worth adding only
   before sending more pull requests upstream.
 
+### Found here, not in upstream
+
+The [KV fault harness](kv-linearizability.md) found two problems that upstream
+has not addressed in the same form; upstream should take them if it has the
+same code:
+
+| Local | What |
+|---|---|
+| `4d13b18` | `TSerializedRaftWorker` destroyed finished jobs on the worker thread. A job that held the last reference to a closed connection's `TNode` ran its destructor there, which closed the socket and changed the poller's event lists from the wrong thread; servers crashed about once in 15-20 idempotent runs (SIGSEGV in `WakeupReadyHandles`). Finished jobs are now released on the poller thread (`ReleaseFinishedJobs`). |
+| `fdd5ea9` | A failed capability negotiation made the next peer connection skip its probe and keep the legacy forwarding format for its whole life, so followers refused forwarded idempotent writes with `Unsupported` for as long as it lasted. Such a connection is now shut down and re-probed after the negotiation timeout. |
+| `048cddc` | After a leader change, idempotent writes were refused until every voter had answered the new leader. The compaction certificate now records idempotent support, so a certified voter that is down no longer blocks them. Upstream has neither certificates nor this check in the same form. |
+
 ### Reporting application failures
 
 `0a458cc` reports an `IRsm::Write` failure to the embedder instead of
@@ -73,12 +85,13 @@ applied. Storage failures (`e537bc9`, `cb80b17`) still terminate here.
 | Upstream | Local | What |
 |---|---|---|
 | `4b2302e` | `98e759c` | Sockets are closed on exec (`SOCK_CLOEXEC` at creation, `FD_CLOEXEC` in `TSocketOps::Setup` for every socket). |
+| `0e8e084` | `ac358ba` | A closed socket's descriptor is closed by the poller after its registration is removed (`TPollerBase::Close`, applied in `Reset()`), not before. Reimplemented on the fork's poller, which lacks upstream's cancellation changes. ThreadSanitizer found the race in miniraft: the Raft worker reopened the number for a durable-state file while the poller still removed the old registration. |
 
 ### Already covered here
 
 | Upstream | Where |
 |---|---|
-| `e1ca530` Stale handles in poller, `0e8e084` close after removing registrations | `f326e02`: `RemoveEvent` drops queued changes and ready handles for the descriptor, so closing first cannot affect a reused descriptor |
+| `e1ca530` Stale handles in poller | `f326e02`: `RemoveEvent` drops queued changes and ready handles for the descriptor |
 | `45c931a` Report connect errors | `41767ad` and the `SO_ERROR` check in `TSocket::Connect` |
 | `5ad2ad3` Keep accepting after transient errors | the accept loop in `TRaftServer` logs and continues |
 
