@@ -16,6 +16,10 @@ constexpr size_t VoterBytes = 4 + 4 + 8;
 constexpr size_t ChecksumBytes = 4;
 constexpr uint32_t InstallSnapshotBit = 1u << 0;
 constexpr uint32_t ApplicationSnapshotInstallBit = 1u << 1;
+constexpr uint32_t IdempotentLogEntriesBit = 1u << 2;
+constexpr uint32_t IdempotencyControlEntriesBit = 1u << 3;
+constexpr uint32_t KnownVoterBits = InstallSnapshotBit | ApplicationSnapshotInstallBit |
+    IdempotentLogEntriesBit | IdempotencyControlEntriesBit;
 
 [[noreturn]] void Invalid(const char* message) {
     throw std::invalid_argument(message);
@@ -45,7 +49,8 @@ void Validate(const TCompactionCertificate& certificate, uint64_t term) {
         Invalid("Invalid compaction certificate");
     uint32_t previous = 0;
     for (const auto& voter : certificate.Voters) {
-        if (!voter.Id || voter.Id <= previous || voter.MaxSnapshotBytes > TSnapshot::MaxStreamedBytes)
+        if (!voter.Id || voter.Id <= previous || voter.MaxSnapshotBytes > TSnapshot::MaxStreamedBytes ||
+            (voter.IdempotencyControlEntries && !voter.IdempotentLogEntries))
             Invalid("Invalid compaction certificate voter");
         previous = voter.Id;
     }
@@ -72,7 +77,9 @@ TMessageHolder<TLogEntry> EncodeCompactionCertificateLogEntry(
     for (const auto& voter : certificate.Voters) {
         Put(bytes, voter.Id, 4);
         Put(bytes, (voter.InstallSnapshot ? InstallSnapshotBit : 0u) |
-            (voter.ApplicationSnapshotInstall ? ApplicationSnapshotInstallBit : 0u), 4);
+            (voter.ApplicationSnapshotInstall ? ApplicationSnapshotInstallBit : 0u) |
+            (voter.IdempotentLogEntries ? IdempotentLogEntriesBit : 0u) |
+            (voter.IdempotencyControlEntries ? IdempotencyControlEntriesBit : 0u), 4);
         Put(bytes, voter.MaxSnapshotBytes, 8);
     }
     Put(bytes, NSnapshotCodec::Checksum(bytes), 4);
@@ -110,10 +117,12 @@ TCompactionCertificate DecodeCompactionCertificateLogEntry(TMessageHolder<TLogEn
         TCompactionCertificateVoter voter;
         voter.Id = uint32_t(reader.Take(4));
         const auto flags = reader.Take(4);
-        if (flags & ~uint64_t(InstallSnapshotBit | ApplicationSnapshotInstallBit))
+        if (flags & ~uint64_t(KnownVoterBits))
             Invalid("Unknown compaction certificate voter flags");
         voter.InstallSnapshot = flags & InstallSnapshotBit;
         voter.ApplicationSnapshotInstall = flags & ApplicationSnapshotInstallBit;
+        voter.IdempotentLogEntries = flags & IdempotentLogEntriesBit;
+        voter.IdempotencyControlEntries = flags & IdempotencyControlEntriesBit;
         voter.MaxSnapshotBytes = reader.Take(8);
         certificate.Voters.push_back(voter);
     }

@@ -33,6 +33,8 @@ import argparse
 import asyncio
 import os
 import random
+import glob
+import resource
 import re
 import shutil
 import signal
@@ -145,8 +147,13 @@ class Cluster:
         # preloads a library, which sanitizer builds must allow.
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = ":".join(filter(None, [env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"]))
+        def allow_core():
+            # A crash leaves a core file in the server's directory for gdb.
+            _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+            resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
         self.procs[i] = subprocess.Popen(
-            ["stdbuf", "-oL", "-eL", *self.args(i)], cwd=directory, stdout=log, stderr=log, env=env)
+            ["stdbuf", "-oL", "-eL", *self.args(i)], cwd=directory, stdout=log, stderr=log, env=env,
+            preexec_fn=allow_core)
         self.expected_down.discard(i)
 
     def leader(self):
@@ -190,11 +197,21 @@ class Cluster:
         for link in self.links.values():
             link.set_cut(False)
 
-    def check_alive(self):
+    def check_alive(self, phase="run"):
         for i, proc in self.procs.items():
             if i not in self.expected_down and proc.poll() is not None:
-                self.crashes.append((i, proc.returncode))
+                self.crashes.append((i, proc.returncode, phase))
                 self.expected_down.add(i)
+
+    def backtraces(self):
+        """gdb backtraces from core files left by crashed servers."""
+        out = []
+        for i in sorted({crash[0] for crash in self.crashes}):
+            for core in glob.glob(os.path.join(self.workdir, f"n{i}", "core*")):
+                result = subprocess.run(["gdb", "-batch", "-ex", "thread apply all bt 30", self.binary, core],
+                                        capture_output=True, text=True, timeout=120)
+                out.append(f"--- n{i} {core}\n{result.stdout[-6000:]}")
+        return out
 
     def stop_all(self):
         for i in list(self.paused):
@@ -550,11 +567,11 @@ async def run(args):
              for n in range(CLIENTS)]
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
     await asyncio.gather(*tasks)
-    cluster.check_alive()
+    cluster.check_alive("after the run")
     cluster.stop_all()
     for i, proc in cluster.procs.items():
         if proc.returncode not in (0, -signal.SIGTERM, -signal.SIGKILL) and i not in cluster.expected_down:
-            cluster.crashes.append((i, proc.returncode))
+            cluster.crashes.append((i, proc.returncode, "shutdown"))
 
     sanitizer = []
     for i in cluster.ports:
@@ -592,7 +609,9 @@ async def run(args):
         for problem in stats.protocol_errors[:10]:
             print(f"  protocol error {problem}")
     if cluster.crashes:
-        log(f"servers exited unexpectedly: {cluster.crashes}")
+        log(f"servers exited unexpectedly (id, status, phase): {cluster.crashes}")
+        for trace in cluster.backtraces():
+            print(trace)
     if sanitizer:
         log(f"sanitizer reports in servers: {sanitizer}")
     if bad:

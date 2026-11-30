@@ -981,6 +981,7 @@ private:
     // The newest committed certificate, if it describes the current committed
     // stable configuration and its voters and has not expired.
     const TCompactionCertificate* UsableCompactionCertificate() const;
+    bool MembersSupportIdempotentEntries(bool control) const;
     void RefreshCompactionCertificate() const;
     // Leader, after compacting past its newest certificate: append one from
     // this term's responses, or carry the usable one forward.

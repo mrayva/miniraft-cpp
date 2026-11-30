@@ -91,16 +91,27 @@ show as an old value reappearing.
 Four 60 s seeds (about 33 000 operations) passed: every write resolved, no
 protocol errors, every key linearizable.
 
-They also exposed an availability gap. After a leader change, the new leader
-refuses idempotent writes with `Unsupported` (5) until every voter has answered
-it in the new term (`TRaft::CanAppendIdempotentLogEntries`), so a voter that
-stays down blocks idempotent writes although a majority is up. Killing the
-leader of five nodes and keeping it down for 6 s gave `Unsupported` from the
-surviving nodes for the whole outage; writes succeeded about one second after
-the old leader returned. Followers also answer `Unsupported` while their link
-to a new leader has not negotiated sessionized forwarding. Both are refusals
-before the log, so retrying the same sequence is correct, and the harness
-records them per reason (`error 5` was the largest share of retries).
+They also exposed an availability gap, since fixed. After a leader change, the
+new leader refused idempotent writes with `Unsupported` (5) until every voter
+had answered it in the new term, so a voter that stayed down blocked
+idempotent writes although a majority was up: killing the leader of five nodes
+and keeping it down gave `Unsupported` for the whole outage. The compaction
+certificate now records each voter's idempotent support, and the leader
+accepts a certified voter that has not answered yet (see
+[compaction certificates](compaction-certificate-design.md)). With the old
+leader down, writes now succeed about 0.4 s after the kill. Over the same four
+seeds, throughput rose from 7 222-9 528 to 9 951-11 768 successful operations,
+and `Unsupported` retries fell to 122-870 per run; the rest are `Failed` (no
+leader yet, or a forward that failed) and refused connections to killed
+servers. Followers still answer `Unsupported` briefly while their link to a new
+leader renegotiates sessionized forwarding; that is a refusal before the log,
+so retrying the same sequence is correct.
+
+One of those four runs reported server 2 exiting with SIGSEGV; the harness
+could not tell whether during the run or at shutdown, and fourteen further runs
+(release and ASan, including the same seed) did not reproduce it. The harness
+now records the phase of an unexpected exit, enables core dumps for the
+servers, and prints a gdb backtrace from any core file.
 
 ## Limits
 

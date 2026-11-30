@@ -3337,7 +3337,8 @@ void TRaft::MaybeAppendCompactionCertificate() {
         if (voter == Id) {
             observed.Voters.push_back({Id, State->SupportsInstallSnapshot(),
                 LocalApplicationSnapshotInstallSupport,
-                std::min(LocalSnapshotReceiveLimit(false), LocalSnapshotReceiveLimit(true))});
+                std::min(LocalSnapshotReceiveLimit(false), LocalSnapshotReceiveLimit(true)),
+                LocalIdempotentLogSupport, LocalIdempotentLogSupport});
             continue;
         }
         const auto capability = VolatileState->PeerCapabilities.find(voter);
@@ -3350,7 +3351,9 @@ void TRaft::MaybeAppendCompactionCertificate() {
             complete = false;
             break;
         }
-        observed.Voters.push_back({voter, true, true, capability->second.MaxSnapshotBytes});
+        observed.Voters.push_back({voter, true, true, capability->second.MaxSnapshotBytes,
+            capability->second.IdempotentLogEntries,
+            capability->second.IdempotentLogEntries && capability->second.IdempotencyControlEntries});
     }
 
     // Facts observed this term restart the age; otherwise carry the usable
@@ -3631,38 +3634,48 @@ void TRaft::FlushLog() {
     if (StateName == EState::LEADER) AdvanceLeaderCommit();
 }
 
-bool TRaft::CanAppendIdempotentLogEntries() const {
+// Every member must store idempotent entries. A member that answered in this
+// term is judged by that answer. A voter that has not, for example one that is
+// down across an election, may instead be vouched for by the usable committed
+// compaction certificate, as compaction readiness is. Learners always need a
+// current answer: certificates describe voters only.
+bool TRaft::MembersSupportIdempotentEntries(bool control) const {
     if (!LocalIdempotentLogSupport) return false;
     std::vector<uint32_t> members = Voters;
     members.insert(members.end(), Learners.begin(), Learners.end());
     std::sort(members.begin(), members.end());
     members.erase(std::unique(members.begin(), members.end()), members.end());
+    const TCompactionCertificate* certificate = nullptr;
+    bool certificateLoaded = false;
     for (auto id : members) {
         if (id == Id) continue;
         const auto capability = VolatileState->PeerCapabilities.find(id);
-        if (capability == VolatileState->PeerCapabilities.end() ||
-            capability->second.Term != State->CurrentTerm || !capability->second.IdempotentLogEntries)
+        if (capability != VolatileState->PeerCapabilities.end() &&
+                capability->second.Term == State->CurrentTerm) {
+            if (!capability->second.IdempotentLogEntries ||
+                (control && !capability->second.IdempotencyControlEntries))
+                return false;
+            continue;
+        }
+        if (!IsVoter(id)) return false;
+        if (!certificateLoaded) {
+            certificate = UsableCompactionCertificate();
+            certificateLoaded = true;
+        }
+        const auto* certified = certificate ? certificate->Find(id) : nullptr;
+        if (!certified || !certified->IdempotentLogEntries ||
+            (control && !certified->IdempotencyControlEntries))
             return false;
     }
     return true;
 }
 
+bool TRaft::CanAppendIdempotentLogEntries() const {
+    return MembersSupportIdempotentEntries(false);
+}
+
 bool TRaft::CanAppendIdempotencyControlEntries() const {
-    if (!LocalIdempotentLogSupport) return false;
-    std::vector<uint32_t> members = Voters;
-    members.insert(members.end(), Learners.begin(), Learners.end());
-    std::sort(members.begin(), members.end());
-    members.erase(std::unique(members.begin(), members.end()), members.end());
-    for (auto id : members) {
-        if (id == Id) continue;
-        const auto capability = VolatileState->PeerCapabilities.find(id);
-        if (capability == VolatileState->PeerCapabilities.end() ||
-            capability->second.Term != State->CurrentTerm ||
-            !capability->second.IdempotentLogEntries ||
-            !capability->second.IdempotencyControlEntries)
-            return false;
-    }
-    return true;
+    return MembersSupportIdempotentEntries(true);
 }
 
 void TRaft::RequireLiveConfigurationStorage() const {

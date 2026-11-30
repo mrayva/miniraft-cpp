@@ -8,15 +8,19 @@
 #include <string_view>
 #include <vector>
 
-// Snapshot-install capabilities that a leader observed directly from every
-// voter of one committed stable configuration in one term. Committed to the
-// log so that later leaders can compact while such a voter is unreachable;
-// see docs/compaction-certificate-design.md.
+// Snapshot-install and idempotent-entry capabilities that a leader observed
+// directly from every voter of one committed stable configuration in one term.
+// Committed to the log so that later leaders can compact, and append idempotent
+// entries, while such a voter is unreachable; see
+// docs/compaction-certificate-design.md.
 struct TCompactionCertificateVoter {
     uint32_t Id = 0;
     bool InstallSnapshot = false;
     bool ApplicationSnapshotInstall = false;
     uint64_t MaxSnapshotBytes = 0;
+    // Older certificates carry neither bit, which reads as "not observed".
+    bool IdempotentLogEntries = false;
+    bool IdempotencyControlEntries = false;
     bool operator==(const TCompactionCertificateVoter&) const = default;
 };
 

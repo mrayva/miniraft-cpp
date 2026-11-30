@@ -64,7 +64,7 @@ observed directly in one term:
 | Version | 1, so later versions can extend the record |
 | ConfigurationIndex, ConfigurationTerm | The committed stable configuration it applies to (0, 0 for the initial voter set) |
 | ObservedTerm | The leader term in which the facts were observed |
-| Voter count, then per voter | ID, `InstallSnapshot`, `ApplicationSnapshotInstall` (flag bits), `MaxSnapshotBytes` |
+| Voter count, then per voter | ID, flag bits `InstallSnapshot`, `ApplicationSnapshotInstall`, `IdempotentLogEntries`, `IdempotencyControlEntries`, then `MaxSnapshotBytes` |
 | Checksum | CRC32 over the above, as other control records use |
 
 Integers are little-endian. Decoding rejects an unknown version or flag bit, a
@@ -74,6 +74,17 @@ later than the entry's term, trailing bytes and a checksum mismatch.
 It lists every voter of that configuration, including the leader itself, and is
 issued only when all of the current rules (1 to 4) hold for every voter. A
 voter whose facts are unknown is never written into a certificate.
+
+The two idempotent bits record whether each voter advertised idempotent log
+and idempotency control entries when the facts were observed (control implies
+log entries). `TRaft::CanAppendIdempotentLogEntries` and
+`CanAppendIdempotencyControlEntries` accept a voter that has not answered in
+the current term if the usable certificate sets its bit, so a voter that is
+down across an election no longer blocks idempotent writes; a current answer
+still takes precedence, and learners always need one. Certificates written
+before the bits existed decode with both clear and vouch for nothing.
+`test_certificate_lets_new_leader_append_idempotent_entries_while_a_voter_is_down`
+and `test_compaction_certificate_idempotent_bits` cover both.
 
 ### Carrier
 

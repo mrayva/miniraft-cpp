@@ -6299,6 +6299,58 @@ void test_certificate_before_first_compaction_covers_a_voter_that_is_down(void**
     (void)cluster.Nodes[1]->Compact();
 }
 
+// A voter down across an election no longer blocks idempotent entries when the
+// committed certificate recorded its support; a fresh answer still overrides it.
+void test_certificate_lets_new_leader_append_idempotent_entries_while_a_voter_is_down(void**) {
+    for (uint64_t maxAge : {uint64_t(8), uint64_t(0)}) {
+        TCluster cluster({}, 5, false, TSnapshot::MaxBytes, {}, false, false, maxAge);
+        for (auto& node : cluster.Nodes) node->SetLocalIdempotentLogSupport(true);
+        cluster.Elect(1); cluster.Pump(1);
+        assert_true(cluster.Nodes[0]->CanAppendIdempotentLogEntries());
+        if (maxAge) {
+            const auto certificate = cluster.Nodes[0]->GetNewestCompactionCertificate();
+            assert_true(certificate.has_value());
+            for (const auto& voter : certificate->second.Voters)
+                assert_true(voter.IdempotentLogEntries && voter.IdempotencyControlEntries);
+        }
+        cluster.Isolated = {1, 5};
+        cluster.Elect(2); cluster.Pump(2);
+        auto& leader = *cluster.Nodes[1];
+        if (!maxAge) {
+            // Without certificates, voters 1 and 5 must answer in this term.
+            assert_false(leader.CanAppendIdempotentLogEntries());
+            assert_false(leader.CanAppendIdempotencyControlEntries());
+            continue;
+        }
+        assert_true(leader.CanAppendIdempotentLogEntries());
+        assert_true(leader.CanAppendIdempotencyControlEntries());
+        // Voter 5 returns without idempotent support: its answer overrides the
+        // certificate.
+        cluster.Restart(5);
+        cluster.Isolated = {1};
+        cluster.Pump(2);
+        assert_false(leader.CanAppendIdempotentLogEntries());
+        assert_false(leader.CanAppendIdempotencyControlEntries());
+    }
+}
+
+// Idempotent support travels in two voter flag bits. A certificate written
+// before they existed decodes as "not observed".
+void test_compaction_certificate_idempotent_bits(void**) {
+    TCompactionCertificate certificate{.ObservedTerm = 3, .Voters = {
+        {1, true, true, 1 << 20, true, true}, {2, true, true, 1 << 20, true, false},
+        {3, true, false, 2 << 20}}};
+    assert_true(DecodeCompactionCertificateLogEntry(
+        EncodeCompactionCertificateLogEntry(certificate, 3)) == certificate);
+    auto invalid = certificate;
+    invalid.Voters[2].IdempotencyControlEntries = true; // Control without log entries.
+    Reject([&] { (void)EncodeCompactionCertificateLogEntry(invalid, 3); });
+    // An older encoding (no idempotent bits) still decodes.
+    const TCompactionCertificate older{.ObservedTerm = 3, .Voters = {{1, true, true, 1 << 20}}};
+    const auto decoded = DecodeCompactionCertificateLogEntry(EncodeCompactionCertificateLogEntry(older, 3));
+    assert_false(decoded.Voters[0].IdempotentLogEntries || decoded.Voters[0].IdempotencyControlEntries);
+}
+
 // 2. A voter that answers again is judged by its answer, not the certificate.
 void test_fresh_reply_overrides_compaction_certificate(void**) {
     {
@@ -6974,6 +7026,8 @@ int main() {
         cmocka_unit_test(test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises),
         cmocka_unit_test(test_certificate_lets_new_leader_compact_while_a_voter_is_down),
         cmocka_unit_test(test_certificate_before_first_compaction_covers_a_voter_that_is_down),
+        cmocka_unit_test(test_certificate_lets_new_leader_append_idempotent_entries_while_a_voter_is_down),
+        cmocka_unit_test(test_compaction_certificate_idempotent_bits),
         cmocka_unit_test(test_voter_shrunk_offline_is_probed_not_sent_a_snapshot),
         cmocka_unit_test(test_fresh_reply_overrides_compaction_certificate),
         cmocka_unit_test(test_compaction_certificate_does_not_cover_a_later_configuration),
