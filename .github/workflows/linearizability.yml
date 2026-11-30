@@ -88,3 +88,38 @@ jobs:
             ${{ runner.temp }}/kv-faults/*/core*
             build/examples/kv
           if-no-files-found: ignore
+  kv-faults-tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev
+      # ThreadSanitizer's memory layout needs fewer mmap randomization bits than
+      # recent runner kernels use, or it aborts with "unexpected memory mapping".
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: >-
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS=-fsanitize=thread -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread
+      - run: cmake --build build-tsan --target kv --parallel 2
+      - name: Idempotent KV fault run under ThreadSanitizer
+        env:
+          SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
+          TSAN_OPTIONS: halt_on_error=0
+        run: |
+          echo "fault schedule seed: $SEED (ThreadSanitizer, idempotent writes)"
+          python3 tools/faults/kv_linearizability.py --binary build-tsan/examples/kv --idempotent \
+            --seconds 30 --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-tsan"
+      - name: No ThreadSanitizer reports in any server log
+        run: |
+          if grep -l "WARNING: ThreadSanitizer" "$RUNNER_TEMP"/kv-faults-tsan/*/server.log; then
+            echo "ThreadSanitizer reported races in the servers above"
+            exit 1
+          fi
+      - name: Upload server logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kv-faults-tsan
+          path: ${{ runner.temp }}/kv-faults-tsan/*/server.log
+          if-no-files-found: ignore

@@ -39,6 +39,11 @@ once with `--idempotent`. The seed is the run number followed by the attempt
 replays a given schedule. Cores stay in each server's directory
 (`kernel.core_pattern=core`), the harness prints gdb backtraces from them, and
 server logs, cores and the `kv` binary are uploaded when a run fails.
+A third job, `kv-faults-tsan`, builds `kv` with `-fsanitize=thread` and runs
+the idempotent harness for 30 s with `TSAN_OPTIONS=halt_on_error=0`; it fails
+if any server log contains a ThreadSanitizer warning (the harness also fails
+the run and prints sanitizer reports by server and kind, with each distinct
+`SUMMARY:` line). Both crash fixes above were found this way.
 
 ## Results (2026-11-30)
 

@@ -588,13 +588,21 @@ async def run(args):
         if proc.returncode not in (0, -signal.SIGTERM, -signal.SIGKILL) and i not in cluster.expected_down:
             cluster.crashes.append((i, proc.returncode, "shutdown"))
 
-    sanitizer = []
+    # Sanitizer reports by server and kind, and each distinct summary line.
+    sanitizer = {}
+    summaries = {}
+    markers = {"asan": "ERROR: AddressSanitizer", "tsan": "WARNING: ThreadSanitizer",
+               "ubsan": "runtime error:"}
     for i in cluster.ports:
         path = os.path.join(workdir, f"n{i}", "server.log")
         with open(path, errors="replace") as handle:
             text = handle.read()
-        if "AddressSanitizer" in text or "runtime error:" in text:
-            sanitizer.append(i)
+        counts = {kind: text.count(marker) for kind, marker in markers.items() if marker in text}
+        if counts:
+            sanitizer[i] = counts
+        for line in text.splitlines():
+            if line.startswith("SUMMARY: ") and "Sanitizer" in line:
+                summaries[line] = summaries.get(line, 0) + 1
 
     by_key = {}
     for op in ops:
@@ -628,7 +636,9 @@ async def run(args):
         for trace in cluster.backtraces():
             print(trace)
     if sanitizer:
-        log(f"sanitizer reports in servers: {sanitizer}")
+        log(f"sanitizer reports by server: {sanitizer}")
+        for line, count in sorted(summaries.items(), key=lambda item: -item[1]):
+            print(f"  {count}x {line}")
     if bad:
         log(f"NOT linearizable: {bad}")
         for key in bad[:3]:
