@@ -1770,6 +1770,86 @@ void test_failed_application_write_is_reported_and_retried(void**) {
     assert_int_equal(replies[0].second, TCommandResponse::Success);
 }
 
+// Requests in flight to a healthy follower: a retry overtakes the original,
+// and the replies come back newest first. Neither the original's late success
+// nor a stale failure for it may lower the follower's MatchIndex or drop its
+// commit acknowledgement.
+void test_reordered_append_replies_keep_follower_progress(void**) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    for (int i = 0; i < 3; ++i) (void)cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
+    cluster.Replicate(1);
+    auto& leader = *cluster.Nodes[0];
+    auto& progress = *const_cast<TVolatileState*>(leader.GetVolatileState());
+    const auto before = leader.GetState()->LastLogIndex;
+    assert_int_equal(progress.MatchIndex.at(3), before);
+
+    // Take the next AppendEntries from the leader to follower 3; others go on.
+    auto requestTo3 = [&] {
+        TMessageHolder<TMessage> taken;
+        std::deque<TMessageHolder<TMessage>> rest;
+        for (auto& packet : cluster.Packets) {
+            const auto header = packet.Cast<TMessageEx>();
+            if (!taken && header->Src == 1 && header->Dst == 3 &&
+                    header->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST))
+                taken = packet;
+            else
+                rest.push_back(packet);
+        }
+        cluster.Packets = std::move(rest);
+        assert_true(bool(taken));
+        return taken;
+    };
+    // Deliver a request to follower 3 and take its reply.
+    auto replyFrom3 = [&](TMessageHolder<TMessage> request) {
+        cluster.Packets.clear();
+        cluster.Nodes[2]->Process(cluster.Now, request);
+        assert_int_equal(cluster.Packets.size(), 1);
+        auto reply = cluster.Packets.front();
+        cluster.Packets.clear();
+        return reply;
+    };
+
+    for (int i = 0; i < 2; ++i) (void)leader.Append(NewHoldedMessage<TLogEntry>());
+    const auto last = leader.GetState()->LastLogIndex;
+    cluster.Packets.clear();
+    cluster.Now += std::chrono::seconds(1);
+    leader.ProcessTimeout(cluster.Now);
+    auto original = requestTo3();
+    cluster.Packets.clear();
+    cluster.Now += std::chrono::seconds(10); // Past the RPC timeout: a retry.
+    leader.ProcessTimeout(cluster.Now);
+    auto retry = requestTo3();
+    cluster.Packets.clear();
+    assert_true(retry.Cast<TMessageEx>()->Seqno > original.Cast<TMessageEx>()->Seqno);
+    assert_int_equal(original.Cast<TAppendEntriesRequest>()->PrevLogIndex, before);
+    assert_int_equal(retry.Cast<TAppendEntriesRequest>()->PrevLogIndex, before);
+
+    // The retry reaches the follower first; the original arrives late.
+    auto retryReply = replyFrom3(retry);
+    auto originalReply = replyFrom3(original);
+    assert_true(retryReply.Cast<TAppendEntriesResponse>()->Success);
+    assert_true(originalReply.Cast<TAppendEntriesResponse>()->Success);
+
+    leader.Process(cluster.Now, retryReply);
+    cluster.Packets.clear();
+    assert_int_equal(progress.MatchIndex.at(3), last);
+    const auto commitAck = progress.CommitAckIndex.at(3);
+
+    // A stale failure for the original, as from before the follower caught up.
+    auto stale = NewHoldedMessage(
+        TMessageEx{.Src = 3, .Dst = 1, .Term = leader.GetState()->CurrentTerm,
+            .Seqno = original.Cast<TMessageEx>()->Seqno},
+        TAppendEntriesResponse{.MatchIndex = 0, .Success = false});
+    for (auto reply : {TMessageHolder<TMessage>(stale), originalReply}) {
+        leader.Process(cluster.Now, reply);
+        cluster.Packets.clear();
+        assert_int_equal(progress.MatchIndex.at(3), last);
+        assert_int_equal(progress.NextIndex.at(3), last + 1);
+        assert_int_equal(progress.CommitAckIndex.at(3), commitAck);
+    }
+}
+
 void test_even_cluster_partition_requires_majority(void**) {
     TCluster cluster(4);
     cluster.Elect(1);
@@ -2103,6 +2183,7 @@ int main() {
         cmocka_unit_test(test_partition_leader_replacement_and_heal),
         cmocka_unit_test(test_stale_isolated_candidate_cannot_raise_live_voter_terms),
         cmocka_unit_test(test_even_cluster_partition_requires_majority),
+        cmocka_unit_test(test_reordered_append_replies_keep_follower_progress),
         cmocka_unit_test(test_failed_application_write_is_reported_and_retried),
         cmocka_unit_test(test_follower_restarted_without_storage_catches_up),
         cmocka_unit_test(test_refused_entries_do_not_reset_follower_progress),
