@@ -107,11 +107,29 @@ servers. Followers still answer `Unsupported` briefly while their link to a new
 leader renegotiates sessionized forwarding; that is a refusal before the log,
 so retrying the same sequence is correct.
 
-One of those four runs reported server 2 exiting with SIGSEGV; the harness
-could not tell whether during the run or at shutdown, and fourteen further runs
-(release and ASan, including the same seed) did not reproduce it. The harness
-now records the phase of an unexpected exit, enables core dumps for the
-servers, and prints a gdb backtrace from any core file.
+Idempotent runs also found a server crash, about one run in fifteen to twenty:
+SIGSEGV in `TPollerBase::WakeupReadyHandles`, resuming a freed coroutine frame
+registered for the Raft worker's completion eventfd. ThreadSanitizer found the
+cause: a connection's `TNode` was destroyed on the Raft worker thread when a
+finished job held the last reference (pipelined connection jobs capture their
+node). Its destructor closed the socket and updated the poller from that
+thread, racing the poller thread and corrupting its event lists. The worker
+now hands finished jobs back, and the server destroys them on the poller
+thread (`TSerializedRaftWorker::ReleaseFinishedJobs`, from `Submit` and
+`DrainNodes`); `test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread`
+covers it. Sixty idempotent runs then passed without a crash.
+
+ThreadSanitizer still reports one benign race: coroio closes a socket before
+removing its epoll registration, so the worker can reopen that descriptor
+number for a durable-state file while the poller removes the old
+registration; coroio tolerates the resulting `EPERM`/`EBADF`. Upstream coroio
+`0e8e084` reorders close after removal.
+
+The harness records the phase of an unexpected exit, enables core dumps for
+the servers and prints a gdb backtrace from any core. Server ports now come
+from a block below the ephemeral range chosen by seed, because ports taken from
+the kernel could collide between runs in parallel: one such run had a server
+fail to bind and its clients reach another run's server.
 
 ## Limits
 

@@ -393,6 +393,9 @@ void TRaftServer<TSocket>::ReconcilePeerReadersBestEffort() noexcept {
 
 template<typename TSocket>
 void TRaftServer<TSocket>::DrainNodes() {
+    // Release finished worker jobs here, on the poller thread: their captured
+    // nodes close sockets and update the poller when destroyed.
+    RaftWorker.ReleaseFinishedJobs();
     for (const auto& node : Nodes) {
         node->Drain();
     }

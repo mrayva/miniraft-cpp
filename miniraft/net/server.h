@@ -111,6 +111,11 @@ private:
 // are observed by poller coroutines; the worker never resumes a coroutine or
 // calls the poller's non-thread-safe wakeup APIs. The optional afterJob callback
 // runs on the worker once a job's future is ready, and must not throw.
+//
+// A job's captures (for example a connection's node, whose destructor closes
+// its socket and updates the poller) must not be released on the worker, so
+// the worker keeps finished jobs until the submitting thread calls
+// ReleaseFinishedJobs; Submit does so too.
 class TSerializedRaftWorker {
     static size_t ValidateQueueLimit(size_t maxQueuedJobs) {
         if (!maxQueuedJobs)
@@ -134,6 +139,7 @@ public:
     template<typename TFunction>
     auto Submit(TFunction&& function) {
         using TResult = std::invoke_result_t<std::decay_t<TFunction>&>;
+        ReleaseFinishedJobs();
         std::lock_guard lock(Mutex);
         if (Stopping) throw std::logic_error("Serialized Raft worker is stopping");
         if (Jobs.size() >= MaxQueuedJobs) throw TRaftWorkerQueueFull{};
@@ -147,6 +153,16 @@ public:
     }
 
     size_t Pending() const { return PendingJobs.load(std::memory_order_acquire); }
+
+    // Destroys finished jobs, and everything they captured, on the caller's
+    // thread. Call it from the thread that owns the captured objects.
+    void ReleaseFinishedJobs() {
+        std::deque<std::function<void()>> finished;
+        {
+            std::lock_guard lock(Mutex);
+            finished.swap(Finished);
+        }
+    }
 
     void WaitUntilIdle() const {
         if (Thread.get_id() == std::this_thread::get_id()) return;
@@ -184,8 +200,11 @@ private:
             }
             {
                 // Pair the idle transition with WaitUntilIdle's predicate
-                // check so a waiter cannot miss the transition to zero.
+                // check so a waiter cannot miss the transition to zero. The
+                // finished job is handed back first, so it is never destroyed
+                // on this thread.
                 std::lock_guard lock(Mutex);
+                Finished.push_back(std::move(job));
                 PendingJobs.fetch_sub(1, std::memory_order_release);
             }
             Condition.notify_all();
@@ -200,6 +219,7 @@ private:
     std::mutex JoinMutex;
     mutable std::condition_variable Condition;
     std::deque<std::function<void()>> Jobs;
+    std::deque<std::function<void()>> Finished;
     std::atomic<size_t> PendingJobs{0};
     bool Stopping = false;
     std::thread Thread;

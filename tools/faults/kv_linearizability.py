@@ -54,10 +54,25 @@ OP_TIMEOUT = 2.0
 DEFINITE_WRITE_ERRORS = {3, 5}  # Overloaded, Unsupported: refused before the log.
 
 
-def free_port():
+def port_is_free(port):
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def server_ports(seed):
+    """Server ports from a block below the kernel's ephemeral range (where the
+    proxies and clients get theirs), chosen by seed so that runs in parallel
+    with different seeds do not race for the same port."""
+    for attempt in range(2000):
+        base = 10000 + ((seed + attempt) % 2000) * 10
+        ports = {i: base + i for i in range(1, NODES + 1)}
+        if all(port_is_free(port) for port in ports.values()):
+            return ports
+    raise RuntimeError("no free server port block")
 
 
 # ---------------------------------------------------------------- proxies
@@ -114,11 +129,11 @@ class Link:
 
 # ---------------------------------------------------------------- servers
 class Cluster:
-    def __init__(self, binary, workdir, idempotent=False):
+    def __init__(self, binary, workdir, idempotent=False, seed=0):
         self.idempotent = idempotent
         self.binary = binary
         self.workdir = workdir
-        self.ports = {i: free_port() for i in range(1, NODES + 1)}
+        self.ports = server_ports(seed)
         self.links = {(i, j): Link(self.ports[j])
                       for i in self.ports for j in self.ports if i != j}
         self.procs = {}
@@ -551,7 +566,7 @@ async def run(args):
     def log(message):
         print(f"[{time.monotonic() - started:6.1f}s] {message}", flush=True)
 
-    cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent)
+    cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed)
     await cluster.start_links()
     for i in cluster.ports:
         cluster.start(i)

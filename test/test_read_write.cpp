@@ -181,6 +181,41 @@ void test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation(void
 }
 
 #ifdef __linux__
+// A finished job's captures are released on the thread that releases the job,
+// never on the worker: a captured connection node closes its socket and
+// updates the poller in its destructor, and the poller is not thread-safe
+// (found by the KV fault harness as SIGSEGV in TPollerBase::WakeupReadyHandles;
+// ThreadSanitizer showed ~TNode running on the worker).
+void test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread(void**) {
+    struct TProbe {
+        explicit TProbe(std::atomic<std::thread::id>* out) : Out(out) { }
+        ~TProbe() { Out->store(std::this_thread::get_id()); }
+        std::atomic<std::thread::id>* Out;
+    };
+    std::recursive_mutex access;
+    TSerializedRaftWorker worker(access);
+    std::atomic<std::thread::id> released{};
+    auto probe = std::make_shared<TProbe>(&released);
+    auto future = worker.Submit([probe] {});
+    probe.reset(); // The job now holds the only reference.
+    future.get();
+    worker.WaitUntilIdle();
+    assert_true(released.load() == std::thread::id{});
+    worker.ReleaseFinishedJobs();
+    assert_true(released.load() == std::this_thread::get_id());
+
+    // Submit releases earlier finished jobs on the submitting thread too.
+    std::atomic<std::thread::id> second{};
+    probe = std::make_shared<TProbe>(&second);
+    future = worker.Submit([probe] {});
+    probe.reset();
+    future.get();
+    worker.WaitUntilIdle();
+    assert_true(second.load() == std::thread::id{});
+    worker.Submit([] {}).get();
+    assert_true(second.load() == std::this_thread::get_id());
+}
+
 void test_idempotent_client_times_out_and_retries_same_operation(void**) {
     using namespace std::chrono_literals;
     struct TStore : IIdempotentClientStateStore {
@@ -2288,6 +2323,7 @@ int main() {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_host_endpoint_parser_validates_all_fields),
         cmocka_unit_test(test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation),
+        cmocka_unit_test(test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread),
         cmocka_unit_test(test_client_connection_reply_burst_does_not_throw),
         cmocka_unit_test(test_server_tick_task_survives_a_failed_tick),
         cmocka_unit_test(test_dropped_serialized_raft_task_is_not_resumed),
