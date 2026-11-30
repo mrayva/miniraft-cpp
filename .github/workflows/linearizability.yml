@@ -1,4 +1,4 @@
-name: Maelstrom linearizability
+name: Linearizability
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -7,6 +7,9 @@ on:
       time_limit:
         description: Seconds of client operations per run
         default: "60"
+      seed:
+        description: Fault schedule seed for kv-faults (default the run number)
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -44,4 +47,28 @@ jobs:
           path: |
             build/maelstrom/store
             build/maelstrom/maelstrom.log
+          if-no-files-found: ignore
+  kv-faults:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - run: cmake --build build --target kv --parallel 2
+      - name: Kill, pause and partition five durable KV servers
+        env:
+          SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
+          SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
+        run: |
+          echo "fault schedule seed: $SEED"
+          python3 tools/faults/kv_linearizability.py --binary build/examples/kv \
+            --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults"
+      - name: Upload the server logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kv-faults
+          path: ${{ runner.temp }}/kv-faults/*/server.log
           if-no-files-found: ignore

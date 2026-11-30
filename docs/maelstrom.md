@@ -19,8 +19,8 @@ results to `build/maelstrom/store/latest`, and exits 0 only when the workload
 and exception checkers pass. Maelstrom also draws latency plots with gnuplot;
 without it the overall verdict reads `:unknown`, which the script ignores.
 
-The `Maelstrom linearizability` workflow (`.github/workflows/maelstrom.yml`)
-runs the consistent and log read modes nightly and on demand, with an optional
+The `Linearizability` workflow (`.github/workflows/linearizability.yml`) runs
+the consistent and log read modes nightly and on demand, with an optional
 `time_limit` input, and uploads the Maelstrom store when a check fails.
 
 ## What the node does
