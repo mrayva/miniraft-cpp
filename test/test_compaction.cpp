@@ -14,6 +14,8 @@
 #include <set>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <sstream>
 #include <unordered_map>
 #ifdef __linux__
 #include <fcntl.h>
@@ -6324,6 +6326,59 @@ void test_fresh_reply_overrides_compaction_certificate(void**) {
     }
 }
 
+// The remaining risk (docs/compaction.md): a voter restarted offline with a
+// smaller limit is stranded by a compaction made on its certificate. The leader
+// reports it once, keeps it a follower with heartbeats, and never sends it the
+// image; raising the limit lets the transfer run.
+void test_voter_shrunk_offline_is_probed_not_sent_a_snapshot(void**) {
+    TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
+    CommitCertificate(cluster, 1);
+    cluster.Isolated = {1, 5}; cluster.Elect(2); cluster.Pump(2);
+    for (const std::string key : {"a", "b", "c"}) cluster.Write(2, key, std::string(60000, key[0]));
+    assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+    const auto snapshot = cluster.Nodes[1]->Compact();
+    cluster.Pump(2);
+    const auto term = cluster.Nodes[1]->GetState()->CurrentTerm;
+    assert_true(cluster.Nodes[4]->GetState()->LastLogIndex < snapshot.Index);
+
+    cluster.MaxSnapshotImageBytes = 128 * 1024; cluster.Restart(5);
+    cluster.MaxSnapshotImageBytes = TSnapshot::MaxBytes;
+    cluster.Isolated = {1};
+    std::ostringstream log;
+    auto* const saved = std::cerr.rdbuf(log.rdbuf());
+    size_t heartbeats = 0, chunks = 0;
+    for (int i = 0; i < 300; ++i) {
+        cluster.Now += std::chrono::milliseconds(100);
+        cluster.Nodes[1]->ProcessTimeout(cluster.Now);
+        cluster.Nodes[4]->ProcessTimeout(cluster.Now);
+        for (auto packet : cluster.Packets) {
+            const auto header = packet.Cast<TMessageEx>();
+            if (header->Src != 2 || header->Dst != 5) continue;
+            heartbeats += header->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
+            chunks += header->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_REQUEST);
+        }
+        cluster.Drain();
+    }
+    std::cerr.rdbuf(saved);
+    const auto text = log.str();
+    size_t reports = 0;
+    for (auto at = text.find("more than peer 5"); at != std::string::npos; at = text.find("more than peer 5", at + 1))
+        ++reports;
+    assert_int_equal(reports, 1);
+    assert_int_equal(chunks, 0);
+    assert_true(heartbeats > 0);
+    assert_int_equal(cluster.Nodes[1]->CurrentStateName(), EState::LEADER);
+    assert_int_equal(cluster.Nodes[4]->CurrentStateName(), EState::FOLLOWER);
+    assert_int_equal(cluster.Nodes[4]->GetState()->CurrentTerm, term);
+    assert_int_equal(cluster.Apps[4]->Loads, 0);
+
+    // Raising the limit is the recovery.
+    cluster.Restart(5);
+    cluster.Pump(2, 80);
+    assert_int_equal(cluster.Apps[4]->Loads, 1);
+    assert_true(cluster.Nodes[4]->GetState()->SnapshotIndex >= snapshot.Index);
+}
+
 // 3. A membership change leaves the certificate describing the old voters.
 void test_compaction_certificate_does_not_cover_a_later_configuration(void**) {
     // Live membership changes need durable commit and voter metadata.
@@ -6586,6 +6641,7 @@ int main() {
         cmocka_unit_test(test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises),
         cmocka_unit_test(test_certificate_lets_new_leader_compact_while_a_voter_is_down),
         cmocka_unit_test(test_certificate_before_first_compaction_covers_a_voter_that_is_down),
+        cmocka_unit_test(test_voter_shrunk_offline_is_probed_not_sent_a_snapshot),
         cmocka_unit_test(test_fresh_reply_overrides_compaction_certificate),
         cmocka_unit_test(test_compaction_certificate_does_not_cover_a_later_configuration),
         cmocka_unit_test(test_compaction_certificate_is_carried_forward),

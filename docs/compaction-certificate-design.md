@@ -210,6 +210,9 @@ on the strength of its certificate. Since `ad98a16` this is visible rather than
 silent: the leader logs the oversized or unsupported peer once per snapshot and
 keeps probing it, so it stays a follower and the leader learns its real limits.
 Recovery is to upgrade it, raise its limit, or wipe it and re-add it as a learner.
+`test_voter_shrunk_offline_is_probed_not_sent_a_snapshot` covers the smaller
+limit: one report, heartbeats and no snapshot chunks, then a transfer once the
+limit is raised.
 This matches the existing contract that downgrading a peer during a barrier is not
 supported, and must be documented in `docs/compaction.md`.
 
