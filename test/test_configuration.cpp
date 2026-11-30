@@ -74,6 +74,14 @@ struct TSnapshotRsm : TCountingRsm {
 TMessageHolder<TLogEntry> Ordinary(uint64_t term) {
     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = term; return entry;
 }
+// These scenarios count log entries exactly; certificates a leader writes after
+// compacting would add some. Certificates have their own tests.
+TRaft::TLogLimits WithoutCompactionCertificates() {
+    TRaft::TLogLimits limits;
+    limits.CompactionCertificateMaxTermAge = 0;
+    return limits;
+}
+
 void test_raft_accepts_full_width_voter_ids(void**) {
     constexpr uint32_t highId = 0x80000001u;
     auto state = std::make_shared<TState>();
@@ -2215,7 +2223,8 @@ void test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin(voi
         TNodeDict peers;
         for (uint32_t peer = 1; peer <= 3; ++peer)
             if (peer != id) peers.emplace(peer, endpoints[id][peer]);
-        rafts[id] = std::make_shared<TRaft>(states[id], id, peers);
+        rafts[id] = std::make_shared<TRaft>(states[id], id, peers, std::vector<uint32_t>{},
+            WithoutCompactionCertificates());
         applications[id] = std::make_shared<TSnapshotRsm>();
         processors[id] = std::make_shared<TRequestProcessor>(rafts[id], applications[id], peers);
     }
@@ -2835,6 +2844,7 @@ void test_live_joint_transition_waits_for_both_nontrivial_majorities(void**) {
 #endif
 }
 #ifdef __linux__
+
 void run_live_membership_failure_scenario(uint32_t scenario,
         const std::vector<uint32_t>& newVoters,
         const std::vector<uint32_t>& blockedJointReplicas) {
@@ -2882,7 +2892,8 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         TNodeDict peers;
         for (uint32_t peer = 1; peer <= 6; ++peer)
             if (peer != id) peers.emplace(peer, endpoints[id][peer]);
-        rafts[id] = std::make_shared<TRaft>(states[id], id, peers, initialLearners);
+        rafts[id] = std::make_shared<TRaft>(states[id], id, peers, initialLearners,
+            WithoutCompactionCertificates());
         applications[id] = std::make_shared<TSnapshotRsm>();
         applications[id]->SnapshotPaddingBytes = 2 * TInstallSnapshotRequest::MaxChunkBytes + 17;
         processors[id] = std::make_shared<TRequestProcessor>(rafts[id], applications[id], peers);
@@ -3066,7 +3077,8 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     TNodeDict jointPeers;
     for (auto voter : jointVoters)
         if (voter != 6) jointPeers.emplace(voter, endpoints[6][voter]);
-    rafts[6] = std::make_shared<TRaft>(states[6], 6, jointPeers);
+    rafts[6] = std::make_shared<TRaft>(states[6], 6, jointPeers, std::vector<uint32_t>{},
+        WithoutCompactionCertificates());
     applications[6] = std::make_shared<TSnapshotRsm>();
     applications[6]->SnapshotPaddingBytes = 2 * TInstallSnapshotRequest::MaxChunkBytes + 17;
     processors[6] = std::make_shared<TRequestProcessor>(rafts[6], applications[6], jointPeers);
@@ -3231,7 +3243,8 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         TNodeDict peers;
         for (auto voter : newVoters)
             if (voter != id) peers.emplace(voter, endpoints[id][voter]);
-        rafts[id] = std::make_shared<TRaft>(states[id], id, peers);
+        rafts[id] = std::make_shared<TRaft>(states[id], id, peers, std::vector<uint32_t>{},
+            WithoutCompactionCertificates());
         applications[id] = std::make_shared<TSnapshotRsm>();
         applications[id]->SnapshotPaddingBytes = 2 * TInstallSnapshotRequest::MaxChunkBytes + 17;
         processors[id] = std::make_shared<TRequestProcessor>(rafts[id], applications[id], peers);
@@ -3314,7 +3327,8 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         TNodeDict peers;
         for (auto voter : newVoters)
             if (voter != id) peers.emplace(voter, std::make_shared<TEndpoint>());
-        rafts[id] = std::make_shared<TRaft>(states[id], id, peers);
+        rafts[id] = std::make_shared<TRaft>(states[id], id, peers, std::vector<uint32_t>{},
+            WithoutCompactionCertificates());
         assert_true(rafts[id]->GetVoterIds() == newVoters);
         assert_true(rafts[id]->IsVoter(id) ==
             std::binary_search(newVoters.begin(), newVoters.end(), id));
@@ -3865,8 +3879,10 @@ void test_stable_membership_compaction_recovers_active_voters(void**) {
         auto addedState = std::make_shared<TDurableState>(name, 2);
         auto toAdded = std::make_shared<TEndpoint>();
         auto toLeader = std::make_shared<TEndpoint>();
-        auto leader = std::make_shared<TRaft>(leaderState, 1, TNodeDict{{2, toAdded}}, std::vector<uint32_t>{2});
-        auto added = std::make_shared<TRaft>(addedState, 2, TNodeDict{{1, toLeader}}, std::vector<uint32_t>{2});
+        auto leader = std::make_shared<TRaft>(leaderState, 1, TNodeDict{{2, toAdded}}, std::vector<uint32_t>{2},
+            WithoutCompactionCertificates());
+        auto added = std::make_shared<TRaft>(addedState, 2, TNodeDict{{1, toLeader}}, std::vector<uint32_t>{2},
+            WithoutCompactionCertificates());
         auto leaderApp = std::make_shared<TSnapshotRsm>();
         auto addedApp = std::make_shared<TSnapshotRsm>();
         TRequestProcessor leaderProcessor(leader, leaderApp, {{2, toAdded}});

@@ -1960,15 +1960,17 @@ struct TCluster {
     bool SnapshotTransferResume = false;
     uint64_t MaxSnapshotImageBytes = TSnapshot::MaxBytes;
     std::string SnapshotStagingDirectory;
+    uint64_t CompactionCertificateMaxTermAge = 8;
     explicit TCluster(std::vector<uint32_t> learners = {}, uint32_t nodeCount = 3,
             bool manifestTransfer = false, uint64_t maxSnapshotImageBytes = TSnapshot::MaxBytes,
             std::string snapshotStagingDirectory = {}, bool asymmetricManifest = false,
-            bool snapshotTransferResume = false)
+            bool snapshotTransferResume = false, uint64_t compactionCertificateMaxTermAge = 8)
         : NodeCount(nodeCount), Nodes(nodeCount), Apps(nodeCount), Processors(nodeCount),
           Learners(std::move(learners)), ManifestTransfer(manifestTransfer),
           AsymmetricManifest(asymmetricManifest), SnapshotTransferResume(snapshotTransferResume),
           MaxSnapshotImageBytes(maxSnapshotImageBytes),
-          SnapshotStagingDirectory(std::move(snapshotStagingDirectory)) {
+          SnapshotStagingDirectory(std::move(snapshotStagingDirectory)),
+          CompactionCertificateMaxTermAge(compactionCertificateMaxTermAge) {
         for (uint32_t id = 1; id <= NodeCount; ++id) Build(id, std::make_shared<TState>());
     }
     void Build(uint32_t id, std::shared_ptr<IState> state) {
@@ -1982,6 +1984,7 @@ struct TCluster {
         Processors[id - 1].reset();
         TRaft::TLogLimits limits;
         limits.MaxSnapshotImageBytes = MaxSnapshotImageBytes;
+        limits.CompactionCertificateMaxTermAge = CompactionCertificateMaxTermAge;
         limits.SnapshotStagingDirectory = SnapshotStagingDirectory;
         if (!SnapshotStagingDirectory.empty()) limits.SnapshotStagingNamespace = "test-cluster";
         Nodes[id - 1] = std::make_shared<TRaft>(state, id, peers, Learners, limits);
@@ -6212,6 +6215,295 @@ void test_durable_v8_semantic_corruption_rejects_without_rewriting(void**) {
 }
 #endif
 }
+
+// Compaction certificates (docs/compaction-certificate-design.md).
+std::pair<uint64_t, TCompactionCertificate> CommitCertificate(TCluster& cluster, uint32_t leader) {
+    // The leader writes a certificate once it has compacted past the last one.
+    cluster.Write(leader, "certified", std::string(1000, 'c'));
+    (void)cluster.Nodes[leader - 1]->Compact();
+    cluster.Pump(leader);
+    auto certificate = cluster.Nodes[leader - 1]->GetNewestCompactionCertificate();
+    assert_true(certificate.has_value());
+    assert_true(certificate->first > cluster.Nodes[leader - 1]->GetState()->SnapshotIndex);
+    assert_true(certificate->first <= cluster.Nodes[leader - 1]->GetVolatileState()->CommitIndex);
+    return *certificate;
+}
+// A leader that has not ticked believes it still leads and refuses pre-votes.
+// Let its lease run out without quorum contact, and drop what it queued.
+void StepDown(TCluster& cluster, uint32_t leader) {
+    cluster.Now += std::chrono::seconds(30);
+    cluster.Nodes[leader - 1]->ProcessTimeout(cluster.Now);
+    assert_true(cluster.Nodes[leader - 1]->CurrentStateName() != EState::LEADER);
+    cluster.Packets.clear();
+}
+TVolatileState& Progress(TCluster& cluster, uint32_t id) {
+    return *const_cast<TVolatileState*>(cluster.Nodes[id - 1]->GetVolatileState());
+}
+TCompactionCertificate FullCertificate(TRaft& raft, uint64_t configurationIndex = 0, uint64_t configurationTerm = 0) {
+    TCompactionCertificate certificate{.ConfigurationIndex = configurationIndex,
+        .ConfigurationTerm = configurationTerm, .ObservedTerm = raft.GetState()->CurrentTerm};
+    for (auto id : raft.GetVoterIds()) certificate.Voters.push_back({id, true, true, TSnapshot::MaxBytes});
+    return certificate;
+}
+
+// 1. A voter down across an election no longer blocks compaction.
+void test_certificate_lets_new_leader_compact_while_a_voter_is_down(void**) {
+    for (uint64_t maxAge : {uint64_t(8), uint64_t(0)}) {
+        TCluster cluster({}, 5, false, TSnapshot::MaxBytes, {}, false, false, maxAge);
+        cluster.Elect(1); cluster.Pump(1);
+        if (maxAge) {
+            CommitCertificate(cluster, 1);
+        } else {
+            cluster.Write(1, "certified", "c"); (void)cluster.Nodes[0]->Compact(); cluster.Pump(1);
+            assert_false(cluster.Nodes[0]->GetNewestCompactionCertificate().has_value());
+        }
+        cluster.Isolated = {1, 5};
+        cluster.Elect(2); cluster.Pump(2);
+        cluster.Write(2, "after", "election");
+        const auto readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
+        if (!maxAge) {
+            // Today's rule: voters 1 and 5 have not answered in this term.
+            assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1, 5}));
+            Reject([&] { (void)cluster.Nodes[1]->Compact(); });
+            continue;
+        }
+        assert_true(readiness.Ready());
+        const auto snapshot = cluster.Nodes[1]->Compact();
+        assert_int_equal(snapshot.Index, cluster.Apps[1]->LastAppliedIndex);
+        // The barrier relies on the certificate too, so followers compact.
+        cluster.Pump(2);
+        for (uint32_t follower : {3u, 4u}) {
+            assert_true(cluster.Nodes[follower - 1]->CheckCompactionMembershipReadiness().Ready());
+            (void)cluster.Nodes[follower - 1]->Compact();
+        }
+    }
+}
+
+// 2. A voter that answers again is judged by its answer, not the certificate.
+void test_fresh_reply_overrides_compaction_certificate(void**) {
+    {
+        TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
+        CommitCertificate(cluster, 1);
+        cluster.Isolated = {1, 5}; cluster.Elect(2); cluster.Pump(2);
+        assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+        cluster.Restart(5);
+        cluster.Nodes[4]->SetLocalApplicationSnapshotInstallSupport(false);
+        cluster.Isolated = {1}; cluster.Pump(2);
+        const auto readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
+        assert_true(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{5}));
+        Reject([&] { (void)cluster.Nodes[1]->Compact(); });
+    }
+    {
+        TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
+        CommitCertificate(cluster, 1);
+        cluster.Isolated = {1, 5}; cluster.Elect(2); cluster.Pump(2);
+        for (const std::string key : {"a", "b", "c"}) cluster.Write(2, key, std::string(60000, key[0]));
+        // Certified at the full limit, voter 5 returns accepting 128 KiB.
+        cluster.MaxSnapshotImageBytes = 128 * 1024; cluster.Restart(5);
+        cluster.MaxSnapshotImageBytes = TSnapshot::MaxBytes;
+        cluster.Isolated = {1}; cluster.Pump(2);
+        assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+        Reject([&] { (void)cluster.Nodes[1]->Compact(); }); // The image is larger.
+    }
+}
+
+// 3. A membership change leaves the certificate describing the old voters.
+void test_compaction_certificate_does_not_cover_a_later_configuration(void**) {
+    // Live membership changes need durable commit and voter metadata.
+    TFiles files;
+    TCluster cluster({4}, 4);
+    for (uint32_t id = 1; id <= 4; ++id)
+        cluster.Build(id, std::make_shared<TDurableState>(files.Name + "-" + std::to_string(id), id));
+    cluster.Elect(1); cluster.Pump(1);
+    CommitCertificate(cluster, 1);
+    // As if voter 3 had not answered in this term.
+    Progress(cluster, 1).PeerCapabilities.erase(3);
+    assert_true(cluster.Nodes[0]->CheckCompactionMembershipReadiness().ActiveVotersWithoutSnapshotInstallSupport.empty());
+    cluster.Pump(1);
+    (void)cluster.Nodes[0]->ProposeJointConfiguration({1, 2, 3, 4}); cluster.Pump(1);
+    (void)cluster.Nodes[0]->FinalizeConfiguration(); cluster.Pump(1);
+    assert_true(cluster.Nodes[0]->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
+    Progress(cluster, 1).PeerCapabilities.erase(3);
+    const auto readiness = cluster.Nodes[0]->CheckCompactionMembershipReadiness();
+    assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{3}));
+}
+
+// 4. Each compaction is followed by a certificate, fresh or carried forward.
+void test_compaction_certificate_is_carried_forward(void**) {
+    TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
+    const auto first = CommitCertificate(cluster, 1);
+    for (int round = 0; round < 2; ++round) {
+        const auto next = CommitCertificate(cluster, 1);
+        assert_true(next.first > first.first);
+        assert_true(next.second == first.second); // Same term and facts.
+        for (uint32_t follower : {2u, 3u}) {
+            const auto held = cluster.Nodes[follower - 1]->GetNewestCompactionCertificate();
+            assert_true(held && held->first == next.first);
+        }
+    }
+    // Voter 3 stops answering: the copy keeps the original observation.
+    cluster.Isolated = {3};
+    Progress(cluster, 1).PeerCapabilities.erase(3);
+    const auto carried = CommitCertificate(cluster, 1);
+    assert_true(carried.second == first.second);
+    assert_true(cluster.Nodes[1]->GetNewestCompactionCertificate()->first == carried.first);
+}
+
+// 5. The copy is lost with its leader; the next leader still has the original.
+void test_compaction_certificate_survives_leader_crash_before_copy_commits(void**) {
+    TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
+    const auto original = CommitCertificate(cluster, 1);
+    cluster.Isolated = {1, 5}; cluster.Elect(2); cluster.Pump(2);
+    cluster.Write(2, "after", "election");
+    (void)cluster.Nodes[1]->Compact();
+    cluster.Isolated = {1, 2, 5};
+    cluster.Now += std::chrono::milliseconds(100);
+    cluster.Nodes[1]->ProcessTimeout(cluster.Now); cluster.Drain();
+    assert_true(cluster.Nodes[1]->GetState()->LastLogIndex > cluster.Nodes[1]->GetVolatileState()->CommitIndex);
+    cluster.Isolated = {2, 5};
+    StepDown(cluster, 1);
+    cluster.Elect(3); cluster.Pump(3);
+    const auto held = cluster.Nodes[2]->GetNewestCompactionCertificate();
+    assert_true(held && held->second == original.second);
+    assert_true(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
+    (void)cluster.Nodes[2]->Compact();
+}
+
+// 6. Encoding, and certificates that must not be used.
+void test_compaction_certificate_codec(void**) {
+    const TCompactionCertificate certificate{.ConfigurationIndex = 7, .ConfigurationTerm = 2,
+        .ObservedTerm = 3, .Voters = {{1, true, true, 1 << 20}, {2, true, false, 2 << 20}}};
+    const auto entry = EncodeCompactionCertificateLogEntry(certificate, 4);
+    assert_int_equal(entry->Flags, TLogEntry::ECompactionCertificate);
+    assert_true(DecodeCompactionCertificateLogEntry(entry) == certificate);
+    Reject([&] { (void)EncodeCompactionCertificateLogEntry(certificate, 2); });
+    auto unsorted = certificate; std::swap(unsorted.Voters[0], unsorted.Voters[1]);
+    Reject([&] { (void)EncodeCompactionCertificateLogEntry(unsorted, 4); });
+    auto empty = certificate; empty.Voters.clear();
+    Reject([&] { (void)EncodeCompactionCertificateLogEntry(empty, 4); });
+    for (size_t offset = 0; offset < entry->Len - sizeof(TLogEntry); ++offset) {
+        auto corrupt = NewHoldedMessage<TLogEntry>(entry->Len);
+        memcpy(corrupt.Mes, entry.Mes, entry->Len);
+        corrupt->Data[offset] ^= 1;
+        Reject([&] { (void)DecodeCompactionCertificateLogEntry(corrupt); });
+    }
+    auto wrongFlags = NewHoldedMessage<TLogEntry>(entry->Len);
+    memcpy(wrongFlags.Mes, entry.Mes, entry->Len);
+    wrongFlags->Flags = TLogEntry::EStub;
+    Reject([&] { (void)DecodeCompactionCertificateLogEntry(wrongFlags); });
+}
+void test_compaction_certificate_for_another_configuration_or_malformed_is_not_used(void**) {
+    {
+        TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
+        cluster.Write(1, "k", "v");
+        auto& leader = *cluster.Nodes[0];
+        const auto other = FullCertificate(leader, 1, 1);
+        (void)leader.Append(EncodeCompactionCertificateLogEntry(other, leader.GetState()->CurrentTerm));
+        cluster.Pump(1);
+        assert_true(leader.GetNewestCompactionCertificate()->second == other);
+        Progress(cluster, 1).PeerCapabilities.erase(3);
+        assert_true(leader.CheckCompactionMembershipReadiness().ActiveVotersWithoutSnapshotInstallSupport ==
+            (std::vector<uint32_t>{3}));
+    }
+    {
+        // The leader refuses to propose a malformed certificate, and
+        // followers refuse one which reaches them anyway.
+        TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
+        auto bad = EncodeCompactionCertificateLogEntry(FullCertificate(*cluster.Nodes[0]),
+            cluster.Nodes[0]->GetState()->CurrentTerm);
+        bad->Data[0] ^= 1;
+        Reject([&] { (void)cluster.Nodes[0]->Append(bad); });
+        cluster.Nodes[0]->GetState()->Append(bad);
+        cluster.Pump(1);
+        for (uint32_t follower : {2u, 3u})
+            assert_true(cluster.Nodes[follower - 1]->GetState()->LastLogIndex <
+                cluster.Nodes[0]->GetState()->LastLogIndex);
+    }
+}
+
+// 7. A committed certificate is still usable after every node restarts.
+void test_compaction_certificate_survives_durable_restart(void**) {
+    TFiles files;
+    TCluster cluster({}, 3);
+    const auto name = [&](uint32_t id) { return files.Name + "-" + std::to_string(id); };
+    for (uint32_t id = 1; id <= 3; ++id) cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
+    cluster.Elect(1); cluster.Pump(1);
+    const auto original = CommitCertificate(cluster, 1);
+    for (uint32_t id = 1; id <= 3; ++id) { cluster.Processors[id - 1].reset(); cluster.Nodes[id - 1].reset(); }
+    for (uint32_t id = 1; id <= 3; ++id) cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
+    for (uint32_t id = 1; id <= 3; ++id) {
+        const auto held = cluster.Nodes[id - 1]->GetNewestCompactionCertificate();
+        assert_true(held && held->second == original.second);
+    }
+    cluster.Isolated = {3};
+    cluster.Elect(1); cluster.Pump(1);
+    cluster.Write(1, "after", "restart");
+    assert_true(cluster.Nodes[0]->CheckCompactionMembershipReadiness().Ready());
+    (void)cluster.Nodes[0]->Compact();
+}
+
+// 8. Certificates are Raft metadata only.
+void test_application_never_sees_a_compaction_certificate(void**) {
+    TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
+    const auto certificate = CommitCertificate(cluster, 1);
+    for (uint32_t id = 1; id <= 3; ++id) {
+        // TKv would throw on a certificate; it was skipped and progress moved on.
+        assert_true(cluster.Apps[id - 1]->LastAppliedIndex >= certificate.first);
+        assert_true(Read(*cluster.Apps[id - 1], "certified") == std::string(1000, 'c'));
+    }
+    assert_int_equal(cluster.Nodes[1]->GetState()->Get(certificate.first)->Flags, TLogEntry::ECompactionCertificate);
+    const auto entry = EncodeCompactionCertificateLogEntry(certificate.second, certificate.second.ObservedTerm);
+    TIdempotentOperationIdentity identity{.Epoch = 1, .SessionIdLow = 1, .Sequence = 1};
+    Reject([&] { (void)EncodeIdempotentLogEntry(identity, entry); });
+    Reject([&] { (void)EncodeIdempotencyControlLogEntry(
+        {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 1, .NewEpoch = 2}, entry); });
+}
+
+// 9. A certificate counts for a limited number of terms after it was observed.
+void test_compaction_certificate_expires_after_its_term_age(void**) {
+    const auto twoElections = [](TCluster& cluster) {
+        const auto original = CommitCertificate(cluster, 1);
+        cluster.Isolated = {1, 5};
+        cluster.Elect(2); cluster.Pump(2);
+        StepDown(cluster, 2);
+        cluster.Elect(3); cluster.Pump(3);
+        cluster.Write(3, "after", "elections");
+        return original;
+    };
+    uint64_t age = 0;
+    {
+        TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
+        const auto original = twoElections(cluster);
+        age = cluster.Nodes[2]->GetState()->CurrentTerm - original.second.ObservedTerm;
+        assert_true(age >= 2);
+    }
+    {
+        // Still counts at exactly its age limit; carrying it forward keeps the age.
+        TCluster cluster({}, 5, false, TSnapshot::MaxBytes, {}, false, false, age);
+        cluster.Elect(1); cluster.Pump(1);
+        const auto original = twoElections(cluster);
+        assert_true(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
+        (void)cluster.Nodes[2]->Compact();
+        cluster.Pump(3);
+        const auto carried = cluster.Nodes[2]->GetNewestCompactionCertificate();
+        assert_true(carried && carried->second == original.second);
+        // Fresh answers from every voter start a new age.
+        cluster.Isolated.clear(); cluster.Pump(3);
+        cluster.Write(3, "all", "back"); (void)cluster.Nodes[2]->Compact(); cluster.Pump(3);
+        const auto fresh = cluster.Nodes[2]->GetNewestCompactionCertificate();
+        assert_true(fresh && fresh->second.ObservedTerm == cluster.Nodes[2]->GetState()->CurrentTerm);
+    }
+    {
+        // One term past the limit it no longer counts.
+        TCluster cluster({}, 5, false, TSnapshot::MaxBytes, {}, false, false, age - 1);
+        cluster.Elect(1); cluster.Pump(1);
+        twoElections(cluster);
+        const auto readiness = cluster.Nodes[2]->CheckCompactionMembershipReadiness();
+        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1, 5}));
+        Reject([&] { (void)cluster.Nodes[2]->Compact(); });
+    }
+}
+
 int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_kv_snapshot_precomputes_size_without_changing_encoding),
@@ -6263,6 +6555,16 @@ int main() {
         cmocka_unit_test(test_stalled_snapshot_transfer_expires_and_releases_pinned_generation),
         cmocka_unit_test(test_rejected_snapshot_reprobes_peer_capabilities_before_retry),
         cmocka_unit_test(test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises),
+        cmocka_unit_test(test_certificate_lets_new_leader_compact_while_a_voter_is_down),
+        cmocka_unit_test(test_fresh_reply_overrides_compaction_certificate),
+        cmocka_unit_test(test_compaction_certificate_does_not_cover_a_later_configuration),
+        cmocka_unit_test(test_compaction_certificate_is_carried_forward),
+        cmocka_unit_test(test_compaction_certificate_survives_leader_crash_before_copy_commits),
+        cmocka_unit_test(test_compaction_certificate_codec),
+        cmocka_unit_test(test_compaction_certificate_for_another_configuration_or_malformed_is_not_used),
+        cmocka_unit_test(test_compaction_certificate_survives_durable_restart),
+        cmocka_unit_test(test_application_never_sees_a_compaction_certificate),
+        cmocka_unit_test(test_compaction_certificate_expires_after_its_term_age),
         cmocka_unit_test(test_leader_change_mid_snapshot_rejects_old_chunks),
         cmocka_unit_test(test_partial_and_installed_snapshot_acks_do_not_confirm_strong_reads),
         cmocka_unit_test(test_compacted_follower_hint_requires_boundary_probe_before_match),

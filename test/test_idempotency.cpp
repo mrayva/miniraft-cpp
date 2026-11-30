@@ -278,7 +278,10 @@ struct TIdempotencyCluster {
             }
         }
         for (uint32_t id = 1; id <= count; ++id) {
-            auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), id, peers[id - 1]);
+            TRaft::TLogLimits raftLimits;
+            raftLimits.CompactionCertificateMaxTermAge = 0; // These tests count log entries.
+            auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), id, peers[id - 1],
+                std::vector<uint32_t>{}, raftLimits);
             auto application = std::make_shared<TDeduplicatingSnapshotRsm>(limits);
             application->State.Epoch = 1;
             auto processor = std::make_shared<TRequestProcessor>(raft, application, peers[id - 1],

@@ -2,6 +2,7 @@
 #include "persist.h"
 #include "configuration.h"
 #include "idempotency.h"
+#include "compaction_certificate.h"
 #include "snapshot_codec.h"
 #include <array>
 #include <climits>
@@ -1260,6 +1261,8 @@ void TDurableState::ValidateTrustedLegacyVoterHistory(const std::vector<uint32_t
             (void)DecodeIdempotentLogEntry(entry);
         } else if (entry->Flags == TLogEntry::EIdempotencyControl) {
             (void)DecodeIdempotencyControlLogEntry(entry);
+        } else if (entry->Flags == TLogEntry::ECompactionCertificate) {
+            (void)DecodeCompactionCertificateLogEntry(entry);
         } else if (entry->Flags != TLogEntry::ENone && entry->Flags != TLogEntry::EStub) {
             throw std::invalid_argument("Legacy log contains unsupported entry flags");
         }
@@ -1388,6 +1391,8 @@ TLegacyDiskStateMigrationInfo InspectLegacyDiskState(const IState& source, uint3
             (void)DecodeIdempotentLogEntry(entry);
         } else if (entry->Flags == TLogEntry::EIdempotencyControl) {
             (void)DecodeIdempotencyControlLogEntry(entry);
+        } else if (entry->Flags == TLogEntry::ECompactionCertificate) {
+            (void)DecodeCompactionCertificateLogEntry(entry);
         } else if (entry->Flags != TLogEntry::ENone && entry->Flags != TLogEntry::EStub) {
             throw std::invalid_argument("Legacy log contains unsupported entry flags");
         }

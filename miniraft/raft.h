@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <optional>
+#include <utility>
 #include <queue>
 #include <deque>
 #include <functional>
@@ -19,6 +20,7 @@
 #include "quorum.h"
 #include "configuration.h"
 #include "idempotency.h"
+#include "compaction_certificate.h"
 
 struct INode {
     virtual ~INode() = default;
@@ -582,6 +584,9 @@ struct TVolatileState {
     // active voters support snapshot installation. The zero-index baseline
     // needs a separate marker because its configuration index cannot encode it.
     uint64_t CompactionSafeConfigurationIndex = 0;
+    // Index of a compaction certificate this leader appended and is waiting
+    // to commit; another is not appended before then.
+    uint64_t PendingCompactionCertificateIndex = 0;
     // A certificate expires for readiness purposes when the Raft term changes.
     uint64_t CompactionSafeConfigurationTerm = 0;
     // Minimum image size accepted by all active voters, certified by the leader.
@@ -694,6 +699,11 @@ public:
         // Release a snapshot transfer which has made no progress for this long.
         std::chrono::milliseconds SnapshotTransferIdle = TTimeout::SnapshotTransferIdle;
         std::chrono::milliseconds ConfigurationBarrierRefresh = TTimeout::ConfigurationBarrierRefresh;
+        // A leader commits the snapshot-install capabilities it observed from
+        // every voter, and later leaders may compact on them while such a voter
+        // is unreachable, for this many terms after they were observed. Zero
+        // disables certificates. See docs/compaction-certificate-design.md.
+        uint64_t CompactionCertificateMaxTermAge = 8;
         // Throws std::invalid_argument for unusable timing settings. The TRaft
         // constructor calls this.
         void ValidateTiming() const;
@@ -812,6 +822,9 @@ public:
     // Point-in-time report of the membership-specific compaction barrier.
     // Serialize this call with Raft work, like CompactShared().
     TCompactionMembershipReadiness CheckCompactionMembershipReadiness() const;
+    // Newest committed compaction certificate and its log index, whether or
+    // not it is currently usable.
+    std::optional<std::pair<uint64_t, TCompactionCertificate>> GetNewestCompactionCertificate() const;
     std::vector<uint32_t> GetLearnerIds() const { return Learners; }
     bool IsVoter(uint32_t id) const;
     // Leader-only, point-in-time log catch-up; not permission to promote.
@@ -951,6 +964,23 @@ private:
     bool IsSoleVoter() const;
     // Whether this term's responses show that the peer can install a snapshot.
     bool PeerAcceptsSnapshot(uint32_t nodeId) const;
+    // What compaction may assume about a remote voter: this term's response
+    // when there is one, otherwise the usable certificate's entry.
+    struct TVoterCompactionFacts {
+        bool Known = false, Fresh = false;
+        bool InstallSnapshot = false, ApplicationSnapshotInstall = false;
+        bool AcknowledgedConfiguration = false;
+        uint64_t MaxSnapshotBytes = 0;
+    };
+    TVoterCompactionFacts VoterCompactionFacts(
+        uint32_t voter, const TCompactionCertificate* certificate) const;
+    // The newest committed certificate, if it describes the current committed
+    // stable configuration and its voters and has not expired.
+    const TCompactionCertificate* UsableCompactionCertificate() const;
+    void RefreshCompactionCertificate() const;
+    // Leader, after compacting past its newest certificate: append one from
+    // this term's responses, or carry the usable one forward.
+    void MaybeAppendCompactionCertificate();
     void SendReadProbe(uint32_t nodeId, INode& node);
     // Replication for a peer below the snapshot boundary: the next snapshot
     // chunk, or a boundary probe when the peer cannot install the image.
@@ -978,6 +1008,11 @@ private:
     std::vector<uint32_t> InitialVoters, Voters, Learners;
     bool LocalIdempotentLogSupport = false;
     bool LocalApplicationSnapshotInstallSupport = false;
+    // Cache of the newest committed certificate. Committed entries never
+    // change, so the scan only moves forward.
+    mutable std::optional<TCompactionCertificate> NewestCompactionCertificate;
+    mutable uint64_t NewestCompactionCertificateIndex = 0;
+    mutable uint64_t CompactionCertificateScanIndex = 0;
     std::optional<TConfigurationHistory> ConfigurationBaseline;
     std::optional<TConfigurationScan> Configuration;
     bool ConfigurationScanRequired = false;

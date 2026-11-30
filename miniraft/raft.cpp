@@ -2918,6 +2918,11 @@ bool TRaft::ValidateAppendConfiguration(TMessageHolder<TAppendEntriesRequest> me
             catch (const std::exception&) { return false; }
             continue;
         }
+        if (entry->Flags == TLogEntry::ECompactionCertificate) {
+            try { (void)DecodeCompactionCertificateLogEntry(entry); }
+            catch (const std::exception&) { return false; }
+            continue;
+        }
         if (entry->Flags != TLogEntry::ENone && entry->Flags != TLogEntry::EStub &&
             entry->Flags != TLogEntry::EConfiguration)
             return false;
@@ -3093,6 +3098,7 @@ void TRaft::StartElection(ITimeSource::Time now) {
 }
 
 void TRaft::LeaderTimeout(ITimeSource::Time now) {
+    MaybeAppendCompactionCertificate();
     for (auto& [id, node] : Nodes) {
         if (VolatileState->HeartbeatDue[id] <= now
             || (VolatileState->NextIndex[id] <= State->LastLogIndex &&
@@ -3186,6 +3192,117 @@ bool TRaft::PeerAcceptsSnapshot(uint32_t nodeId) const {
     return capability != VolatileState->PeerCapabilities.end() &&
         capability->second.Term == State->CurrentTerm && capability->second.InstallSnapshot &&
         capability->second.ApplicationSnapshotInstall;
+}
+
+std::optional<std::pair<uint64_t, TCompactionCertificate>> TRaft::GetNewestCompactionCertificate() const {
+    RefreshCompactionCertificate();
+    if (!NewestCompactionCertificate) return std::nullopt;
+    return std::make_pair(NewestCompactionCertificateIndex, *NewestCompactionCertificate);
+}
+
+void TRaft::RefreshCompactionCertificate() const {
+    const auto commit = std::min(VolatileState->CommitIndex, State->LastLogIndex);
+    for (auto index = std::max(CompactionCertificateScanIndex, State->SnapshotIndex) + 1; index <= commit; ++index) {
+        if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::ECompactionCertificate) continue;
+        NewestCompactionCertificate = DecodeCompactionCertificateLogEntry(State->Get(int64_t(index)));
+        NewestCompactionCertificateIndex = index;
+    }
+    CompactionCertificateScanIndex = std::max(CompactionCertificateScanIndex, commit);
+}
+
+const TCompactionCertificate* TRaft::UsableCompactionCertificate() const {
+    if (!LogLimits.CompactionCertificateMaxTermAge || !Configuration ||
+        Configuration->Committed.IsJoint() || Configuration->HasUncommittedConfiguration()) return nullptr;
+    RefreshCompactionCertificate();
+    if (!NewestCompactionCertificate) return nullptr;
+    const auto& certificate = *NewestCompactionCertificate;
+    if (certificate.ConfigurationIndex != Configuration->Committed.ConfigurationIndex() ||
+        certificate.ConfigurationTerm != Configuration->Committed.ConfigurationTerm() ||
+        certificate.ObservedTerm > State->CurrentTerm ||
+        State->CurrentTerm - certificate.ObservedTerm > LogLimits.CompactionCertificateMaxTermAge ||
+        certificate.Voters.size() != Voters.size()) return nullptr;
+    for (size_t i = 0; i < Voters.size(); ++i)
+        if (certificate.Voters[i].Id != Voters[i]) return nullptr;
+    return &certificate;
+}
+
+TRaft::TVoterCompactionFacts TRaft::VoterCompactionFacts(
+        uint32_t voter, const TCompactionCertificate* certificate) const {
+    TVoterCompactionFacts facts;
+    const auto* certified = certificate ? certificate->Find(voter) : nullptr;
+    const auto capability = VolatileState->PeerCapabilities.find(voter);
+    if (capability != VolatileState->PeerCapabilities.end() &&
+            capability->second.Term == State->CurrentTerm) {
+        // A response this term is authoritative, even when it reports less.
+        facts.Known = facts.Fresh = true;
+        facts.InstallSnapshot = capability->second.InstallSnapshot;
+        facts.ApplicationSnapshotInstall = capability->second.ApplicationSnapshotInstall;
+        facts.MaxSnapshotBytes = capability->second.MaxSnapshotBytes;
+    } else if (certified) {
+        facts.Known = true;
+        facts.InstallSnapshot = certified->InstallSnapshot;
+        facts.ApplicationSnapshotInstall = certified->ApplicationSnapshotInstall;
+        facts.MaxSnapshotBytes = certified->MaxSnapshotBytes;
+    }
+    const auto configurationIndex = Configuration ? Configuration->Committed.ConfigurationIndex() : 0;
+    const auto ack = VolatileState->CommitAckIndex.find(voter);
+    // A certificate is issued only once every voter acknowledged its
+    // configuration, which a usable certificate still matches.
+    facts.AcknowledgedConfiguration = !configurationIndex || certified ||
+        (ack != VolatileState->CommitAckIndex.end() && ack->second >= configurationIndex);
+    return facts;
+}
+
+void TRaft::MaybeAppendCompactionCertificate() {
+    if (StateName != EState::LEADER || !LogLimits.CompactionCertificateMaxTermAge || !Configuration ||
+        Configuration->Committed.IsJoint() || Configuration->HasUncommittedConfiguration() ||
+        !IsVoter(Id) || Voters.size() < 2 ||
+        VolatileState->PendingCompactionCertificateIndex > VolatileState->CommitIndex ||
+        State->LogTerm(VolatileState->CommitIndex) != State->CurrentTerm) return;
+    // Only compaction needs a certificate, and compaction removes the previous
+    // one. Write one when this node has compacted past its newest certificate.
+    RefreshCompactionCertificate();
+    if (!State->SnapshotIndex || (NewestCompactionCertificate &&
+            NewestCompactionCertificateIndex > State->SnapshotIndex)) return;
+    const auto configurationIndex = Configuration->Committed.ConfigurationIndex();
+    TCompactionCertificate observed{
+        .ConfigurationIndex = configurationIndex,
+        .ConfigurationTerm = Configuration->Committed.ConfigurationTerm(),
+        .ObservedTerm = State->CurrentTerm,
+    };
+    bool complete = State->SupportsInstallSnapshot() && LocalApplicationSnapshotInstallSupport;
+    for (auto voter : Voters) {
+        if (voter == Id) {
+            observed.Voters.push_back({Id, State->SupportsInstallSnapshot(),
+                LocalApplicationSnapshotInstallSupport,
+                std::min(LocalSnapshotReceiveLimit(false), LocalSnapshotReceiveLimit(true))});
+            continue;
+        }
+        const auto capability = VolatileState->PeerCapabilities.find(voter);
+        const auto ack = VolatileState->CommitAckIndex.find(voter);
+        if (capability == VolatileState->PeerCapabilities.end() ||
+            capability->second.Term != State->CurrentTerm || !capability->second.InstallSnapshot ||
+            !capability->second.ApplicationSnapshotInstall ||
+            (configurationIndex && (ack == VolatileState->CommitAckIndex.end() ||
+                ack->second < configurationIndex))) {
+            complete = false;
+            break;
+        }
+        observed.Voters.push_back({voter, true, true, capability->second.MaxSnapshotBytes});
+    }
+
+    // Facts observed this term restart the age; otherwise carry the usable
+    // certificate forward unchanged.
+    std::optional<TCompactionCertificate> append;
+    if (complete) append = std::move(observed);
+    else if (const auto* usable = UsableCompactionCertificate()) append = *usable;
+    if (!append) return;
+    try {
+        VolatileState->PendingCompactionCertificateIndex =
+            Append(EncodeCompactionCertificateLogEntry(*append, State->CurrentTerm));
+    } catch (const TRaftLogCapacityExceeded&) {
+        // Retried on a later tick; the log is full of client work for now.
+    }
 }
 
 void TRaft::SendReadProbe(uint32_t nodeId, INode& node) {
@@ -3409,6 +3526,9 @@ uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
         if (!CanAppendIdempotencyControlEntries())
             throw std::logic_error("Idempotency control entries require support from every replication target");
         (void)DecodeIdempotencyControlLogEntry(entry);
+    } else if (entry->Flags == TLogEntry::ECompactionCertificate) {
+        // Validated against the term it is about to receive.
+        (void)DecodeCompactionCertificateLogEntry(entry);
     } else if (entry->Flags != TLogEntry::ENone) {
         throw TMessageError("Proposed log entry has unsupported flags");
     }
@@ -3804,19 +3924,10 @@ void TRaft::MaybeDistributeConfigurationBarrier(ITimeSource::Time now) {
     const auto index = Configuration->Committed.ConfigurationIndex();
     const auto term = Configuration->Committed.ConfigurationTerm();
     uint64_t maxSnapshotBytes = LogLimits.MaxSnapshotImageBytes;
+    const auto* certificate = UsableCompactionCertificate();
     for (auto voter : Voters) {
         if (voter == Id) continue;
-        const auto ack = VolatileState->CommitAckIndex.find(voter);
-        if (ack == VolatileState->CommitAckIndex.end() || ack->second < index) return;
         const auto capability = VolatileState->PeerCapabilities.find(voter);
-        const auto lastSent = VolatileState->LastSentSeqno.find(voter);
-        if (capability == VolatileState->PeerCapabilities.end() ||
-            lastSent == VolatileState->LastSentSeqno.end() ||
-            capability->second.Term != State->CurrentTerm ||
-            !capability->second.ConfigurationBarrier ||
-            !capability->second.InstallSnapshot ||
-            !capability->second.ApplicationSnapshotInstall ||
-            capability->second.AppendAckSeqno != lastSent->second) return;
         const auto peer = Nodes.find(voter);
         // The receive budget is directional. A peer can advertise room for
         // streamed images because this leader can send manifests to it, while
@@ -3824,6 +3935,23 @@ void TRaft::MaybeDistributeConfigurationBarrier(ITimeSource::Time now) {
         const auto formatLimit = peer != Nodes.end() && peer->second &&
             peer->second->SupportsSnapshotTransferManifest()
             ? TSnapshot::MaxStreamedBytes : TSnapshot::MaxBytes;
+        if (capability == VolatileState->PeerCapabilities.end() ||
+                capability->second.Term != State->CurrentTerm) {
+            // Not heard from this term: only a usable certificate can vouch.
+            const auto* certified = certificate ? certificate->Find(voter) : nullptr;
+            if (!certified || !certified->InstallSnapshot || !certified->ApplicationSnapshotInstall) return;
+            maxSnapshotBytes = std::min(maxSnapshotBytes, std::min(certified->MaxSnapshotBytes, formatLimit));
+            continue;
+        }
+        const auto ack = VolatileState->CommitAckIndex.find(voter);
+        if (ack == VolatileState->CommitAckIndex.end() || ack->second < index) return;
+        const auto lastSent = VolatileState->LastSentSeqno.find(voter);
+        if (lastSent == VolatileState->LastSentSeqno.end() ||
+            capability->second.Term != State->CurrentTerm ||
+            !capability->second.ConfigurationBarrier ||
+            !capability->second.InstallSnapshot ||
+            !capability->second.ApplicationSnapshotInstall ||
+            capability->second.AppendAckSeqno != lastSent->second) return;
         maxSnapshotBytes = std::min(maxSnapshotBytes,
             std::min(capability->second.MaxSnapshotBytes, formatLimit));
     }
@@ -3889,27 +4017,16 @@ TCompactionMembershipReadiness TRaft::CheckCompactionMembershipReadiness() const
 
     readiness.ConfigurationIndex = Configuration->Committed.ConfigurationIndex();
     if (readiness.IsLeader) {
+        const auto* certificate = UsableCompactionCertificate();
         for (auto voter : Voters) {
             if (voter == Id) continue;
-            const auto capability = VolatileState->PeerCapabilities.find(voter);
-            if (capability == VolatileState->PeerCapabilities.end() ||
-                capability->second.Term != State->CurrentTerm || !capability->second.InstallSnapshot)
+            const auto facts = VoterCompactionFacts(voter, certificate);
+            if (!facts.Known || !facts.InstallSnapshot)
                 readiness.ActiveVotersWithoutSnapshotInstallSupport.push_back(voter);
-            if (capability == VolatileState->PeerCapabilities.end() ||
-                capability->second.Term != State->CurrentTerm ||
-                !capability->second.ApplicationSnapshotInstall)
+            if (!facts.Known || !facts.ApplicationSnapshotInstall)
                 readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport.push_back(voter);
-        }
-    }
-    if (readiness.IsLeader) {
-        if (readiness.ConfigurationIndex) {
-            for (auto voter : Voters) {
-                if (voter == Id) continue;
-                const auto ack = VolatileState->CommitAckIndex.find(voter);
-                if (ack == VolatileState->CommitAckIndex.end() ||
-                    ack->second < readiness.ConfigurationIndex)
-                    readiness.ActiveVotersWithoutConfigurationAck.push_back(voter);
-            }
+            if (readiness.ConfigurationIndex && !facts.AcknowledgedConfiguration)
+                readiness.ActiveVotersWithoutConfigurationAck.push_back(voter);
         }
     } else if (Voters.size() > 1) {
         readiness.RequiresLeaderAcknowledgementBarrier = true;
@@ -4082,12 +4199,12 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     auto snapshot = std::make_shared<const TSnapshot>(std::move(captured));
     uint64_t maxSnapshotBytes = LogLimits.MaxSnapshotImageBytes;
     if (membershipReadiness.IsLeader) {
+        const auto* certificate = UsableCompactionCertificate();
         for (auto voter : Voters) {
             if (voter == Id) continue;
-            const auto capability = VolatileState->PeerCapabilities.find(voter);
+            const auto facts = VoterCompactionFacts(voter, certificate);
             maxSnapshotBytes = std::min(maxSnapshotBytes,
-                capability == VolatileState->PeerCapabilities.end()
-                    ? uint64_t(TSnapshot::LegacyMaxBytes) : capability->second.MaxSnapshotBytes);
+                facts.Known ? facts.MaxSnapshotBytes : uint64_t(TSnapshot::LegacyMaxBytes));
         }
     } else if (membershipReadiness.RequiresLeaderAcknowledgementBarrier) {
         maxSnapshotBytes = VolatileState->CompactionSafeMaxSnapshotBytes;
@@ -4362,8 +4479,10 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         // A peer may have restarted or changed binaries since its last
         // AppendEntries response. Do not keep routing snapshots from that
         // cached advertisement after a rejection; the boundary probe refreshes
-        // the full capability set before another transfer attempt.
-        VolatileState->PeerCapabilities[response->Src] = {};
+        // the full capability set before another transfer attempt. Recorded
+        // as this term's answer, so that a compaction certificate cannot
+        // vouch for the peer until the probe replaces it.
+        VolatileState->PeerCapabilities[response->Src] = {.Term = State->CurrentTerm};
     } else if (response->Installed) {
         const auto index = std::max(VolatileState->MatchIndex[response->Src], response->SnapshotIndex);
         (*VolatileState).SetMatchIndex(response->Src, index).SetNextIndex(response->Src, index + 1)
@@ -6104,7 +6223,8 @@ void TRequestProcessor::ProcessCommitted() {
             Rsm->LastAppliedIndex = i;
             continue;
         }
-        if (entry->Flags == TLogEntry::EStub) {
+        if (entry->Flags == TLogEntry::EStub || entry->Flags == TLogEntry::ECompactionCertificate) {
+            // Raft metadata: a leader no-op or a compaction certificate.
             Rsm->LastAppliedIndex = i;
             continue;
         }

@@ -65,6 +65,9 @@ struct TLogEntry: public TMessage {
         EIdempotent = uint64_t(1) << 1,
         // Reserved for versioned idempotency session control records.
         EIdempotencyControl = uint64_t(1) << 2,
+        // Raft metadata recording voters' snapshot-install capabilities; never
+        // reaches the application. See compaction_certificate.h.
+        ECompactionCertificate = uint64_t(1) << 3,
         // Marks entries consumed by the guarded live membership protocol.
         EConfiguration = uint64_t(1) << 63,
     };

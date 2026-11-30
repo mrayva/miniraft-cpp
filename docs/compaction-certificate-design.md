@@ -1,4 +1,8 @@
-# Committed compaction certificate (design, not implemented)
+# Committed compaction certificate
+
+Implemented in `miniraft/compaction_certificate.{h,cpp}` and `TRaft`. Where the
+implementation differs from the first draft, this document describes what was
+built and says why.
 
 ## Problem
 
@@ -11,7 +15,7 @@ grows without bound meanwhile. A three-node SQL test cluster reproduced this:
 after an election with one voter stopped, the leader logged "Compaction requires
 every active voter to advertise InstallSnapshot support" on every attempt.
 
-## What compaction requires today
+## What compaction required before
 
 `TRaft::CheckCompactionMembershipReadiness()` (`miniraft/raft.cpp`) and
 `CompactShared()` require, for each remote active voter:
@@ -60,8 +64,12 @@ observed directly in one term:
 | Version | 1, so later versions can extend the record |
 | ConfigurationIndex, ConfigurationTerm | The committed stable configuration it applies to (0, 0 for the initial voter set) |
 | ObservedTerm | The leader term in which the facts were observed |
-| Voter count, then per voter | ID, `InstallSnapshot`, `ApplicationSnapshotInstall`, `MaxSnapshotBytes` (64 KiB units) |
+| Voter count, then per voter | ID, `InstallSnapshot`, `ApplicationSnapshotInstall` (flag bits), `MaxSnapshotBytes` |
 | Checksum | CRC32 over the above, as other control records use |
+
+Integers are little-endian. Decoding rejects an unknown version or flag bit, a
+voter list that is empty, too long or not strictly increasing, an ObservedTerm
+later than the entry's term, trailing bytes and a checksum mismatch.
 
 It lists every voter of that configuration, including the leader itself, and is
 issued only when all of the current rules (1 to 4) hold for every voter. A
@@ -76,24 +84,38 @@ it and no capability negotiation is needed. The flag must be accepted
 everywhere entry flags are checked, and treated as Raft metadata that never
 reaches the application:
 
-- append validation (`TRaft::ValidateAppendConfiguration`) decodes and checks it;
+- `TRaft::Append` and followers' append validation
+  (`TRaft::ValidateAppendConfiguration`) decode and check it, so a malformed one
+  is never proposed and never accepted;
 - `TRequestProcessor::ProcessCommitted` advances `LastAppliedIndex` past it, as
-  it does for stubs and configuration entries;
-- durable and legacy recovery (`durable.cpp`, `persist.cpp`) and configuration
-  scans (`configuration.cpp`) accept it;
-- the idempotency entry decoders keep rejecting it as a reserved flag.
+  it does for stubs;
+- the trusted-history checks in `durable.cpp` and `persist.cpp`, and
+  configuration scans (`configuration.cpp`), accept it;
+- the idempotency encoders keep rejecting it as a reserved flag.
+
+Ordinary recovery does not decode entry contents for any entry kind; the durable
+store's log checksum detects on-disk corruption.
 
 ### Issuing
 
-A leader appends a certificate when, in its current term:
+Only compaction needs a certificate, so a leader writes one only after it has
+compacted: on a tick, when its snapshot index has reached or passed its newest
+committed certificate (or there is none yet). It also requires that:
 
+- there are at least two voters (a sole voter has no one to vouch for);
 - the committed configuration is stable and has no uncommitted successor;
-- rules 1 to 4 hold for every voter from fresh responses; and
-- either no certificate for this configuration is committed, or the facts
-  differ from the newest committed one.
+- an entry from the current term has committed; and
+- no certificate it appended earlier in the term is still uncommitted.
 
-It does not need to repeat an unchanged certificate except to carry it forward
-(below).
+If rules 1 to 4 hold for every voter from this term's responses, it writes a
+certificate of those facts with ObservedTerm set to the current term. Otherwise
+it carries the usable certificate forward (below), or writes nothing.
+
+An earlier draft issued a certificate every term. That added an entry per
+election to every cluster, including ones that never compact, and changed log
+indices that many existing tests rely on. The cost of issuing only after
+compaction is that a voter which goes down before the cluster's first compaction
+still blocks compaction, as before.
 
 ### Using it
 
@@ -102,10 +124,12 @@ voter that has them. For a voter without fresh facts, it may use the newest
 committed certificate whose configuration index and term equal the current
 committed configuration. Size uses the certified limit for such voters.
 
-Fresh facts always win, and they can only make the result more conservative: a
-voter that returns advertising no snapshot support, no application restore, or
-a smaller limit replaces the certificate's entry for that voter. A leader never
-issues or carries forward a certificate that contradicts fresh facts.
+Fresh facts always win, even when they report less: a voter that returns
+advertising no snapshot support, no application restore, or a smaller limit
+replaces the certificate's entry for that voter. A snapshot the voter rejects
+counts as a fresh answer of "no support" until the capability probe replaces
+it; before this change the rejection cleared the record, which would have let
+the certificate vouch for the peer that had just refused.
 
 Rule 3 is satisfied for a certified voter, since the certificate is issued only
 when every voter has acknowledged that configuration. After any membership
@@ -138,33 +162,35 @@ its barrier, so followers inherit the leader's decision.
 ### Keeping it across compaction
 
 A certificate is only useful while it is in the log, and compaction removes
-entries. Two options:
+entries. Each node keeps the newest committed certificate in memory
+(`TRaft::GetNewestCompactionCertificate()`), scanning newly committed entries,
+so compaction does not make it forget one. To survive restarts, the leader
+writes a new certificate after each compaction that removed the previous one:
+fresh if every voter answered in this term, otherwise a copy of the usable one
+with its ObservedTerm unchanged. The log therefore normally holds a certificate
+just after the leader's snapshot. No snapshot or storage format changes.
 
-- **A. Carry forward in the log (recommended).** Before a leader compacts past
-  the newest certificate, it appends a copy (same facts, its own term as the
-  entry term, ObservedTerm unchanged) and waits for it to commit. Every node's
-  compaction boundary is clamped to stay below its newest committed
-  certificate, so the retained suffix always holds one. No snapshot or storage
-  format changes. Cost: one small entry per compaction, a clamp in
-  `CompactShared`, and the leader must commit the copy before compacting.
-- **B. Store it in snapshot metadata.** Cleaner conceptually, and compatibility
-  no longer constrains it, but it still needs a new version of each stable
-  snapshot format that can carry it (there are 21 `MRFTS` magic values across
-  stable, joint and streamed variants), plus durable sidecar and transfer
-  handling. Much larger.
+The first draft instead clamped compaction to stay below the newest certificate.
+That cannot work: a node snapshots at its application's last applied index, and
+a certificate is applied as soon as it commits. Storing the certificate in
+snapshot metadata was the other option; it needs a new version of each stable
+snapshot format that can carry it (there are 21 `MRFTS` magic values), plus
+durable sidecar and transfer handling.
 
-With A, a node that installs a snapshot whose retained suffix has no
-certificate simply falls back to today's rules.
+The window this leaves: if the leader stops after compacting and before its new
+certificate commits, followers that have also compacted past the old one lose
+it on restart. They then fall back to the rules before this change.
 
 ### Failure behaviour
 
 Everything new fails towards today's behaviour:
 
-- no certificate, or one for another configuration: ignored;
-- a malformed certificate: rejected by append validation like any malformed
-  entry, and by recovery as corruption;
-- a leader change before a carried-forward copy commits: the previous copy is
-  still in the suffix because of the clamp.
+- no certificate, an expired one, or one for another configuration or voter
+  set: ignored;
+- a malformed certificate: refused by `TRaft::Append` and by followers;
+- a leader change before a new certificate commits: the previous one is still
+  usable from the log or from memory, unless the nodes restarted after
+  compacting past it.
 
 ## Remaining risk
 
@@ -189,10 +215,12 @@ supported, and must be documented in `docs/compaction.md`.
 
 ## Tests
 
-Deterministic `TCluster` cases in `test/test_compaction.cpp`:
+Deterministic `TCluster` cases in `test/test_compaction.cpp` (tests 3 and 7 use
+`TDurableState`, which live membership changes need):
 
 1. A voter stops after a certificate commits; an election follows; the new
-   leader compacts and sends followers a barrier. Today this test fails.
+   leader compacts and sends followers a barrier. With certificates disabled the
+   same schedule stays blocked.
 2. The voter returns advertising no snapshot support or a smaller limit; the
    leader stops using its certified entry and blocks or lowers the limit.
 3. A membership change commits; the old certificate is ignored until every
@@ -201,23 +229,29 @@ Deterministic `TCluster` cases in `test/test_compaction.cpp`:
    committed certificate is still retained, on the leader and on followers.
 5. A leader crash between appending a carried-forward copy and its commit; the
    next leader still finds a certificate.
-6. A certificate for another configuration is ignored; a malformed one is
-   rejected by append validation and by durable recovery.
+6. Encoding round trips and every corruption is detected; a certificate for
+   another configuration is ignored; a malformed one is refused by
+   `TRaft::Append` and by followers.
 7. Durable restart of every node keeps the certificate usable.
 8. The application never sees a certificate entry, and idempotency decoders
    still reject the flag.
-9. Expiry: with a limit of 2, the certificate still counts two terms after it
-   was observed and not three; carrying it forward does not reset its age, and
-   a fresh certificate does. A limit of 0 keeps today's behaviour.
+9. Expiry: at exactly its age limit the certificate still counts, and one term
+   past it it does not; carrying it forward does not reset its age, and a fresh
+   certificate does. (A limit of 0 is covered by test 1.)
 
-Plus a live check with the SQL example: stop a voter across an election and
-confirm the leader compacts.
+Existing tests that assert exact log indices run with certificates disabled
+(`CompactionCertificateMaxTermAge = 0`), since a certificate after compaction
+shifts later indices.
 
-## Open questions
+Live check with the SQL example: five durable nodes compacting every 20
+entries; one follower and then the leader are stopped; the new leader moved its
+snapshot from index 61 to 124 and the remaining followers compacted through its
+barrier, with no "requires every active voter" refusals.
 
-Settled: earlier releases do not need to interoperate, so the certificate is a
-dedicated entry kind rather than a payload in a stub entry; and certificates
-expire after a number of terms (see "Expiry").
+## Decisions
 
-1. Should followers use committed certificates directly, without a barrier?
-   This design keeps them on the barrier to limit the change.
+- Earlier releases do not need to interoperate, so the certificate is a
+  dedicated entry kind rather than a payload in a stub entry.
+- Certificates expire after a number of terms (see "Expiry").
+- Followers stay on the leader's barrier rather than using committed
+  certificates directly.

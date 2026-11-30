@@ -133,8 +133,20 @@ also persists CommitIndex, but that backend does not support compaction or
 snapshot installation. Older 20-byte metadata recovers without a trusted commit
 boundary until an operator supplies one through the legacy voter-baseline API.
 
-An offline active voter deliberately blocks membership-bearing compaction until
-it acknowledges the committed configuration. If a reachable quorum can satisfy
+A leader that has not heard from an active voter in its current term may rely
+on a committed compaction certificate: the snapshot-install capabilities a
+previous leader observed from every voter of the same committed configuration.
+After each compaction the leader writes a new certificate, or carries the last
+one forward, and a certificate counts for `TLogLimits::CompactionCertificateMaxTermAge`
+terms (8 by default; 0 disables certificates). A fresh answer from the voter
+always takes precedence. See [compaction certificates](compaction-certificate-design.md).
+A voter that is downgraded, or restarted with a smaller snapshot limit, while
+offline can be stranded by a compaction made on its certificate; the leader then
+logs it once per snapshot and keeps probing it. Upgrade it, raise its limit, or
+wipe it and re-add it as a learner.
+
+Without a usable certificate, an offline active voter deliberately blocks
+membership-bearing compaction until it acknowledges the committed configuration. If a reachable quorum can satisfy
 both sides of a joint transition, an operator can first remove that voter
 through the normal joint-consensus API. Once the stable successor commits, the
 compaction barrier covers only the remaining active voters. When the retired

@@ -233,7 +233,8 @@ TMessageHolder<TLogEntry> EncodeIdempotentLogEntry(
         const TIdempotentOperationIdentity& identity,
         TMessageHolder<TLogEntry> applicationEntry) {
     constexpr uint64_t reservedFlags = TLogEntry::EStub | TLogEntry::EIdempotent |
-        TLogEntry::EIdempotencyControl | TLogEntry::EConfiguration;
+        TLogEntry::EIdempotencyControl | TLogEntry::ECompactionCertificate |
+        TLogEntry::EConfiguration;
     if (!identity.Epoch || (!identity.SessionIdHigh && !identity.SessionIdLow) || !identity.Sequence ||
         !applicationEntry.HasValidExtent() || applicationEntry->Type != uint32_t(EMessageType::LOG_ENTRY) ||
         applicationEntry->Len < sizeof(TLogEntry) || !applicationEntry->Term ||
@@ -294,7 +295,8 @@ TDecodedIdempotentLogEntry DecodeIdempotentLogEntry(TMessageHolder<TLogEntry> en
     const auto applicationFlags = reader.Take(8);
     const auto applicationBytes = reader.Take(8);
     constexpr uint64_t reservedFlags = TLogEntry::EStub | TLogEntry::EIdempotent |
-        TLogEntry::EIdempotencyControl | TLogEntry::EConfiguration;
+        TLogEntry::EIdempotencyControl | TLogEntry::ECompactionCertificate |
+        TLogEntry::EConfiguration;
     if (!identity.Epoch || (!identity.SessionIdHigh && !identity.SessionIdLow) || !identity.Sequence ||
         (applicationFlags & reservedFlags) || applicationBytes != reader.Input.size())
         Invalid("Invalid idempotent operation log metadata");
