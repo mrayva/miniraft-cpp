@@ -282,17 +282,40 @@ Deterministic `TCluster` cases in `test/test_compaction.cpp` (tests 3 and 7 use
    certificate does. Once every voter answers again after expiry, the leader
    renews it without waiting for a compaction. (A limit of 0 is covered by
    test 1.)
+10. The restart window: a voter that never saw the certificate installs the
+    leader's snapshot covering it and restarts before the copy reaches it. It
+    holds none; as leader with a voter down it falls back to the per-term rules
+    and certifies afresh once every voter answers, and if the old leader carries
+    on it holds the copy once that commits
+    (`test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules`).
+11. Seeded schedules (`test_generated_voter_outages_across_elections_with_certificates`):
+    eight seeds over three to five voters stop and restart voters across
+    elections while every node compacts whenever it may, on both `TDurableState`
+    and `TDiskState`. A restarted voter is reopened from disk and must recover
+    the same stored certificate; every voter converges and reads every write.
+12. Upgrades: `MRFTD008` and `MRFTL006` stores recover without a certificate and
+    are rewritten byte for byte as `MRFTD009` and `MRFTL007` on the next commit
+    (`test/test_durable.cpp`, `test/test_persist_recovery.cpp`).
 
 Existing tests that assert exact log indices run with certificates disabled
 (`CompactionCertificateMaxTermAge = 0`), since a certificate after compaction
 shifts later indices.
 
-Live check with the SQL example: five durable nodes compacting every 20
-entries; one follower and then the leader are stopped; the new leader moved its
-snapshot from index 61 to 124 and the remaining followers compacted through its
-barrier, with no "requires every active voter" refusals. Stopping the same two
-nodes before the cluster had ever compacted, the new leader compacted from 0 to
-69 and the followers to 68.
+Both examples accept `--compaction-certificate-max-term-age TERMS` (0 disables
+certificates); `test/smoke_kv_checkpoints.py` checks its validation.
+`test/smoke_sql_certificate_outage.py` (CTest `test_sql_certificate_outage_cli`,
+Linux with SQLite) runs five durable SQL servers:
+
+- the leader and one follower stop; the new leader compacts past 60 new writes
+  with no "requires every active voter" refusal;
+- the three survivors restart from disk with the other two still down; the next
+  leader compacts again;
+- the same outage with certificates disabled leaves the new leader refusing.
+
+With real processes the leader appends the carried-forward copy as soon as it
+compacts, so a copy is always in the log when a node stops: the restart phase
+passed with the storage seed disabled too. The storage-only path and the
+restart window are reachable only from the deterministic tests (7, 10, 11).
 
 ## Decisions
 
