@@ -107,6 +107,46 @@ struct TFollower {
     }
 };
 
+// A reply too large to send must still answer its client. TNode validates each
+// queued message and throws, so the request processor sends a small error
+// reply with the same cookie instead (upstream 4d29ae3).
+struct TOversizedReadRsm : TDummyRsm {
+    TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest>, uint64_t index) override {
+        auto response = NewHoldedMessage<TCommandResponse>(
+            sizeof(TCommandResponse) + TMessageLimits{}.MaxFrameBytes);
+        response->Index = index;
+        return response;
+    }
+};
+void test_oversized_read_reply_becomes_error_reply(void**) {
+    TNodeDict peers{{2, std::make_shared<TEndpoint>([](auto) {})}};
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, peers);
+    auto rsm = std::make_shared<TOversizedReadRsm>();
+    TRequestProcessor processor{raft, rsm, peers};
+    std::vector<TMessageHolder<TCommandResponse>> replies;
+    // Validates as TNode::TrySend does.
+    auto client = std::make_shared<TEndpoint>([&](auto message) {
+        ValidateMessageTree(message);
+        replies.push_back(message.template Cast<TCommandResponse>());
+    });
+    for (uint32_t cookie : {7u, 8u}) {
+        auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(int64_t));
+        request->Cookie = cookie;
+        request->Flags = TCommandRequest::EStale;
+        const int64_t readIndex = 0;
+        memcpy(request->Data, &readIndex, sizeof(readIndex));
+        processor.OnCommandRequest(request, client);
+    }
+    processor.ProcessCommitted();
+    processor.ProcessWaiting();
+    assert_int_equal(replies.size(), 2);
+    for (size_t i = 0; i < replies.size(); ++i) {
+        assert_int_equal(replies[i]->Cookie, 7 + i);
+        assert_int_equal(replies[i]->ErrorCode, TCommandResponse::Failed);
+        assert_int_equal(replies[i]->Len, sizeof(TCommandResponse));
+    }
+}
+
 void test_malformed_forwarded_reply_does_not_consume_route(void**) {
     TFollower follower; TClient client;
     follower.Request(client, 42);
@@ -593,6 +633,7 @@ void test_runtime_peer_endpoint_updates_forwarding_routes(void**) {
 int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_malformed_forwarded_reply_does_not_consume_route),
+        cmocka_unit_test(test_oversized_read_reply_becomes_error_reply),
         cmocka_unit_test(test_forwarded_send_rejection_fails_client_and_discards_route),
         cmocka_unit_test(test_idempotent_requests_are_explicitly_rejected_before_forwarding_or_append),
         cmocka_unit_test(test_forwarded_requests_share_admission_budget_and_release_it),

@@ -127,6 +127,19 @@ std::shared_ptr<void> AcquireSnapshotStagingNamespace(
 }
 #endif
 
+// The transport refuses a reply that fails ValidateMessageTree, for example one
+// larger than a frame, and the refusal would leave its client unanswered. Send
+// a small failure with the same index and cookie instead.
+TMessageHolder<TCommandResponse> SendableCommandReply(TMessageHolder<TCommandResponse> reply) {
+    try {
+        ValidateMessageTree(reply);
+        return reply;
+    } catch (const TMessageError&) {
+    }
+    return NewHoldedMessage(TCommandResponse{
+        .Index = reply->Index, .Cookie = reply->Cookie, .ErrorCode = TCommandResponse::Failed});
+}
+
 TMessageHolder<TIdempotentCommandResponse> MakeIdempotentResponse(
         const TIdempotentOperationIdentity& identity, uint32_t cookie, uint64_t index,
         uint32_t errorCode, std::string_view data = {}) {
@@ -6392,7 +6405,7 @@ void TRequestProcessor::ProcessWaiting() {
             reply = NewHoldedMessage(TCommandResponse{.Index = w.Index, .ErrorCode = TCommandResponse::TimedOut});
         reply->Cookie = cookie;
         ReleaseAdmission(w.AdmissionId);
-        w.ReplyTo->Send(std::move(reply));
+        w.ReplyTo->Send(SendableCommandReply(std::move(reply)));
     }
 
     while (!StrongWaiting.empty()) {
@@ -6415,7 +6428,7 @@ void TRequestProcessor::ProcessWaiting() {
             reply = NewHoldedMessage(TCommandResponse{.Index = w.Index, .ErrorCode = TCommandResponse::TimedOut});
         reply->Cookie = cookie;
         ReleaseAdmission(w.AdmissionId);
-        w.ReplyTo->Send(std::move(reply));
+        w.ReplyTo->Send(SendableCommandReply(std::move(reply)));
     }
 }
 
