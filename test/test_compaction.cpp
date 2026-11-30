@@ -6811,12 +6811,14 @@ void test_compaction_certificate_expires_after_its_term_age(void**) {
     }
 }
 
-// Seeded schedules on durable storage: voters stop and are reopened from disk
-// across elections while every node compacts whenever it may. With certificates, a stopped voter never
+// Seeded schedules on both durable stores (TDurableState and TDiskState):
+// voters stop and are reopened from disk across elections while every node
+// compacts whenever it may. With certificates, a stopped voter never
 // blocks the leader; every voter that returns catches up, through a snapshot
 // when the leader compacted past it; and the application never sees a
 // certificate (TKv rejects any entry that is not a key-value write).
 void test_generated_voter_outages_across_elections_with_certificates(void**) {
+  for (const bool disk : {false, true}) {
     size_t loads = 0, compactionsWhileDown = 0, storedCertificatesReopened = 0;
     for (uint32_t seed = 1; seed <= 8; ++seed) {
         const uint32_t nodeCount = 3 + seed % 3;
@@ -6829,8 +6831,11 @@ void test_generated_voter_outages_across_elections_with_certificates(void**) {
         TFiles files;
         TCluster cluster({}, nodeCount);
         const auto name = [&](uint32_t id) { return files.Name + "-" + std::to_string(id); };
-        for (uint32_t id = 1; id <= nodeCount; ++id)
-            cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
+        const auto open = [&](uint32_t id) -> std::shared_ptr<IState> {
+            if (disk) return std::make_shared<TDiskState>(name(id), id);
+            return std::make_shared<TDurableState>(name(id), id);
+        };
+        for (uint32_t id = 1; id <= nodeCount; ++id) cluster.Build(id, open(id));
         uint32_t leader = seed % nodeCount + 1;
         cluster.Elect(leader); cluster.Pump(leader);
         std::map<std::string, std::string> written;
@@ -6840,7 +6845,7 @@ void test_generated_voter_outages_across_elections_with_certificates(void**) {
             cluster.Isolated.erase(id);
             const auto stored = cluster.Nodes[id - 1]->GetState()->GetSnapshotCompactionCertificate();
             cluster.Processors[id - 1].reset(); cluster.Nodes[id - 1].reset();
-            cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
+            cluster.Build(id, open(id));
             const auto reopened = cluster.Nodes[id - 1]->GetState()->GetSnapshotCompactionCertificate();
             assert_int_equal(bool(reopened), bool(stored));
             if (stored) {
@@ -6913,6 +6918,7 @@ void test_generated_voter_outages_across_elections_with_certificates(void**) {
     assert_true(compactionsWhileDown > 0);
     assert_true(loads > 0);
     assert_true(storedCertificatesReopened > 0);
+  }
 }
 
 int main() {
