@@ -199,7 +199,11 @@ A narrow window remains. A follower installs the leader's snapshot, which covers
 a certificate the follower never saw, and restarts before the leader's next copy
 commits. It then holds an older certificate or none, and if it becomes leader
 while a voter is down, it falls back to the rules before this change until it
-hears from every voter.
+hears from every voter. Once every voter answers it writes a fresh certificate;
+if the old leader carries on instead, the follower holds the copy once it
+arrives. `test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules`
+covers both outcomes. Losing the window costs liveness of compaction only, never
+safety.
 
 ### Failure behaviour
 

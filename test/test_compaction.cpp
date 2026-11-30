@@ -6589,6 +6589,86 @@ void test_certificate_survives_restart_after_compacting_past_it(void**) {
   }
 }
 
+// The remaining gap (docs/compaction-certificate-design.md): voter 5 never saw
+// the certificate, installs a leader snapshot that covers it, and restarts
+// before the leader's carried-forward copy reaches it. The snapshot image does
+// not carry the certificate, so voter 5 holds none. As leader it falls back to
+// the per-term rules; once the copy (or a fresh certificate) arrives it is
+// covered again.
+void test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules(void**) {
+  for (const bool fiveLeads : {false, true}) {
+    TFiles files;
+    TCluster cluster({}, 5);
+    const auto name = [&](uint32_t id) { return files.Name + "-" + std::to_string(id); };
+    for (uint32_t id = 1; id <= 5; ++id) cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
+    cluster.Elect(1);
+    cluster.Isolated = {5}; cluster.Pump(1);
+    const auto original = cluster.Nodes[0]->GetNewestCompactionCertificate();
+    assert_true(original && original->second.Voters.size() == 5);
+    assert_true(cluster.Nodes[4]->GetState()->LastLogIndex < original->first);
+    cluster.Write(1, "past", "certificate");
+    const auto snapshot = cluster.Nodes[0]->Compact();
+    assert_true(snapshot.Index > original->first);
+
+    // Only leader 1 and voter 5 talk. Stop delivering as soon as voter 5 has
+    // installed the snapshot, before the copy appended after it reaches it.
+    cluster.Isolated = {2, 3, 4};
+    bool installed = false;
+    for (int round = 0; round < 200 && !installed; ++round) {
+        cluster.Now += std::chrono::milliseconds(100);
+        cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+        cluster.Nodes[4]->ProcessTimeout(cluster.Now);
+        while (!cluster.Packets.empty() && !installed) {
+            auto message = cluster.Packets.front(); cluster.Packets.pop_front();
+            const auto header = message.Cast<TMessageEx>();
+            if (cluster.Isolated.contains(header->Src) || cluster.Isolated.contains(header->Dst)) continue;
+            cluster.Deliver(message);
+            installed = cluster.Nodes[4]->GetState()->SnapshotIndex >= snapshot.Index;
+        }
+    }
+    assert_true(installed);
+    // The copy is in leader 1's log but not committed.
+    const auto copyIndex = cluster.Nodes[0]->GetState()->LastLogIndex;
+    const auto copyEntry = cluster.Nodes[0]->GetState()->Get(copyIndex);
+    assert_true(copyIndex > snapshot.Index && copyEntry->Flags == TLogEntry::ECompactionCertificate);
+    assert_true(DecodeCompactionCertificateLogEntry(copyEntry) == original->second);
+    assert_true(cluster.Nodes[0]->GetVolatileState()->CommitIndex < copyIndex);
+    assert_true(cluster.Nodes[4]->GetState()->LastLogIndex < copyIndex);
+    cluster.Packets.clear();
+    cluster.Processors[4].reset(); cluster.Nodes[4].reset();
+    cluster.Build(5, std::make_shared<TDurableState>(name(5), 5));
+    assert_false(cluster.Nodes[4]->GetState()->GetSnapshotCompactionCertificate().has_value());
+    assert_false(cluster.Nodes[4]->GetNewestCompactionCertificate().has_value());
+    assert_true(cluster.Nodes[4]->GetState()->SnapshotIndex >= snapshot.Index);
+
+    if (fiveLeads) {
+        // Leader 1 stops with its copy uncommitted. Voter 5's log is as
+        // up to date as the others', so it can win; voter 1 is down.
+        StepDown(cluster, 1);
+        cluster.Isolated = {1};
+        cluster.Elect(5); cluster.Pump(5);
+        assert_false(cluster.Nodes[4]->GetNewestCompactionCertificate().has_value());
+        cluster.Write(5, "after", "restart");
+        const auto readiness = cluster.Nodes[4]->CheckCompactionMembershipReadiness();
+        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1}));
+        Reject([&] { (void)cluster.Nodes[4]->Compact(); });
+        // Once voter 1 answers, voter 5 certifies every voter afresh.
+        cluster.Isolated.clear(); cluster.Pump(5); cluster.Pump(5);
+        const auto fresh = cluster.Nodes[4]->GetNewestCompactionCertificate();
+        assert_true(fresh && fresh->second.Voters.size() == 5 &&
+            fresh->second.ObservedTerm == cluster.Nodes[4]->GetState()->CurrentTerm);
+        assert_true(cluster.Nodes[4]->CheckCompactionMembershipReadiness().Ready());
+        (void)cluster.Nodes[4]->Compact();
+    } else {
+        // Leader 1 carries on: the copy commits and reaches voter 5.
+        cluster.Isolated.clear(); cluster.Pump(1);
+        const auto held = cluster.Nodes[4]->GetNewestCompactionCertificate();
+        assert_true(held && held->first == copyIndex && held->second == original->second);
+        assert_true(cluster.Nodes[0]->GetNewestCompactionCertificate() == held);
+    }
+  }
+}
+
 // The stored certificate is checked when storage recovers.
 void test_stored_compaction_certificate_codec_and_corruption(void**) {
     const TCompactionCertificate certificate{.ObservedTerm = 2, .Voters = {{1, true, true, 1 << 20}, {2, true, true, 1 << 20}}};
@@ -6880,6 +6960,7 @@ int main() {
         cmocka_unit_test(test_compaction_certificate_for_another_configuration_or_malformed_is_not_used),
         cmocka_unit_test(test_compaction_certificate_survives_durable_restart),
         cmocka_unit_test(test_certificate_survives_restart_after_compacting_past_it),
+        cmocka_unit_test(test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules),
         cmocka_unit_test(test_stored_compaction_certificate_codec_and_corruption),
         cmocka_unit_test(test_follower_compaction_keeps_an_unscanned_certificate),
         cmocka_unit_test(test_application_never_sees_a_compaction_certificate),
