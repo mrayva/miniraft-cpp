@@ -1008,6 +1008,42 @@ void test_mrtfl004_metadata_remains_readable(void**) {
     assert_int_equal(recovered.LastLogIndex, 2);
     assert_int_equal(recovered.Get(2)->Term, 5);
 }
+// MRFTL006 is MRFTL007 without the trailing compaction-certificate field.
+void test_mrftl006_metadata_recovers_without_certificate_and_upgrades(void**) {
+    TFiles files;
+    files.Seed();
+    const TSnapshot snapshot{1, 2, {1, 2}, "MRFTL006 snapshot"};
+    {
+        TDiskState state(files.Name, 1);
+        state.InstallSnapshot(snapshot);
+    }
+    std::string current;
+    { std::ifstream input(files.Path("state"), std::ios::binary); current.assign(std::istreambuf_iterator<char>(input), {}); }
+    assert_true(current.substr(0, 8) == "MRFTL007");
+    assert_true(current.substr(current.size() - 8, 4) == std::string(4, '\0')); // No certificate.
+    const auto downgrade = [&](bool keepMarker) {
+        std::string bytes = current.substr(0, current.size() - (keepMarker ? 4 : 8));
+        bytes.replace(0, 8, "MRFTL006");
+        for (unsigned i = 0; i < 4; ++i) bytes[8 + i] = char(i == 0 ? 6 : 0);
+        NSnapshotCodec::Put(bytes, NSnapshotCodec::Checksum(bytes), 4);
+        return bytes;
+    };
+    files.Rewrite("state", downgrade(false));
+    {
+        TDiskState state(files.Name, 1);
+        assert_true(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
+        assert_false(state.GetSnapshotCompactionCertificate().has_value());
+        assert_int_equal(state.LastLogIndex, 2);
+        assert_int_equal(state.Get(2)->Term, 5);
+        state.Commit();
+    }
+    std::string upgraded;
+    { std::ifstream input(files.Path("state"), std::ios::binary); upgraded.assign(std::istreambuf_iterator<char>(input), {}); }
+    assert_true(upgraded == current);
+    // The previous version with the new field appended is not valid.
+    files.Rewrite("state", downgrade(true));
+    files.RejectRecovery();
+}
 void test_disk_append_rejects_invalid_or_nonmonotonic_terms_before_mutation(void**) {
     TFiles files;
     files.Seed();
@@ -1955,6 +1991,7 @@ int main() {
         cmocka_unit_test(test_disk_compacted_entries_keep_record_checksums),
         cmocka_unit_test(test_previous_snapshot_metadata_version_remains_readable),
         cmocka_unit_test(test_mrtfl004_metadata_remains_readable),
+        cmocka_unit_test(test_mrftl006_metadata_recovers_without_certificate_and_upgrades),
         cmocka_unit_test(test_disk_append_rejects_invalid_or_nonmonotonic_terms_before_mutation),
         cmocka_unit_test(test_disk_append_batch_publishes_once_and_recovers_commit_boundary),
 #ifndef _WIN32

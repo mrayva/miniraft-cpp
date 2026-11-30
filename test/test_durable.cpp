@@ -328,6 +328,50 @@ void test_v5_sidecar_is_bound_on_next_manifest_publication(void**) {
     assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
 }
 
+// MRFTD008 is MRFTD009 without the trailing compaction-certificate field.
+void test_v8_manifest_recovers_without_certificate_and_upgrades(void**) {
+    TFiles files;
+    const TSnapshot snapshot{1, 1, {1}, "v8 snapshot"};
+    {
+        TDurableState state(files.Name, 1);
+        state.InstallSnapshot(snapshot);
+        auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4);
+        entry->Term = 1; memcpy(entry->Data, "tail", 4);
+        state.Append(entry);
+        state.CommitIndex = 2; state.Commit();
+    }
+    std::string image;
+    { std::ifstream input(files.Image(), std::ios::binary); image.assign(std::istreambuf_iterator<char>(input), {}); }
+    assert_true(image.substr(0, 8) == "MRFTD009");
+    assert_true(image.substr(image.size() - 4) == std::string(4, '\0')); // No certificate.
+    const auto payload = image.substr(20, image.size() - 24);
+    std::string legacy("MRFTD008");
+    Put(legacy, payload.size(), 8);
+    Put(legacy, Crc32("MRFTD008" + payload), 4);
+    legacy += payload;
+    { std::ofstream output(files.Image(), std::ios::binary | std::ios::trunc); output << legacy; }
+    {
+        TDurableState state(files.Name, 1);
+        assert_true(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
+        assert_false(state.GetSnapshotCompactionCertificate().has_value());
+        assert_int_equal(state.CommitIndex, 2);
+        assert_string_equal(Data(state, 2).c_str(), "tail");
+        state.Commit();
+    }
+    std::string upgraded;
+    { std::ifstream input(files.Image(), std::ios::binary); upgraded.assign(std::istreambuf_iterator<char>(input), {}); }
+    assert_true(upgraded == image);
+    // The previous version with the new field appended is not valid.
+    std::string mixed("MRFTD008");
+    const auto extended = payload + std::string(4, '\0');
+    Put(mixed, extended.size(), 8);
+    Put(mixed, Crc32("MRFTD008" + extended), 4);
+    mixed += extended;
+    { std::ofstream output(files.Image(), std::ios::binary | std::ios::trunc); output << mixed; }
+    bool rejected = false;
+    try { TDurableState state(files.Name, 1); } catch (const std::exception&) { rejected = true; }
+    assert_true(rejected);
+}
 void test_durable_manifest_rejects_valid_snapshot_with_wrong_payload(void**) {
     TFiles files;
     const TSnapshot snapshot{1, 1, {1}, "original"};
@@ -2255,6 +2299,7 @@ int main() {
         cmocka_unit_test(test_v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish),
         cmocka_unit_test(test_v4_inline_snapshot_recovers_and_upgrades_to_sidecar),
         cmocka_unit_test(test_v5_sidecar_is_bound_on_next_manifest_publication),
+        cmocka_unit_test(test_v8_manifest_recovers_without_certificate_and_upgrades),
         cmocka_unit_test(test_durable_manifest_rejects_valid_snapshot_with_wrong_payload),
         cmocka_unit_test(test_live_publication_failure_is_fatal),
         cmocka_unit_test(test_mid_payload_failure_is_fatal_and_preserves_image),
