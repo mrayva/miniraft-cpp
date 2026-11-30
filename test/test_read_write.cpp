@@ -216,6 +216,36 @@ void test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread(voi
     assert_true(second.load() == std::this_thread::get_id());
 }
 
+// A connection node whose last reference is dropped on the Raft worker, for
+// example by request-processor state such as a pending forwarded reply, is
+// destroyed on the poller thread (found by the ThreadSanitizer job of the KV
+// fault harness: ~TNode ran on the worker via ~TForwardedCommandReplyNode).
+void test_node_graveyard_destroys_on_the_poller_thread(void**) {
+    struct TProbe {
+        explicit TProbe(std::atomic<std::thread::id>* out) : Out(out) { }
+        ~TProbe() { Out->store(std::this_thread::get_id()); }
+        std::atomic<std::thread::id>* Out;
+    };
+    auto graveyard = std::make_shared<TNodeGraveyard>();
+    std::atomic<std::thread::id> destroyed{};
+    auto probe = std::shared_ptr<TProbe>(new TProbe(&destroyed),
+        [graveyard](TProbe* object) { graveyard->Retire(object); });
+    std::thread other([probe = std::move(probe)]() mutable { probe.reset(); });
+    other.join();
+    assert_true(destroyed.load() == std::thread::id{});
+    assert_int_equal(graveyard->PendingCount(), 1);
+    graveyard->Release();
+    assert_true(destroyed.load() == std::this_thread::get_id());
+    assert_int_equal(graveyard->PendingCount(), 0);
+
+    // On the poller thread the deleter destroys at once.
+    std::atomic<std::thread::id> direct{};
+    probe = std::shared_ptr<TProbe>(new TProbe(&direct),
+        [graveyard](TProbe* object) { graveyard->Retire(object); });
+    probe.reset();
+    assert_true(direct.load() == std::this_thread::get_id());
+}
+
 void test_idempotent_client_times_out_and_retries_same_operation(void**) {
     using namespace std::chrono_literals;
     struct TStore : IIdempotentClientStateStore {
@@ -2324,6 +2354,7 @@ int main() {
         cmocka_unit_test(test_host_endpoint_parser_validates_all_fields),
         cmocka_unit_test(test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation),
         cmocka_unit_test(test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread),
+        cmocka_unit_test(test_node_graveyard_destroys_on_the_poller_thread),
         cmocka_unit_test(test_client_connection_reply_burst_does_not_throw),
         cmocka_unit_test(test_server_tick_task_survives_a_failed_tick),
         cmocka_unit_test(test_dropped_serialized_raft_task_is_not_resumed),

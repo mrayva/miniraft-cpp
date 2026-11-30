@@ -43,7 +43,12 @@ A third job, `kv-faults-tsan`, builds `kv` with `-fsanitize=thread` and runs
 the idempotent harness for 30 s with `TSAN_OPTIONS=halt_on_error=0`; it fails
 if any server log contains a ThreadSanitizer warning (the harness also fails
 the run and prints sanitizer reports by server and kind, with each distinct
-`SUMMARY:` line). Both crash fixes above were found this way.
+`SUMMARY:` line). Both crash fixes above were found this way. Its first run in
+CI found one more path to the same race: request-processor state on the worker
+(a rejected forwarded idempotent write's reply node) held the last reference
+to a connection's `TNode`. The server now gives every connection node a
+deleter that defers its destruction to the poller thread (`TNodeGraveyard`,
+drained in `DrainNodes`).
 
 ## Results (2026-11-30)
 

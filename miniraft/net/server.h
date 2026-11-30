@@ -225,6 +225,49 @@ private:
     std::thread Thread;
 };
 
+// Destroys objects on the poller thread. A connection's TNode closes its socket
+// and updates the poller in its destructor, so its last reference must not be
+// dropped on the Raft worker, yet request-processor state on the worker (a
+// pending forwarded reply, for example) can hold it. Nodes the server creates
+// use Retire as their deleter: off the poller thread it queues the deletion,
+// and the poller thread runs it in Release.
+class TNodeGraveyard {
+public:
+    explicit TNodeGraveyard(std::thread::id pollerThread = std::this_thread::get_id())
+        : PollerThread(pollerThread) { }
+    TNodeGraveyard(const TNodeGraveyard&) = delete;
+    TNodeGraveyard& operator=(const TNodeGraveyard&) = delete;
+    ~TNodeGraveyard() { Release(); }
+
+    template<typename T>
+    void Retire(T* object) {
+        if (std::this_thread::get_id() == PollerThread) {
+            delete object;
+            return;
+        }
+        std::lock_guard lock(Mutex);
+        Pending.emplace_back([object] { delete object; });
+    }
+    // Call on the poller thread.
+    void Release() {
+        std::vector<std::function<void()>> pending;
+        {
+            std::lock_guard lock(Mutex);
+            pending.swap(Pending);
+        }
+        for (auto& destroy : pending) destroy();
+    }
+    size_t PendingCount() const {
+        std::lock_guard lock(Mutex);
+        return Pending.size();
+    }
+
+private:
+    const std::thread::id PollerThread;
+    mutable std::mutex Mutex;
+    std::vector<std::function<void()>> Pending;
+};
+
 struct TOutboundQueueLimits {
     size_t MaxMessages = 4096;
     // Bounds retained frame capacity and payload-holder arrays, not wire length alone.
@@ -952,6 +995,7 @@ public:
         , ResolvePeerIdentity(peerIdentityResolver
             ? std::make_shared<const TPeerIdentityResolver>(std::move(peerIdentityResolver))
             : std::shared_ptr<const TPeerIdentityResolver>{})
+        , Graveyard(std::make_shared<TNodeGraveyard>())
         , Completion(CreateCompletion(poller))
         , RaftWorker(RaftAccessMutex, 1024, CompletionSignal())
     {
@@ -1324,6 +1368,7 @@ private:
     TVolatileState VolatileFields;
     mutable std::recursive_mutex RaftAccessMutex;
     // Must outlive the worker, which signals it.
+    std::shared_ptr<TNodeGraveyard> Graveyard;
     TCompletionPointer Completion;
     TSerializedRaftWorker RaftWorker;
 };

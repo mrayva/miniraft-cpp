@@ -16,9 +16,11 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
     (void)connectionReservation;
     std::shared_ptr<TNode<TSocket>> client;
     try {
-        client = std::make_shared<TNode<TSocket>>(
-            "client", std::move(socket), TimeSource
-        );
+        // Destroyed on the poller thread even when the worker drops its last
+        // reference (TNodeGraveyard).
+        client = std::shared_ptr<TNode<TSocket>>(
+            new TNode<TSocket>("client", std::move(socket), TimeSource),
+            [graveyard = Graveyard](TNode<TSocket>* node) { graveyard->Retire(node); });
         client->MarkResponseReaderStarted();
         struct TReaderGuard {
             std::shared_ptr<TNode<TSocket>> Node;
@@ -396,6 +398,7 @@ void TRaftServer<TSocket>::DrainNodes() {
     // Release finished worker jobs here, on the poller thread: their captured
     // nodes close sockets and update the poller when destroyed.
     RaftWorker.ReleaseFinishedJobs();
+    Graveyard->Release();
     for (const auto& node : Nodes) {
         node->Drain();
     }
