@@ -113,12 +113,24 @@ def main():
                         (["--heartbeat-ms", "5junk"], "--heartbeat-ms requires"),
                         (["--rpc-timeout-ms"], "--rpc-timeout-ms requires"),
                         (["--election-timeout-ms", "300", "--heartbeat-ms", "300"],
-                         "Heartbeat interval must be shorter than the election timeout")):
+                         "Heartbeat interval must be shorter than the election timeout"),
+                        (["--compaction-certificate-max-term-age"], "--compaction-certificate-max-term-age requires"),
+                        (["--compaction-certificate-max-term-age", "-1"], "--compaction-certificate-max-term-age requires"),
+                        (["--compaction-certificate-max-term-age", "8x"], "--compaction-certificate-max-term-age requires"),
+                        (["--compaction-certificate-max-term-age", "1", "--compaction-certificate-max-term-age", "2"],
+                         "--compaction-certificate-max-term-age requires")):
                     result = subprocess.run([binary, *node, *options], cwd=root, capture_output=True,
                                             text=True, timeout=5, preexec_fn=no_core)
                     assert result.returncode == 1 and diagnostic in result.stderr, (options, result)
-                # A short election timeout alone derives the related settings.
-                process, endpoint = launch(["--election-timeout-ms", "200"], periodic=False)
+                client = subprocess.run([binary, "--node", f"127.0.0.1:{port()}:1",
+                                         "--compaction-certificate-max-term-age", "0"], cwd=root,
+                                        capture_output=True, text=True, timeout=5, preexec_fn=no_core)
+                assert client.returncode == 1 and \
+                    "--compaction-certificate-max-term-age requires --server" in client.stderr, client
+                # A short election timeout alone derives the related settings; a
+                # certificate age is accepted alongside it.
+                process, endpoint = launch(["--election-timeout-ms", "200",
+                                            "--compaction-certificate-max-term-age", "0"], periodic=False)
                 with connect(process, endpoint) as sock:
                     request(sock, b"timing", b"configured")
                 stop(process)

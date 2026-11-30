@@ -28,6 +28,12 @@ Core compaction remains synchronous, so direct calls from a poller still block
 it. Splitting capture and publication into asynchronous phases remains future
 work.
 
+`--compaction-certificate-max-term-age TERMS` sets
+`TLogLimits::CompactionCertificateMaxTermAge` for a server (8 by default; 0
+disables [compaction certificates](compaction-certificate-design.md), so a voter
+that has not answered in the current term blocks compaction). The SQL example
+accepts the same option.
+
 The server writes `state.snapshot.<id>` beside `state.durable.<id>`, with separate
 `.lock` and `.tmp` paths. Startup restores an existing checkpoint before creating
 the request processor or accepting traffic. The recovered application marker

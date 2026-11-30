@@ -407,6 +407,7 @@ void usage(const char* prog) {
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
         "[--persist|--durable] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
+        "[--compaction-certificate-max-term-age terms (0 disables)] "
         "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
         "[--idempotent [--client-state path]] [--stale] [--consistent]\n";
@@ -430,6 +431,7 @@ int main(int argc, char** argv) {
     uint32_t electionMs = 0, heartbeatMs = 0, rpcMs = 0, expirationMs = 0;
     std::string clientStatePath;
     uint64_t snapshotInterval = 0;
+    std::optional<uint64_t> certificateMaxTermAge;
     uint32_t flags = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
@@ -488,6 +490,16 @@ int main(int argc, char** argv) {
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || !snapshotInterval) {
                 std::cerr << "--snapshots requires a positive entry interval\n"; return 1;
             }
+        } else if (!strcmp(argv[i], "--compaction-certificate-max-term-age")) {
+            uint64_t terms = 0;
+            const std::string_view value(i + 1 < argc ? argv[++i] : "");
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), terms);
+            if (certificateMaxTermAge || value.empty() || result.ec != std::errc{} ||
+                    result.ptr != value.data() + value.size()) {
+                std::cerr << "--compaction-certificate-max-term-age requires one term count (0 disables)\n";
+                return 1;
+            }
+            certificateMaxTermAge = terms;
         } else if (!strcmp(argv[i], "--learner")) {
             if (i + 1 >= argc) { std::cerr << "--learner requires a positive node ID\n"; return 1; }
             const std::string_view value(argv[++i]);
@@ -537,6 +549,10 @@ int main(int argc, char** argv) {
 #endif
     } else if (!logLimits.SnapshotStagingNamespace.empty()) {
         std::cerr << "--snapshot-staging-namespace requires --snapshot-staging-dir\n"; return 1;
+    }
+    if (certificateMaxTermAge) {
+        if (!server) { std::cerr << "--compaction-certificate-max-term-age requires --server\n"; return 1; }
+        logLimits.CompactionCertificateMaxTermAge = *certificateMaxTermAge;
     }
     if (electionMs || heartbeatMs || rpcMs || expirationMs) {
         if (!server) { std::cerr << "Timing options require --server\n"; return 1; }
