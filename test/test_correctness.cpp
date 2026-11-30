@@ -1,4 +1,5 @@
 #include <miniraft/raft.h>
+#include <miniraft/idempotency.h>
 #include <deque>
 #include <functional>
 #include <set>
@@ -1646,6 +1647,68 @@ void test_stale_isolated_candidate_cannot_raise_live_voter_terms(void**) {
     assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
 }
 
+// A follower that restarts with an empty in-memory log while the leader lives
+// still catches up (upstream 46874e2).
+void test_follower_restarted_without_storage_catches_up(void**) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    for (int i = 0; i < 3; ++i) (void)cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
+    cluster.Replicate(1);
+    const auto last = cluster.Nodes[0]->GetState()->LastLogIndex;
+    const auto committed = cluster.Nodes[0]->GetVolatileState()->CommitIndex;
+    assert_int_equal(cluster.Nodes[2]->GetState()->LastLogIndex, last);
+    TNodeDict peers;
+    for (uint32_t dst : {1u, 2u})
+        peers[dst] = std::make_shared<TEndpoint>([&cluster](auto m) { cluster.Packets.push_back(std::move(m)); });
+    cluster.Nodes[2] = std::make_shared<TRaft>(std::make_shared<TState>(), 3, peers,
+        std::vector<uint32_t>{}, cluster.Limits);
+    cluster.Replicate(1);
+    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    assert_int_equal(cluster.Nodes[2]->GetState()->LastLogIndex, last);
+    assert_int_equal(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3), last);
+    assert_true(cluster.Nodes[0]->GetVolatileState()->CommitIndex >= committed);
+    cluster.AssertCommittedPrefix();
+}
+// A follower that refuses entries it cannot store, though its log matches,
+// names the matching prefix; the leader keeps its progress rather than taking
+// the refusal for a lost log.
+void test_refused_entries_do_not_reset_follower_progress(void**) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    for (int i = 0; i < 3; ++i) (void)cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
+    cluster.Replicate(1);
+    auto& leader = *cluster.Nodes[0];
+    const auto last = leader.GetState()->LastLogIndex;
+    const auto term = leader.GetState()->CurrentTerm;
+    assert_int_equal(leader.GetVolatileState()->MatchIndex.at(3), last);
+
+    auto application = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 1);
+    application->Term = term;
+    application->Data[0] = 'x';
+    TIdempotentOperationIdentity identity{.Epoch = 1, .SessionIdLow = 1, .Sequence = 1};
+    identity.PayloadDigest = ComputeIdempotentPayloadDigest(std::string_view("x", 1));
+    auto request = NewHoldedMessage(
+        TMessageEx{.Src = 1, .Dst = 3, .Term = term, .Seqno = 1000000},
+        TAppendEntriesRequest{.PrevLogIndex = last, .PrevLogTerm = leader.GetState()->LogTerm(last),
+            .LeaderCommit = 0, .LeaderId = 1, .Nentries = 1});
+    request.InitPayload(1);
+    request.Payload[0] = EncodeIdempotentLogEntry(identity, application);
+    cluster.Packets.clear();
+    cluster.Nodes[2]->Process(cluster.Now, request);
+    assert_int_equal(cluster.Packets.size(), 1);
+    auto reply = cluster.Packets.front().Cast<TAppendEntriesResponse>();
+    cluster.Packets.clear();
+    assert_false(reply->Success);
+    assert_int_equal(reply->MatchIndex, last); // Not 0: the log matched.
+    assert_int_equal(cluster.Nodes[2]->GetState()->LastLogIndex, last);
+
+    auto& progress = *const_cast<TVolatileState*>(leader.GetVolatileState());
+    progress.LastSentSeqno[3] = reply->Seqno;
+    progress.PendingAppendRpcs[3].push_back({reply->Seqno, last, last + 1, 0});
+    leader.Process(cluster.Now, reply);
+    assert_int_equal(progress.MatchIndex.at(3), last);
+    assert_true(progress.NextIndex.at(3) > last);
+}
 void test_even_cluster_partition_requires_majority(void**) {
     TCluster cluster(4);
     cluster.Elect(1);
@@ -1979,6 +2042,8 @@ int main() {
         cmocka_unit_test(test_partition_leader_replacement_and_heal),
         cmocka_unit_test(test_stale_isolated_candidate_cannot_raise_live_voter_terms),
         cmocka_unit_test(test_even_cluster_partition_requires_majority),
+        cmocka_unit_test(test_follower_restarted_without_storage_catches_up),
+        cmocka_unit_test(test_refused_entries_do_not_reset_follower_progress),
         cmocka_unit_test(test_strong_reads_require_fresh_majority_in_all_cluster_sizes),
         cmocka_unit_test(test_stale_leader_with_one_follower_cannot_serve_strong_read),
         cmocka_unit_test(test_new_read_cannot_reuse_previous_read_quorum),

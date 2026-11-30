@@ -518,7 +518,7 @@ public:
 };
 
 struct TVolatileState {
-    struct TAppendRpc { uint64_t Seqno, LastIndex, LeaderCommit; };
+    struct TAppendRpc { uint64_t Seqno, PrevIndex, LastIndex, LeaderCommit; };
     static constexpr size_t MaxPendingAppendRpcs = 256;
     // Reads stop adding probes to a peer's window at this size. The rest of the
     // window is left to replication and heartbeats, so that reads cannot evict

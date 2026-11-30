@@ -2067,6 +2067,10 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
         // The log matched, so name the last matching entry. Without it the
         // leader would treat a full follower as diverged and back up.
         if (overCapacity) matchIndex = conflictIndex - 1;
+        // Any other refusal also names the matching prefix, so a failure
+        // reporting 0 always means the log did not match at PrevLogIndex. The
+        // leader reads that as lost entries when it had already matched there.
+        if (!fits && !matchIndex) matchIndex = message->PrevLogIndex;
 
         if (fits) {
             success = true;
@@ -2181,6 +2185,7 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
             message->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries;
     }
     const auto acknowledgedLeaderCommit = request->LeaderCommit;
+    const auto requestPrevIndex = request->PrevIndex;
     // A newer response supersedes older RPCs. Reordered/duplicate failures
     // must not undo progress or repeatedly increase backoff.
     requests.erase(requests.begin(), std::next(request));
@@ -2206,6 +2211,14 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
         (*VolatileState).SetNextIndex(nodeId, std::max(VolatileState->MatchIndex[nodeId] + 1, message->MatchIndex + 1))
             .SetRpcDue(nodeId, ITimeSource::Time{}).SetBatchSize(nodeId, 1).SetBackOff(nodeId, 1);
     } else {
+        if (VolatileState->MatchIndex[nodeId] && requestPrevIndex <= VolatileState->MatchIndex[nodeId]) {
+            // The follower no longer has an entry it acknowledged in this
+            // term: it restarted without stable storage. Forget its progress,
+            // and its claim to hold the committed configuration, so the backoff
+            // can reach its log. CommitIndex never moves back.
+            VolatileState->MatchIndex[nodeId] = 0;
+            VolatileState->CommitAckIndex.erase(nodeId);
+        }
         auto backOff = std::max(VolatileState->BackOff[nodeId], 1);
         auto nextIndex = VolatileState->NextIndex[nodeId] > backOff
             ? VolatileState->NextIndex[nodeId] - backOff
@@ -2296,7 +2309,7 @@ TMessageHolder<TAppendEntriesRequest> TRaft::CreateAppendEntries(uint32_t nodeId
     }
     VolatileState->LastSentSeqno[nodeId] = mes->Seqno;
     auto& pending = VolatileState->PendingAppendRpcs[nodeId];
-    pending.push_back({mes->Seqno, lastIndex, leaderCommit});
+    pending.push_back({mes->Seqno, prevIndex, lastIndex, leaderCommit});
     if (pending.size() > TVolatileState::MaxPendingAppendRpcs) pending.pop_front();
     return mes;
 }

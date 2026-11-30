@@ -1019,7 +1019,7 @@ void test_idempotency_control_capability_is_advertised_and_recorded(void**) {
 
     auto* volatileState = const_cast<TVolatileState*>(raft->GetVolatileState());
     volatileState->LastSentSeqno[2] = response->Seqno;
-    volatileState->PendingAppendRpcs[2].push_back({response->Seqno, 0, 0});
+    volatileState->PendingAppendRpcs[2].push_back({response->Seqno, 0, 0, 0});
     raft->Process(ITimeSource::Time{}, response);
     assert_true(volatileState->PeerCapabilities.at(2).IdempotentLogEntries);
     assert_true(volatileState->PeerCapabilities.at(2).IdempotencyControlEntries);
