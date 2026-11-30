@@ -251,7 +251,9 @@ Deterministic `TCluster` cases in `test/test_compaction.cpp` (tests 3 and 7 use
    still reject the flag.
 9. Expiry: at exactly its age limit the certificate still counts, and one term
    past it it does not; carrying it forward does not reset its age, and a fresh
-   certificate does. (A limit of 0 is covered by test 1.)
+   certificate does. Once every voter answers again after expiry, the leader
+   renews it without waiting for a compaction. (A limit of 0 is covered by
+   test 1.)
 
 Existing tests that assert exact log indices run with certificates disabled
 (`CompactionCertificateMaxTermAge = 0`), since a certificate after compaction

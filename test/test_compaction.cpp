@@ -6585,6 +6585,20 @@ void test_compaction_certificate_expires_after_its_term_age(void**) {
         const auto readiness = cluster.Nodes[2]->CheckCompactionMembershipReadiness();
         assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1, 5}));
         Reject([&] { (void)cluster.Nodes[2]->Compact(); });
+        // Once every voter answers again, the leader renews the certificate
+        // without waiting for a compaction.
+        const auto snapshotIndex = cluster.Nodes[2]->GetState()->SnapshotIndex;
+        const auto expired = cluster.Nodes[2]->GetNewestCompactionCertificate();
+        cluster.Isolated.clear(); cluster.Pump(3); cluster.Pump(3);
+        const auto renewed = cluster.Nodes[2]->GetNewestCompactionCertificate();
+        assert_true(renewed && renewed->first > expired->first);
+        assert_int_equal(renewed->second.ObservedTerm, cluster.Nodes[2]->GetState()->CurrentTerm);
+        assert_true(renewed->first <= cluster.Nodes[2]->GetVolatileState()->CommitIndex);
+        assert_int_equal(cluster.Nodes[2]->GetState()->SnapshotIndex, snapshotIndex);
+        // The deposed leader 2 catches up last.
+        for (uint32_t follower : {1u, 2u, 4u, 5u})
+            assert_true(cluster.Nodes[follower - 1]->GetNewestCompactionCertificate() == renewed);
+        assert_true(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
     }
 }
 
