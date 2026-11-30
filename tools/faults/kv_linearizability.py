@@ -9,13 +9,21 @@ history is checked for linearizability with a Wing-Gong/Lowe search, the
 algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
-        [--seed N] [--reads consistent|leader|stale] [--workdir DIR] [--keep]
+        [--seed N] [--reads consistent|leader|stale] [--idempotent]
+        [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
 library documents as possibly stale while two leaders overlap; it is there to
 probe that window, chiefly after pause-leader. --reads stale lets followers
 answer from their own state (flags 2), which is not linearizable; the harness
 must report it, which shows that it detects stale reads end to end.
+
+--idempotent runs the servers with --idempotent and writes through the KV
+example's idempotent protocol: each client owns a session (epoch 1), and a
+write is retried with the same session, sequence and payload, on any server,
+until it gets a definite answer. Every write must then end ok or definitely
+failed, and each session's reply log indexes must increase with its sequence
+(a write applied twice would also reappear as an old value).
 
 Exit status 0 means every key was linearizable and no server crashed.
 Writes whose outcome is unknown (timeout, connection loss, an error that may
@@ -104,7 +112,8 @@ class Link:
 
 # ---------------------------------------------------------------- servers
 class Cluster:
-    def __init__(self, binary, workdir):
+    def __init__(self, binary, workdir, idempotent=False):
+        self.idempotent = idempotent
         self.binary = binary
         self.workdir = workdir
         self.ports = {i: free_port() for i in range(1, NODES + 1)}
@@ -121,7 +130,8 @@ class Cluster:
             via = port if j == i else self.links[(i, j)].port
             nodes += ["--node", f"127.0.0.1:{via}:{j}"]
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
-                "--snapshots", "50", "--election-timeout-ms", "300"]
+                "--snapshots", "50", "--election-timeout-ms", "300",
+                *(["--idempotent"] if self.idempotent else [])]
 
     async def start_links(self):
         for link in self.links.values():
@@ -216,6 +226,9 @@ class Stats:
     info: int = 0
     fail: int = 0
     faults: dict = field(default_factory=dict)
+    retries: int = 0          # Idempotent write attempts after the first.
+    retry_reasons: dict = field(default_factory=dict)
+    protocol_errors: list = field(default_factory=list)
 
 
 async def exchange(reader, writer, frame):
@@ -229,7 +242,85 @@ async def exchange(reader, writer, frame):
     return cookie, error, body[16:]
 
 
-async def client(number, cluster, ops, stats, deadline, start, read_flags):
+IDEMPOTENT_REQUEST, IDEMPOTENT_RESPONSE = 21, 22
+# Answers that leave the write pending, as TIdempotentTransport does for any
+# non-success: Failed and TimedOut (outcome unknown), Overloaded and Unsupported
+# (refused before the log; Unsupported is transient while a restarted peer's
+# capabilities or sessionized forwarding are renegotiated). Anything else
+# (gap, stale epoch, conflict, closed, already completed) is a protocol error.
+RETRYABLE_IDEMPOTENT = {1, 3, 4, 5}
+GIVE_UP_SECONDS = 20
+
+
+async def idempotent_exchange(reader, writer, frame):
+    writer.write(frame)
+    await writer.drain()
+    kind, length = struct.unpack("<II", await reader.readexactly(8))
+    if kind != IDEMPOTENT_RESPONSE or not 64 <= length <= 16 * 1024 * 1024:
+        raise ConnectionError(f"unexpected frame {kind} {length}")
+    body = await reader.readexactly(length - 8)
+    _, _, index, epoch, high, low, sequence, cookie, error = struct.unpack("<IIQQQQQII", body[:56])
+    return cookie, error, index, (epoch, high, low, sequence)
+
+
+class Session:
+    """One idempotent client session: epoch 1, sequences from 1, one write at a time."""
+
+    def __init__(self, rng):
+        self.high = rng.getrandbits(64)
+        self.low = rng.getrandbits(64) or 1
+        self.sequence = 0
+        self.last_index = 0
+        self.cookie = 0
+
+    async def write(self, cluster, rng, key, value, stats, give_up):
+        """Retry one write until a definite answer. Returns (ok, return time, error)."""
+        self.sequence += 1
+        kb, vb = key.encode(), value.encode()
+        payload = struct.pack("<HH", len(kb), len(vb)) + kb + vb
+        identity = (1, self.high, self.low, self.sequence)
+        attempts = 0
+        while time.monotonic() < give_up:
+            attempts += 1
+            node = rng.choice(list(cluster.ports))
+            self.cookie = (self.cookie + 1) & 0xffffffff
+            frame = struct.pack("<IIIIQQQQII", IDEMPOTENT_REQUEST, 56 + len(payload), 1, 0,
+                                *identity, 1, self.cookie) + payload
+            writer = None
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", cluster.ports[node]), 1)
+                cookie, error, index, echoed = await asyncio.wait_for(
+                    idempotent_exchange(reader, writer, frame), OP_TIMEOUT)
+                if cookie != self.cookie or echoed != identity:
+                    raise ConnectionError("reply for another request")
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as failure:
+                reason = type(failure).__name__
+                stats.retry_reasons[reason] = stats.retry_reasons.get(reason, 0) + 1
+                await asyncio.sleep(0.1)
+                continue
+            finally:
+                if writer:
+                    writer.close()
+            if error in RETRYABLE_IDEMPOTENT:
+                reason = f"error {error}"
+                stats.retry_reasons[reason] = stats.retry_reasons.get(reason, 0) + 1
+                await asyncio.sleep(0.1)
+                continue
+            stats.retries += attempts - 1
+            if error:
+                stats.protocol_errors.append((key, value, self.sequence, error))
+                return False, time.monotonic(), error
+            if index <= self.last_index:
+                stats.protocol_errors.append((key, value, self.sequence, f"index {index} <= {self.last_index}"))
+            self.last_index = index
+            return True, time.monotonic(), 0
+        stats.retries += attempts - 1
+        return None, float("inf"), None
+
+
+async def client(number, cluster, ops, stats, deadline, start, read_flags, idempotent=False):
+    session = Session(random.Random(number * 104729 + 1)) if idempotent else None
     rng = random.Random(number * 7919)
     connection = None
     cookie = 0
@@ -248,7 +339,23 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags):
         key = f"e{epoch}k{rng.randrange(KEYS_PER_EPOCH)}"
         kb = key.encode()
         cookie = (cookie + 1) & 0xffffffff
-        if rng.random() < 0.5:
+        if idempotent and rng.random() >= 0.5:
+            sequence += 1
+            value = f"c{number}-{sequence}"
+            call = time.monotonic()
+            ok, ret, error = await session.write(cluster, rng, key, value, stats,
+                                                 max(deadline, call) + GIVE_UP_SECONDS)
+            if ok:
+                ops.append(Op(key, "w", value, call, ret, "ok"))
+                stats.ok += 1
+            elif ok is None:
+                ops.append(Op(key, "w", value, call, float("inf"), "info"))
+                stats.info += 1
+            else:
+                stats.fail += 1
+            await asyncio.sleep(rng.uniform(0.01, 0.05))
+            continue
+        if idempotent or rng.random() < 0.5:
             kind, value = "r", None
             frame = struct.pack("<IIIIH", 8, 24 + len(kb), read_flags, cookie, len(kb)) + kb + bytes(6)
         else:
@@ -427,7 +534,7 @@ async def run(args):
     def log(message):
         print(f"[{time.monotonic() - started:6.1f}s] {message}", flush=True)
 
-    cluster = Cluster(os.path.abspath(args.binary), workdir)
+    cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent)
     await cluster.start_links()
     for i in cluster.ports:
         cluster.start(i)
@@ -438,7 +545,8 @@ async def run(args):
     start = time.monotonic()
     deadline = start + args.seconds
     read_flags = {"consistent": 4, "leader": 0, "stale": 2}[args.reads]
-    tasks = [asyncio.create_task(client(n, cluster, ops, stats, deadline, start, read_flags))
+    tasks = [asyncio.create_task(client(n, cluster, ops, stats, deadline, start, read_flags,
+                                        args.idempotent))
              for n in range(CLIENTS)]
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
     await asyncio.gather(*tasks)
@@ -478,6 +586,11 @@ async def run(args):
         else:
             log(f"checker self-check: a corrupted read in {victim.key} ({len(busiest)} ops) is rejected")
     log(f"ops ok={stats.ok} info={stats.info} fail={stats.fail}; faults {stats.faults}")
+    if args.idempotent:
+        log(f"idempotent writes: {stats.retries} retries {stats.retry_reasons}, "
+            f"{stats.info} unresolved, {len(stats.protocol_errors)} protocol errors")
+        for problem in stats.protocol_errors[:10]:
+            print(f"  protocol error {problem}")
     if cluster.crashes:
         log(f"servers exited unexpectedly: {cluster.crashes}")
     if sanitizer:
@@ -487,7 +600,8 @@ async def run(args):
         for key in bad[:3]:
             for op in sorted(by_key[key], key=lambda o: o.call):
                 print(f"  {key} {op.kind} {op.value!r} {op.call - start:.3f}..{op.ret - start:.3f} {op.status}")
-    ok = not bad and not cluster.crashes and not sanitizer
+    ok = not bad and not cluster.crashes and not sanitizer and \
+        (not args.idempotent or (not stats.info and not stats.protocol_errors))
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -502,6 +616,7 @@ def main():
     parser.add_argument("--workdir")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--reads", choices=["consistent", "leader", "stale"], default="consistent")
+    parser.add_argument("--idempotent", action="store_true")
     args = parser.parse_args()
     sys.exit(asyncio.run(run(args)))
 

@@ -75,6 +75,33 @@ and `stale` (2) lets followers answer from their own state.
   `consistent` reads where linearizability matters.
 - `consistent` reads passed with seeds 1-4 and 9-10, including leader pauses.
 
+## Idempotent writes
+
+`--idempotent` starts the servers with `--idempotent` and sends writes through
+the KV example's idempotent protocol (`TIdempotentCommandRequest`): each client
+owns a session in epoch 1, writes one sequence at a time, and retries the same
+session, sequence and payload on any server until the write succeeds, as
+`TIdempotentTransport` does for any non-success answer. Reads stay consistent.
+The run fails if a write is still unresolved 20 s after the end, if any
+protocol error appears (sequence gap, stale epoch, conflict, closed session,
+already completed), if a session's reply log indexes do not increase with its
+sequence, or if a key is not linearizable. A write applied twice would also
+show as an old value reappearing.
+
+Four 60 s seeds (about 33 000 operations) passed: every write resolved, no
+protocol errors, every key linearizable.
+
+They also exposed an availability gap. After a leader change, the new leader
+refuses idempotent writes with `Unsupported` (5) until every voter has answered
+it in the new term (`TRaft::CanAppendIdempotentLogEntries`), so a voter that
+stays down blocks idempotent writes although a majority is up. Killing the
+leader of five nodes and keeping it down for 6 s gave `Unsupported` from the
+surviving nodes for the whole outage; writes succeeded about one second after
+the old leader returned. Followers also answer `Unsupported` while their link
+to a new leader has not negotiated sessionized forwarding. Both are refusals
+before the log, so retrying the same sequence is correct, and the harness
+records them per reason (`error 5` was the largest share of retries).
+
 ## Limits
 
 One machine, so no clock skew and no real packet loss or delay; partitions are
