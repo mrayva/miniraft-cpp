@@ -1,5 +1,6 @@
 #include <sqlite3.h>
 #include <charconv>
+#include <optional>
 #include <filesystem>
 #include <iostream>
 
@@ -92,7 +93,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)]" << "\n";
     exit(0);
 }
 
@@ -108,6 +109,7 @@ int main(int argc, char** argv)
     uint64_t snapshotInterval = 0;
     std::string snapshotStagingDirectory;
     std::string snapshotStagingNamespace;
+    std::optional<uint64_t> certificateMaxTermAge;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
             server = true;
@@ -144,6 +146,16 @@ int main(int argc, char** argv)
                 std::cerr << "--snapshot-staging-namespace requires one stable group name\n"; return 1;
             }
             snapshotStagingNamespace = argv[++i];
+        } else if (!strcmp(argv[i], "--compaction-certificate-max-term-age")) {
+            uint64_t terms = 0;
+            const std::string_view value(i + 1 < argc ? argv[++i] : "");
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), terms);
+            if (certificateMaxTermAge || value.empty() || result.ec != std::errc{} ||
+                    result.ptr != value.data() + value.size()) {
+                std::cerr << "--compaction-certificate-max-term-age requires one term count (0 disables)\n";
+                return 1;
+            }
+            certificateMaxTermAge = terms;
         } else if (!strcmp(argv[i], "--help")) {
             usage(argv[0]);
         } else if (strcmp(argv[i], "--client")) { // Client mode is the default.
@@ -152,6 +164,9 @@ int main(int argc, char** argv)
         }
     }
 
+    if (certificateMaxTermAge && !server) {
+        std::cerr << "--compaction-certificate-max-term-age requires --server\n"; return 1;
+    }
     if (snapshotInterval && (!server || !durable)) {
         std::cerr << "--snapshots requires --server --durable\n"; return 1;
     }
@@ -219,6 +234,7 @@ int main(int argc, char** argv)
         TRaft::TLogLimits logLimits;
         logLimits.SnapshotStagingDirectory = std::move(snapshotStagingDirectory);
         logLimits.SnapshotStagingNamespace = std::move(snapshotStagingNamespace);
+        if (certificateMaxTermAge) logLimits.CompactionCertificateMaxTermAge = *certificateMaxTermAge;
         auto raft = std::make_shared<TRaft>(state, myHost.Id, nodes,
             std::vector<uint32_t>{}, std::move(logLimits));
         const auto savedSnapshot = state->SnapshotIndex;

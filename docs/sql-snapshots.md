@@ -77,6 +77,13 @@ requires the target database page size to match before Raft publishes the
 snapshot durably. Invalid or incompatible images do not replace the live
 database.
 
+`--compaction-certificate-max-term-age TERMS` sets
+`TLogLimits::CompactionCertificateMaxTermAge` for a server (8 by default; 0
+disables [compaction certificates](compaction-certificate-design.md), so a voter
+that has not answered in the current term blocks compaction).
+`test/smoke_sql_certificate_outage.py` runs five durable servers through a
+leader-and-follower outage with and without them.
+
 When `--snapshot-staging-dir PATH --snapshot-staging-namespace GROUP` are
 configured, a SQL server can install a received snapshot from a range-backed
 view of the staged InstallSnapshot file. The options require `--server

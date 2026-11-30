@@ -4,7 +4,10 @@ still compacts because every voter was certified while it was up
 restarted from disk without the other two, and the next leader compacts on
 the certificate it recovered. Here a carried-forward copy is always back in
 the log by the time a node stops; the narrower case where only the snapshot
-boundary (MRFTD009) holds it, and other fault schedules, live in C++ tests."""
+boundary (MRFTD009) holds it, and other fault schedules, live in C++ tests.
+
+The same outage with --compaction-certificate-max-term-age 0 (certificates
+disabled) must leave the new leader refusing to compact."""
 import os
 import pathlib
 import re
@@ -19,13 +22,13 @@ BLOCKED = "Compaction requires every active voter"
 STATE = re.compile(r"^(Leader|Follower|Candidate), Term: (\d+)", re.M)
 
 
-def main():
-    binary = str(pathlib.Path(sys.argv[1]).resolve())
+def run(binary, certificates):
     ports = {i: port() for i in range(1, 6)}
     nodes = sum((["--node", f"127.0.0.1:{p}:{i}"] for i, p in ports.items()), [])
     with tempfile.TemporaryDirectory(prefix="miniraft-sql-certificate-cli-") as temporary:
         root = pathlib.Path(temporary)
         procs, logs = {}, {}
+        age = [] if certificates else ["--compaction-certificate-max-term-age", "0"]
 
         def directory(i):
             return root / f"n{i}"
@@ -40,7 +43,7 @@ def main():
             env = dict(os.environ)
             env["ASAN_OPTIONS"] = ":".join(filter(None, [env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"]))
             procs[i] = subprocess.Popen(["stdbuf", "-oL", "-eL", binary, "--server", "--id", str(i), *nodes,
-                "--durable", "--snapshots", "20"], cwd=directory(i), stdout=logs[i], stderr=logs[i],
+                "--durable", "--snapshots", "20", *age], cwd=directory(i), stdout=logs[i], stderr=logs[i],
                 env=env, preexec_fn=no_core)
 
         def stop(i):
@@ -109,6 +112,13 @@ def main():
             new_leader, new_term = wait("a new leader", lambda: leader(first_term), 40)
             before = boundary(new_leader)
             written = insert(new_leader, 1000, 60)
+            if not certificates:
+                # Without certificates the two stopped voters, silent in this
+                # term, block compaction.
+                wait("the new leader to refuse compaction", lambda: blocked(new_leader), 20)
+                assert boundary(new_leader) == before, (boundary(new_leader), before)
+                return (f"without certificates, leader {new_leader} refused to compact past {before} "
+                        f"with voters {follower} and {first_leader} down")
             # Two voters are down and have not answered in this term; only the
             # certificate lets the new leader compact.
             wait("the new leader to compact past the new writes",
@@ -131,11 +141,9 @@ def main():
                 lambda: boundary(restarted_leader) > before and boundary(restarted_leader) >= written - 20, 20)
             assert not blocked(restarted_leader, offsets[restarted_leader]), log(restarted_leader)
 
-            output = "".join(log(i) for i in logs)
-            assert "ERROR: AddressSanitizer" not in output and "runtime error:" not in output, output
-            print(f"SQL certificate CLI: with voters {follower} and {first_leader} down, {phase_one}; "
-                  f"after restarting {survivors}, leader {restarted_leader} compacted {before} -> "
-                  f"{boundary(restarted_leader)}")
+            return (f"with voters {follower} and {first_leader} down, {phase_one}; "
+                    f"after restarting {survivors}, leader {restarted_leader} compacted {before} -> "
+                    f"{boundary(restarted_leader)}")
         except Exception:
             for i in logs:
                 print(f"--- node {i} ---\n{log(i)}", file=sys.stderr)
@@ -144,8 +152,27 @@ def main():
             for i in list(procs):
                 procs[i].kill()
                 procs[i].wait(timeout=5)
+            output = "".join(log(i) for i in logs)
             for handle in logs.values():
                 handle.close()
+            assert "ERROR: AddressSanitizer" not in output and "runtime error:" not in output, output
+
+
+def main():
+    binary = str(pathlib.Path(sys.argv[1]).resolve())
+    for options in (["--server", "--compaction-certificate-max-term-age"],
+                    ["--server", "--compaction-certificate-max-term-age", ""],
+                    ["--server", "--compaction-certificate-max-term-age", "-1"],
+                    ["--server", "--compaction-certificate-max-term-age", "8x"],
+                    ["--server", "--compaction-certificate-max-term-age", "1",
+                     "--compaction-certificate-max-term-age", "2"],
+                    ["--client", "--node", "127.0.0.1:1:1", "--compaction-certificate-max-term-age", "0"]):
+        rejected = subprocess.run([binary, *options], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=5, preexec_fn=no_core)
+        assert rejected.returncode == 1 and "--compaction-certificate-max-term-age requires" in rejected.stdout, \
+            (options, rejected.returncode, rejected.stdout)
+    print("SQL certificate CLI:", run(binary, certificates=True))
+    print("SQL certificate CLI:", run(binary, certificates=False))
 
 
 if __name__ == "__main__":
