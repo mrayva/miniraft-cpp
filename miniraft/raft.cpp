@@ -3259,11 +3259,16 @@ void TRaft::MaybeAppendCompactionCertificate() {
         !IsVoter(Id) || Voters.size() < 2 ||
         VolatileState->PendingCompactionCertificateIndex > VolatileState->CommitIndex ||
         State->LogTerm(VolatileState->CommitIndex) != State->CurrentTerm) return;
-    // Only compaction needs a certificate, and compaction removes the previous
-    // one. Write one when this node has compacted past its newest certificate.
+    // Only compaction needs a certificate. Write one when this node has
+    // compacted past its newest certificate, which compaction removes, or when
+    // storage can compact and no certificate covers the committed configuration
+    // yet, so that a voter which goes down before the first compaction does not
+    // block it.
     RefreshCompactionCertificate();
-    if (!State->SnapshotIndex || (NewestCompactionCertificate &&
-            NewestCompactionCertificateIndex > State->SnapshotIndex)) return;
+    const bool compactedPast = State->SnapshotIndex && (!NewestCompactionCertificate ||
+        NewestCompactionCertificateIndex <= State->SnapshotIndex);
+    const auto* usable = UsableCompactionCertificate();
+    if (!compactedPast && (usable || !State->SupportsSnapshots())) return;
     const auto configurationIndex = Configuration->Committed.ConfigurationIndex();
     TCompactionCertificate observed{
         .ConfigurationIndex = configurationIndex,
@@ -3295,7 +3300,7 @@ void TRaft::MaybeAppendCompactionCertificate() {
     // certificate forward unchanged.
     std::optional<TCompactionCertificate> append;
     if (complete) append = std::move(observed);
-    else if (const auto* usable = UsableCompactionCertificate()) append = *usable;
+    else if (compactedPast && usable) append = *usable;
     if (!append) return;
     try {
         VolatileState->PendingCompactionCertificateIndex =

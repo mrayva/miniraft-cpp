@@ -98,9 +98,15 @@ store's log checksum detects on-disk corruption.
 
 ### Issuing
 
-Only compaction needs a certificate, so a leader writes one only after it has
-compacted: on a tick, when its snapshot index has reached or passed its newest
-committed certificate (or there is none yet). It also requires that:
+A leader writes a certificate on a tick in two cases:
+
+- its storage can compact and no usable certificate covers the committed
+  configuration: none has been written yet, the configuration changed, or the
+  last one expired; or
+- it has compacted, and its snapshot index has reached or passed its newest
+  committed certificate, which the compaction therefore removed.
+
+In both cases it also requires that:
 
 - there are at least two voters (a sole voter has no one to vouch for);
 - the committed configuration is stable and has no uncommitted successor;
@@ -108,14 +114,18 @@ committed certificate (or there is none yet). It also requires that:
 - no certificate it appended earlier in the term is still uncommitted.
 
 If rules 1 to 4 hold for every voter from this term's responses, it writes a
-certificate of those facts with ObservedTerm set to the current term. Otherwise
-it carries the usable certificate forward (below), or writes nothing.
+certificate of those facts with ObservedTerm set to the current term. Otherwise,
+after a compaction, it carries the usable certificate forward (below); in the
+first case it writes nothing and tries again on a later tick.
 
-An earlier draft issued a certificate every term. That added an entry per
-election to every cluster, including ones that never compact, and changed log
-indices that many existing tests rely on. The cost of issuing only after
-compaction is that a voter which goes down before the cluster's first compaction
-still blocks compaction, as before.
+A cluster that can compact therefore writes one certificate soon after it
+starts, one after each membership change, and one every
+`CompactionCertificateMaxTermAge` terms at most, plus one after each compaction.
+A voter that goes down before the cluster's first compaction is covered too.
+
+An earlier draft issued a certificate every term, which added an entry per
+election to every cluster. A later version issued one only after compaction,
+which left a voter that went down before the first compaction blocking it.
 
 ### Using it
 
@@ -220,7 +230,8 @@ Deterministic `TCluster` cases in `test/test_compaction.cpp` (tests 3 and 7 use
 
 1. A voter stops after a certificate commits; an election follows; the new
    leader compacts and sends followers a barrier. With certificates disabled the
-   same schedule stays blocked.
+   same schedule stays blocked. A second case stops the voter before the
+   cluster has ever compacted.
 2. The voter returns advertising no snapshot support or a smaller limit; the
    leader stops using its certified entry and blocks or lowers the limit.
 3. A membership change commits; the old certificate is ignored until every
@@ -246,7 +257,9 @@ shifts later indices.
 Live check with the SQL example: five durable nodes compacting every 20
 entries; one follower and then the leader are stopped; the new leader moved its
 snapshot from index 61 to 124 and the remaining followers compacted through its
-barrier, with no "requires every active voter" refusals.
+barrier, with no "requires every active voter" refusals. Stopping the same two
+nodes before the cluster had ever compacted, the new leader compacted from 0 to
+69 and the followers to 68.
 
 ## Decisions
 

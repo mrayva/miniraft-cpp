@@ -136,8 +136,11 @@ boundary until an operator supplies one through the legacy voter-baseline API.
 A leader that has not heard from an active voter in its current term may rely
 on a committed compaction certificate: the snapshot-install capabilities a
 previous leader observed from every voter of the same committed configuration.
-After each compaction the leader writes a new certificate, or carries the last
-one forward, and a certificate counts for `TLogLimits::CompactionCertificateMaxTermAge`
+A leader whose storage can compact writes one as soon as every voter has
+answered in its term and no usable certificate covers the committed
+configuration, so this holds before the first compaction too. After each
+compaction the leader writes a new certificate, or carries the last one forward,
+and a certificate counts for `TLogLimits::CompactionCertificateMaxTermAge`
 terms (8 by default; 0 disables certificates). A fresh answer from the voter
 always takes precedence. See [compaction certificates](compaction-certificate-design.md).
 A voter that is downgraded, or restarted with a smaller snapshot limit, while

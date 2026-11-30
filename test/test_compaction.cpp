@@ -6279,6 +6279,23 @@ void test_certificate_lets_new_leader_compact_while_a_voter_is_down(void**) {
     }
 }
 
+// A voter that goes down before the cluster ever compacted does not block the
+// first compaction either: a certificate is written as soon as every voter
+// has answered, and is not rewritten while it remains usable.
+void test_certificate_before_first_compaction_covers_a_voter_that_is_down(void**) {
+    TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
+    const auto first = cluster.Nodes[0]->GetNewestCompactionCertificate();
+    assert_true(first && first->second.Voters.size() == 5);
+    assert_int_equal(cluster.Nodes[0]->GetState()->SnapshotIndex, 0);
+    cluster.Pump(1);
+    assert_true(cluster.Nodes[0]->GetNewestCompactionCertificate() == first);
+    cluster.Isolated = {1, 5};
+    cluster.Elect(2); cluster.Pump(2);
+    cluster.Write(2, "after", "election");
+    assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+    (void)cluster.Nodes[1]->Compact();
+}
+
 // 2. A voter that answers again is judged by its answer, not the certificate.
 void test_fresh_reply_overrides_compaction_certificate(void**) {
     {
@@ -6320,12 +6337,22 @@ void test_compaction_certificate_does_not_cover_a_later_configuration(void**) {
     Progress(cluster, 1).PeerCapabilities.erase(3);
     assert_true(cluster.Nodes[0]->CheckCompactionMembershipReadiness().ActiveVotersWithoutSnapshotInstallSupport.empty());
     cluster.Pump(1);
+    const auto old = cluster.Nodes[0]->GetNewestCompactionCertificate();
     (void)cluster.Nodes[0]->ProposeJointConfiguration({1, 2, 3, 4}); cluster.Pump(1);
+    // Voter 3 never acknowledges the new configuration, so no fresh
+    // certificate can replace the old one.
+    cluster.Isolated = {3};
     (void)cluster.Nodes[0]->FinalizeConfiguration(); cluster.Pump(1);
     assert_true(cluster.Nodes[0]->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
+    assert_true(cluster.Nodes[0]->GetNewestCompactionCertificate() == old);
     Progress(cluster, 1).PeerCapabilities.erase(3);
     const auto readiness = cluster.Nodes[0]->CheckCompactionMembershipReadiness();
     assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{3}));
+    // Once voter 3 answers again, the leader certifies the new configuration.
+    cluster.Isolated = {}; cluster.Pump(1);
+    const auto renewed = cluster.Nodes[0]->GetNewestCompactionCertificate();
+    assert_true(renewed && renewed->first > old->first && renewed->second.Voters.size() == 4 &&
+        renewed->second.ConfigurationIndex > old->second.ConfigurationIndex);
 }
 
 // 4. Each compaction is followed by a certificate, fresh or carried forward.
@@ -6397,11 +6424,13 @@ void test_compaction_certificate_for_another_configuration_or_malformed_is_not_u
         TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
         cluster.Write(1, "k", "v");
         auto& leader = *cluster.Nodes[0];
+        // Voter 3 stops answering, so the leader cannot certify afresh.
+        cluster.Isolated = {3};
+        Progress(cluster, 1).PeerCapabilities.erase(3);
         const auto other = FullCertificate(leader, 1, 1);
         (void)leader.Append(EncodeCompactionCertificateLogEntry(other, leader.GetState()->CurrentTerm));
         cluster.Pump(1);
         assert_true(leader.GetNewestCompactionCertificate()->second == other);
-        Progress(cluster, 1).PeerCapabilities.erase(3);
         assert_true(leader.CheckCompactionMembershipReadiness().ActiveVotersWithoutSnapshotInstallSupport ==
             (std::vector<uint32_t>{3}));
     }
@@ -6556,6 +6585,7 @@ int main() {
         cmocka_unit_test(test_rejected_snapshot_reprobes_peer_capabilities_before_retry),
         cmocka_unit_test(test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises),
         cmocka_unit_test(test_certificate_lets_new_leader_compact_while_a_voter_is_down),
+        cmocka_unit_test(test_certificate_before_first_compaction_covers_a_voter_that_is_down),
         cmocka_unit_test(test_fresh_reply_overrides_compaction_certificate),
         cmocka_unit_test(test_compaction_certificate_does_not_cover_a_later_configuration),
         cmocka_unit_test(test_compaction_certificate_is_carried_forward),
