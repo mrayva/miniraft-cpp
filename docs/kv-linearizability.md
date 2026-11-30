@@ -33,9 +33,12 @@ read in the busiest history and requires the checker to reject it. Exit status
 server log has a sanitizer report.
 
 The `Linearizability` workflow (`.github/workflows/linearizability.yml`) also
-runs this harness nightly and on demand for 60 s. Its seed is the run number
-followed by the attempt, printed in the log; a `seed` input replays a given
-schedule. Server logs are uploaded when it fails.
+runs this harness nightly and on demand for 60 s, once with default writes and
+once with `--idempotent`. The seed is the run number followed by the attempt
+(plus 500000 for the idempotent run), printed in the log; a `seed` input
+replays a given schedule. Cores stay in each server's directory
+(`kernel.core_pattern=core`), the harness prints gdb backtraces from them, and
+server logs, cores and the `kv` binary are uploaded when a run fails.
 
 ## Results (2026-11-30)
 

@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Fault schedule seed for kv-faults (default the run number)
+        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000)
         default: ""
 permissions:
   contents: read
@@ -50,25 +50,41 @@ jobs:
           if-no-files-found: ignore
   kv-faults:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: default
+            flags: ""
+            offset: 0
+          - mode: idempotent
+            flags: --idempotent
+            offset: 500000
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev
+      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev gdb
+      # Leave cores in each server's directory, where the harness runs gdb on them.
+      - run: sudo sysctl -w kernel.core_pattern=core
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - run: cmake --build build --target kv --parallel 2
-      - name: Kill, pause and partition five durable KV servers
+      - name: Kill, pause and partition five durable KV servers (${{ matrix.mode }} writes)
         env:
-          SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
+          BASE_SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
           SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
         run: |
-          echo "fault schedule seed: $SEED"
-          python3 tools/faults/kv_linearizability.py --binary build/examples/kv \
+          SEED=$((BASE_SEED + ${{ matrix.offset }}))
+          echo "fault schedule seed: $SEED (${{ matrix.mode }} writes)"
+          python3 tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} \
             --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults"
-      - name: Upload the server logs
+      - name: Upload server logs and cores
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: kv-faults
-          path: ${{ runner.temp }}/kv-faults/*/server.log
+          name: kv-faults-${{ matrix.mode }}
+          path: |
+            ${{ runner.temp }}/kv-faults/*/server.log
+            ${{ runner.temp }}/kv-faults/*/core*
+            build/examples/kv
           if-no-files-found: ignore
