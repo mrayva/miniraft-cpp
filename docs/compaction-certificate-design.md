@@ -174,7 +174,8 @@ its barrier, so followers inherit the leader's decision.
 A certificate is only useful while it is in the log, and compaction removes
 entries. Each node keeps the newest committed certificate in memory
 (`TRaft::GetNewestCompactionCertificate()`), scanning newly committed entries,
-so compaction does not make it forget one. To survive restarts, the leader
+and finishes that scan before any snapshot (its own or one from the leader)
+hides the prefix, so compaction does not make it forget one. To survive restarts, the leader
 writes a new certificate after each compaction that removed the previous one:
 fresh if every voter answered in this term, otherwise a copy of the usable one
 with its ObservedTerm unchanged. The log therefore normally holds a certificate
@@ -187,11 +188,16 @@ snapshot metadata was the other option; it needs a new version of each stable
 snapshot format that can carry it (there are 21 `MRFTS` magic values), plus
 durable sidecar and transfer handling.
 
-The window this leaves: if the leader stops after compacting and before its new
-certificate commits, followers that have also compacted past the old one lose
-it on restart. They then fall back to the rules before this change, until a
-leader hears from every voter in its term and writes a fresh certificate
-(`test_restart_after_compacting_past_the_certificate_falls_back`).
+The window this leaves: memory does not survive a restart, and a restarted node
+finds only certificates after its snapshot. A follower compacts at its own
+applied index, which normally passes the leader's latest copy, so a follower
+that restarts after compacting usually holds no certificate until the leader
+compacts again and writes the next copy. The same applies to every node if the
+leader stops after compacting and before its copy commits. Such a node, once
+leader, falls back to the rules before this change until it hears from every
+voter in its term and writes a fresh certificate
+(`test_restart_after_compacting_past_the_certificate_falls_back`). Closing the
+window needs the certificate in snapshot metadata (see above).
 
 ### Failure behaviour
 

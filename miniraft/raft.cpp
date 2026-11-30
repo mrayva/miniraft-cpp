@@ -4236,6 +4236,8 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         stagedApplicationGeneration->Publish();
     }
     AdvanceCommitIndex(VolatileState->CommitIndex);
+    // The snapshot hides the prefix, so remember a certificate in it first.
+    RefreshCompactionCertificate();
     TRaftInstallSnapshotPermit permit;
     State->InstallRaftSnapshot(snapshot, permit, std::move(generationReference));
     if (stagedApplicationGeneration) stagedApplicationGeneration->Activate();
@@ -5137,6 +5139,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
     } catch (const std::exception&) {
         DiscardIncomingSnapshot(); reply(false, false, 0); return;
     }
+    RefreshCompactionCertificate(); // Before the snapshot hides the prefix.
     std::shared_ptr<const TSnapshot> installedSnapshot;
     try {
         installedSnapshot = std::make_shared<const TSnapshot>(std::move(snapshot));

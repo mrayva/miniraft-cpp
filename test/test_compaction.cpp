@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <unordered_map>
 #ifdef __linux__
@@ -6526,6 +6527,18 @@ void test_compaction_certificate_survives_durable_restart(void**) {
     (void)cluster.Nodes[0]->Compact();
 }
 
+// A follower remembers the newest certificate even when it compacts past it
+// before anything asked for it.
+void test_follower_compaction_keeps_an_unscanned_certificate(void**) {
+    TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
+    (void)cluster.Nodes[1]->GetNewestCompactionCertificate(); // Scanned up to here.
+    const auto newest = CommitCertificate(cluster, 1);
+    cluster.Write(1, "past", "certificate");
+    (void)cluster.Nodes[1]->Compact();
+    assert_true(cluster.Nodes[1]->GetState()->SnapshotIndex >= newest.first);
+    assert_true(cluster.Nodes[1]->GetNewestCompactionCertificate() == newest);
+}
+
 // The documented window: every node compacts past the certificate and the
 // leader stops before its carried-forward copy commits. After a restart no node
 // holds one, compaction falls back to the old rules, and the next leader
@@ -6650,6 +6663,93 @@ void test_compaction_certificate_expires_after_its_term_age(void**) {
     }
 }
 
+// Seeded schedules: voters stop and restart across elections while every
+// node compacts whenever it may. With certificates, a stopped voter never
+// blocks the leader; every voter that returns catches up, through a snapshot
+// when the leader compacted past it; and the application never sees a
+// certificate (TKv rejects any entry that is not a key-value write).
+void test_generated_voter_outages_across_elections_with_certificates(void**) {
+    size_t loads = 0, compactionsWhileDown = 0;
+    for (uint32_t seed = 1; seed <= 8; ++seed) {
+        const uint32_t nodeCount = 3 + seed % 3;
+        const size_t maxDown = (nodeCount - 1) / 2;
+        uint32_t random = UINT32_C(0x2545f491) ^ (seed * UINT32_C(0x9e3779b9));
+        auto next = [&] {
+            random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+            return random;
+        };
+        TCluster cluster({}, nodeCount);
+        uint32_t leader = seed % nodeCount + 1;
+        cluster.Elect(leader); cluster.Pump(leader);
+        std::map<std::string, std::string> written;
+        auto restart = [&](uint32_t id) {
+            cluster.Isolated.erase(id);
+            cluster.Restart(id); // Loses all volatile state, as a crash would.
+        };
+        for (uint32_t wave = 0; wave < 6; ++wave) {
+            if (cluster.Isolated.size() < maxDown && next() % 3) {
+                uint32_t victim;
+                do { victim = next() % nodeCount + 1; }
+                while (victim == leader || cluster.Isolated.contains(victim));
+                cluster.Isolated.insert(victim);
+            } else if (!cluster.Isolated.empty()) {
+                restart(*std::next(cluster.Isolated.begin(), next() % cluster.Isolated.size()));
+            }
+            for (uint32_t k = 0; k < 3; ++k) {
+                const auto key = std::to_string(seed) + "/" + std::to_string(wave) + "/" + std::to_string(k);
+                const auto value = std::string(500 + next() % 4000, char('a' + next() % 26));
+                cluster.Write(leader, key, value);
+                written[key] = value;
+            }
+            // Stopped voters were certified, so they never block the leader.
+            assert_true(cluster.Nodes[leader - 1]->CheckCompactionMembershipReadiness().Ready());
+            try {
+                (void)cluster.Nodes[leader - 1]->Compact();
+                if (!cluster.Isolated.empty()) ++compactionsWhileDown;
+            } catch (const std::runtime_error&) {
+                // Deferred while snapshot transfers pin earlier generations.
+            }
+            cluster.Pump(leader);
+            for (uint32_t id = 1; id <= nodeCount; ++id) {
+                if (id == leader || cluster.Isolated.contains(id)) continue;
+                if (!cluster.Nodes[id - 1]->CheckCompactionMembershipReadiness().Ready()) continue;
+                try { (void)cluster.Nodes[id - 1]->Compact(); } catch (const std::runtime_error&) {}
+            }
+            if (cluster.Isolated.size() < maxDown && next() % 2) {
+                // The leader stops too; the most up-to-date live voter takes over.
+                cluster.Isolated.insert(leader);
+                StepDown(cluster, leader);
+                uint32_t successor = 0;
+                for (uint32_t id = 1; id <= nodeCount; ++id) {
+                    if (cluster.Isolated.contains(id)) continue;
+                    const auto& state = *cluster.Nodes[id - 1]->GetState();
+                    if (!successor || std::make_pair(state.LastLogTerm, state.LastLogIndex) >
+                            std::make_pair(cluster.Nodes[successor - 1]->GetState()->LastLogTerm,
+                                cluster.Nodes[successor - 1]->GetState()->LastLogIndex))
+                        successor = id;
+                }
+                leader = successor;
+                cluster.Elect(leader); cluster.Pump(leader);
+            }
+        }
+        while (!cluster.Isolated.empty()) restart(*cluster.Isolated.begin());
+        cluster.Pump(leader, 200);
+
+        const auto commit = cluster.Nodes[leader - 1]->GetVolatileState()->CommitIndex;
+        for (uint32_t id = 1; id <= nodeCount; ++id) {
+            assert_int_equal(cluster.Nodes[id - 1]->GetVolatileState()->CommitIndex, commit);
+            assert_int_equal(cluster.Apps[id - 1]->LastAppliedIndex, commit);
+            for (const auto& [key, value] : written)
+                assert_true(Read(*cluster.Apps[id - 1], key) == value);
+            loads += cluster.Apps[id - 1]->Loads;
+        }
+        assert_true(cluster.Nodes[leader - 1]->GetNewestCompactionCertificate().has_value());
+    }
+    // The schedules did exercise the certified path and snapshot catch-up.
+    assert_true(compactionsWhileDown > 0);
+    assert_true(loads > 0);
+}
+
 int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_kv_snapshot_precomputes_size_without_changing_encoding),
@@ -6712,8 +6812,10 @@ int main() {
         cmocka_unit_test(test_compaction_certificate_for_another_configuration_or_malformed_is_not_used),
         cmocka_unit_test(test_compaction_certificate_survives_durable_restart),
         cmocka_unit_test(test_restart_after_compacting_past_the_certificate_falls_back),
+        cmocka_unit_test(test_follower_compaction_keeps_an_unscanned_certificate),
         cmocka_unit_test(test_application_never_sees_a_compaction_certificate),
         cmocka_unit_test(test_compaction_certificate_expires_after_its_term_age),
+        cmocka_unit_test(test_generated_voter_outages_across_elections_with_certificates),
         cmocka_unit_test(test_leader_change_mid_snapshot_rejects_old_chunks),
         cmocka_unit_test(test_partial_and_installed_snapshot_acks_do_not_confirm_strong_reads),
         cmocka_unit_test(test_compacted_follower_hint_requires_boundary_probe_before_match),
