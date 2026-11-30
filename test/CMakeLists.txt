@@ -72,6 +72,9 @@ if(SQLite3_FOUND)
 add_test(NAME test_sql_snapshots_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_snapshots.py $<TARGET_FILE:sql>)
 set_tests_properties(test_sql_snapshots_cli PROPERTIES TIMEOUT 60)
+add_test(NAME test_sql_certificate_outage_cli COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_certificate_outage.py $<TARGET_FILE:sql>)
+set_tests_properties(test_sql_certificate_outage_cli PROPERTIES TIMEOUT 180)
 endif()
 endif()
 endif()
