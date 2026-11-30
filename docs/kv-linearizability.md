@@ -119,11 +119,13 @@ thread (`TSerializedRaftWorker::ReleaseFinishedJobs`, from `Submit` and
 `DrainNodes`); `test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread`
 covers it. Sixty idempotent runs then passed without a crash.
 
-ThreadSanitizer still reports one benign race: coroio closes a socket before
-removing its epoll registration, so the worker can reopen that descriptor
-number for a durable-state file while the poller removes the old
-registration; coroio tolerates the resulting `EPERM`/`EBADF`. Upstream coroio
-`0e8e084` reorders close after removal.
+ThreadSanitizer then reported one more race: coroio closed a socket before
+removing its epoll registration, so the worker could reopen that descriptor
+number for a durable-state file while the poller removed the old
+registration. The coroio fork now queues the close with the removal and closes
+the descriptor once the backend has applied it (as upstream coroio `0e8e084`
+does). With both fixes, ThreadSanitizer `kv` runs of the harness (seed 333
+idempotent, seed 5 default, 30 s each) report no races.
 
 The harness records the phase of an unexpected exit, enables core dumps for
 the servers and prints a gdb backtrace from any core. Server ports now come
