@@ -1013,6 +1013,9 @@ private:
     mutable std::optional<TCompactionCertificate> NewestCompactionCertificate;
     mutable uint64_t NewestCompactionCertificateIndex = 0;
     mutable uint64_t CompactionCertificateScanIndex = 0;
+    mutable TMessageHolder<TLogEntry> NewestCompactionCertificateEntry;
+    mutable bool CompactionCertificateSeeded = false;
+    std::optional<TSnapshotCompactionCertificate> SnapshotCompactionCertificate(uint64_t snapshotIndex) const;
     std::optional<TConfigurationHistory> ConfigurationBaseline;
     std::optional<TConfigurationScan> Configuration;
     bool ConfigurationScanRequired = false;

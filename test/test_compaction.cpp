@@ -6196,7 +6196,7 @@ void test_durable_v8_semantic_corruption_rejects_without_rewriting(void**) {
         const auto path = files.Name + ".durable.1";
         std::ifstream input(path, std::ios::binary);
         std::string bytes(std::istreambuf_iterator<char>(input), {}); input.close();
-        assert_true(bytes.substr(0, 8) == "MRFTD008");
+        assert_true(bytes.substr(0, 8) == "MRFTD009");
         const auto snapshotPath = path + ".snapshot.3.2";
         if (invalid < 2) {
             const auto offset = invalid == 0 ? 52 : 32; // snapshot index reference or retained entry count
@@ -6539,15 +6539,20 @@ void test_follower_compaction_keeps_an_unscanned_certificate(void**) {
     assert_true(cluster.Nodes[1]->GetNewestCompactionCertificate() == newest);
 }
 
-// The documented window: every node compacts past the certificate and the
-// leader stops before its carried-forward copy commits. After a restart no node
-// holds one, compaction falls back to the old rules, and the next leader
-// certifies afresh once every voter answers.
-void test_restart_after_compacting_past_the_certificate_falls_back(void**) {
+// Every node compacts past the certificate and the leader stops before its
+// carried-forward copy is appended, so no certificate is left in any log. The
+// certificate was stored with each node's snapshot boundary, so after a restart
+// every node still holds it, and a new leader compacts while a voter is down.
+void test_certificate_survives_restart_after_compacting_past_it(void**) {
+  for (const bool disk : {false, true}) {
     TFiles files;
     TCluster cluster({}, 5);
     const auto name = [&](uint32_t id) { return files.Name + "-" + std::to_string(id); };
-    for (uint32_t id = 1; id <= 5; ++id) cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
+    const auto open = [&](uint32_t id) -> std::shared_ptr<IState> {
+        if (disk) return std::make_shared<TDiskState>(name(id), id);
+        return std::make_shared<TDurableState>(name(id), id);
+    };
+    for (uint32_t id = 1; id <= 5; ++id) cluster.Build(id, open(id));
     cluster.Elect(1); cluster.Pump(1);
     const auto original = CommitCertificate(cluster, 1);
     cluster.Write(1, "past", "certificate"); cluster.Pump(1);
@@ -6558,33 +6563,96 @@ void test_restart_after_compacting_past_the_certificate_falls_back(void**) {
         (void)cluster.Nodes[id - 1]->Compact();
     }
     (void)cluster.Nodes[0]->Compact();
+    const auto newest = cluster.Nodes[0]->GetNewestCompactionCertificate();
+    assert_true(newest && newest->first == original.first);
     for (uint32_t id = 1; id <= 5; ++id)
-        assert_true(cluster.Nodes[id - 1]->GetState()->SnapshotIndex >= original.first);
+        assert_true(cluster.Nodes[id - 1]->GetState()->SnapshotIndex >= newest->first);
     cluster.Packets.clear();
     for (uint32_t id = 1; id <= 5; ++id) { cluster.Processors[id - 1].reset(); cluster.Nodes[id - 1].reset(); }
-    for (uint32_t id = 1; id <= 5; ++id) cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
-    for (uint32_t id = 1; id <= 5; ++id)
-        assert_false(cluster.Nodes[id - 1]->GetNewestCompactionCertificate().has_value());
+    for (uint32_t id = 1; id <= 5; ++id) cluster.Build(id, open(id));
+    for (uint32_t id = 1; id <= 5; ++id) {
+        const auto held = cluster.Nodes[id - 1]->GetNewestCompactionCertificate();
+        assert_true(held && held->first == newest->first && held->second == original.second);
+    }
 
-    // Voter 5 is down: today's rule blocks compaction and nothing is certified.
+    // Voter 5 is down; the stored certificate still covers it.
     cluster.Isolated = {5};
     cluster.Elect(2); cluster.Pump(2);
     cluster.Write(2, "after", "restart");
-    assert_false(cluster.Nodes[1]->GetNewestCompactionCertificate().has_value());
-    const auto readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
-    assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{5}));
-    Reject([&] { (void)cluster.Nodes[1]->Compact(); });
-
-    // Voter 5 answers: the leader certifies every voter in its own term.
-    cluster.Isolated.clear(); cluster.Pump(2); cluster.Pump(2);
-    const auto fresh = cluster.Nodes[1]->GetNewestCompactionCertificate();
-    assert_true(fresh && fresh->second.Voters.size() == 5);
-    assert_int_equal(fresh->second.ObservedTerm, cluster.Nodes[1]->GetState()->CurrentTerm);
-    assert_true(fresh->first <= cluster.Nodes[1]->GetVolatileState()->CommitIndex);
-    for (uint32_t id = 1; id <= 5; ++id)
-        assert_true(cluster.Nodes[id - 1]->GetNewestCompactionCertificate() == fresh);
     assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
     (void)cluster.Nodes[1]->Compact();
+    cluster.Pump(2);
+    // Compacting past it again writes a copy, so the log carries it too.
+    const auto carried = cluster.Nodes[1]->GetNewestCompactionCertificate();
+    assert_true(carried && carried->first > cluster.Nodes[1]->GetState()->SnapshotIndex &&
+        carried->second == original.second);
+  }
+}
+
+// The stored certificate is checked when storage recovers.
+void test_stored_compaction_certificate_codec_and_corruption(void**) {
+    const TCompactionCertificate certificate{.ObservedTerm = 2, .Voters = {{1, true, true, 1 << 20}, {2, true, true, 1 << 20}}};
+    const TSnapshotCompactionCertificate stored{5, EncodeCompactionCertificateLogEntry(certificate, 3)};
+    std::string bytes;
+    AppendSnapshotCompactionCertificate(bytes, stored);
+    AppendSnapshotCompactionCertificate(bytes, std::nullopt);
+    std::string_view input(bytes);
+    const auto decoded = TakeSnapshotCompactionCertificate(input);
+    assert_true(decoded && decoded->Index == 5 && decoded->Entry->Term == 3);
+    assert_true(DecodeCompactionCertificateLogEntry(decoded->Entry) == certificate);
+    assert_false(TakeSnapshotCompactionCertificate(input).has_value());
+    assert_true(input.empty());
+    ValidateSnapshotCompactionCertificate(stored, 5, 3);
+    Reject([&] { ValidateSnapshotCompactionCertificate(stored, 4, 3); }); // Above the snapshot.
+    Reject([&] { ValidateSnapshotCompactionCertificate(stored, 5, 2); }); // Later term.
+    for (size_t offset = 0; offset < bytes.size() / 2; ++offset) {
+        auto corrupt = bytes.substr(0, bytes.size() / 2);
+        corrupt[offset] ^= 1;
+        std::string_view view(corrupt);
+        bool rejected = false;
+        try {
+            const auto value = TakeSnapshotCompactionCertificate(view);
+            // A changed index or term still decodes; validation catches it.
+            if (value) ValidateSnapshotCompactionCertificate(*value, 5, 3);
+            rejected = !value || value->Index != 5 || value->Entry->Term != 3;
+        } catch (const std::exception&) { rejected = true; }
+        assert_true(rejected);
+    }
+
+    for (const bool disk : {false, true}) {
+        TFiles files;
+        TCluster cluster({}, 3);
+        const auto name = [&](uint32_t id) { return files.Name + "-" + std::to_string(id); };
+        const auto open = [&](uint32_t id) -> std::shared_ptr<IState> {
+            if (disk) return std::make_shared<TDiskState>(name(id), id);
+            return std::make_shared<TDurableState>(name(id), id);
+        };
+        for (uint32_t id = 1; id <= 3; ++id) cluster.Build(id, open(id));
+        cluster.Elect(1); cluster.Pump(1);
+        (void)CommitCertificate(cluster, 1);
+        const auto held = cluster.Nodes[0]->GetState()->GetSnapshotCompactionCertificate();
+        assert_true(held.has_value());
+        std::string encoded;
+        AppendSnapshotCompactionCertificate(encoded, held);
+        for (uint32_t id = 1; id <= 3; ++id) { cluster.Processors[id - 1].reset(); cluster.Nodes[id - 1].reset(); }
+        const auto path = disk ? name(1) + ".state.1" : name(1) + ".durable.1";
+        std::string image;
+        { std::ifstream in(path, std::ios::binary); image.assign(std::istreambuf_iterator<char>(in), {}); }
+        // The stored certificate's own checksum is the last field before the
+        // metadata checksum (TDiskState) or the end of the manifest (TDurableState).
+        const size_t at = image.size() - (disk ? 5 : 1);
+        assert_true(image.substr(image.size() - (disk ? 4 : 0) - encoded.size(), encoded.size()) == encoded);
+        image[at] ^= 1;
+        if (disk) {
+            const auto crc = NSnapshotCodec::Checksum(std::string_view(image).substr(0, image.size() - 4));
+            for (int i = 0; i < 4; ++i) image[image.size() - 4 + i] = char(crc >> (8 * i));
+        } else {
+            const auto crc = NSnapshotCodec::Checksum(image.substr(0, 8) + image.substr(20));
+            for (int i = 0; i < 4; ++i) image[16 + i] = char(crc >> (8 * i));
+        }
+        { std::ofstream out(path, std::ios::binary | std::ios::trunc); out.write(image.data(), image.size()); }
+        Reject([&] { (void)open(1); });
+    }
 }
 
 // 8. Certificates are Raft metadata only.
@@ -6811,7 +6879,8 @@ int main() {
         cmocka_unit_test(test_compaction_certificate_codec),
         cmocka_unit_test(test_compaction_certificate_for_another_configuration_or_malformed_is_not_used),
         cmocka_unit_test(test_compaction_certificate_survives_durable_restart),
-        cmocka_unit_test(test_restart_after_compacting_past_the_certificate_falls_back),
+        cmocka_unit_test(test_certificate_survives_restart_after_compacting_past_it),
+        cmocka_unit_test(test_stored_compaction_certificate_codec_and_corruption),
         cmocka_unit_test(test_follower_compaction_keeps_an_unscanned_certificate),
         cmocka_unit_test(test_application_never_sees_a_compaction_certificate),
         cmocka_unit_test(test_compaction_certificate_expires_after_its_term_age),

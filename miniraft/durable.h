@@ -88,6 +88,11 @@ public:
     void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
         const TRaftInstallSnapshotPermit& permit,
         std::optional<TApplicationSnapshotGenerationReference> generation) override;
+    void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
+        const TRaftInstallSnapshotPermit& permit,
+        std::optional<TApplicationSnapshotGenerationReference> generation,
+        std::optional<TSnapshotCompactionCertificate> certificate) override;
+    std::optional<TSnapshotCompactionCertificate> GetSnapshotCompactionCertificate() const override;
     bool SupportsVoterBinding() const override { return true; }
     bool HasUnboundRecoveredState() const override;
     std::vector<uint32_t> GetBoundVoters() const override;
@@ -131,7 +136,8 @@ private:
     void InstallSnapshotImpl(std::shared_ptr<const TSnapshot> snapshot,
         std::optional<TApplicationSnapshotGenerationReference> generation = {});
     void InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> snapshot,
-        std::optional<TApplicationSnapshotGenerationReference> generation = {});
+        std::optional<TApplicationSnapshotGenerationReference> generation = {},
+        std::optional<TSnapshotCompactionCertificate> certificate = {});
     struct TImpl;
     std::unique_ptr<TImpl> Impl;
     void Publish();

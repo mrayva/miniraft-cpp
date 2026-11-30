@@ -61,6 +61,13 @@ struct TDiskState : IState {
     void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
         const TRaftInstallSnapshotPermit&,
         std::optional<TApplicationSnapshotGenerationReference> generation) override;
+    void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
+        const TRaftInstallSnapshotPermit&,
+        std::optional<TApplicationSnapshotGenerationReference> generation,
+        std::optional<TSnapshotCompactionCertificate> certificate) override;
+    std::optional<TSnapshotCompactionCertificate> GetSnapshotCompactionCertificate() const override {
+        return SnapshotCertificate;
+    }
     bool SupportsVoterBinding() const override { return true; }
     bool HasUnboundRecoveredState() const override;
     std::vector<uint32_t> GetBoundVoters() const override;
@@ -126,7 +133,8 @@ private:
     void InstallSnapshotImpl(std::shared_ptr<const TSnapshot> snapshot);
     void InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> snapshot,
         bool allowSameBoundary = false,
-        std::optional<TApplicationSnapshotGenerationReference> generation = {});
+        std::optional<TApplicationSnapshotGenerationReference> generation = {},
+        std::optional<TSnapshotCompactionCertificate> certificate = {});
     void WriteSnapshotGenerationFile(const std::string& path, const TSnapshot& snapshot);
     uint64_t WriteCompactedLogGeneration(const std::string& entriesPath, const std::string& indexPath,
         uint64_t firstIndex, uint64_t lastIndex, uint64_t& lastTerm,
@@ -144,6 +152,7 @@ private:
     std::vector<uint32_t> Voters;
     std::shared_ptr<const TSnapshot> Snapshot;
     std::optional<TApplicationSnapshotGenerationReference> SnapshotGenerationReference;
+    std::optional<TSnapshotCompactionCertificate> SnapshotCertificate;
     uint64_t EntriesGeneration = 0;
     uint64_t IndexGeneration = 0;
     uint64_t IndexBaseIndex = 1;

@@ -1,6 +1,6 @@
 # Linux durable state: v0.1.0-alpha.3
 
-## Commit recovery and application generations: MRFTD008
+## Commit recovery, application generations and compaction certificates: MRFTD009
 
 The current durable store persists `CommitIndex` alongside the current term,
 vote, voter binding, snapshot and retained log. Recovery requires
@@ -18,7 +18,7 @@ SnapshotTerm[8], encoded snapshot length[8], SHA-256 digest[32], log
 generation[8], log image length[8], log CRC[4], and an application-generation
 marker[4]. When present, the marker is followed by the application snapshot
 index[8], byte count[8], SHA-256 digest[32], ID length[4] and opaque ID bytes.
-The manifest CRC covers the v8 magic and payload. Stores without an application
+The manifest CRC covers the magic and payload. Stores without an application
 generation write a zero marker. The reference is local to this replica; it is
 not included in the snapshot wire image. Without a generation resolver, the
 complete snapshot remains in the Raft sidecar. When a resolver is supplied to
@@ -32,6 +32,15 @@ required resolver or generation is missing. Retained log records live in
 Each log image has a 20-byte header containing its magic, generation and header
 CRC, followed by term/flags/length/data records; the manifest's log CRC covers
 all records.
+
+MRFTD009 appends one field to the MRFTD008 payload: a compaction-certificate
+marker[4]. When it is 1, it is followed by the certificate's log index[8], entry
+term[8], payload length[4] and the encoded certificate (see
+[compaction certificates](compaction-certificate-design.md)). It is the newest
+committed certificate at or below SnapshotIndex, so a node that compacted past it
+still has it after a restart. Recovery checks that the index and term do not
+exceed the snapshot boundary and that the certificate decodes, including its own
+CRC. The manifest CRC covers the v9 magic.
 
 Snapshot sidecars are immutable and named
 `NAME.durable.ID.snapshot.INDEX.TERM`; without a generation resolver they
@@ -66,7 +75,8 @@ the sidecar that passed legacy recovery checks without rewriting it. MRFTD004
 remains readable with its snapshot inline. MRFTD001 through MRFTD003 also
 remain readable and initialize their commit floor to SnapshotIndex because
 those formats did not record commit progress. All new publications write
-MRFTD008, which older binaries cannot open.
+MRFTD009, which older binaries cannot open. MRFTD008 remains readable and
+recovers without a stored compaction certificate.
 Recovered unbound MRFTD002 snapshots with configuration metadata remain offline
 until explicitly bound. `BindVotersFromTrustedHistory` accepts them only when
 their complete retained membership chain starts from the independently trusted

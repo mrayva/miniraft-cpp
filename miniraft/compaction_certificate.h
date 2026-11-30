@@ -3,6 +3,9 @@
 #include "messages.h"
 
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 // Snapshot-install capabilities that a leader observed directly from every
@@ -37,3 +40,24 @@ struct TCompactionCertificate {
 TMessageHolder<TLogEntry> EncodeCompactionCertificateLogEntry(
     const TCompactionCertificate& certificate, uint64_t term);
 TCompactionCertificate DecodeCompactionCertificateLogEntry(TMessageHolder<TLogEntry> entry);
+
+// The newest committed certificate entry at or below a snapshot's index. Storage
+// persists it atomically with the snapshot boundary, so that a node which
+// compacted past it still has it after a restart.
+struct TSnapshotCompactionCertificate {
+    uint64_t Index = 0;
+    TMessageHolder<TLogEntry> Entry;
+};
+
+// Throws std::invalid_argument unless the entry is a well-formed certificate
+// at an index and term no later than the snapshot boundary.
+void ValidateSnapshotCompactionCertificate(const TSnapshotCompactionCertificate& certificate,
+    uint64_t snapshotIndex, uint64_t snapshotTerm);
+// Storage encoding: a presence marker (4 bytes), then index (8), entry term (8),
+// payload length (4) and payload. Little-endian. Decoding consumes its bytes
+// from the front of input and throws std::runtime_error when malformed.
+inline constexpr size_t MaxSnapshotCompactionCertificateBytes =
+    4 + 8 + 8 + 4 + (4 + 8 + 8 + 8 + 4) + 4096 * (4 + 4 + 8) + 4;
+void AppendSnapshotCompactionCertificate(std::string& out,
+    const std::optional<TSnapshotCompactionCertificate>& certificate);
+std::optional<TSnapshotCompactionCertificate> TakeSnapshotCompactionCertificate(std::string_view& input);

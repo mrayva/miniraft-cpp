@@ -34,13 +34,16 @@ constexpr std::string_view ChecksummedDiskMetadataMagic = "MRFTL002";
 constexpr std::string_view SnapshotDiskMetadataMagic = "MRFTL003";
 constexpr std::string_view EntriesGenerationDiskMetadataMagic = "MRFTL004";
 constexpr std::string_view PreviousCurrentDiskMetadataMagic = "MRFTL005";
-constexpr std::string_view DiskMetadataMagic = "MRFTL006";
+constexpr std::string_view PreviousGenerationDiskMetadataMagic = "MRFTL006";
+// MRFTL006 plus the compaction certificate stored with the snapshot boundary.
+constexpr std::string_view DiskMetadataMagic = "MRFTL007";
 constexpr uint32_t PreviousDiskMetadataVersion = 1;
 constexpr uint32_t ChecksummedDiskMetadataVersion = 2;
 constexpr uint32_t SnapshotDiskMetadataVersion = 3;
 constexpr uint32_t EntriesGenerationDiskMetadataVersion = 4;
 constexpr uint32_t PreviousCurrentDiskMetadataVersion = 5;
-constexpr uint32_t DiskMetadataVersion = 6;
+constexpr uint32_t PreviousGenerationDiskMetadataVersion = 6;
+constexpr uint32_t DiskMetadataVersion = 7;
 constexpr uint32_t DiskMetadataCommitIndexTrusted = 1u << 0;
 constexpr uint32_t DiskMetadataChecksummedRecords = 1u << 1;
 constexpr size_t LegacyDiskMetadataSize = sizeof(uint64_t) + sizeof(uint64_t) + sizeof(uint32_t);
@@ -57,6 +60,7 @@ struct TDiskMetadata {
     uint32_t VotedFor = 0;
     std::vector<uint32_t> Voters;
     std::optional<TApplicationSnapshotGenerationReference> SnapshotGenerationReference;
+    std::optional<TSnapshotCompactionCertificate> SnapshotCertificate;
     bool CommitIndexTrusted = false, ChecksummedRecords = false;
 };
 
@@ -85,7 +89,9 @@ TDiskMetadata DecodeDiskMetadata(std::string_view bytes) {
         version == EntriesGenerationDiskMetadataVersion;
     const bool previousCurrentFormat = magic == PreviousCurrentDiskMetadataMagic &&
         version == PreviousCurrentDiskMetadataVersion;
-    const bool currentFormat = magic == DiskMetadataMagic && version == DiskMetadataVersion;
+    const bool certificateFormat = magic == DiskMetadataMagic && version == DiskMetadataVersion;
+    const bool currentFormat = certificateFormat ||
+        (magic == PreviousGenerationDiskMetadataMagic && version == PreviousGenerationDiskMetadataVersion);
     const bool generationFormat = previousCurrentFormat || currentFormat;
     if (!previousFormat && !checksummedFormat && !snapshotFormat && !entriesGenerationFormat &&
         !previousCurrentFormat && !currentFormat)
@@ -130,6 +136,17 @@ TDiskMetadata DecodeDiskMetadata(std::string_view bytes) {
             metadata.SnapshotGenerationReference = std::move(reference);
         }
     }
+    if (certificateFormat) {
+        metadata.SnapshotCertificate = TakeSnapshotCompactionCertificate(reader.Input);
+        if (metadata.SnapshotCertificate) {
+            try {
+                ValidateSnapshotCompactionCertificate(*metadata.SnapshotCertificate,
+                    metadata.SnapshotIndex, metadata.SnapshotTerm);
+            } catch (const std::invalid_argument&) {
+                throw std::runtime_error("Invalid Raft metadata compaction certificate");
+            }
+        }
+    }
     if (reader.Input.size() != sizeof(uint32_t))
         throw std::runtime_error("Invalid Raft metadata dimensions");
     const auto checksum = static_cast<uint32_t>(reader.Take(4));
@@ -166,7 +183,8 @@ std::string EncodeDiskMetadata(uint64_t lastLogIndex, uint64_t currentTerm, uint
         uint64_t commitIndex, const std::vector<uint32_t>& voters, bool commitIndexTrusted,
         bool checksummedRecords, uint64_t entriesGeneration, uint64_t indexGeneration, uint64_t indexBaseIndex,
         uint64_t snapshotIndex, uint64_t snapshotTerm,
-        const std::optional<TApplicationSnapshotGenerationReference>& snapshotGenerationReference) {
+        const std::optional<TApplicationSnapshotGenerationReference>& snapshotGenerationReference,
+        const std::optional<TSnapshotCompactionCertificate>& snapshotCertificate) {
     if (!currentTerm || lastLogIndex > uint64_t(INT64_MAX) || commitIndex > lastLogIndex ||
         indexBaseIndex != snapshotIndex + 1 || snapshotIndex > lastLogIndex ||
         ((snapshotIndex == 0) != (snapshotTerm == 0)) || snapshotTerm > currentTerm ||
@@ -181,6 +199,8 @@ std::string EncodeDiskMetadata(uint64_t lastLogIndex, uint64_t currentTerm, uint
     }
     if (snapshotGenerationReference)
         ValidateApplicationSnapshotGenerationReference(*snapshotGenerationReference, snapshotIndex);
+    if (snapshotCertificate)
+        ValidateSnapshotCompactionCertificate(*snapshotCertificate, snapshotIndex, snapshotTerm);
     std::string bytes;
     NSnapshotCodec::Append(bytes, DiskMetadataMagic);
     NSnapshotCodec::Put(bytes, DiskMetadataVersion, 4);
@@ -207,6 +227,7 @@ std::string EncodeDiskMetadata(uint64_t lastLogIndex, uint64_t currentTerm, uint
         NSnapshotCodec::Put(bytes, reference.Id.size(), 4);
         NSnapshotCodec::Append(bytes, reference.Id);
     }
+    AppendSnapshotCompactionCertificate(bytes, snapshotCertificate);
     NSnapshotCodec::Put(bytes, NSnapshotCodec::Checksum(bytes), 4);
     return bytes;
 }
@@ -503,6 +524,7 @@ TDiskState::TDiskState(const std::string& name, uint32_t id, TCommitHook commitH
     const auto size = State.tellg();
     constexpr auto maxMetadataSize = std::streamoff(DiskMetadataFixedSize +
         TSnapshot::MaxVoters * sizeof(uint32_t) + DiskMetadataGenerationFixedSize +
+        MaxSnapshotCompactionCertificateBytes +
         TApplicationSnapshotGenerationReference::MaxIdBytes);
     if (size < 0 || (size != std::streamoff(LegacyDiskMetadataSize) &&
         (size < std::streamoff(ChecksummedDiskMetadataFixedSize) || size > maxMetadataSize)))
@@ -525,6 +547,7 @@ TDiskState::TDiskState(const std::string& name, uint32_t id, TCommitHook commitH
     SnapshotIndex = metadata.SnapshotIndex;
     SnapshotTerm = metadata.SnapshotTerm;
     SnapshotGenerationReference = metadata.SnapshotGenerationReference;
+    SnapshotCertificate = metadata.SnapshotCertificate;
     if (EntriesGeneration) {
         Entries.close();
         if (Entries.fail()) throw std::runtime_error("Cannot close base Raft log file: " + EntriesBasePath);
@@ -1001,6 +1024,17 @@ void TDiskState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
     InstallValidatedSnapshot(std::move(snapshot), false, std::move(generation));
 }
 
+void TDiskState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
+        const TRaftInstallSnapshotPermit&,
+        std::optional<TApplicationSnapshotGenerationReference> generation,
+        std::optional<TSnapshotCompactionCertificate> certificate) {
+    if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
+    if (generation) ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+    if (certificate) ValidateSnapshotCompactionCertificate(*certificate, snapshot->Index, snapshot->Term);
+    ValidateSnapshot(*snapshot);
+    InstallValidatedSnapshot(std::move(snapshot), false, std::move(generation), std::move(certificate));
+}
+
 void TDiskState::InstallSnapshotImpl(const TSnapshot& snapshot, bool configurationHistoryValidated) {
     ValidateSnapshot(snapshot);
     TSnapshot image = snapshot;
@@ -1017,7 +1051,8 @@ void TDiskState::InstallSnapshotImpl(std::shared_ptr<const TSnapshot> snapshot) 
 
 void TDiskState::InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> snapshot,
         bool allowSameBoundary,
-        std::optional<TApplicationSnapshotGenerationReference> generation) {
+        std::optional<TApplicationSnapshotGenerationReference> generation,
+        std::optional<TSnapshotCompactionCertificate> certificate) {
     if (!SnapshotCompatibleWithVoterBinding(*snapshot, Voters))
         throw std::invalid_argument("Snapshot is incompatible with the persisted voter binding");
     const bool sameBoundary = allowSameBoundary && snapshot->Index == SnapshotIndex &&
@@ -1074,6 +1109,7 @@ void TDiskState::InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> snaps
     SnapshotFilePath = nextSnapshotPath;
     Snapshot = std::move(snapshot);
     if (!sameBoundary || generation) SnapshotGenerationReference = std::move(generation);
+    if (!sameBoundary || certificate) SnapshotCertificate = std::move(certificate);
     SnapshotIndex = Snapshot->Index;
     SnapshotTerm = Snapshot->Term;
     LastLogIndex = SnapshotIndex + suffixCount;
@@ -1223,7 +1259,7 @@ void TDiskState::Commit()
     auto metadata = EncodeDiskMetadata(LastLogIndex, CurrentTerm, VotedFor,
         CommitIndex, Voters, CommitIndexTrusted, ChecksummedRecords,
         EntriesGeneration, IndexGeneration, IndexBaseIndex, SnapshotIndex, SnapshotTerm,
-        SnapshotGenerationReference);
+        SnapshotGenerationReference, SnapshotCertificate);
 
     // The backend requires one process per node, as before. Reusing one
     // same-directory temporary file also makes interrupted writes recoverable

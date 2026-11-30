@@ -65,14 +65,16 @@ Recovery rejection requires restoring verified state or deliberately rebuilding
 the node through a safe cluster procedure; never delete metadata alone to force
 startup. Previously created empty or partial file sets are deliberately rejected.
 
-Fresh `TDiskState` stores use MRFTL006 with CRC32 for hard-state metadata, log
+Fresh `TDiskState` stores use MRFTL007 with CRC32 for hard-state metadata, log
 entries and index offsets, plus snapshot and log-generation references.
-MRFTL001 through MRFTL005 and old 20-byte stores remain readable. MRFTL006 can
-select a versioned entries/index generation before the first snapshot, which
+MRFTL001 through MRFTL006 and old 20-byte stores remain readable. MRFTL006 and
+later can select a versioned entries/index generation before the first snapshot, which
 lets follower suffix replacement publish the retained prefix, replacement
 entries and commit boundary with one metadata switch. It also stores an
 optional immutable application snapshot-generation reference atomically with
-the snapshot boundary and retained suffix. The Raft snapshot payload remains
+the snapshot boundary and retained suffix. MRFTL007 adds the newest committed
+compaction certificate at or below the snapshot index, in the same encoding as
+MRFTD009, so it survives a restart. The Raft snapshot payload remains
 in its existing generation unless an application-generation resolver is
 configured; then a nonempty referenced payload is omitted from the sidecar and
 resolved and digest-checked during startup. The resolver must be configured on

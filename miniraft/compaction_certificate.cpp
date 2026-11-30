@@ -120,3 +120,53 @@ TCompactionCertificate DecodeCompactionCertificateLogEntry(TMessageHolder<TLogEn
     Validate(certificate, entry->Term);
     return certificate;
 }
+
+static_assert(MaxSnapshotCompactionCertificateBytes ==
+    4 + 8 + 8 + 4 + HeaderBytes + TSnapshot::MaxVoters * VoterBytes + ChecksumBytes);
+
+void ValidateSnapshotCompactionCertificate(const TSnapshotCompactionCertificate& certificate,
+        uint64_t snapshotIndex, uint64_t snapshotTerm) {
+    if (!certificate.Index || certificate.Index > snapshotIndex || !certificate.Entry.HasValidExtent() ||
+        certificate.Entry->Term > snapshotTerm)
+        Invalid("Invalid snapshot compaction certificate");
+    (void)DecodeCompactionCertificateLogEntry(certificate.Entry);
+}
+
+void AppendSnapshotCompactionCertificate(std::string& out,
+        const std::optional<TSnapshotCompactionCertificate>& certificate) {
+    Put(out, certificate.has_value(), 4);
+    if (!certificate) return;
+    const auto& entry = certificate->Entry;
+    const auto payload = entry->Len - sizeof(TLogEntry);
+    Put(out, certificate->Index, 8);
+    Put(out, entry->Term, 8);
+    Put(out, payload, 4);
+    out.append(entry->Data, payload);
+}
+
+std::optional<TSnapshotCompactionCertificate> TakeSnapshotCompactionCertificate(std::string_view& input) {
+    try {
+        TReader reader{input};
+        const auto present = reader.Take(4);
+        if (present > 1) Invalid("Invalid snapshot compaction certificate marker");
+        std::optional<TSnapshotCompactionCertificate> certificate;
+        if (present) {
+            certificate.emplace();
+            certificate->Index = reader.Take(8);
+            const auto term = reader.Take(8);
+            const auto payload = reader.Take(4);
+            if (payload > reader.Input.size() || payload > TSnapshot::MaxVoters * VoterBytes + HeaderBytes + ChecksumBytes)
+                Invalid("Truncated snapshot compaction certificate");
+            certificate->Entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + size_t(payload));
+            certificate->Entry->Term = term;
+            certificate->Entry->Flags = TLogEntry::ECompactionCertificate;
+            memcpy(certificate->Entry->Data, reader.Input.data(), size_t(payload));
+            reader.Input.remove_prefix(size_t(payload));
+            (void)DecodeCompactionCertificateLogEntry(certificate->Entry);
+        }
+        input = reader.Input;
+        return certificate;
+    } catch (const std::invalid_argument& error) {
+        throw std::runtime_error(error.what());
+    }
+}

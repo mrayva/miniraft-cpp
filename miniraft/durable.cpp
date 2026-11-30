@@ -33,6 +33,8 @@ constexpr std::array<uint8_t, 8> ExternalSnapshotMagic{'M','R','F','T','D','0','
 constexpr std::array<uint8_t, 8> BoundSnapshotMagic{'M','R','F','T','D','0','0','6'};
 constexpr std::array<uint8_t, 8> ExternalLogMagic{'M','R','F','T','D','0','0','7'};
 constexpr std::array<uint8_t, 8> ApplicationGenerationMagic{'M','R','F','T','D','0','0','8'};
+// MRFTD008 plus the compaction certificate stored with the snapshot boundary.
+constexpr std::array<uint8_t, 8> CompactionCertificateMagic{'M','R','F','T','D','0','0','9'};
 constexpr std::array<uint8_t, 8> DurableLogMagic{'M','R','F','T','L','0','0','1'};
 constexpr size_t DurableLogHeaderSize = 20;
 using TSnapshotDigest = std::array<uint8_t, 32>;
@@ -337,6 +339,7 @@ struct TDurableState::TImpl {
     bool ForceLogGeneration = true;
     std::shared_ptr<const TSnapshot> Snapshot;
     std::optional<TApplicationSnapshotGenerationReference> SnapshotGenerationReference;
+    std::optional<TSnapshotCompactionCertificate> SnapshotCertificate;
     TApplicationSnapshotGenerationResolver SnapshotGenerationResolver;
     uint64_t PublishedSnapshotBytes = 0;
     TSnapshotDigest PublishedSnapshotDigest{};
@@ -399,7 +402,9 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
     TReadOnlyMap mapped(file.Value);
     const auto bytes = mapped.Bytes();
     if (bytes.size() < Magic.size()) throw std::runtime_error("Truncated durable state magic");
-    const bool applicationGeneration = std::equal(
+    const bool compactionCertificate = std::equal(
+        CompactionCertificateMagic.begin(), CompactionCertificateMagic.end(), bytes.begin());
+    const bool applicationGeneration = compactionCertificate || std::equal(
         ApplicationGenerationMagic.begin(), ApplicationGenerationMagic.end(), bytes.begin());
     const bool externalLog = applicationGeneration ||
         std::equal(ExternalLogMagic.begin(), ExternalLogMagic.end(), bytes.begin());
@@ -410,7 +415,8 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
     const bool commitAware = externalSnapshot || std::equal(CommitMagic.begin(), CommitMagic.end(), bytes.begin());
     const bool configured = std::equal(ConfigurationMagic.begin(), ConfigurationMagic.end(), bytes.begin());
     const bool compacted = std::equal(SnapshotMagic.begin(), SnapshotMagic.end(), bytes.begin());
-    const auto* version = applicationGeneration ? &ApplicationGenerationMagic :
+    const auto* version = compactionCertificate ? &CompactionCertificateMagic :
+        applicationGeneration ? &ApplicationGenerationMagic :
         externalLog ? &ExternalLogMagic : boundSnapshot ? &BoundSnapshotMagic : externalSnapshot ? &ExternalSnapshotMagic :
         commitAware ? &CommitMagic : configured ? &ConfigurationMagic : compacted ? &SnapshotMagic : nullptr;
     if (!version && !std::equal(Magic.begin(), Magic.end(), bytes.begin()))
@@ -474,6 +480,19 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
                 if (!SnapshotIndex || !reference.IsValid() || reference.SnapshotIndex != SnapshotIndex)
                     throw std::runtime_error("Invalid application snapshot generation reference");
                 Impl->SnapshotGenerationReference = std::move(reference);
+            }
+        }
+        if (compactionCertificate) {
+            std::string_view rest(reinterpret_cast<const char*>(bytes.data() + position), bytes.size() - position);
+            const auto before = rest.size();
+            Impl->SnapshotCertificate = TakeSnapshotCompactionCertificate(rest);
+            position += before - rest.size();
+            if (Impl->SnapshotCertificate) {
+                try {
+                    ValidateSnapshotCompactionCertificate(*Impl->SnapshotCertificate, SnapshotIndex, SnapshotTerm);
+                } catch (const std::invalid_argument&) {
+                    throw std::runtime_error("Invalid durable snapshot compaction certificate");
+                }
             }
         }
         if (SnapshotIndex) {
@@ -820,14 +839,14 @@ void TDurableState::Publish()
     Impl->Stage(EStage::TempCreated);
     constexpr size_t PayloadOffset = CommitMagic.size() + 8 + 4;
     std::array<uint8_t, PayloadOffset> header{};
-    std::copy(ApplicationGenerationMagic.begin(), ApplicationGenerationMagic.end(), header.begin());
+    std::copy(CompactionCertificateMagic.begin(), CompactionCertificateMagic.end(), header.begin());
     WriteAll(temp.Value, header.data(), header.size());
 
     NSnapshotCodec::TChecksum checksum;
     auto updateChecksum = [&](const uint8_t* data, size_t size) {
         checksum.Update(data, size);
     };
-    updateChecksum(ApplicationGenerationMagic.data(), ApplicationGenerationMagic.size());
+    updateChecksum(CompactionCertificateMagic.data(), CompactionCertificateMagic.size());
     uint64_t payloadLength = 0;
     bool payloadStarted = false;
     auto writePayload = [&](const void* data, size_t size) {
@@ -869,12 +888,17 @@ void TDurableState::Publish()
         writeInteger(reference.Id.size(), 4);
         writePayload(reference.Id.data(), reference.Id.size());
     }
+    {
+        std::string certificate;
+        AppendSnapshotCompactionCertificate(certificate, Impl->SnapshotCertificate);
+        writePayload(certificate.data(), certificate.size());
+    }
 
     std::array<uint8_t, 12> encodedHeader{};
     for (unsigned i = 0; i < 8; ++i) encodedHeader[i] = uint8_t(payloadLength >> (8 * i));
     const auto checksumValue = checksum.Finish();
     for (unsigned i = 0; i < 4; ++i) encodedHeader[8 + i] = uint8_t(checksumValue >> (8 * i));
-    WriteAtAll(temp.Value, encodedHeader.data(), encodedHeader.size(), off_t(ApplicationGenerationMagic.size()));
+    WriteAtAll(temp.Value, encodedHeader.data(), encodedHeader.size(), off_t(CompactionCertificateMagic.size()));
     Impl->Stage(EStage::Written);
     Sync(temp.Value);
     Impl->Stage(EStage::FileSynced);
@@ -1035,6 +1059,21 @@ TDurableState::GetApplicationSnapshotGenerationReference() const {
     return Impl->SnapshotGenerationReference;
 }
 
+std::optional<TSnapshotCompactionCertificate> TDurableState::GetSnapshotCompactionCertificate() const {
+    return Impl->SnapshotCertificate;
+}
+
+void TDurableState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
+        const TRaftInstallSnapshotPermit&,
+        std::optional<TApplicationSnapshotGenerationReference> generation,
+        std::optional<TSnapshotCompactionCertificate> certificate) {
+    if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
+    if (generation) ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+    if (certificate) ValidateSnapshotCompactionCertificate(*certificate, snapshot->Index, snapshot->Term);
+    ValidateSnapshot(*snapshot);
+    InstallValidatedSnapshot(std::move(snapshot), std::move(generation), std::move(certificate));
+}
+
 void TDurableState::InstallSnapshot(const TSnapshot& snapshot) {
     InstallSnapshotImpl(snapshot, false);
 }
@@ -1075,7 +1114,8 @@ void TDurableState::InstallSnapshotImpl(std::shared_ptr<const TSnapshot> saved,
 }
 
 void TDurableState::InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> saved,
-        std::optional<TApplicationSnapshotGenerationReference> generation) {
+        std::optional<TApplicationSnapshotGenerationReference> generation,
+        std::optional<TSnapshotCompactionCertificate> certificate) {
     if (!SnapshotCompatibleWithVoterBinding(*saved, Impl->Voters))
         throw std::invalid_argument("Snapshot is incompatible with the persisted voter binding");
     if (saved->Index <= SnapshotIndex || saved->Term < SnapshotTerm || saved->Term > CurrentTerm)
@@ -1090,6 +1130,7 @@ void TDurableState::InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> sa
     Impl->ForceLogGeneration = true;
     Impl->Snapshot = std::move(saved);
     Impl->SnapshotGenerationReference = std::move(generation);
+    Impl->SnapshotCertificate = std::move(certificate);
     SnapshotIndex = Impl->Snapshot->Index;
     SnapshotTerm = Impl->Snapshot->Term;
     LastLogIndex = SnapshotIndex + Impl->Log.size();
@@ -1497,6 +1538,7 @@ TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(const std::string& legacyBa
         destination.Impl->Voters = trustedVoters;
         destination.Impl->Snapshot = source.GetSnapshot();
         destination.Impl->SnapshotGenerationReference = generation;
+        destination.Impl->SnapshotCertificate = source.GetSnapshotCompactionCertificate();
         destination.SnapshotIndex = info.SnapshotIndex;
         destination.SnapshotTerm = info.SnapshotTerm;
         destination.Impl->Log = std::move(entries);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "compaction_certificate.h"
 #include "messages.h"
 #include "snapshot.h"
 #include <algorithm>
@@ -122,6 +123,17 @@ struct IState: TStateFields {
             throw std::logic_error("Storage cannot atomically publish application snapshot generations");
         InstallRaftSnapshot(std::move(snapshot), permit);
     }
+    // Also persists the newest committed compaction certificate at or below
+    // the snapshot index with the boundary, or clears it when none is given.
+    // Backends without support drop it; certificates then do not survive a
+    // restart of a node that compacted past them.
+    virtual void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
+            const class TRaftInstallSnapshotPermit& permit,
+            std::optional<TApplicationSnapshotGenerationReference> generation,
+            std::optional<TSnapshotCompactionCertificate>) {
+        InstallRaftSnapshot(std::move(snapshot), permit, std::move(generation));
+    }
+    virtual std::optional<TSnapshotCompactionCertificate> GetSnapshotCompactionCertificate() const { return {}; }
     virtual bool SupportsVoterBinding() const { return false; }
     // True when this backend recovered a persistent image without a stored
     // voter identity; Raft must obtain proof before serving this state.
@@ -226,6 +238,7 @@ struct TState: IState {
     std::vector<TMessageHolder<TLogEntry>> Log;
     std::shared_ptr<const TSnapshot> Snapshot;
     std::optional<TApplicationSnapshotGenerationReference> SnapshotGeneration;
+    std::optional<TSnapshotCompactionCertificate> SnapshotCertificate;
     std::vector<uint32_t> BoundVoters;
 
     TState() = default;
@@ -241,6 +254,9 @@ struct TState: IState {
     }
     TState(const TState& other) : IState(other), Snapshot(other.Snapshot),
         SnapshotGeneration(other.SnapshotGeneration), BoundVoters(other.BoundVoters) {
+        if (other.SnapshotCertificate)
+            SnapshotCertificate = TSnapshotCompactionCertificate{
+                other.SnapshotCertificate->Index, CloneEntry(other.SnapshotCertificate->Entry)};
         for (const auto& entry : other.Log) Log.push_back(CloneEntry(entry));
     }
     TState& operator=(const TState& other) {
@@ -249,6 +265,7 @@ struct TState: IState {
             static_cast<TStateFields&>(*this) = copy;
             Log.swap(copy.Log); Snapshot.swap(copy.Snapshot);
             SnapshotGeneration.swap(copy.SnapshotGeneration); BoundVoters.swap(copy.BoundVoters);
+            SnapshotCertificate.swap(copy.SnapshotCertificate);
         }
         return *this;
     }
@@ -355,6 +372,22 @@ struct TState: IState {
         InstallRaftSnapshot(std::move(snapshot), permit);
         SnapshotGeneration = std::move(generation);
     }
+    void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
+            const TRaftInstallSnapshotPermit& permit,
+            std::optional<TApplicationSnapshotGenerationReference> generation,
+            std::optional<TSnapshotCompactionCertificate> certificate) override {
+        if (certificate) {
+            if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
+            ValidateSnapshotCompactionCertificate(*certificate, snapshot->Index, snapshot->Term);
+            certificate->Entry = CloneEntry(certificate->Entry);
+        }
+        InstallRaftSnapshot(std::move(snapshot), permit, std::move(generation));
+        SnapshotCertificate = std::move(certificate);
+    }
+    std::optional<TSnapshotCompactionCertificate> GetSnapshotCompactionCertificate() const override {
+        if (!SnapshotCertificate) return {};
+        return TSnapshotCompactionCertificate{SnapshotCertificate->Index, CloneEntry(SnapshotCertificate->Entry)};
+    }
 private:
     void InstallSnapshotImpl(const TSnapshot& snapshot, bool configurationHistoryValidated) {
         ValidateSnapshot(snapshot);
@@ -382,6 +415,7 @@ private:
         Log.swap(suffix);
         Snapshot = std::move(saved);
         SnapshotGeneration.reset();
+        SnapshotCertificate.reset();
         SnapshotIndex = Snapshot->Index;
         SnapshotTerm = Snapshot->Term;
         LastLogIndex = SnapshotIndex + Log.size();

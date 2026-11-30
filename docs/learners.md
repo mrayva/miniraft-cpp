@@ -99,13 +99,14 @@ all-voter operation retains its previous startup contract until that proof exist
 A standalone alpha.15 checkpoint alone is not an embedded configuration witness.
 Never delete voter state or edit votes/terms to work around this validation.
 
-Current durable images use `MRFTD008` and retain the 20-byte header. The payload
+Current durable images use `MRFTD009` and retain the 20-byte header. The payload
 stores CurrentTerm[8], VotedFor[4], retained-log count[8], CommitIndex[8], voter
 count[4], sorted voter IDs[4 each], SnapshotIndex[8], SnapshotTerm[8], sidecar
 length[8], SHA-256 digest[32], log generation[8], log image length[8], log
 CRC[4], and an application-generation marker[4]. When present, it is followed
 by an opaque local generation ID bound to the snapshot index, byte count and
-SHA-256 digest. Without an application-generation resolver, the Raft sidecar
+SHA-256 digest. A compaction-certificate marker[4] and, when present, the
+certificate stored with the snapshot boundary follow. Without an application-generation resolver, the Raft sidecar
 carries the complete application payload. With a resolver, a nonempty payload
 is stored in the replica-local generation and the sidecar contains only
 snapshot metadata. Optional MRFTS001
@@ -119,7 +120,7 @@ set and binding to match. MRFTD001 through MRFTD003 remain readable and use
 SnapshotIndex as their conservative commit floor because they lack commit
 metadata. MRFTD004 remains readable with its inline snapshot and MRFTD005
 through MRFTD007 with their sidecar formats. The next successful publication
-from an earlier format writes MRFTD008 using the atomic
+from an earlier format writes MRFTD009 using the atomic
 write/fsync/rename/directory-fsync protocol. Tail
 appends extend the selected checksummed log generation; suffix replacement
 publishes a new generation before switching the manifest. A crash

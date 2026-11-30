@@ -10,7 +10,7 @@
 // manifest so recovery reaches the membership checks they exercise.
 inline void RebindDurableSnapshotFixture(std::string& manifest, std::string_view image) {
     if ((!manifest.starts_with("MRFTD006") && !manifest.starts_with("MRFTD007") &&
-            !manifest.starts_with("MRFTD008")) || manifest.size() < 108)
+            !manifest.starts_with("MRFTD008") && !manifest.starts_with("MRFTD009")) || manifest.size() < 108)
         throw std::runtime_error("Unexpected durable fixture format");
     uint32_t voters = 0;
     for (unsigned i = 0; i < 4; ++i)

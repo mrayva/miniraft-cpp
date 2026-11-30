@@ -169,36 +169,37 @@ behaviour. The limit is local configuration, so nodes may differ; each applies
 its own limit when it is leader. A leader applies the same limit when building
 its barrier, so followers inherit the leader's decision.
 
-### Keeping it across compaction
+### Keeping it across compaction and restarts
 
-A certificate is only useful while it is in the log, and compaction removes
-entries. Each node keeps the newest committed certificate in memory
-(`TRaft::GetNewestCompactionCertificate()`), scanning newly committed entries,
-and finishes that scan before any snapshot (its own or one from the leader)
-hides the prefix, so compaction does not make it forget one. To survive restarts, the leader
-writes a new certificate after each compaction that removed the previous one:
-fresh if every voter answered in this term, otherwise a copy of the usable one
-with its ObservedTerm unchanged. The log therefore normally holds a certificate
-just after the leader's snapshot. No snapshot or storage format changes.
+A certificate is only useful while a node can find it, and compaction removes
+log entries. Three things keep it:
+
+- **Memory.** Each node keeps the newest committed certificate in memory
+  (`TRaft::GetNewestCompactionCertificate()`), scanning newly committed entries.
+  It finishes that scan before any snapshot (its own or one from the leader)
+  hides the prefix.
+- **Storage.** When a node installs a snapshot, it passes the newest
+  certificate at or below the snapshot index to
+  `IState::InstallRaftSnapshot`, and storage persists it atomically with the
+  snapshot boundary (`TSnapshotCompactionCertificate`). On start, `TRaft` seeds
+  its memory from `IState::GetSnapshotCompactionCertificate()`. `TState` keeps
+  it in memory, `TDurableState` in its MRFTD009 manifest and `TDiskState` in
+  MRFTL007 metadata. A backend without support drops it.
+- **The log.** After each compaction that removed the newest certificate, the
+  leader writes a new one: fresh if every voter answered in this term, otherwise
+  a copy of the usable one with its ObservedTerm unchanged. Followers that
+  install the leader's snapshot get the newest certificate from that copy, since
+  they store only the certificate they had already seen.
 
 The first draft instead clamped compaction to stay below the newest certificate.
 That cannot work: a node snapshots at its application's last applied index, and
-a certificate is applied as soon as it commits. Storing the certificate in
-snapshot metadata was the other option; it needs a new version of each stable
-snapshot format that can carry it (there are 21 `MRFTS` magic values), plus
-durable sidecar and transfer handling.
+a certificate is applied as soon as it commits.
 
-The window this leaves: memory does not survive a restart, and a restarted node
-finds only certificates after its snapshot. A follower compacts at its own
-applied index, which normally passes the leader's latest copy, so a follower
-that restarts after compacting usually holds no certificate until the leader
-compacts again and writes the next copy. The same applies to every node if the
-leader stops after compacting and before its copy commits. Such a node, once
-leader, falls back to the rules before this change until it hears from every
-voter in its term and writes a fresh certificate
-(`test_restart_after_compacting_past_the_certificate_falls_back`). Closing the
-window needs the certificate to be stored with the snapshot; see "Closing the
-restart window".
+A narrow window remains. A follower installs the leader's snapshot, which covers
+a certificate the follower never saw, and restarts before the leader's next copy
+commits. It then holds an older certificate or none, and if it becomes leader
+while a voter is down, it falls back to the rules before this change until it
+hears from every voter.
 
 ### Failure behaviour
 
@@ -206,88 +207,21 @@ Everything new fails towards today's behaviour:
 
 - no certificate, an expired one, or one for another configuration or voter
   set: ignored;
-- a malformed certificate: refused by `TRaft::Append` and by followers;
+- a malformed certificate: refused by `TRaft::Append` and by followers; a
+  malformed stored one fails storage recovery, as other corrupt metadata does;
 - a leader change before a new certificate commits: the previous one is still
-  usable from the log or from memory, unless the nodes restarted after
-  compacting past it.
+  usable from the log, memory or storage.
 
-## Closing the restart window (proposal, not implemented)
+### Where it is stored
 
-The fix is to store the newest committed certificate at or below the snapshot
-index together with the snapshot, and to seed `TRaft`'s in-memory certificate
-from it when a node starts. Earlier releases need not interoperate, so neither
-option below needs capability negotiation. There are two ways to do it.
-
-### Option A: in the snapshot image
-
-Add the certificate to `TSnapshot` and its encoding, so that every path that
-moves a snapshot carries it: local compaction, InstallSnapshot transfer,
-manifest transfer, and both durable stores' sidecars.
-
-What changes:
-
-- `miniraft/snapshot.h` and `.cpp`: a `TSnapshot` field, kept by
-  `operator==`, `SnapshotMetadataOnly`, `PreserveStableSnapshotIdentity` and
-  `Validate`; `EncodeSnapshotMetadata` and `DecodeSnapshotImpl` write and read
-  it. `CaptureSnapshot` fills it from
-  `TRaft::GetNewestCompactionCertificate()`.
-- Format identifiers. A format is named by its 8-byte magic, and the 22
-  `MRFTS001` to `MRFTS022` values are combinations of configuration kind
-  (legacy, stable or joint), lineage or history size (none, lineage, 32, 256 or
-  1024 transitions) and streamed or not. An optional certificate doubles that
-  to 44 magics. Alternatively, one new versioned container (for example
-  `MRFTS100`) could carry those choices as flag bits plus optional sections.
-  The second is cleaner but rewrites the encoder and decoder.
-- `miniraft/raft.cpp`: `IsSupportedSnapshotMagicPrefix` and
-  `SnapshotNeedsJointElectionFence` list every magic and need the new ones.
-  `CreateInstallSnapshot` keeps one cached encoding per history limit, so no
-  new cache is needed. The constructor and the snapshot install path seed the
-  in-memory certificate.
-- `miniraft/durable.cpp` and `miniraft/persist.cpp`: no format change. The
-  sidecars store the encoded snapshot, or only its metadata when an application
-  generation is used, and both go through the same encoder. The size-checked
-  minimum image (44 bytes) is unaffected.
-- Tests that assert magics or exact encoded sizes: `test_configuration.cpp`
-  (28 references), `test_compaction.cpp` (9), `test_snapshots.cpp` (7) and
-  `test_learners.cpp` (6).
-
-A snapshot from the leader also brings its certificate with it, so a follower
-does not depend on the leader's next copy. With this option, carrying copies
-forward after compaction could be dropped.
-
-### Option B: in each node's storage, beside the snapshot boundary
-
-Leave snapshot images alone. When a node installs a snapshot, it hands its
-newest certificate to storage, and storage persists the encoded entry
-atomically with the snapshot boundary.
-
-What changes:
-
-- `IState` (`miniraft/state.h`): the three `InstallRaftSnapshot` overloads
-  take an optional certificate entry, and a new getter returns it.
-  `TState` keeps it in memory.
-- `miniraft/durable.cpp`: a new snapshot record version after
-  `MRFTD008` (`ApplicationGenerationMagic`), written and recovered with the
-  boundary, and the corresponding updates to `test_durable.cpp` (16 references
-  to `MRFTD` and `MRFTL` magics).
-- `miniraft/persist.cpp`: `MRFTL007` metadata after `MRFTL006`, plus
-  `test_persist_recovery.cpp` (13 references).
-- `miniraft/raft.cpp`: pass the certificate at both `InstallRaftSnapshot`
-  calls and seed from storage in the constructor.
-
-A follower that installs the leader's snapshot persists only the certificate
-it had already seen. The leader's next copy, written after its compaction,
-still brings the newest one. Leaders keep carrying copies forward.
-
-### Recommendation
-
-Option B. It closes the restart window with two storage version bumps and an
-`IState` change, and touches no wire or snapshot format. Option A is
-structurally nicer, since a snapshot would describe all Raft state through its
-index, but its cost is the snapshot format: 22 more magics or a new container.
-The only additional gap it closes is a follower that installs a snapshot and
-restarts before the leader's next copy commits. Choose A if the snapshot format
-is going to be reworked anyway.
+Storing the certificate inside the snapshot image was the alternative. It would
+cover the narrow window above too, but it changes the snapshot format: the 22
+`MRFTS001` to `MRFTS022` magics combine configuration kind, history size and
+streaming, so an optional certificate needs 22 more, or one new versioned
+container. Every magic list in `miniraft/raft.cpp` and about 50 test references
+would change. Storing it beside the boundary needed two storage versions and an
+`IState` change, and no wire or snapshot format change. Both storage formats add
+the certificate at the end, so every earlier field keeps its offset.
 
 ## Remaining risk
 
@@ -333,9 +267,10 @@ Deterministic `TCluster` cases in `test/test_compaction.cpp` (tests 3 and 7 use
 6. Encoding round trips and every corruption is detected; a certificate for
    another configuration is ignored; a malformed one is refused by
    `TRaft::Append` and by followers.
-7. Durable restart of every node keeps the certificate usable; a restart
-   after every node compacted past it, before a copy committed, falls back and
-   recovers once every voter answers.
+7. Durable restart of every node keeps the certificate usable, also after
+   every node compacted past it before a copy was written, for both
+   `TDurableState` and `TDiskState`; a corrupt stored certificate fails
+   recovery.
 8. The application never sees a certificate entry, and idempotency decoders
    still reject the flag.
 9. Expiry: at exactly its age limit the certificate still counts, and one term
@@ -362,3 +297,5 @@ nodes before the cluster had ever compacted, the new leader compacted from 0 to
 - Certificates expire after a number of terms (see "Expiry").
 - Followers stay on the leader's barrier rather than using committed
   certificates directly.
+- The newest certificate is stored beside each node's snapshot boundary
+  (MRFTD009, MRFTL007), not inside the snapshot image.

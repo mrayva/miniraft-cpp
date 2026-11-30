@@ -1,11 +1,11 @@
 # Compaction and InstallSnapshot: v0.1.0-alpha.16
 
 The [learner follow-up](learners.md) adds non-voting replication and durable
-voter binding. Current MRFTD008 images persist commit progress. Without an
+voter binding. Current MRFTD009 images persist commit progress. Without an
 application-generation resolver, `TDurableState` keeps snapshot bytes in
 immutable sidecars; with a resolver, it can externalize nonempty application
 payloads and keep only snapshot metadata there. Readers continue to accept MRFTD001 through
-MRFTD007 images. The current writer uses MRFTD008.
+MRFTD008 images. The current writer uses MRFTD009.
 
 This milestone adds prefix deletion and follower state transfer to the alpha.15
 KV checkpoint foundation. TState and Linux TDurableState support compacted logs;
@@ -14,12 +14,12 @@ support is described in [the SQL snapshot follow-up](sql-snapshots.md); the dumm
 state machine remains unsupported for compaction and installation.
 
 Current split-format `TDiskState` stores also support snapshot publication and
-InstallSnapshot. MRFTL006 metadata atomically selects a snapshot sidecar, when
+InstallSnapshot. MRFTL007 metadata atomically selects a snapshot sidecar, when
 present, and matching entries/index generation. After publication, the previous
 entries generation is reclaimed. MRFTL003 and MRFTL004 stores remain readable;
 their old entries file moves into a versioned generation at the next suffix
 replacement or snapshot installation. MRFTL001 through MRFTL005 and 20-byte
-metadata remain readable. MRFTL006 can also persist an optional opaque
+metadata remain readable, as does MRFTL006. MRFTL006 and later can also persist an optional opaque
 application-generation reference in the same metadata publication. When a
 generation resolver is configured, either backend stores only snapshot
 metadata in the Raft sidecar for a referenced nonempty payload. The resolver
@@ -105,8 +105,9 @@ does not install an image at or below known commitment, so stale snapshots canno
 rewind application state. Retained suffix entries are applied only after a leader
 establishes their commitment.
 
-MRFTD008 publishes hard state, the persisted commit boundary, voter binding,
-snapshot reference and log-generation reference in one atomic manifest. Snapshot
+MRFTD009 publishes hard state, the persisted commit boundary, voter binding,
+snapshot reference, log-generation reference and the compaction certificate
+covered by the snapshot in one atomic manifest. Snapshot
 bytes are published to a separate immutable sidecar before the manifest can
 reference them. Tail appends extend and sync the selected log generation;
 suffix replacement and compaction publish a new generation before the manifest

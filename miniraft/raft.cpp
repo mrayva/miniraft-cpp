@@ -3201,13 +3201,30 @@ std::optional<std::pair<uint64_t, TCompactionCertificate>> TRaft::GetNewestCompa
 }
 
 void TRaft::RefreshCompactionCertificate() const {
+    if (!CompactionCertificateSeeded) {
+        // A certificate that the snapshot covers was stored with it.
+        CompactionCertificateSeeded = true;
+        if (auto stored = State->GetSnapshotCompactionCertificate()) {
+            NewestCompactionCertificate = DecodeCompactionCertificateLogEntry(stored->Entry);
+            NewestCompactionCertificateIndex = stored->Index;
+            NewestCompactionCertificateEntry = std::move(stored->Entry);
+        }
+    }
     const auto commit = std::min(VolatileState->CommitIndex, State->LastLogIndex);
     for (auto index = std::max(CompactionCertificateScanIndex, State->SnapshotIndex) + 1; index <= commit; ++index) {
         if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::ECompactionCertificate) continue;
-        NewestCompactionCertificate = DecodeCompactionCertificateLogEntry(State->Get(int64_t(index)));
+        auto entry = State->Get(int64_t(index));
+        NewestCompactionCertificate = DecodeCompactionCertificateLogEntry(entry);
         NewestCompactionCertificateIndex = index;
+        NewestCompactionCertificateEntry = std::move(entry);
     }
     CompactionCertificateScanIndex = std::max(CompactionCertificateScanIndex, commit);
+}
+
+std::optional<TSnapshotCompactionCertificate> TRaft::SnapshotCompactionCertificate(uint64_t snapshotIndex) const {
+    RefreshCompactionCertificate();
+    if (!NewestCompactionCertificate || NewestCompactionCertificateIndex > snapshotIndex) return {};
+    return TSnapshotCompactionCertificate{NewestCompactionCertificateIndex, NewestCompactionCertificateEntry};
 }
 
 const TCompactionCertificate* TRaft::UsableCompactionCertificate() const {
@@ -4236,10 +4253,11 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         stagedApplicationGeneration->Publish();
     }
     AdvanceCommitIndex(VolatileState->CommitIndex);
-    // The snapshot hides the prefix, so remember a certificate in it first.
-    RefreshCompactionCertificate();
+    // The snapshot hides the prefix, so remember a certificate in it first
+    // and store it with the boundary.
+    auto certificate = SnapshotCompactionCertificate(snapshot->Index);
     TRaftInstallSnapshotPermit permit;
-    State->InstallRaftSnapshot(snapshot, permit, std::move(generationReference));
+    State->InstallRaftSnapshot(snapshot, permit, std::move(generationReference), std::move(certificate));
     if (stagedApplicationGeneration) stagedApplicationGeneration->Activate();
     RebuildUncommittedLogUsage();
     ConfigurationBaseline = snapshot->StableConfiguration
@@ -5139,7 +5157,6 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
     } catch (const std::exception&) {
         DiscardIncomingSnapshot(); reply(false, false, 0); return;
     }
-    RefreshCompactionCertificate(); // Before the snapshot hides the prefix.
     std::shared_ptr<const TSnapshot> installedSnapshot;
     try {
         installedSnapshot = std::make_shared<const TSnapshot>(std::move(snapshot));
@@ -5147,7 +5164,10 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         std::optional<TApplicationSnapshotGenerationReference> generationReference;
         if (stagedApplicationGeneration)
             generationReference = stagedApplicationGeneration->Reference();
-        State->InstallRaftSnapshot(installedSnapshot, permit, std::move(generationReference));
+        // Store the certificate this node already knows, if the snapshot
+        // covers it; the leader's newest arrives in the log after it.
+        State->InstallRaftSnapshot(installedSnapshot, permit, std::move(generationReference),
+            SnapshotCompactionCertificate(installedSnapshot->Index));
         if (stagedApplicationGeneration) stagedApplicationGeneration->Activate();
         else InstallApplicationSnapshot(*application, *installedSnapshot,
             std::move(stagedApplicationInstall));
