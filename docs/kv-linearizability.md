@@ -227,9 +227,11 @@ The same runs also showed compaction failing on every server while a joint
 configuration was committed and the previous snapshot was stable
 (`Checkpoint failed: Invalid snapshot configuration lineage`). `CaptureSnapshot`
 copied the previous snapshot's stable identity on top of the joint one; it now
-does that only when no configuration entry describes the boundary. The
-remaining `Checkpoint failed` lines are compaction waiting until every voter
-has acknowledged the configuration, and are expected.
+does that only when no configuration entry describes the boundary. While
+voters have not all acknowledged the configuration, compaction waits; `kv`
+logs `Checkpoint deferred until every voter acknowledges the configuration`
+and `Checkpoint resumed` when that starts and ends, and keeps
+`Checkpoint failed` for real errors.
 
 ## Power loss
 

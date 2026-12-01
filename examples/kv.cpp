@@ -255,12 +255,23 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
 template<typename TPoller, typename TSocket>
 NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
     std::shared_ptr<IRsm> rsm, std::shared_ptr<TSnapshotStore> store, uint64_t interval, uint64_t saved) {
+    // Compaction waits while voters have not all acknowledged the committed
+    // configuration and snapshot support; log only when that starts and ends.
+    bool deferred = false;
     while (true) {
         co_await poller.Sleep(std::chrono::seconds(1));
         try {
             auto snapshot = server.WithSerializedRaft([&](TRaft& raft) -> std::shared_ptr<const TSnapshot> {
                 if (rsm->LastAppliedIndex <= saved || rsm->LastAppliedIndex - saved < interval)
                     return {};
+                const bool ready = raft.CheckCompactionMembershipReadiness().Ready();
+                if (ready == deferred) {
+                    deferred = !ready;
+                    std::cerr << (deferred
+                        ? "Checkpoint deferred until every voter acknowledges the configuration\n"
+                        : "Checkpoint resumed\n");
+                }
+                if (!ready) return {};
                 return raft.CompactShared();
             });
             if (!snapshot) continue;
