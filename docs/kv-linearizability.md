@@ -206,11 +206,15 @@ tear individual writes, reorder writes inside a file, or model a device that
 lies about flushes; LazyFS can inject torn writes, which the harness does not
 use yet.
 
+The `Linearizability` workflow's `kv-faults-power-loss` job builds LazyFS from
+a pinned commit (`3edad01`) with `fuse3` and `libfuse3-dev` and runs this mode
+for 60 s nightly and on demand, uploading server and LazyFS logs on failure.
+
 ## Limits
 
 One machine, so no clock skew and no real packet loss or delay; partitions are
 clean cuts of local proxies, and power loss is simulated only with `--power-loss`
-(LazyFS), not in CI. Default and idempotent writes, consistent reads, restarts from
+(LazyFS). Default and idempotent writes, consistent reads, restarts from
 disk with snapshots, leader pauses, ThreadSanitizer builds and voter changes
 (one promotion and one removal per run) are covered; learner removal and
 repeated or concurrent changes are not.

@@ -126,3 +126,45 @@ jobs:
           name: kv-faults-tsan
           path: ${{ runner.temp }}/kv-faults-tsan/*/server.log
           if-no-files-found: ignore
+  kv-faults-power-loss:
+    runs-on: ubuntu-latest
+    env:
+      LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev fuse3 libfuse3-dev
+      - name: FUSE availability
+        run: ls -l /dev/fuse && which fusermount3
+      - name: Build LazyFS at a pinned commit
+        run: |
+          git init -q "$RUNNER_TEMP/lazyfs"
+          cd "$RUNNER_TEMP/lazyfs"
+          git fetch -q --depth 1 https://github.com/dsrhaslab/lazyfs.git "$LAZYFS_COMMIT"
+          git checkout -q FETCH_HEAD
+          cmake -S libs/libpcache -B libs/libpcache/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build libs/libpcache/build --parallel 2
+          cmake -S lazyfs -B lazyfs/build -DCMAKE_BUILD_TYPE=Release -DLAZYFS_BUILD_TESTS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build lazyfs/build --parallel 2
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - run: cmake --build build --target kv --parallel 2
+      - name: Power losses of five durable KV servers on LazyFS
+        env:
+          SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
+          SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
+        run: |
+          echo "fault schedule seed: $SEED (power loss)"
+          python3 tools/faults/kv_linearizability.py --binary build/examples/kv --power-loss \
+            --lazyfs "$RUNNER_TEMP/lazyfs/lazyfs/build/lazyfs" \
+            --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-power-loss"
+      - name: Upload server and LazyFS logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kv-faults-power-loss
+          path: |
+            ${{ runner.temp }}/kv-faults-power-loss/*/server.log
+            ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs.log
+            ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs.out
+          if-no-files-found: ignore

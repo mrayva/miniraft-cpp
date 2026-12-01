@@ -105,7 +105,7 @@ is separate from hosted GitHub Actions results.
 * Power loss and filesystem faults beyond unsynced data. The KV fault harness's
   `--power-loss` mode drops each server's unsynced data with LazyFS and passes
   (and fails without `fsync`); torn and reordered writes, devices that lie
-  about flushes, and other filesystems are untested, and the mode is not in CI.
+  about flushes, and other filesystems are untested.
 * Clock skew. Leadership expiration depends on time, and every check runs on
   one machine with one clock.
 * Broader membership schedules in real processes. The KV fault harness promotes
