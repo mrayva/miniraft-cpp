@@ -153,10 +153,32 @@ from a block below the ephemeral range chosen by seed, because ports taken from
 the kernel could collide between runs in parallel: one such run had a server
 fail to bind and its clients reach another run's server.
 
+## Membership changes
+
+`--membership` starts nodes 1-4 as voters and node 5 as a learner, each from its
+own `--peer-config`, and gives every server the same `--membership-file` (see
+[learner staging](online-learner-staging.md)). While the faults continue, the
+harness promotes node 5 after 12 s and removes voter 1 after 32 s by rewriting
+the file and sending `SIGUSR1` to every running server; restarted servers read
+it at startup. The run fails unless a server reports the final voter set
+`2,3,4,5` active within 30 s of the end, and it prints each server's membership
+steps.
+
+Five seeds (2026-11-30, 60 s each, one also with `--idempotent`) completed both
+changes under kills, pauses (including the leader) and partitions, with every
+key linearizable. Seed 4 removed the leader itself: node 1 proposed the change,
+transferred leadership to node 2 and node 2 finalized it.
+
+Membership runs leave more writes with an unknown outcome, which made one
+history take 119 s to check. Such a write whose value no read returned is now
+left out of the search (placing it after everything else is always possible,
+so the verdict does not change); the same run then checked in under a second.
+
 ## Limits
 
 One machine, so no clock skew and no real packet loss or delay; partitions are
-clean cuts of local proxies. Membership changes, learners and leadership
-transfer are not exercised, and power loss is not simulated (SIGKILL keeps the
+clean cuts of local proxies, and power loss is not simulated (SIGKILL keeps the
 page cache). Default and idempotent writes, consistent reads, restarts from
-disk with snapshots, leader pauses and ThreadSanitizer builds are covered.
+disk with snapshots, leader pauses, ThreadSanitizer builds and voter changes
+(one promotion and one removal per run) are covered; learner removal and
+repeated or concurrent changes are not.

@@ -108,8 +108,10 @@ is separate from hosted GitHub Actions results.
   filesystem or device.
 * Clock skew. Leadership expiration depends on time, and every check runs on
   one machine with one clock.
-* Membership changes, learners and leadership transfer under faults in real
-  processes. They are covered by deterministic tests only.
+* Broader membership schedules in real processes. The KV fault harness promotes
+  a learner and removes a voter (including the leader, through leadership
+  transfer) under faults; learner removal, repeated and back-to-back changes
+  are covered by deterministic tests only.
 * Multi-machine networks: real packet loss, delay and reordering (the harness
   partitions by cutting local proxies), load, backpressure and operational
   APIs.

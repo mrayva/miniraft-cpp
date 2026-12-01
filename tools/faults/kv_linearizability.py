@@ -9,7 +9,7 @@ history is checked for linearizability with a Wing-Gong/Lowe search, the
 algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
-        [--seed N] [--reads consistent|leader|stale] [--idempotent]
+        [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
         [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
@@ -24,6 +24,12 @@ write is retried with the same session, sequence and payload, on any server,
 until it gets a definite answer. Every write must then end ok or definitely
 failed, and each session's reply log indexes must increase with its sequence
 (a write applied twice would also reappear as an old value).
+
+--membership starts nodes 1-4 as voters and node 5 as a learner (each from its
+own --peer-config), then changes the voter set while the faults continue: it
+promotes node 5 after 12 s and removes voter 1 after 32 s, by rewriting the
+shared --membership-file and sending SIGUSR1 to every running server. The run
+fails unless a server reports the final voter set active within 30 s of the end.
 
 Exit status 0 means every key was linearizable and no server crashed.
 Writes whose outcome is unknown (timeout, connection loss, an error that may
@@ -129,7 +135,9 @@ class Link:
 
 # ---------------------------------------------------------------- servers
 class Cluster:
-    def __init__(self, binary, workdir, idempotent=False, seed=0):
+    def __init__(self, binary, workdir, idempotent=False, seed=0, membership=False):
+        self.membership = membership
+        self.membership_file = os.path.join(workdir, "membership")
         self.idempotent = idempotent
         self.binary = binary
         self.workdir = workdir
@@ -146,6 +154,14 @@ class Cluster:
         for j, port in self.ports.items():
             via = port if j == i else self.links[(i, j)].port
             nodes += ["--node", f"127.0.0.1:{via}:{j}"]
+        if self.membership:
+            # Voters 1-4 and learner 5, each reached through this node's proxies.
+            config = os.path.join(self.workdir, f"n{i}", "peers.conf")
+            with open(config, "w") as handle:
+                for j, port in self.ports.items():
+                    via = port if j == i else self.links[(i, j)].port
+                    handle.write(f"{'learner' if j == NODES else 'voter'} 127.0.0.1:{via}:{j}\n")
+            nodes = ["--peer-config", config, "--membership-file", self.membership_file]
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
                 "--snapshots", "50", "--election-timeout-ms", "300",
                 *(["--idempotent"] if self.idempotent else [])]
@@ -188,6 +204,26 @@ class Cluster:
                 if best is None or term > best[1]:
                     best = (i, term)
         return best[0] if best else None
+
+    def set_voters(self, voters):
+        """Publish a target voter set and tell every running server to read it."""
+        temporary = self.membership_file + ".tmp"
+        with open(temporary, "w") as handle:
+            handle.write(" ".join(str(v) for v in voters) + "\n")
+        os.replace(temporary, self.membership_file)
+        for i, proc in self.procs.items():
+            if proc.poll() is None:
+                os.kill(proc.pid, signal.SIGUSR1)
+
+    def membership_lines(self):
+        lines = []
+        for i in self.ports:
+            path = os.path.join(self.workdir, f"n{i}", "server.log")
+            with open(path, errors="replace") as handle:
+                for line in handle:
+                    if line.startswith("Membership: ") and not line.startswith("Membership: waiting"):
+                        lines.append((i, line.strip()))
+        return lines
 
     def kill(self, i):
         self.expected_down.add(i)
@@ -566,7 +602,10 @@ async def run(args):
     def log(message):
         print(f"[{time.monotonic() - started:6.1f}s] {message}", flush=True)
 
-    cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed)
+    cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership)
+    if args.membership:
+        with open(cluster.membership_file, "w") as handle:
+            handle.write("1 2 3 4\n")
     await cluster.start_links()
     for i in cluster.ports:
         cluster.start(i)
@@ -581,7 +620,25 @@ async def run(args):
                                         args.idempotent))
              for n in range(CLIENTS)]
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
+    final_voters = None
+    if args.membership:
+        final_voters = [2, 3, 4, 5]
+
+        async def membership():
+            for delay, voters in ((12, [1, 2, 3, 4, 5]), (32, final_voters)):
+                await asyncio.sleep(max(0, start + delay - time.monotonic()))
+                log(f"membership target {voters}")
+                cluster.set_voters(voters)
+        tasks.append(asyncio.create_task(membership()))
     await asyncio.gather(*tasks)
+    membership_done = True
+    if final_voters:
+        wanted = "Membership: voters " + ",".join(map(str, final_voters)) + " active"
+        done_by = time.monotonic() + 30
+        while time.monotonic() < done_by and not any(line == wanted for _, line in cluster.membership_lines()):
+            cluster.set_voters(final_voters)  # Reach servers restarted since.
+            await asyncio.sleep(1)
+        membership_done = any(line == wanted for _, line in cluster.membership_lines())
     cluster.check_alive("after the run")
     cluster.stop_all()
     for i, proc in cluster.procs.items():
@@ -609,10 +666,19 @@ async def run(args):
         by_key.setdefault(op.key, []).append(op)
     bad = []
     check_started = time.monotonic()
+    unread_unknown = 0
     for key, history in sorted(by_key.items()):
-        if not linearizable(history):
+        # A write with an unknown outcome whose value no read returned can be
+        # placed after everything else, so dropping it cannot change the
+        # verdict; keeping it only multiplies the search.
+        read_values = {op.value for op in history if op.kind == "r" and op.status == "ok"}
+        pruned = [op for op in history
+                  if not (op.kind == "w" and op.status == "info" and op.value not in read_values)]
+        unread_unknown += len(history) - len(pruned)
+        if not linearizable(pruned):
             bad.append(key)
-    log(f"checked {len(by_key)} keys, {len(ops)} operations in {time.monotonic() - check_started:.1f}s")
+    log(f"checked {len(by_key)} keys, {len(ops)} operations in {time.monotonic() - check_started:.1f}s "
+        f"({unread_unknown} unknown-outcome writes never read were left out)")
     # The checker must reject the busiest history once a read is corrupted.
     busiest = max(by_key.values(), key=len)
     reads = [i for i, op in enumerate(busiest) if op.kind == "r" and op.status == "ok"]
@@ -644,7 +710,14 @@ async def run(args):
         for key in bad[:3]:
             for op in sorted(by_key[key], key=lambda o: o.call):
                 print(f"  {key} {op.kind} {op.value!r} {op.call - start:.3f}..{op.ret - start:.3f} {op.status}")
-    ok = not bad and not cluster.crashes and not sanitizer and \
+    if final_voters:
+        seen = set()
+        for i, line in cluster.membership_lines():
+            if (i, line) not in seen:
+                seen.add((i, line))
+                print(f"  n{i} {line}")
+        log(f"membership {'reached' if membership_done else 'DID NOT reach'} voters {final_voters}")
+    ok = not bad and not cluster.crashes and not sanitizer and membership_done and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
@@ -661,6 +734,7 @@ def main():
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--reads", choices=["consistent", "leader", "stale"], default="consistent")
     parser.add_argument("--idempotent", action="store_true")
+    parser.add_argument("--membership", action="store_true")
     args = parser.parse_args()
     sys.exit(asyncio.run(run(args)))
 

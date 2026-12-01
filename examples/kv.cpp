@@ -309,6 +309,122 @@ static void LoadPeerConfig(const std::string& path, std::vector<THost>& hosts,
 
 #ifdef __linux__
 static volatile std::sig_atomic_t PeerConfigReloadRequested = 0;
+// Read the membership file at startup and again on SIGUSR1.
+static volatile std::sig_atomic_t MembershipReloadRequested = 1;
+
+static void RequestMembershipReload(int) {
+    MembershipReloadRequested = 1;
+}
+
+// The target voter set: node IDs separated by spaces, commas or newlines;
+// '#' starts a comment.
+static std::vector<uint32_t> LoadMembershipTarget(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot open membership file: " + path);
+    std::vector<uint32_t> voters;
+    std::string line;
+    while (std::getline(file, line)) {
+        line = line.substr(0, line.find('#'));
+        for (auto& c : line) if (c == ',') c = ' ';
+        std::istringstream words(line);
+        std::string word;
+        while (words >> word) {
+            uint32_t id = 0;
+            const auto result = std::from_chars(word.data(), word.data() + word.size(), id);
+            if (result.ec != std::errc{} || result.ptr != word.data() + word.size() || !id)
+                throw std::runtime_error("Invalid voter ID in membership file: " + word);
+            voters.push_back(id);
+        }
+    }
+    std::sort(voters.begin(), voters.end());
+    if (voters.empty() || std::adjacent_find(voters.begin(), voters.end()) != voters.end())
+        throw std::runtime_error("Membership file must list distinct voter IDs");
+    return voters;
+}
+
+static std::string VoterList(const std::vector<uint32_t>& voters) {
+    std::string out;
+    for (const auto id : voters) out += (out.empty() ? "" : ",") + std::to_string(id);
+    return out;
+}
+
+// One step towards the target voter set, run on the leader only: propose the
+// joint configuration once the readiness report allows it, then finalize after
+// the joint entry commits, transferring leadership first when the leader is
+// not in the new set. Returns a status line for the log.
+static std::string ReconcileMembership(TRaft& raft, const std::vector<uint32_t>& target) {
+    if (raft.CurrentStateName() != EState::LEADER) return "waiting: not the leader";
+    const auto configuration = raft.GetConfigurationState();
+    if (configuration.HasUncommittedConfiguration())
+        return "waiting: configuration entry " + std::to_string(configuration.Latest.ConfigurationIndex()) +
+            " is not committed";
+    const auto& committed = configuration.Committed;
+    if (committed.IsJoint()) {
+        const auto& next = committed.NewVoters();
+        if (std::binary_search(next.begin(), next.end(), raft.GetId())) {
+            raft.FinalizeConfiguration();
+            return "finalizing " + VoterList(committed.OldVoters()) + " -> " + VoterList(next);
+        }
+        if (raft.GetVolatileState()->LeadershipTransfer)
+            return "waiting: leadership transfer in progress";
+        const auto& match = raft.GetVolatileState()->MatchIndex;
+        uint32_t best = 0;
+        uint64_t bestMatch = 0;
+        for (const auto id : next) {
+            const auto found = match.find(id);
+            const auto index = found == match.end() ? 0 : found->second;
+            if (!best || index > bestMatch) { best = id; bestMatch = index; }
+        }
+        raft.TransferLeadership(best, std::chrono::steady_clock::now());
+        return "transferring leadership to " + std::to_string(best) + " to finalize " + VoterList(next);
+    }
+    if (committed.OldVoters() == target) return "voters " + VoterList(target) + " active";
+    const auto readiness = raft.CheckJointConfigurationReadiness(target);
+    if (!readiness.Ready()) {
+        std::string missing;
+        const auto note = [&](bool ok, const char* what) { if (!ok) missing += std::string(missing.empty() ? "" : ", ") + what; };
+        note(readiness.HasCommittedCurrentTermEntry, "no committed entry in this term");
+        note(readiness.HasLogCapacity, "no log capacity");
+        note(readiness.MissingPeerTargets.empty(), "missing peer endpoints");
+        note(readiness.AddedVotersWithoutCommitAck.empty(), "added voters not caught up");
+        note(readiness.AddedVotersWithoutSnapshotInstallSupport.empty(), "added voters cannot install snapshots");
+        note(readiness.VotersWithoutJointConsensusSupport.empty(), "voters without joint consensus");
+        note(readiness.HasOldSideJointElectionFenceQuorum, "no joint election fence quorum");
+        note(readiness.MembersWithoutIdempotentLogSupport.empty(), "members without idempotent log support");
+        return "not ready for " + VoterList(target) + ": " + (missing.empty() ? "see readiness report" : missing);
+    }
+    raft.ProposeJointConfiguration(target);
+    return "proposed " + VoterList(committed.OldVoters()) + " -> " + VoterList(target);
+}
+
+template<typename TPoller, typename TSocket>
+NNet::TVoidTask MembershipLoop(TPoller& poller, TRaftServer<TSocket>& server, std::string path) {
+    std::vector<uint32_t> target;
+    std::string lastStatus;
+    while (true) {
+        co_await poller.Sleep(std::chrono::milliseconds(200));
+        if (MembershipReloadRequested) {
+            MembershipReloadRequested = 0;
+            try {
+                target = LoadMembershipTarget(path);
+                std::cerr << "Membership target: " << VoterList(target) << "\n";
+            } catch (const std::exception& error) {
+                std::cerr << "Membership file: " << error.what() << "\n";
+            }
+        }
+        if (target.empty()) continue;
+        std::string status;
+        try {
+            status = server.WithSerializedRaft([&](TRaft& raft) { return ReconcileMembership(raft, target); });
+        } catch (const std::exception& error) {
+            status = std::string("retrying: ") + error.what();
+        }
+        if (status != lastStatus) {
+            std::cerr << "Membership: " << status << "\n";
+            lastStatus = std::move(status);
+        }
+    }
+}
 
 static void RequestPeerConfigReload(int) {
     PeerConfigReloadRequested = 1;
@@ -410,7 +526,8 @@ void usage(const char* prog) {
         "[--compaction-certificate-max-term-age terms (0 disables)] "
         "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
-        "[--idempotent [--client-state path]] [--stale] [--consistent]\n";
+        "[--idempotent [--client-state path]] [--stale] [--consistent] "
+        "[--membership-file path (target voter IDs, reread on SIGUSR1)]\n";
     exit(0);
 }
 
@@ -426,6 +543,7 @@ int main(int argc, char** argv) {
     bool durable = false;
     bool idempotent = false;
     std::string peerConfig;
+    std::string membershipFile;
     TRaft::TLogLimits logLimits;
     // Zero keeps the default, or derives it from --election-timeout-ms.
     uint32_t electionMs = 0, heartbeatMs = 0, rpcMs = 0, expirationMs = 0;
@@ -440,6 +558,11 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::cerr << "--node requires address:port:id\n"; return 1; }
             try { hosts.emplace_back(argv[++i]); }
             catch (const std::invalid_argument& error) { std::cerr << error.what() << "\n"; return 1; }
+        } else if (!strcmp(argv[i], "--membership-file")) {
+            if (!membershipFile.empty() || i + 1 >= argc || !argv[i + 1][0]) {
+                std::cerr << "--membership-file requires one path\n"; return 1;
+            }
+            membershipFile = argv[++i];
         } else if (!strcmp(argv[i], "--peer-config")) {
             if (!peerConfig.empty() || i + 1 >= argc || !argv[i + 1][0]) {
                 std::cerr << "--peer-config requires one path\n"; return 1;
@@ -521,6 +644,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!membershipFile.empty() && (!server || !durable)) {
+        std::cerr << "--membership-file requires --server --durable\n"; return 1;
+    }
     if (!peerConfig.empty()) {
         if (!server || !durable || !hosts.empty() || !learners.empty()) {
             std::cerr << "--peer-config requires --server --durable and replaces --node and --learner\n";
@@ -654,6 +780,18 @@ int main(int argc, char** argv) {
         TRaftServer server(loop.Poller(), std::move(socket), raft, rsm, nodes, timeSource);
         server.Serve();
         if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot);
+#ifdef __linux__
+        if (!membershipFile.empty()) {
+            struct sigaction action{};
+            action.sa_handler = RequestMembershipReload;
+            sigemptyset(&action.sa_mask);
+            if (sigaction(SIGUSR1, &action, nullptr) != 0) {
+                std::cerr << "Cannot install membership reload handler\n";
+                return 1;
+            }
+            MembershipLoop(loop.Poller(), server, membershipFile);
+        }
+#endif
 #ifdef __linux__
         if (!peerConfig.empty()) {
             for (;;) {

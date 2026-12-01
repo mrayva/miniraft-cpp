@@ -99,7 +99,10 @@ def main():
                 for args in (["--snapshots", "1"], ["--server", "--durable", "--snapshots", "0"],
                              ["--learner", "3"], ["--server", "--learner", "3"],
                              ["--server", "--durable", "--learner", "0"],
-                             ["--server", "--durable", "--learner", "3junk"]):
+                             ["--server", "--durable", "--learner", "3junk"],
+                             ["--server", "--durable", "--membership-file"],
+                             ["--server", "--membership-file", "members"],
+                             ["--membership-file", "members"]):
                     rejected = subprocess.run([binary, *args], cwd=root, stdout=log, stderr=log, timeout=5)
                     assert rejected.returncode != 0
                 # A misspelled option must not start a node without it.

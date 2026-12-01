@@ -94,6 +94,17 @@ effect. Fix the cause and send another `SIGHUP` to reconcile the rest.
 Distribution and signaling are handled by your deployment system; the KV
 example does not provide a cluster-wide administrator or rollout coordinator.
 
+To change the voter set, start every durable KV server with
+`--membership-file PATH`, a file listing the target voter IDs (separated by
+spaces, commas or newlines; `#` starts a comment). Each server reads it at
+startup and on `SIGUSR1`. The leader then reconciles towards it: it waits for
+`CheckJointConfigurationReadiness` (an added voter must already be a caught-up
+learner from the peer config), proposes the joint configuration, and once the
+joint entry commits finalizes it, first transferring leadership to the most
+caught-up new-set voter if the leader is being removed. Progress appears in
+each log as `Membership: ...` lines, ending with `Membership: voters ... active`.
+Other servers keep the target and act on it if they become leader.
+
 Deterministic tests cover live add, snapshot catch-up, voter partitions and strong
 reads, removal and re-addition with delayed append replies, removal during a
 multi-chunk snapshot with delayed acknowledgements, invalid calls, and refusal
