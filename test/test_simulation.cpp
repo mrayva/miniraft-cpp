@@ -1,0 +1,676 @@
+// Seeded randomized simulation of a five-node Raft cluster.
+//
+// Every node runs a real TRaft over durable storage. Messages go through a
+// simulated network that delivers them in random order and can drop,
+// duplicate or partition them. Nodes crash and restart from disk, clients
+// append entries, the leader changes membership with joint consensus (as the
+// KV example's ReconcileMembership does) and nodes compact their logs. After
+// every step the checker verifies:
+//   - election safety: at most one leader per term;
+//   - committed entries never change: every node's committed log agrees at
+//     each index (term, kind and payload), across restarts and compaction;
+//   - state machine safety: every node applies the same entry at each index,
+//     whether from the log or from an installed snapshot, and a snapshot
+//     contains every application entry before its index;
+//   - API calls that report readiness succeed (compaction, joint proposals).
+// Finally the network heals, every node restarts, and each node must apply a
+// new entry within a time limit (liveness).
+//
+// Environment: SIM_SEEDS (default 20), SIM_FIRST_SEED (default 1),
+// SIM_STEPS (default 2000), SIM_VERBOSE=1 prints the action trace of every
+// seed. Safety violations always fail the test. A cluster that does not
+// recover is reported but fails the test only with SIM_STRICT_LIVENESS=1,
+// until the known recovery bugs (docs/simulation.md) are fixed. A failure prints the seed and the last actions; rerun it with
+// SIM_FIRST_SEED=<seed> SIM_SEEDS=1 SIM_VERBOSE=1.
+#include <miniraft/configuration.h>
+#include <miniraft/durable.h>
+#include <miniraft/raft.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <stdarg.h>
+#include <stddef.h>
+#include <setjmp.h>
+extern "C" {
+#include <cmocka.h>
+}
+
+namespace {
+
+constexpr uint32_t NodeCount = 5;
+constexpr auto Tick = std::chrono::milliseconds(50);
+
+uint64_t EnvNumber(const char* name, uint64_t fallback) {
+    const char* value = std::getenv(name);
+    return value && *value ? std::strtoull(value, nullptr, 10) : fallback;
+}
+
+std::string List(const std::vector<uint32_t>& ids) {
+    std::string out;
+    for (auto id : ids) out += (out.empty() ? "" : ",") + std::to_string(id);
+    return out;
+}
+
+// Global invariants, shared by every node of one simulation.
+struct TChecker {
+    std::string Failure;
+    // Set when the only failure is that the cluster did not recover in time.
+    bool LivenessOnly = false;
+    // Application entries applied by any node: index -> operation id.
+    std::map<uint64_t, uint64_t> Applied;
+    // Committed log entries seen on any node: index -> (term, flags, operation id).
+    std::map<uint64_t, std::tuple<uint64_t, uint32_t, uint64_t>> Committed;
+    std::map<uint64_t, uint32_t> LeaderOfTerm;
+
+    void Fail(const std::string& message) {
+        if (Failure.empty()) Failure = message;
+    }
+    void ObserveApplied(uint32_t node, uint64_t index, uint64_t op) {
+        auto [it, inserted] = Applied.emplace(index, op);
+        if (!inserted && it->second != op)
+            Fail("node " + std::to_string(node) + " applied operation " + std::to_string(op) + " at index " +
+                std::to_string(index) + ", another node applied " + std::to_string(it->second));
+    }
+};
+
+uint64_t OperationOf(const TMessageHolder<TLogEntry>& entry) {
+    uint64_t op = 0;
+    if (entry->Len >= sizeof(TLogEntry) + sizeof(op)) memcpy(&op, entry->Data, sizeof(op));
+    return op;
+}
+
+// The application keeps the ordered list of applied operations, so a
+// snapshot carries the whole state and can be checked entry by entry.
+struct TCheckRsm : IRsm {
+    TChecker& Checker;
+    uint32_t Node;
+    std::vector<std::pair<uint64_t, uint64_t>> Log;  // (index, operation id)
+
+    TCheckRsm(TChecker& checker, uint32_t node) : Checker(checker), Node(node) { }
+
+    TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest>, uint64_t) override { return {}; }
+    TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest>) override {
+        throw std::logic_error("The simulation appends entries directly");
+    }
+    TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry> entry, uint64_t index) override {
+        if (index != LastAppliedIndex + 1 && !Log.empty() && index <= Log.back().first)
+            Checker.Fail("node " + std::to_string(Node) + " applied index " + std::to_string(index) + " out of order");
+        const auto op = OperationOf(entry);
+        Checker.ObserveApplied(Node, index, op);
+        Log.emplace_back(index, op);
+        LastAppliedIndex = index;
+        return {};
+    }
+    std::string SaveSnapshot() const override {
+        std::ostringstream out;
+        for (const auto& [index, op] : Log) out << index << ' ' << op << '\n';
+        return out.str();
+    }
+    static std::vector<std::pair<uint64_t, uint64_t>> Parse(std::string_view data, uint64_t index) {
+        std::vector<std::pair<uint64_t, uint64_t>> log;
+        std::istringstream in{std::string(data)};
+        uint64_t entryIndex, op;
+        while (in >> entryIndex >> op) {
+            if (entryIndex > index || (!log.empty() && entryIndex <= log.back().first))
+                throw std::runtime_error("Invalid simulation snapshot");
+            log.emplace_back(entryIndex, op);
+        }
+        return log;
+    }
+    void ValidateSnapshot(std::string_view data, uint64_t index) const override { Parse(data, index); }
+    void LoadSnapshot(std::string_view data, uint64_t index) override {
+        auto log = Parse(data, index);
+        std::set<uint64_t> present;
+        for (const auto& [entryIndex, op] : log) {
+            Checker.ObserveApplied(Node, entryIndex, op);
+            present.insert(entryIndex);
+        }
+        for (auto it = Checker.Applied.begin(); it != Checker.Applied.end() && it->first <= index; ++it)
+            if (!present.contains(it->first))
+                Checker.Fail("node " + std::to_string(Node) + " installed a snapshot through " + std::to_string(index) +
+                    " without the entry applied at " + std::to_string(it->first));
+        Log = std::move(log);
+        LastAppliedIndex = index;
+    }
+    bool SupportsApplicationSnapshotInstall() const override { return true; }
+};
+
+struct TSimulation;
+
+struct TEndpoint : INode {
+    TSimulation* Simulation = nullptr;
+    uint32_t From = 0, To = 0;
+    void Send(TMessageHolder<TMessage> message) override;
+    void Drain() override { }
+};
+
+struct TSimNode {
+    std::shared_ptr<TDurableState> State;
+    std::shared_ptr<TRaft> Raft;
+    std::shared_ptr<TCheckRsm> Rsm;
+    std::shared_ptr<TRequestProcessor> Processor;
+    bool Up = false;
+    // Committed indices of this incarnation already checked against the others.
+    uint64_t CheckedCommit = 0;
+};
+
+struct TSimulation {
+    struct TInFlight { uint32_t From, To; TMessageHolder<TMessage> Message; };
+
+    uint64_t Seed;
+    std::mt19937_64 Rng;
+    std::filesystem::path Dir;
+    TChecker Checker;
+    std::array<TSimNode, NodeCount + 1> Nodes{};
+    std::array<std::array<std::shared_ptr<TEndpoint>, NodeCount + 1>, NodeCount + 1> Endpoints{};
+    std::vector<TInFlight> Network;
+    std::set<std::pair<uint32_t, uint32_t>> Cut;  // Directed links that drop messages.
+    std::vector<uint32_t> Target{1, 2, 3};
+    ITimeSource::Time Now{};
+    uint64_t NextOperation = 1;
+    uint64_t Step = 0;
+    std::deque<std::string> Trace;
+    bool Verbose = false;
+    std::map<std::string, uint64_t> Stats;
+
+    TSimulation(uint64_t seed, const std::filesystem::path& dir)
+        : Seed(seed), Rng(seed), Dir(dir), Verbose(EnvNumber("SIM_VERBOSE", 0) != 0)
+    {
+        for (uint32_t from = 1; from <= NodeCount; ++from)
+            for (uint32_t to = 1; to <= NodeCount; ++to)
+                if (from != to) {
+                    auto endpoint = std::make_shared<TEndpoint>();
+                    endpoint->Simulation = this;
+                    endpoint->From = from; endpoint->To = to;
+                    Endpoints[from][to] = endpoint;
+                }
+        for (uint32_t id = 1; id <= NodeCount; ++id) Start(id);
+    }
+
+    ~TSimulation() {
+        Network.clear();
+        for (uint32_t id = 1; id <= NodeCount; ++id) Stop(id);
+    }
+
+    uint64_t Random(uint64_t bound) { return std::uniform_int_distribution<uint64_t>(0, bound - 1)(Rng); }
+    bool Chance(double p) { return std::uniform_real_distribution<double>(0, 1)(Rng) < p; }
+
+    void Note(const std::string& line) {
+        const auto text = "step " + std::to_string(Step) + " t=" +
+            std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Now.time_since_epoch()).count()) +
+            "ms: " + line;
+        if (Verbose) std::cerr << text << "\n";
+        Trace.push_back(text);
+        if (Trace.size() > 60) Trace.pop_front();
+    }
+
+    TNodeDict Peers(uint32_t id) {
+        TNodeDict peers;
+        for (uint32_t peer = 1; peer <= NodeCount; ++peer)
+            if (peer != id) peers.emplace(peer, Endpoints[id][peer]);
+        return peers;
+    }
+
+    static TRaft::TLogLimits Limits() {
+        TRaft::TLogLimits limits;
+        limits.ElectionTimeout = std::chrono::milliseconds(300);
+        limits.HeartbeatInterval = std::chrono::milliseconds(150);
+        limits.RpcTimeout = std::chrono::milliseconds(600);
+        limits.LeadershipExpiration = std::chrono::milliseconds(1200);
+        return limits;
+    }
+
+    void Start(uint32_t id) {
+        auto& node = Nodes[id];
+        node.State = std::make_shared<TDurableState>((Dir / "raft").string(), id);
+        auto peers = Peers(id);
+        node.Raft = std::make_shared<TRaft>(node.State, id, peers, std::vector<uint32_t>{4, 5}, Limits());
+        node.Rsm = std::make_shared<TCheckRsm>(Checker, id);
+        node.Processor = std::make_shared<TRequestProcessor>(node.Raft, node.Rsm, peers);
+        node.Up = true;
+        node.CheckedCommit = node.State->SnapshotIndex;
+    }
+
+    void Stop(uint32_t id) {
+        auto& node = Nodes[id];
+        node.Up = false;
+        node.Processor.reset();
+        node.Raft.reset();
+        node.Rsm.reset();
+        node.State.reset();
+    }
+
+    void Send(uint32_t from, uint32_t to, TMessageHolder<TMessage> message) {
+        if (!Nodes[from].Up) return;
+        Network.push_back({from, to, std::move(message)});
+    }
+
+    // Raft entry points: any exception escaping them is a failure.
+    template<class F>
+    void Guard(uint32_t id, const char* what, F f) {
+        try {
+            f();
+        } catch (const std::exception& error) {
+            Checker.Fail("node " + std::to_string(id) + " " + what + " threw: " + error.what());
+        }
+    }
+
+    // A node that cannot start again is unavailable, not unsafe: report it
+    // with the clusters that do not recover.
+    void Restart(uint32_t id) {
+        try {
+            Start(id);
+        } catch (const std::exception& error) {
+            if (Checker.Failure.empty()) Checker.LivenessOnly = true;
+            Checker.Fail("node " + std::to_string(id) + " cannot restart: " + error.what());
+        }
+    }
+
+    void Deliver(size_t position) {
+        auto message = std::move(Network[position]);
+        Network.erase(Network.begin() + position);
+        if (!Nodes[message.To].Up || Cut.contains({message.From, message.To})) {
+            ++Stats["dropped by fault"];
+            return;
+        }
+        auto& node = Nodes[message.To];
+        ++Stats["delivered"];
+        if (Verbose)
+            Note("deliver type " + std::to_string(message.Message->Type) + " n" + std::to_string(message.From) +
+                " -> n" + std::to_string(message.To) + " term " + std::to_string(message.Message.template Cast<TMessageEx>()->Term) +
+                (message.Message->Type == uint32_t(EMessageType::PRE_VOTE_RESPONSE)
+                    ? " granted " + std::to_string(message.Message.template Cast<TPreVoteResponse>()->VoteGranted) : ""));
+        Guard(message.To, "Process", [&] {
+            node.Raft->Process(Now, std::move(message.Message));
+            node.Processor->ProcessCommitted();
+        });
+    }
+
+    void TickAll() {
+        Now += Tick;
+        for (uint32_t id = 1; id <= NodeCount; ++id) {
+            if (!Nodes[id].Up) continue;
+            Guard(id, "ProcessTimeout", [&] {
+                Nodes[id].Raft->ProcessTimeout(Now);
+                Nodes[id].Processor->ProcessCommitted();
+            });
+        }
+    }
+
+    std::vector<uint32_t> Leaders() {
+        std::vector<uint32_t> leaders;
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (Nodes[id].Up && Nodes[id].Raft->CurrentStateName() == EState::LEADER) leaders.push_back(id);
+        return leaders;
+    }
+
+    bool ClientAppend(uint32_t id) {
+        auto& node = Nodes[id];
+        auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + sizeof(uint64_t));
+        entry->Term = node.State->CurrentTerm;
+        const auto op = NextOperation;
+        memcpy(entry->Data, &op, sizeof(op));
+        try {
+            const auto index = node.Raft->Append(std::move(entry));
+            ++NextOperation;
+            ++Stats["appended"];
+            Note("n" + std::to_string(id) + " appended op " + std::to_string(op) + " at " + std::to_string(index));
+            Guard(id, "ProcessCommitted", [&] { node.Processor->ProcessCommitted(); });
+            return true;
+        } catch (const std::exception& error) {
+            ++Stats["append refused"];
+            return false;
+        }
+    }
+
+    // The KV example's ReconcileMembership, driven by the simulation's clock.
+    void Reconcile(uint32_t id) {
+        auto& raft = *Nodes[id].Raft;
+        if (raft.CurrentStateName() != EState::LEADER) return;
+        const auto configuration = raft.GetConfigurationState();
+        if (configuration.HasUncommittedConfiguration()) return;
+        const auto& committed = configuration.Committed;
+        if (committed.IsJoint()) {
+            const auto& next = committed.NewVoters();
+            if (std::binary_search(next.begin(), next.end(), id)) {
+                try {
+                    raft.FinalizeConfiguration();
+                    ++Stats["finalized"];
+                    Note("n" + std::to_string(id) + " finalizes " + List(committed.OldVoters()) + " -> " + List(next));
+                } catch (const std::exception& error) {
+                    // A new leader must commit an entry of its own term first;
+                    // the KV example retries, and so does the simulation.
+                    if (std::string(error.what()).find("current-term entry must be committed") == std::string::npos)
+                        Checker.Fail("node " + std::to_string(id) + " FinalizeConfiguration threw: " + error.what());
+                    ++Stats["finalize deferred"];
+                }
+                return;
+            }
+            if (raft.GetVolatileState()->LeadershipTransfer) return;
+            const auto& match = raft.GetVolatileState()->MatchIndex;
+            uint32_t best = 0;
+            uint64_t bestMatch = 0;
+            for (const auto voter : next) {
+                const auto found = match.find(voter);
+                const auto index = found == match.end() ? 0 : found->second;
+                if (!best || index > bestMatch) { best = voter; bestMatch = index; }
+            }
+            try {
+                raft.TransferLeadership(best, Now);
+                ++Stats["leadership transfers"];
+                Note("n" + std::to_string(id) + " transfers leadership to n" + std::to_string(best));
+            } catch (const std::exception& error) {
+                Note("n" + std::to_string(id) + " transfer refused: " + error.what());
+            }
+            return;
+        }
+        if (committed.OldVoters() == Target) return;
+        if (!raft.CheckJointConfigurationReadiness(Target).Ready()) return;
+        Guard(id, "ProposeJointConfiguration", [&] {
+            raft.ProposeJointConfiguration(Target);
+            ++Stats["proposed"];
+            Note("n" + std::to_string(id) + " proposes " + List(committed.OldVoters()) + " -> " + List(Target));
+        });
+    }
+
+    void Compact(uint32_t id) {
+        auto& node = Nodes[id];
+        if (node.Rsm->LastAppliedIndex < node.State->SnapshotIndex + 4) return;
+        if (!node.Raft->CheckCompactionMembershipReadiness().Ready()) return;
+        try {
+            const auto snapshot = node.Raft->CompactShared();
+            ++Stats["compactions"];
+            Note("n" + std::to_string(id) + " compacts through " + std::to_string(snapshot->Index));
+        } catch (const TCompactionDeferred&) {
+            ++Stats["compactions deferred"];
+        } catch (const std::exception& error) {
+            Checker.Fail("node " + std::to_string(id) + " compaction failed while ready: " + error.what());
+        }
+    }
+
+    void CheckInvariants() {
+        for (uint32_t id = 1; id <= NodeCount; ++id) {
+            auto& node = Nodes[id];
+            if (!node.Up) continue;
+            if (node.Raft->CurrentStateName() == EState::LEADER) {
+                const auto term = node.State->CurrentTerm;
+                auto [it, inserted] = Checker.LeaderOfTerm.emplace(term, id);
+                if (!inserted && it->second != id)
+                    Checker.Fail("two leaders in term " + std::to_string(term) + ": n" +
+                        std::to_string(it->second) + " and n" + std::to_string(id));
+            }
+            const auto commit = node.Raft->GetVolatileState()->CommitIndex;
+            if (commit > node.State->LastLogIndex)
+                Checker.Fail("node " + std::to_string(id) + " commit index " + std::to_string(commit) +
+                    " is past its last log index " + std::to_string(node.State->LastLogIndex));
+            const auto from = std::max(node.CheckedCommit, node.State->SnapshotIndex) + 1;
+            for (uint64_t index = from; index <= std::min(commit, node.State->LastLogIndex); ++index) {
+                const auto entry = node.State->Get(index);
+                const auto value = std::make_tuple(uint64_t(entry->Term), uint32_t(entry->Flags), OperationOf(entry));
+                auto [it, inserted] = Checker.Committed.emplace(index, value);
+                if (!inserted && it->second != value)
+                    Checker.Fail("node " + std::to_string(id) + " committed entry " + std::to_string(index) +
+                        " (term " + std::to_string(std::get<0>(value)) + ") differs from one committed before (term " +
+                        std::to_string(std::get<0>(it->second)) + ")");
+            }
+            node.CheckedCommit = std::max(node.CheckedCommit, commit);
+        }
+    }
+
+    void Partition() {
+        Cut.clear();
+        const auto kind = Random(3);
+        if (kind == 0) {
+            // Split into two sides.
+            std::vector<uint32_t> side;
+            for (uint32_t id = 1; id <= NodeCount; ++id) if (Chance(0.5)) side.push_back(id);
+            for (uint32_t a = 1; a <= NodeCount; ++a)
+                for (uint32_t b = 1; b <= NodeCount; ++b) {
+                    const bool aIn = std::find(side.begin(), side.end(), a) != side.end();
+                    const bool bIn = std::find(side.begin(), side.end(), b) != side.end();
+                    if (a != b && aIn != bIn) Cut.insert({a, b});
+                }
+            Note("partition: {" + List(side) + "} from the rest");
+        } else if (kind == 1) {
+            // Bridge: two groups that each see one node in the middle.
+            std::vector<uint32_t> order{1, 2, 3, 4, 5};
+            std::shuffle(order.begin(), order.end(), Rng);
+            const auto bridge = order[0];
+            for (uint32_t a : {order[1], order[2]})
+                for (uint32_t b : {order[3], order[4]}) { Cut.insert({a, b}); Cut.insert({b, a}); }
+            Note("partition: bridge through n" + std::to_string(bridge));
+        } else {
+            const uint32_t a = Random(NodeCount) + 1;
+            uint32_t b = Random(NodeCount - 1) + 1;
+            if (b >= a) ++b;
+            Cut.insert({a, b});
+            Note("partition: one way n" + std::to_string(a) + " -> n" + std::to_string(b));
+        }
+        ++Stats["partitions"];
+    }
+
+    std::string Describe() {
+        std::ostringstream out;
+        for (uint32_t id = 1; id <= NodeCount; ++id) {
+            const auto& node = Nodes[id];
+            out << "  n" << id;
+            if (!node.Up) { out << " down\n"; continue; }
+            const auto configuration = node.Raft->GetConfigurationState();
+            out << " state " << int(node.Raft->CurrentStateName()) << " term " << node.State->CurrentTerm
+                << " commit " << node.Raft->GetVolatileState()->CommitIndex << " last " << node.State->LastLogIndex
+                << " snapshot " << node.State->SnapshotIndex << " applied " << node.Rsm->LastAppliedIndex
+                << " voters " << List(configuration.Committed.OldVoters());
+            if (configuration.Committed.IsJoint()) out << "->" << List(configuration.Committed.NewVoters());
+            out << " @" << configuration.Committed.ConfigurationIndex() << "/" << configuration.Committed.ConfigurationTerm();
+            if (configuration.HasUncommittedConfiguration())
+                out << " pending " << List(configuration.Latest.OldVoters()) << "->" << List(configuration.Latest.NewVoters())
+                    << " @" << configuration.Latest.ConfigurationIndex() << "/" << configuration.Latest.ConfigurationTerm();
+            out << "\n";
+            if (const auto snapshot = node.State->GetSnapshot()) {
+                out << "     snapshot " << snapshot->Index << "/" << snapshot->Term << " config " << List(snapshot->Voters);
+                if (snapshot->IsJoint()) out << "->" << List(snapshot->JointVoters);
+                out << " @" << snapshot->ConfigurationIndex << "/" << snapshot->ConfigurationTerm << " history:";
+                for (const auto& t : snapshot->ConfigurationTransitions)
+                    out << " [" << List(t.OldVoters) << "->" << List(t.NewVoters) << " joint " << t.JointIndex << "/"
+                        << t.JointTerm << " stable " << t.StableIndex << "/" << t.StableTerm << "]";
+                out << "\n";
+            }
+        }
+        return out.str();
+    }
+
+    std::string Report() {
+        std::ostringstream out;
+        out << "seed " << Seed << " step " << Step << ": " << Checker.Failure << "\n" << Describe()
+            << "last actions:\n";
+        for (const auto& line : Trace) out << "  " << line << "\n";
+        out << "rerun: SIM_FIRST_SEED=" << Seed << " SIM_SEEDS=1 SIM_VERBOSE=1\n";
+        return out.str();
+    }
+
+    void RandomStep() {
+        const auto roll = Random(1000);
+        if (roll < 450) {
+            if (!Network.empty()) Deliver(Random(Network.size()));
+        } else if (roll < 650) {
+            TickAll();
+        } else if (roll < 760) {
+            for (auto id : Leaders()) if (Chance(0.7)) ClientAppend(id);
+        } else if (roll < 790) {
+            if (!Network.empty()) {
+                Network.erase(Network.begin() + Random(Network.size()));
+                ++Stats["dropped"];
+            }
+        } else if (roll < 815) {
+            if (!Network.empty()) {
+                const auto& message = Network[Random(Network.size())];
+                Network.push_back({message.From, message.To, message.Message});
+                ++Stats["duplicated"];
+            }
+        } else if (roll < 825) {
+            std::vector<uint32_t> up;
+            for (uint32_t id = 1; id <= NodeCount; ++id) if (Nodes[id].Up) up.push_back(id);
+            if (up.size() > 3) {
+                const auto id = up[Random(up.size())];
+                Note("crash n" + std::to_string(id));
+                Stop(id);
+                ++Stats["crashes"];
+            }
+        } else if (roll < 860) {
+            std::vector<uint32_t> down;
+            for (uint32_t id = 1; id <= NodeCount; ++id) if (!Nodes[id].Up) down.push_back(id);
+            if (!down.empty()) {
+                const auto id = down[Random(down.size())];
+                Note("restart n" + std::to_string(id));
+                Restart(id);
+                ++Stats["restarts"];
+            }
+        } else if (roll < 880) {
+            if (Cut.empty()) Partition();
+            else { Cut.clear(); Note("heal"); }
+        } else if (roll < 890) {
+            std::vector<uint32_t> target;
+            while (target.empty())
+                for (uint32_t id = 1; id <= NodeCount; ++id) if (Chance(0.6)) target.push_back(id);
+            Target = target;
+            Note("membership target " + List(Target));
+            ++Stats["targets"];
+        } else if (roll < 960) {
+            for (auto id : Leaders()) Reconcile(id);
+        } else {
+            const uint32_t id = Random(NodeCount) + 1;
+            if (Nodes[id].Up) Compact(id);
+        }
+    }
+
+    // Heal everything, restart every node and require a new entry to reach
+    // every node's application within a bounded simulated time.
+    void Converge() {
+        Note("final: heal, restart every node, wait for a new entry everywhere");
+        Cut.clear();
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (!Nodes[id].Up) Restart(id);
+        uint64_t finalIndex = 0;
+        const auto deadline = Now + std::chrono::seconds(120);
+        while (Now < deadline && Checker.Failure.empty()) {
+            ++Step;
+            for (size_t i = 0; i < 64 && !Network.empty(); ++i) Deliver(Random(Network.size()));
+            TickAll();
+            for (auto id : Leaders()) Reconcile(id);
+            CheckInvariants();
+            if (!finalIndex) {
+                for (auto id : Leaders()) {
+                    const auto configuration = Nodes[id].Raft->GetConfigurationState();
+                    if (configuration.HasUncommittedConfiguration() || configuration.Committed.IsJoint() ||
+                        configuration.Committed.OldVoters() != Target)
+                        continue;
+                    if (ClientAppend(id)) finalIndex = Nodes[id].State->LastLogIndex;
+                }
+                continue;
+            }
+            bool done = true;
+            for (uint32_t id = 1; id <= NodeCount; ++id)
+                done = done && Nodes[id].Rsm->LastAppliedIndex >= finalIndex;
+            if (done) {
+                // Every node holds the same application history.
+                for (uint32_t id = 2; id <= NodeCount; ++id)
+                    if (Nodes[id].Rsm->Log.size() && Nodes[1].Rsm->Log.size()) {
+                        const auto& a = Nodes[1].Rsm->Log;
+                        const auto& b = Nodes[id].Rsm->Log;
+                        const auto common = std::min(a.back().first, b.back().first);
+                        std::vector<std::pair<uint64_t, uint64_t>> x, y;
+                        for (auto& e : a) if (e.first <= common) x.push_back(e);
+                        for (auto& e : b) if (e.first <= common) y.push_back(e);
+                        if (x != y) Checker.Fail("n1 and n" + std::to_string(id) + " applied different histories");
+                    }
+                Note("converged at index " + std::to_string(finalIndex));
+                return;
+            }
+        }
+        if (Checker.Failure.empty()) Checker.LivenessOnly = true;
+        if (Checker.Failure.empty())
+            Checker.Fail(std::string("no convergence within 120 s after healing (") +
+                (finalIndex ? "entry " + std::to_string(finalIndex) + " not applied everywhere" :
+                    "no leader with voters " + List(Target) + " appended an entry") + ")");
+    }
+
+    bool Run(uint64_t steps) {
+        for (Step = 1; Step <= steps && Checker.Failure.empty(); ++Step) {
+            RandomStep();
+            CheckInvariants();
+        }
+        if (Checker.Failure.empty()) Converge();
+        return Checker.Failure.empty();
+    }
+};
+
+void TEndpoint::Send(TMessageHolder<TMessage> message) {
+    Simulation->Send(From, To, std::move(message));
+}
+
+void test_randomized_cluster_simulation(void**) {
+#ifdef __linux__
+    const auto seeds = EnvNumber("SIM_SEEDS", 20);
+    const auto first = EnvNumber("SIM_FIRST_SEED", 1);
+    const auto steps = EnvNumber("SIM_STEPS", 2000);
+    const auto root = std::filesystem::temp_directory_path() / ("miniraft-simulation-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const bool strictLiveness = EnvNumber("SIM_STRICT_LIVENESS", 0) != 0;
+    std::map<std::string, uint64_t> totals;
+    uint64_t failures = 0, livenessFailures = 0;
+    for (uint64_t seed = first; seed < first + seeds; ++seed) {
+        const auto dir = root / std::to_string(seed);
+        std::filesystem::create_directories(dir);
+        bool ok = false, livenessOnly = false;
+        std::string report;
+        {
+            TSimulation simulation(seed, dir);
+            ok = simulation.Run(steps);
+            livenessOnly = simulation.Checker.LivenessOnly;
+            if (!ok) report = simulation.Report();
+            for (const auto& [name, count] : simulation.Stats) totals[name] += count;
+        }
+        if (!ok && livenessOnly && !strictLiveness) {
+            ++livenessFailures;
+            std::cerr << "SIMULATION LIVENESS " << report;
+        } else if (!ok) {
+            ++failures;
+            std::cerr << "SIMULATION FAILURE " << report;
+        }
+        if (ok || (livenessOnly && !strictLiveness)) {
+            std::error_code ignored;
+            std::filesystem::remove_all(dir, ignored);
+        }
+    }
+    std::cerr << "simulated " << seeds << " seeds of " << steps << " steps: " << failures <<
+        " safety failures, " << livenessFailures << " clusters that did not recover;";
+    for (const auto& [name, count] : totals) std::cerr << " " << name << "=" << count;
+    std::cerr << "\n";
+    std::error_code ignored;
+    if (!failures) std::filesystem::remove_all(root, ignored);
+    else std::cerr << "failing seeds keep their storage under " << root << "\n";
+    assert_int_equal(failures, 0);
+#endif
+}
+
+} // namespace
+
+int main() {
+    const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_randomized_cluster_simulation),
+    };
+    return cmocka_run_group_tests(tests, nullptr, nullptr);
+}

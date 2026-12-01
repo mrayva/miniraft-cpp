@@ -1,0 +1,109 @@
+# Randomized cluster simulation
+
+`test/test_simulation.cpp` runs a five-node cluster of real `TRaft` objects on
+durable storage inside one process and drives it with a seeded random
+schedule. Each seed is deterministic, so any failure can be replayed exactly.
+
+## What it does
+
+Nodes 1-3 start as voters and 4-5 as learners. Each step picks one action:
+
+- deliver a random in-flight message (so messages arrive in any order);
+- advance the clock by 50 ms and run every node's timers (election timeout
+  300 ms, heartbeat 150 ms);
+- append an entry with a unique operation id on every leader;
+- drop or duplicate a random in-flight message;
+- crash a node (at most two down at once) or restart one from its storage;
+- cut the network: two sides, a bridge (two groups that each see only the
+  middle node), or a single one-way link; or heal it;
+- pick a new target voter set and let leaders reconcile towards it the way
+  the KV example's `ReconcileMembership` does (joint proposal, finalization,
+  leadership transfer when the leader leaves);
+- compact a random node's log when it reports that compaction is allowed.
+
+After 2000 steps the network heals and every node restarts. Within 120
+simulated seconds a leader with the target voters must append an entry, and
+every node must apply it.
+
+## What it checks
+
+After every step:
+
+- **Election safety:** at most one leader per term.
+- **Committed entries never change:** each committed log entry (term, kind and
+  payload) agrees with what any node committed at that index before,
+  including after restarts and compaction.
+- **State machine safety:** every node applies the same operation at each
+  index, from its log or from an installed snapshot, and an installed
+  snapshot contains every operation applied before its index. The application
+  keeps its full operation list, so snapshots are checked entry by entry.
+- **Ready means ready:** compaction and joint proposals must not fail after
+  `CheckCompactionMembershipReadiness()` or `CheckJointConfigurationReadiness()`
+  reported them ready, and Raft's own entry points must not throw.
+
+Safety violations always fail the test. A cluster that does not recover in
+time, or a node that cannot restart, is reported as `SIMULATION LIVENESS` and
+fails the test only with `SIM_STRICT_LIVENESS=1`, until the open bugs below are
+fixed.
+
+To check the checker, a mutation that grants every vote request was caught in
+nearly every seed as two leaders in one term.
+
+## Running it
+
+```sh
+build/test/test_simulation                      # 20 seeds, part of ctest
+SIM_SEEDS=3000 build/test/test_simulation       # about 45 s
+SIM_FIRST_SEED=81 SIM_SEEDS=1 SIM_VERBOSE=1 build/test/test_simulation
+```
+
+`SIM_STEPS` sets the steps per seed. A failure prints the seed, every node's
+role, term, commit, log, snapshot and configuration (with the snapshot's
+configuration history), the last 60 actions, and the command to replay it;
+the failing seed's storage is kept. `SIM_VERBOSE=1` also prints every
+delivered message.
+
+CI runs 20 seeds in every build, 1000 more in the Release core job, and 200
+under ASan and UBSan, with the seed range moving with the run number.
+
+## Findings (2026-12-01)
+
+3000 seeds of 2000 steps: no safety violations. The first runs found:
+
+- **Fixed: compaction with a pending joint entry.** After capturing a
+  snapshot without configuration metadata, `CompactShared` rebuilt the
+  configuration baseline from the active voters, which include a pending
+  joint entry's new set, and failed with "Fixed snapshot baseline mismatch"
+  after the snapshot was already installed. It now uses the snapshot's voters,
+  as snapshot installation does (seed 35).
+
+Still open, reported as liveness failures (195 of 3000 seeds):
+
+- **A pending joint entry blocks a snapshot of its stable successor.** A
+  follower holds a joint entry that the leader committed and then finalized;
+  the leader has compacted past both, and its snapshot's configuration history
+  names the follower's joint entry, but `ProbeSnapshotMetadata` accepts a
+  snapshot covering a pending entry only if it describes exactly that entry
+  (seeds 5, 18). This is the case left out by the fix for a snapshot that
+  proves the pending entry was discarded.
+- **A committed joint entry with an older snapshot blocks its successor.** A
+  follower with the joint entry committed and a snapshot from before it does
+  not install the leader's snapshot of the stable successor (seed 6).
+- **An election can need a voter that has left.** After the stable entry of a
+  removal commits on one node but not on the remaining voters, the remaining
+  voters elect with the committed joint quorum, which needs a majority of the
+  old voters; the removed node already applied the removal and refuses every
+  pre-vote, so no leader is ever elected (seed 81).
+- **A node cannot restart after voting for a joint entry's new voter.** Recovery
+  accepts a stored vote only for a voter in the committed membership history,
+  so a node that voted for a candidate from a pending joint entry's new set
+  throws "Stored vote is outside the validated membership history" at startup
+  (seed 1757). The check is deliberate, so this needs a decision about which
+  history may justify a vote.
+
+## Limits
+
+One process: messages are delivered whole and in-memory, storage does not
+lose unsynced writes or tear, the clock is shared by all nodes, and the
+application is a list of operation ids. The real-process
+[KV fault harness](kv-linearizability.md) covers those.

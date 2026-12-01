@@ -408,5 +408,7 @@ per-process rates between 0.5 and 2 (fixed or changing); partitions are
 clean cuts of local proxies, and power loss is simulated only with `--power-loss`
 (LazyFS). Default and idempotent writes, consistent reads, restarts from
 disk with snapshots, leader pauses, ThreadSanitizer builds and voter changes
-(one promotion and one removal per run) are covered; learner removal and
-repeated or concurrent changes are not.
+are covered: one promotion and one removal per run with `--membership`, and
+with `--membership-long` several promotions and removals, a learner removal
+and two changes back to back. Many more schedules run in the in-process
+[randomized cluster simulation](simulation.md).
