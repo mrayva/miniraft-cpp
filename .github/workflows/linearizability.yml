@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000)
+        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000)
         default: ""
 permissions:
   contents: read
@@ -60,6 +60,9 @@ jobs:
           - mode: idempotent
             flags: --idempotent
             offset: 500000
+          - mode: membership
+            flags: --membership
+            offset: 700000
     steps:
       - uses: actions/checkout@v7
         with:
