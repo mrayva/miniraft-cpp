@@ -345,6 +345,11 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
     def start(self, i):
         if i in self.retired or i in self.held:
             return  # Removed, or held down by the membership schedule.
+        if i in self.procs and self.procs[i].poll() is None:
+            # Already running: the membership schedule restarted it before a
+            # nemesis restart that was scheduled when it was killed. A second
+            # process would fail to lock the durable state.
+            return
         directory = os.path.join(self.workdir, f"n{i}")
         os.makedirs(directory, exist_ok=True)
         if self.lazyfs and i not in self.mounts:
