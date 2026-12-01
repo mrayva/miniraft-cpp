@@ -254,11 +254,17 @@ schedule twice as fast as real time. The path defaults to Ubuntu's
 
 Consistent reads confirm leadership with a quorum round instead of a time
 lease, so skew should cost only availability. Results (2026-11-30, 60 s each):
-four seeds passed, one idempotent and one with `--reads leader`. Leadership
-moved to the fast servers (the rate-2 server led most often in three of the
-four), and the highest term reached 10. Where a rate-0.5 server led, pre-vote
-kept the fast followers from disrupting it: the other followers still heard
-from the leader and rejected their pre-votes. There is no time-based read
+four seeds passed, one idempotent and one with `--reads leader`. In three of
+them the rate-1.5 and rate-2 servers held 70-77% of the leader time, since
+their election timeouts expire first; in the fourth a rate-0.5 server led 83%
+of the time, and pre-vote kept the fast followers from disrupting it (the
+other followers still heard from the leader and rejected their pre-votes).
+The run reports, per server, the terms it led and its share of leader time.
+That share comes from the periodic state lines, which a server prints every
+2 s of its own clock, so each line is weighted by 1/rate. The run also checks
+`/proc/<pid>/maps` of every skewed server, after startup and at the end, and
+fails if libfaketime is not mapped. A run with an invalid library failed this
+way. There is no time-based read
 path to break with a mutation, so this mode has not been shown to catch a
 clock-dependent safety bug.
 

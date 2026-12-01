@@ -25,6 +25,8 @@ seed. libfaketime scales the monotonic clock and the process's sleeps alike,
 so a server at rate 2 lives through its election timeouts, heartbeats and
 leadership expiration twice as fast as real time. Raft must stay safe under
 any rates; only availability may suffer. A restarted server keeps its rate.
+The run reports each server's leadership by rate, and fails if a skewed
+server's process does not have libfaketime mapped.
 
 --idempotent runs the servers with --idempotent and writes through the KV
 example's idempotent protocol: each client owns a session (epoch 1), and a
@@ -167,6 +169,8 @@ class Cluster:
         self.torn_writes = False
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
+        self.faketime_checked = set()
+        self.faketime_missing = set()
         self.mounts = {}
         self.unmount_registered = False
         self.membership = membership
@@ -330,6 +334,35 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             ["stdbuf", "-oL", "-eL", *command], cwd=self.data_dir(i), stdout=log, stderr=log, env=env,
             preexec_fn=allow_core)
         self.expected_down.discard(i)
+
+    def check_faketime(self):
+        """Record skewed servers whose process does not have libfaketime
+        mapped: their clock would run at the real rate unnoticed."""
+        name = os.path.basename(self.faketime or "")
+        for i in self.clock_rates:
+            proc = self.procs.get(i)
+            if proc is None or proc.poll() is not None:
+                continue
+            try:
+                with open(f"/proc/{proc.pid}/maps") as handle:
+                    loaded = name in handle.read()
+            except OSError:
+                continue
+            self.faketime_checked.add(i)
+            if not loaded:
+                self.faketime_missing.add(i)
+
+    def leadership(self):
+        """Per server: the terms it led, and its share of the real time spent
+        as leader. A server prints its state every 2 s of its own clock while
+        the state changes, so each Leader line is weighted by 1/rate."""
+        terms, lines = {}, {}
+        for i in self.ports:
+            path = os.path.join(self.workdir, f"n{i}", "server.log")
+            led = re.findall(r"^Leader, Term: (\d+)", open(path, errors="replace").read(), re.M)
+            terms[i], lines[i] = len(set(led)), len(led) / self.clock_rates.get(i, 1)
+        total = sum(lines.values()) or 1
+        return {i: (terms[i], lines[i] / total) for i in self.ports}
 
     def leader(self):
         """The running, unpaused server whose last state line says Leader with
@@ -802,6 +835,7 @@ async def run(args):
     log(f"servers up in {workdir} (monotonic {started:.3f})")
     if cluster.clock_rates:
         log("clock rates: " + ", ".join(f"n{i} x{rate}" for i, rate in sorted(cluster.clock_rates.items())))
+        cluster.check_faketime()
 
     ops, stats = [], Stats()
     start = time.monotonic()
@@ -837,6 +871,8 @@ async def run(args):
             await asyncio.sleep(1)
         membership_done = any(line == wanted for _, line in cluster.membership_lines())
     cluster.check_alive("after the run")
+    if cluster.clock_rates:
+        cluster.check_faketime()  # Also covers servers restarted during the run.
     cluster.stop_all()
     cluster.unmount_all()
     for i, proc in cluster.procs.items():
@@ -902,6 +938,16 @@ async def run(args):
         torn_applied = stats.faults.get("torn-write applied", 0)
         if not torn_applied:
             log("no torn write was applied: the run did not test torn appends")
+    if cluster.clock_rates:
+        share = cluster.leadership()
+        log("leadership by clock rate: " + ", ".join(
+            f"n{i} x{cluster.clock_rates[i]}: {share[i][0]} terms, {share[i][1]:.0%} of leader time"
+            for i in sorted(cluster.clock_rates, key=lambda i: cluster.clock_rates[i])))
+        if cluster.faketime_missing or cluster.faketime_checked != set(cluster.clock_rates):
+            log(f"libfaketime NOT loaded in servers {sorted(cluster.faketime_missing)} "
+                f"(checked {sorted(cluster.faketime_checked)}): the clocks were not skewed")
+        else:
+            log(f"libfaketime loaded in every skewed server ({len(cluster.faketime_checked)} checked)")
     if cluster.crashes:
         log(f"servers exited unexpectedly (id, status, phase): {cluster.crashes}")
         for trace in cluster.backtraces():
@@ -923,7 +969,9 @@ async def run(args):
                 print(f"  n{i} {line}")
         log(f"membership {'reached' if membership_done else 'DID NOT reach'} voters {final_voters}")
     torn_ok = not args.torn_writes or stats.faults.get("torn-write applied", 0) > 0
-    ok = not bad and not cluster.crashes and not sanitizer and membership_done and torn_ok and \
+    modes_ok = torn_ok and not cluster.faketime_missing and \
+        cluster.faketime_checked == set(cluster.clock_rates)
+    ok = not bad and not cluster.crashes and not sanitizer and membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
