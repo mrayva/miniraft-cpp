@@ -201,8 +201,10 @@ truncated state, "Invalid durable state file size/type"), and one passed: a
 server that loses all its state can also restart empty and catch up, so a run
 does not always expose missing syncs.
 
-`--torn-writes` (with `--power-loss`) turns about half of the single-server
-power losses into torn writes. The harness arms LazyFS's `torn-op` fault on
+`--torn-writes` (with `--power-loss`) makes the first fault of every run a
+torn write and turns about half of the later single-server power losses into
+torn writes; a run in which no tear was applied fails, so a pass always
+includes at least one torn-append recovery. The harness arms LazyFS's `torn-op` fault on
 the server's current durable log generation: the next write to it is split in
 two, only the first part reaches the underlying file, and LazyFS crashes,
 losing all other unsynced data. The harness then kills the server, remounts

@@ -39,8 +39,9 @@ power losses: the server is killed, LazyFS drops everything it had not synced
 server acknowledged before syncing it is then lost, which shows up as a
 non-linearizable history or a failed recovery.
 
---torn-writes (with --power-loss) turns half of the power losses into torn
-writes: LazyFS splits the next write to the server's current durable log into
+--torn-writes (with --power-loss) makes the first fault a torn write and turns
+half of the later single-server power losses into torn writes; a run in which
+no tear was applied fails: LazyFS splits the next write to the server's current durable log into
 two parts, persists only the first and crashes, losing all other unsynced
 data. The server is killed, the mount remounted on the same root, and the
 server restarted. Servers then compact every 2000 entries instead of 50, so the
@@ -600,7 +601,9 @@ async def nemesis(cluster, stats, deadline, rng, log):
         fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"])
         if cluster.lazyfs:
             fault = {"kill": "power-loss", "kill-two": "power-loss-two"}.get(fault, fault)
-            if fault == "power-loss" and cluster.torn_writes and rng.random() < 0.5:
+            if cluster.torn_writes and "torn-write" not in stats.faults:
+                fault = "torn-write"  # Every run tears at least one append.
+            elif fault == "power-loss" and cluster.torn_writes and rng.random() < 0.5:
                 fault = "torn-write"
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
         nodes = list(cluster.ports)
@@ -868,6 +871,9 @@ async def run(args):
         discarded = [line for path in glob.glob(os.path.join(cluster.workdir, "n*", "server.log"))
                      for line in open(path, errors="replace") if line.startswith("Durable log: discarded")]
         log(f"recoveries that discarded an unpublished log tail: {len(discarded)}")
+        torn_applied = stats.faults.get("torn-write applied", 0)
+        if not torn_applied:
+            log("no torn write was applied: the run did not test torn appends")
     if cluster.crashes:
         log(f"servers exited unexpectedly (id, status, phase): {cluster.crashes}")
         for trace in cluster.backtraces():
@@ -888,7 +894,8 @@ async def run(args):
                 seen.add((i, line))
                 print(f"  n{i} {line}")
         log(f"membership {'reached' if membership_done else 'DID NOT reach'} voters {final_voters}")
-    ok = not bad and not cluster.crashes and not sanitizer and membership_done and \
+    torn_ok = not args.torn_writes or stats.faults.get("torn-write applied", 0) > 0
+    ok = not bad and not cluster.crashes and not sanitizer and membership_done and torn_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
