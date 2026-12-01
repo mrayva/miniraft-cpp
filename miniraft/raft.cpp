@@ -514,6 +514,9 @@ bool SnapshotMetadataCompletesKnownJoint(const TSnapshot* known,
         configurationIndex <= committed->ThroughIndex() ||
         configurationTerm < committed->ThroughTerm())
         return false;
+    // A local snapshot from before the joint entry cannot describe it; the
+    // committed log history is then the proof, as without a snapshot.
+    if (known && known->Index < committed->ConfigurationIndex()) known = nullptr;
     if (known && (!known->IsJoint() || known->StableConfiguration ||
         known->Voters != committed->OldVoters() ||
         known->JointVoters != committed->NewVoters() ||

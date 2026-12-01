@@ -112,11 +112,9 @@ is separate from hosted GitHub Actions results.
 * Recovery bugs found by the [randomized cluster simulation](simulation.md),
   which runs real `TRaft` nodes under random message order, loss,
   duplication, partitions, crashes, membership changes and compaction, and has
-  found no safety violation in 3000 seeds: a committed joint entry with an
-  older snapshot can block installing the leader's snapshot of its stable
-  successor; an
-  election after a removal can need the removed voter, which refuses; and a
-  node that voted for a pending joint entry's new voter cannot restart.
+  found no safety violation in 3000 seeds: an election after a removal can
+  need the removed voter, which refuses; and a node that voted for a pending
+  joint entry's new voter cannot restart.
 
 * Filesystem faults beyond unsynced data and torn log appends. The KV fault
   harness's `--power-loss` mode drops each server's unsynced data with LazyFS

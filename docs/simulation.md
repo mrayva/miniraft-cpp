@@ -89,11 +89,18 @@ under ASan and UBSan, with the seed range moving with the run number.
   (`test_snapshot_of_stable_successor_completes_pending_joint_entry`).
   Clusters that did not recover fell from 195 to 132 of 3000 seeds.
 
-Still open, reported as liveness failures (132 of 3000 seeds):
+- **Fixed: a committed joint entry with an older snapshot blocked its
+  successor.** A follower with the joint entry committed and its own
+  snapshot from before that entry rejected the leader's snapshot of the
+  stable successor, because `SnapshotMetadataCompletesKnownJoint` required the
+  local snapshot to be the joint snapshot itself (seed 6). A local snapshot
+  older than the joint entry cannot describe it, so the committed log is now
+  the proof, as without a local snapshot
+  (`test_snapshot_before_committed_joint_entry_accepts_its_stable_successor`).
+  Clusters that did not recover fell from 132 to 106 of 3000 seeds.
 
-- **A committed joint entry with an older snapshot blocks its successor.** A
-  follower with the joint entry committed and a snapshot from before it does
-  not install the leader's snapshot of the stable successor (seed 6).
+Still open, reported as liveness failures (106 of 3000 seeds):
+
 - **An election can need a voter that has left.** After the stable entry of a
   removal commits on one node but not on the remaining voters, the remaining
   voters elect with the committed joint quorum, which needs a majority of the
