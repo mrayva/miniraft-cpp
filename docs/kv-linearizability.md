@@ -30,7 +30,8 @@ connection or returns an error that may still commit is treated as possibly
 applied; a failed read is discarded. Before reporting, the script corrupts one
 read in the busiest history and requires the checker to reject it. Exit status
 0 means every key was linearizable, no server exited unexpectedly, and no
-server log has a sanitizer report.
+server log has a sanitizer report or a `Checkpoint failed` line (a failed
+compaction or checkpoint export).
 
 The `Linearizability` workflow (`.github/workflows/linearizability.yml`) also
 runs this harness nightly and on demand for 60 s with default writes, with
@@ -230,8 +231,11 @@ copied the previous snapshot's stable identity on top of the joint one; it now
 does that only when no configuration entry describes the boundary. While
 voters have not all acknowledged the configuration, compaction waits; `kv`
 logs `Checkpoint deferred until every voter acknowledges the configuration`
-and `Checkpoint resumed` when that starts and ends, and keeps
-`Checkpoint failed` for real errors.
+and `Checkpoint resumed` when that starts and ends. Compaction also waits
+while snapshot transfers pin older generations (`TCompactionDeferred`, logged
+as `Checkpoint deferred: ...`). Any other error is logged as
+`Checkpoint failed` and fails the run, so a bug like this one now fails CI
+instead of only appearing in server logs.
 
 ## Power loss
 

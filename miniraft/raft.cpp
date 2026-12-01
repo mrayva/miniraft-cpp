@@ -4277,7 +4277,7 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     for (const auto& [_, rpc] : VolatileState->SnapshotRpcs)
         if (rpc.Snapshot) pinnedGenerations.insert(rpc.Snapshot->Index);
     if (pinnedGenerations.size() >= TVolatileState::MaxPinnedSnapshotGenerations)
-        throw std::runtime_error("Compaction deferred while snapshot transfers pin multiple generations");
+        throw TCompactionDeferred("Compaction deferred while snapshot transfers pin multiple generations");
     auto captured = CaptureSnapshot(*this, *application, SnapshotInstallBudget,
         LogLimits.SnapshotStagingBudget ? LogLimits.SnapshotStagingBudget : SnapshotInstallBudget,
         LogLimits.SnapshotStagingDirectory, LogLimits.MaxSnapshotImageBytes);

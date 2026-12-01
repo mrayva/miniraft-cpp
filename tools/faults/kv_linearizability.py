@@ -1176,6 +1176,7 @@ async def run(args):
     # Sanitizer reports by server and kind, and each distinct summary line.
     sanitizer = {}
     summaries = {}
+    checkpoint_failures = {}
     markers = {"asan": "ERROR: AddressSanitizer", "tsan": "WARNING: ThreadSanitizer",
                "ubsan": "runtime error:"}
     for i in cluster.ports:
@@ -1188,6 +1189,10 @@ async def run(args):
         for line in text.splitlines():
             if line.startswith("SUMMARY: ") and "Sanitizer" in line:
                 summaries[line] = summaries.get(line, 0) + 1
+            # kv logs expected compaction waits as "Checkpoint deferred";
+            # a failed checkpoint is a bug, such as an invalid snapshot.
+            if line.startswith("Checkpoint failed: "):
+                checkpoint_failures[line] = checkpoint_failures.get(line, 0) + 1
 
     by_key = {}
     for op in ops:
@@ -1255,6 +1260,10 @@ async def run(args):
         log(f"sanitizer reports by server: {sanitizer}")
         for line, count in sorted(summaries.items(), key=lambda item: -item[1]):
             print(f"  {count}x {line}")
+    if checkpoint_failures:
+        log(f"checkpoint failures: {sum(checkpoint_failures.values())}")
+        for line, count in sorted(checkpoint_failures.items(), key=lambda item: -item[1]):
+            print(f"  {count}x {line}")
     if bad:
         log(f"NOT linearizable: {bad}")
         for key in bad[:3]:
@@ -1295,7 +1304,8 @@ async def run(args):
             torn_ok = False
     modes_ok = torn_ok and not cluster.faketime_missing and \
         cluster.faketime_checked == set(cluster.clock_rates)
-    ok = not bad and not cluster.crashes and not sanitizer and membership_done and modes_ok and \
+    ok = not bad and not cluster.crashes and not sanitizer and not checkpoint_failures and \
+        membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:

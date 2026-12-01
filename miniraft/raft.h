@@ -527,6 +527,13 @@ public:
     std::vector<uint32_t> Ids;
 };
 
+// Compaction cannot run yet, for example while snapshot transfers pin older
+// generations; retry later.
+class TCompactionDeferred : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class TRaftLogCapacityExceeded : public std::runtime_error {
 public:
     TRaftLogCapacityExceeded() : std::runtime_error("Uncommitted Raft log capacity exceeded") {}

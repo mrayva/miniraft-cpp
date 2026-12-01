@@ -277,6 +277,8 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
             if (!snapshot) continue;
             store->Save(*snapshot);
             saved = snapshot->Index;
+        } catch (const TCompactionDeferred& error) {
+            std::cerr << "Checkpoint deferred: " << error.what() << "\n";
         } catch (const std::exception& error) {
             // The durable state image already contains the authoritative snapshot.
             // A failed standalone checkpoint export can be retried safely.
