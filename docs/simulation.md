@@ -242,8 +242,8 @@ under ASan and UBSan, with the seed range moving with the run number.
   no safety violation.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443,
-475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 5188, 6517, 7933, 10323)
-run in every test run and must recover.
+475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 3354, 3817, 5188, 6517,
+7933, 10323) run in every test run and must recover.
 
 - **Fixed: elections used the committed joint configuration while its
   stable successor was pending.** In seed 1164 the only remaining voter,
@@ -303,9 +303,27 @@ the election-rule change, it fixed 7 and introduced 11.
   (`test_pending_joint_follows_history_past_its_stable_successor`). No stall
   introduced by the election-rule change remains; 9 of the 10,000 further
   seeds do not recover, all of which also failed before it.
+- **Fixed: snapshots to a fence-capable peer lacked the fence mark.** Most of
+  those 9 had a node holding a deposed leader's joint entry as pending in a
+  cluster that never committed a membership change, so the leader sent its
+  images unmarked and the node dropped them (seed 3354). Leaders now also
+  mark requests to a peer that advertised joint-election-fence support in an
+  AppendEntries response; older binaries never advertise it, so they still
+  get unmarked images (`test_leader_fence_marks_snapshots_to_fence_capable_peers`).
+- **Fixed: a divergent suffix past the pending entry's successor.** A follower
+  with a pending joint entry followed by its own entries past the index where
+  the leader finalized that joint rejected the leader's image: the checks
+  required the successor to come after the whole local scan (seed 3817).
+  When an image names a pending entry, it is now compared with the
+  configuration as of that entry (`AtConfigurationEntry`); the image replaces
+  the suffix (`test_pending_joint_successor_replaces_longer_divergent_suffix`).
 
-Still open, reported as liveness failures (1 of 3000 seeds and 9 of a further
-10,000, under 0.1%), in
+After these, every one of the 3000 default seeds and of the 10,000 further
+seeds (3001-13000) recovers. A fresh range (13001-23000) had 3 that did not
+(0.03%). No safety violation in any of them.
+
+Still open, reported as liveness failures (3 of 10,000 fresh seeds, 18736,
+21036 and 21220), in
 small groups not yet diagnosed, each needing the same kind of diagnosis as the
 bugs above.
 

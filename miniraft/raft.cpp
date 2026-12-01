@@ -556,6 +556,32 @@ bool MayRecoverMembershipFromSnapshot(uint32_t receiverId, const IState& state,
         HasTrustedEmptyVoterBaseline(receiverId, state, localVoters, committed);
 }
 
+// A pending configuration as of its own entry. Its history scan runs to the
+// end of the local log, but entries after a pending entry that an image proves
+// committed may be a divergent suffix the image replaces (randomized
+// simulation, seed 3817).
+std::optional<TConfigurationHistory> AtConfigurationEntry(const TConfigurationHistory& pending) {
+    TSnapshot boundary{pending.ConfigurationIndex(), pending.ConfigurationTerm(), pending.OldVoters(), {}};
+    boundary.ConfigurationIndex = pending.ConfigurationIndex();
+    boundary.ConfigurationTerm = pending.ConfigurationTerm();
+    boundary.PreviousVoters = pending.PreviousVoters();
+    boundary.PreviousConfigurationIndex = pending.PreviousConfigurationIndex();
+    boundary.PreviousConfigurationTerm = pending.PreviousConfigurationTerm();
+    boundary.PreviousJointIndex = pending.PreviousJointIndex();
+    boundary.PreviousJointTerm = pending.PreviousJointTerm();
+    boundary.ConfigurationTransitions = pending.ConfigurationTransitions();
+    try {
+        if (pending.IsJoint()) {
+            boundary.JointVoters = pending.NewVoters();
+            return TConfigurationHistory::FromJointSnapshot(boundary);
+        }
+        boundary.StableConfiguration = true;
+        return TConfigurationHistory::FromStableSnapshot(boundary);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
 // A committed joint configuration whose finalization an image's history
 // reports, advanced through that stable entry. Later transitions in the
 // history can then be checked as continuing from it (randomized simulation,
@@ -784,10 +810,12 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         // Its history may also report the pending joint entry finalized and
         // later changes (randomized simulation, seed 7933); the history paths
         // then anchor at the entry's identity too (see CompleteJointFromHistory).
-        const auto asCommitted = ProbeSnapshotMetadata(prefix, totalBytes, index, term,
-            ConfigurationVoterUnion(*pendingConfiguration), nullptr, pendingConfiguration, nullptr,
-            false, allowStaleStoreMembershipRecovery, leaderId, receiverId, followedLeader);
-        if (!asCommitted.Complete || asCommitted.Supported) return asCommitted;
+        if (const auto atEntry = AtConfigurationEntry(*pendingConfiguration)) {
+            const auto asCommitted = ProbeSnapshotMetadata(prefix, totalBytes, index, term,
+                ConfigurationVoterUnion(*atEntry), nullptr, &*atEntry, nullptr,
+                false, allowStaleStoreMembershipRecovery, leaderId, receiverId, followedLeader);
+            if (!asCommitted.Complete || asCommitted.Supported) return asCommitted;
+        }
     }
     if (prefix.size() < 8) return {false, false, 8};
     const auto magic = prefix.substr(0, 8);
@@ -4628,7 +4656,15 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
     // Mark every request once the committed configuration came from a
     // configuration entry: joint proposals require joint-consensus-capable
     // voters, so the cluster is past mixed-version operation.
+    // Also mark requests to a peer that advertised fence support: it may hold
+    // a deposed leader's joint entry as pending even when this cluster never
+    // committed a membership change (randomized simulation, seed 3354).
+    // Older binaries never advertise it, so they still get unmarked images.
+    const auto peerCapability = VolatileState->PeerCapabilities.find(nodeId);
+    const bool peerFenceCapable = peerCapability != VolatileState->PeerCapabilities.end() &&
+        peerCapability->second.JointElectionFence;
     const bool jointElectionFenceLeader = JointConsensusActive(Configuration ? &*Configuration : nullptr) ||
+        peerFenceCapable ||
         (Configuration && Configuration->Committed.ConfigurationIndex() != 0) ||
         snapshot->IsJoint() || snapshot->HasConfigurationLineage() ||
         !snapshot->ConfigurationTransitions.empty();
@@ -5288,15 +5324,17 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         // The image is the stable successor of the locally pending joint
         // entry, which its lineage names by index and term (see
         // ProbeSnapshotMetadata): that entry committed in the sender's log.
-        const bool pendingJointStableSuccessor = pendingConfiguration && pendingConfiguration->IsJoint() &&
-            SnapshotMetadataCompletesKnownJoint(nullptr, pendingConfiguration,
+        const auto pendingAtEntry = pendingConfiguration && snapshot.Index > pendingConfiguration->ConfigurationIndex()
+            ? AtConfigurationEntry(*pendingConfiguration) : std::nullopt;
+        const bool pendingJointStableSuccessor = pendingAtEntry && pendingAtEntry->IsJoint() &&
+            SnapshotMetadataCompletesKnownJoint(nullptr, &*pendingAtEntry,
                 snapshot.StableConfiguration, snapshot.HasStablePredecessor(),
                 snapshot.Voters, snapshot.JointVoters, snapshot.PreviousVoters,
                 snapshot.PreviousConfigurationIndex, snapshot.PreviousConfigurationTerm,
                 snapshot.PreviousJointIndex, snapshot.PreviousJointTerm,
                 snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId) &&
             SnapshotHistoryCompletesKnownJoint(snapshot.ConfigurationTransitions,
-                pendingConfiguration->ConfigurationTransitions());
+                pendingAtEntry->ConfigurationTransitions());
         // Histories that continue a known stable configuration may also
         // continue a pending stable entry: requiring the image's transitions
         // to start at the entry's identity proves it committed (randomized
@@ -5306,13 +5344,12 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         // CompleteJointFromHistory).
         const auto completedJoint = !pendingConfiguration
             ? CompleteJointFromHistory(Configuration->Committed, snapshot.ConfigurationTransitions)
-            : pendingConfiguration->IsJoint() && snapshot.Index > pendingConfiguration->ConfigurationIndex()
-                ? CompleteJointFromHistory(*pendingConfiguration, snapshot.ConfigurationTransitions)
+            : pendingAtEntry && pendingAtEntry->IsJoint()
+                ? CompleteJointFromHistory(*pendingAtEntry, snapshot.ConfigurationTransitions)
                 : std::nullopt;
         const TConfigurationHistory* lineageBase = completedJoint ? &*completedJoint :
             !pendingConfiguration ? &Configuration->Committed :
-            !pendingConfiguration->IsJoint() && snapshot.Index > pendingConfiguration->ConfigurationIndex()
-                ? pendingConfiguration : nullptr;
+            pendingAtEntry && !pendingAtEntry->IsJoint() ? &*pendingAtEntry : nullptr;
         size_t staleStableHistoryAnchor = 0;
         const bool staleStableLineage = lineageBase &&
             (snapshot.ConfigurationTransitions.empty() && SnapshotMetadataExtendsKnownStable(lineageBase,
