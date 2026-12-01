@@ -4489,6 +4489,28 @@ void test_newer_snapshot_discards_divergent_pending_configuration(void**) {
     // Restart recovers the same configuration without the discarded entry.
     auto restarted = std::make_shared<TRaft>(state, 2, peers);
     assert_true(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
+
+    // A later joint entry commits after the stable snapshot. Capturing a
+    // snapshot past it must describe the joint configuration, not mix in the
+    // previous snapshot's stable identity.
+    auto nextJoint = TConfigurationRecord{EConfigurationPhase::Joint, 6, 2, 2,
+        {1, 2, 3, 4}, {1, 2, 4, 5}};
+    state->Append(EncodeConfigurationEntry(nextJoint));
+    state->Append(Ordinary(6));
+    state->CommitIndex = 9; state->Commit();
+    auto jointRaft = std::make_shared<TRaft>(state, 2, peers);
+    assert_true(jointRaft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    auto jointApp = std::make_shared<TSnapshotRsm>(); jointApp->LastAppliedIndex = 9;
+    const auto jointImage = CaptureSnapshot(*jointRaft, *jointApp);
+    assert_true(jointImage.IsJoint());
+    assert_false(jointImage.StableConfiguration);
+    assert_int_equal(jointImage.Index, 9);
+    assert_int_equal(jointImage.ConfigurationIndex, 8); assert_int_equal(jointImage.ConfigurationTerm, 6);
+    assert_true(jointImage.Voters == (std::vector<uint32_t>{1, 2, 3, 4}));
+    assert_true(jointImage.JointVoters == (std::vector<uint32_t>{1, 2, 4, 5}));
+    assert_true(jointImage.PreviousVoters == (std::vector<uint32_t>{1, 2, 3, 4}));
+    assert_int_equal(jointImage.PreviousConfigurationIndex, 2);
+    assert_int_equal(jointImage.PreviousJointIndex, 8);
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }

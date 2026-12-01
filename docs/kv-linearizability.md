@@ -223,6 +223,14 @@ followers install the leader's snapshot and the leader finalize
 `[1,2,3,5]`. After the fix, seeds 1-6 passed (2026-12-01), and the mode runs
 in CI (`membership-long`, 70 s).
 
+The same runs also showed compaction failing on every server while a joint
+configuration was committed and the previous snapshot was stable
+(`Checkpoint failed: Invalid snapshot configuration lineage`). `CaptureSnapshot`
+copied the previous snapshot's stable identity on top of the joint one; it now
+does that only when no configuration entry describes the boundary. The
+remaining `Checkpoint failed` lines are compaction waiting until every voter
+has acknowledged the configuration, and are expected.
+
 ## Power loss
 
 `--power-loss --lazyfs PATH` puts each server's working directory, which holds

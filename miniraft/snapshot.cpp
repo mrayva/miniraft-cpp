@@ -1135,7 +1135,10 @@ TSnapshot CaptureSnapshot(const TRaft& raft, const IRsm& rsm,
         snapshot.PreviousJointIndex = committed.PreviousJointIndex();
         snapshot.PreviousJointTerm = committed.PreviousJointTerm();
     }
-    if (!snapshot.StableConfiguration) {
+    // Without a configuration entry in the retained history, keep the
+    // previous snapshot's stable identity. A committed joint configuration
+    // already describes itself and must not be overlaid.
+    if (!snapshot.StableConfiguration && !snapshot.IsJoint()) {
         const auto previous = raft.GetState()->GetSnapshot();
         if (previous && previous->StableConfiguration) {
             snapshot.StableConfiguration = true;
