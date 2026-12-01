@@ -485,13 +485,29 @@ bool SnapshotMetadataContinuesKnown(const TSnapshot* known, bool joint, bool sta
     return false;
 }
 
+// The leader of the request's term may have joined after the image was
+// taken, so it appears in none of the image's voter sets (randomized
+// simulation, seed 5188). A sender that does appear must have stayed a voter
+// through every reported transition.
+bool SenderAbsentFromImage(const std::vector<TSnapshotConfigurationTransition>& transitions, size_t anchor,
+        const std::vector<uint32_t>& finalOld, const std::vector<uint32_t>& finalNew, uint32_t leaderId) {
+    auto contains = [leaderId](const std::vector<uint32_t>& voters) {
+        return std::binary_search(voters.begin(), voters.end(), leaderId);
+    };
+    if (contains(finalOld) || contains(finalNew)) return false;
+    for (size_t i = anchor; i < transitions.size(); ++i)
+        if (contains(transitions[i].OldVoters) || contains(transitions[i].NewVoters)) return false;
+    return true;
+}
+
 bool SnapshotMetadataCompletesKnownJoint(const TSnapshot* known,
         const TConfigurationHistory* committed, bool stable, bool stableLineage,
         const std::vector<uint32_t>& oldVoters, const std::vector<uint32_t>& newVoters,
         const std::vector<uint32_t>& previousVoters, uint64_t previousConfigurationIndex,
         uint64_t previousConfigurationTerm, uint64_t previousJointIndex,
         uint64_t previousJointTerm,
-        uint64_t configurationIndex, uint64_t configurationTerm, uint32_t leaderId) {
+        uint64_t configurationIndex, uint64_t configurationTerm, uint32_t leaderId,
+        bool senderLeadsTerm = false) {
     if (!committed || !committed->IsJoint() || !stable ||
         !newVoters.empty() || oldVoters != committed->NewVoters() ||
         configurationIndex <= committed->ThroughIndex() ||
@@ -525,6 +541,12 @@ bool SnapshotMetadataCompletesKnownJoint(const TSnapshot* known,
         return false;
     // The image claims the stable successor has committed, so its sender must
     // still be a voter after the transition, not only on the old joint side.
+    // The leader of the request's term may instead have joined after the
+    // image, appearing in neither voter set (randomized simulation, seeds
+    // 23007 and 32421; see SenderAbsentFromImage).
+    if (senderLeadsTerm &&
+        SenderAbsentFromImage({}, 0, committed->OldVoters(), committed->NewVoters(), leaderId))
+        return true;
     return std::binary_search(committed->NewVoters().begin(), committed->NewVoters().end(), leaderId);
 }
 
@@ -615,20 +637,6 @@ std::optional<TConfigurationHistory> CompleteJointFromHistory(const TConfigurati
     return std::nullopt;
 }
 
-// The leader of the request's term may have joined after the image was
-// taken, so it appears in none of the image's voter sets (randomized
-// simulation, seed 5188). A sender that does appear must have stayed a voter
-// through every reported transition.
-bool SenderAbsentFromImage(const std::vector<TSnapshotConfigurationTransition>& transitions, size_t anchor,
-        const std::vector<uint32_t>& finalOld, const std::vector<uint32_t>& finalNew, uint32_t leaderId) {
-    auto contains = [leaderId](const std::vector<uint32_t>& voters) {
-        return std::binary_search(voters.begin(), voters.end(), leaderId);
-    };
-    if (contains(finalOld) || contains(finalNew)) return false;
-    for (size_t i = anchor; i < transitions.size(); ++i)
-        if (contains(transitions[i].OldVoters) || contains(transitions[i].NewVoters)) return false;
-    return true;
-}
 
 bool SnapshotMetadataExtendsKnownStable(const TConfigurationHistory* committed,
         bool stableLineage, bool staleState, const std::vector<uint32_t>& incomingVoters,
@@ -674,12 +682,12 @@ bool SnapshotHistoryExtendsKnownStable(const TConfigurationHistory* committed,
     }
     if (anchor == transitions.size())
         return false;
-    const bool absentLeader = senderLeadsTerm &&
-        SenderAbsentFromImage(transitions, anchor, incomingVoters, {}, leaderId);
-    // The sender must have been a voter through every reported transition.
-    // The leader of the request's term may have joined in one of them, so it
-    // need not be among that transition's old voters (see
-    // SnapshotMetadataExtendsKnownStable).
+    // Any other sender must have been a voter through every reported
+    // transition. The leader of the request's term is trusted for its
+    // committed history (Raft dissertation, section 4.1): it may have joined
+    // during it, after it, or left and rejoined (randomized simulation, seeds
+    // 2967, 5188, 21036), so only the anchor above is required.
+    const bool absentLeader = senderLeadsTerm;
     for (size_t i = anchor; !absentLeader && i < transitions.size(); ++i) {
         const auto& transition = transitions[i];
         if ((!senderLeadsTerm &&
@@ -717,8 +725,7 @@ bool SnapshotHistoryExtendsKnownStableToJoint(const TConfigurationHistory* commi
         }
     }
     if (anchor == transitions.size()) return false;
-    const bool absentLeader = senderLeadsTerm &&
-        SenderAbsentFromImage(transitions, anchor, incomingOld, incomingNew, leaderId);
+    const bool absentLeader = senderLeadsTerm;  // See SnapshotHistoryExtendsKnownStable.
     for (size_t i = anchor; !absentLeader && i + 1 < transitions.size(); ++i) {
         const auto& transition = transitions[i];
         if ((!senderLeadsTerm &&
@@ -1175,7 +1182,7 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         SnapshotMetadataCompletesKnownJoint(knownSnapshot, committedConfiguration, stableImage,
             stableLineage, incomingOld, incomingNew, incomingPrevious,
             previousConfigurationIndex, previousConfigurationTerm, previousJointIndex,
-            previousJointTerm, configurationIndex, configurationTerm, leaderId))
+            previousJointTerm, configurationIndex, configurationTerm, leaderId, followedLeader))
         return {true, true, size_t(headerBytes)};
 
     if (!configurationHistory && SnapshotMetadataExtendsKnownStable(committedConfiguration, stableLineage,
@@ -5343,7 +5350,8 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
                 snapshot.Voters, snapshot.JointVoters, snapshot.PreviousVoters,
                 snapshot.PreviousConfigurationIndex, snapshot.PreviousConfigurationTerm,
                 snapshot.PreviousJointIndex, snapshot.PreviousJointTerm,
-                snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId) &&
+                snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId,
+                FollowsLeader(request->Term, request->LeaderId)) &&
             SnapshotHistoryCompletesKnownJoint(snapshot.ConfigurationTransitions,
                 Configuration->Committed.ConfigurationTransitions());
         // The image is the stable successor of the locally pending joint
@@ -5357,7 +5365,8 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
                 snapshot.Voters, snapshot.JointVoters, snapshot.PreviousVoters,
                 snapshot.PreviousConfigurationIndex, snapshot.PreviousConfigurationTerm,
                 snapshot.PreviousJointIndex, snapshot.PreviousJointTerm,
-                snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId) &&
+                snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId,
+                FollowsLeader(request->Term, request->LeaderId)) &&
             SnapshotHistoryCompletesKnownJoint(snapshot.ConfigurationTransitions,
                 pendingAtEntry->ConfigurationTransitions());
         // Histories that continue a known stable configuration may also

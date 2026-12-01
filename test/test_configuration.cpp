@@ -5536,6 +5536,141 @@ void test_history_without_pending_entry_discards_it(void**) {
 #endif
 }
 
+void test_absent_term_leader_can_send_joint_stable_successor(void**) {
+#ifdef __linux__
+    // Node 4 committed the joint entry {1, 2, 3} -> {2}. Node 5 joined after
+    // the joint was finalized and now leads a newer term; its image is that
+    // stable successor, whose voters do not include it (randomized simulation,
+    // seeds 23007 and 32421). A sender that appears in the joint but not after
+    // it is still rejected.
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-absent-leader-successor-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 2;
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {2}}));
+    state->Append(Ordinary(2));
+    state->CommitIndex = 2; state->Commit();
+    std::vector<TMessageHolder<TMessage>> replies;
+    auto toOne = std::make_shared<TEndpoint>();
+    toOne->Route = [&](auto message) { replies.push_back(message); };
+    auto toFive = std::make_shared<TEndpoint>();
+    toFive->Route = [&](auto message) { replies.push_back(message); };
+    TNodeDict peers{{1, toOne}, {2, std::make_shared<TEndpoint>()}, {3, std::make_shared<TEndpoint>()},
+        {5, toFive}};
+    auto raft = std::make_shared<TRaft>(state, 4, peers, std::vector<uint32_t>{4, 5});
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+    assert_true(raft->GetConfigurationState().Committed.IsJoint());
+
+    TSnapshot image{10, 4, {2}, "10"};
+    image.StableConfiguration = true;
+    image.ConfigurationIndex = 6; image.ConfigurationTerm = 4;
+    image.PreviousVoters = {1, 2, 3};
+    image.PreviousJointIndex = 1; image.PreviousJointTerm = 2;
+    image.ConfigurationTransitions = {{{1, 2, 3}, {2}, 0, 0, 1, 2, 6, 4}};
+    auto sendSnapshot = [&](uint32_t sender, uint64_t rpcTerm) {
+        const auto bytes = EncodeSnapshot(image);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1; request->Src = sender; request->Dst = 4; request->Term = rpcTerm;
+        request->SnapshotIndex = image.Index; request->SnapshotTerm = image.Term;
+        request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = sender;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(1, 5);
+    assert_true(static_cast<TStateFields>(*state) == before);
+    assert_true(replies.empty());
+
+    sendSnapshot(5, 6);
+    assert_false(replies.empty());
+    const auto reply = replies.back().Cast<TInstallSnapshotResponse>();
+    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    assert_true(reply->Installed); assert_true(reply->Success);
+    assert_int_equal(state->SnapshotIndex, 10);
+    assert_int_equal(app->LastAppliedIndex, 10);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
+void test_gapped_history_is_trusted_only_from_the_term_leader(void**) {
+#ifdef __linux__
+    // Node 1 was removed in the first reported change and re-added in the
+    // second. The leader of the request's term is trusted for its committed
+    // history across such a gap (Raft dissertation, section 4.1; randomized
+    // simulation, seeds 21036, 30694, 32685). Any other sender must have stayed
+    // a voter through every reported change.
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-gapped-history-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 5;
+    state->Append(Ordinary(2)); state->Append(Ordinary(2));
+    state->CommitIndex = 2; state->Commit();
+    std::vector<TMessageHolder<TMessage>> toOne, toTwo;
+    auto one = std::make_shared<TEndpoint>();
+    one->Route = [&](auto message) { toOne.push_back(message); };
+    auto two = std::make_shared<TEndpoint>();
+    two->Route = [&](auto message) { toTwo.push_back(message); };
+    TNodeDict peers{{1, one}, {2, two}, {3, std::make_shared<TEndpoint>()}};
+    auto raft = std::make_shared<TRaft>(state, 4, peers, std::vector<uint32_t>{4});
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+
+    // Node 2 leads term 5.
+    raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 4, .Term = 5, .Seqno = 1},
+        TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 2, .LeaderCommit = 2, .LeaderId = 2}));
+    assert_int_equal(raft->GetLeaderId(), 2);
+
+    TSnapshot image{8, 3, {1, 2, 3}, "8"};
+    image.StableConfiguration = true;
+    image.ConfigurationIndex = 6; image.ConfigurationTerm = 3;
+    image.PreviousVoters = {2, 3};
+    image.PreviousConfigurationIndex = 4; image.PreviousConfigurationTerm = 2;
+    image.PreviousJointIndex = 5; image.PreviousJointTerm = 3;
+    image.ConfigurationTransitions = {
+        {{1, 2, 3}, {2, 3}, 0, 0, 3, 2, 4, 2},
+        {{2, 3}, {1, 2, 3}, 4, 2, 5, 3, 6, 3},
+    };
+    auto sendSnapshot = [&](uint64_t rpcTerm) {
+        const auto bytes = EncodeSnapshot(image);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1; request->Src = 1; request->Dst = 4; request->Term = rpcTerm;
+        request->SnapshotIndex = image.Index; request->SnapshotTerm = image.Term;
+        request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 1;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    // In term 5 node 1 is not the leader, so the gap is disqualifying.
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(5);
+    assert_true(static_cast<TStateFields>(*state) == before);
+    assert_true(toOne.empty() || !toOne.back().Cast<TInstallSnapshotResponse>()->Success);
+    toOne.clear();
+
+    // As the leader of term 6 its history is trusted.
+    sendSnapshot(6);
+    assert_false(toOne.empty());
+    const auto reply = toOne.back().Cast<TInstallSnapshotResponse>();
+    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    assert_true(reply->Installed); assert_true(reply->Success);
+    assert_int_equal(state->SnapshotIndex, 8);
+    assert_int_equal(app->LastAppliedIndex, 8);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -6993,12 +7128,9 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     assert_int_equal(staleState->CurrentTerm, 3);
     assert_true(!staleState->GetSnapshot());
     assert_true(endpoints[2]->Messages.empty());
-    // A sender absent from the intermediate voter set cannot authorize the
-    // history, even though it belongs to both endpoint configurations.
-    sendSnapshot(image, 1);
-    assert_int_equal(staleState->CurrentTerm, 3);
-    assert_true(!staleState->GetSnapshot());
-    assert_true(endpoints[1]->Messages.empty());
+    // A sender absent from an intermediate voter set is trusted only as the
+    // leader of the request's term; see
+    // test_gapped_history_is_trusted_only_from_the_term_leader.
     sendSnapshot(image, 2);
 
     assert_int_equal(staleState->CurrentTerm, 5);
@@ -7158,10 +7290,7 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
         memcpy(request->Data, encoded.data(), encoded.size());
         jointStale->Process({}, request);
     };
-    sendJointSnapshot(1);
-    assert_int_equal(jointStaleState->CurrentTerm, 3);
-    assert_true(!jointStaleState->GetSnapshot());
-    assert_true(jointEndpoints[1]->Messages.empty());
+    // As above, a gapped sender is trusted only as the term's leader.
     sendJointSnapshot(2);
     assert_int_equal(jointStaleState->CurrentTerm, 6);
     assert_true(*jointStaleState->GetSnapshot() == jointImage);
@@ -7395,6 +7524,8 @@ int main() {
         cmocka_unit_test(test_committed_joint_follows_history_past_its_stable_successor),
         cmocka_unit_test(test_pending_joint_follows_history_past_its_stable_successor),
         cmocka_unit_test(test_history_without_pending_entry_discards_it),
+        cmocka_unit_test(test_absent_term_leader_can_send_joint_stable_successor),
+        cmocka_unit_test(test_gapped_history_is_trusted_only_from_the_term_leader),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

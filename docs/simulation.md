@@ -243,7 +243,8 @@ under ASan and UBSan, with the seed range moving with the run number.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443,
 475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 3354, 3817, 5188, 6517,
-7933, 10323, 18736, 21220) run in every test run and must recover.
+7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685) run in every test
+run and must recover.
 
 - **Fixed: elections used the committed joint configuration while its
   stable successor was pending.** In seed 1164 the only remaining voter,
@@ -334,20 +335,27 @@ seeds (3001-13000) recovers. A fresh range (13001-23000) had 3 that did not
   Two negative test cases that sent such an image now send one in the
   pending entry's own term, or one naming the entry with other voters.
   Seed 21220 recovered with it.
-- **Open, needs a decision: a leader that left and rejoined.** In seeds
-  21036, 30694 and 32685 the leader appears as an old voter but not a new one
-  in a transition of its own image's history: it was removed and later
-  re-added. The history checks require the sender to stay a voter through
-  every reported transition, and existing tests rely on that to reject an
-  invented history in which the sender drops out and returns. Accepting
-  these means trusting the current-term leader's history across a gap in its
-  own membership.
+- **Fixed: a leader that joined after its image (seeds 23007, 32421).** The
+  check for an image that is a joint entry's direct stable successor still
+  required the sender among its voters; the leader of the request's term may
+  appear in neither voter set (`test_absent_term_leader_can_send_joint_stable_successor`).
+- **Fixed (decision): the term's leader is trusted for its history.** In
+  seeds 21036, 30694 and 32685 the leader appears as an old voter but not a
+  new one in a transition of its own image's history: it was removed and
+  later re-added. By decision, the leader of the request's term is now
+  trusted for its committed history (Raft dissertation, section 4.1): the
+  history must continue from the receiver's committed configuration, but the
+  leader need not have stayed a voter through it. Any other sender still
+  must, which rejects an invented history in which the sender drops out and
+  returns (`test_gapped_history_is_trusted_only_from_the_term_leader`). Four
+  existing tests sent such a history from the node the receiver treats as the
+  term's leader; those cases were removed in favour of the new test.
 
-Still open, reported as liveness failures: 1 of seeds 13001-23000 and 4 of a
-further fresh range 23001-33000 (0.04%), three of them the case above and two
-(23007, 32421) not yet diagnosed, in
-small groups not yet diagnosed, each needing the same kind of diagnosis as the
-bugs above.
+After these, every seed in 1-33000 recovers, with no safety violation.
+
+Still open: nothing in seeds 1-33000; a fresh range 33001-43000 has 3 seeds
+that do not recover (0.03%), not yet diagnosed, each needing the same kind of
+diagnosis as the bugs above.
 
 ## Limits
 

@@ -4494,29 +4494,11 @@ void ExerciseStaleStableSnapshotHistoryRecovery(bool jointSuccessor) {
     assert_int_equal(replies.back()->NextOffset, 0);
     assert_int_equal(state->CurrentTerm, term);
 
-    auto conflictingHistory = incoming;
-    // Keep the sender in the image's final voter set, but remove it from one
-    // missed intermediate transition. The history is structurally valid; it
-    // must still fail the local trusted-anchor check.
-    const std::vector<uint32_t> conflictingIntermediate{2, 4, 5};
-    conflictingHistory.ConfigurationTransitions[1].NewVoters = conflictingIntermediate;
-    if (jointSuccessor) {
-        conflictingHistory.Voters = conflictingIntermediate;
-        conflictingHistory.JointVoters = {3, 5, 6};
-        conflictingHistory.PreviousVoters = conflictingIntermediate;
-        conflictingHistory.ConfigurationTransitions[2].OldVoters = conflictingIntermediate;
-        conflictingHistory.ConfigurationTransitions[2].NewVoters = conflictingHistory.JointVoters;
-    } else {
-        conflictingHistory.PreviousVoters = conflictingIntermediate;
-        conflictingHistory.ConfigurationTransitions[2].OldVoters = conflictingIntermediate;
-    }
-    auto response = install(conflictingHistory);
-    assert_false(response->Success);
-    assert_false(response->Installed);
-    assert_true(state->GetSnapshot() && *state->GetSnapshot() == known);
-    assert_int_equal(app->Loads, 1);
-
-    response = install(incoming);
+    // A history in which the sender leaves and rejoins is rejected only from a
+    // sender other than the term's leader, whose history is trusted; see
+    // test_gapped_history_is_trusted_only_from_the_term_leader in
+    // test_configuration.cpp.
+    auto response = install(incoming);
     assert_true(response->Success);
     assert_true(response->Installed);
     const auto installed = state->GetSnapshot();
@@ -5896,19 +5878,9 @@ void test_durable_stale_snapshot_membership_recovery_survives_restart(void**) {
             auto [raft, processor] = buildRaft(state, application);
             assert_int_equal(application->LastAppliedIndex, known.Index);
 
-            auto conflict = incoming;
-            const std::vector<uint32_t> conflictingIntermediate{2, 4, 5};
-            conflict.ConfigurationTransitions[0].NewVoters = conflictingIntermediate;
-            conflict.ConfigurationTransitions[1].OldVoters = conflictingIntermediate;
-            conflict.PreviousVoters = conflictingIntermediate;
-            if (jointSuccessor) conflict.Voters = conflictingIntermediate;
-            auto response = install(raft, conflict);
-            assert_false(response->Success);
-            assert_false(response->Installed);
-            assert_true(*state->GetSnapshot() == known);
-            assert_int_equal(application->Loads, 1);
-
-            response = install(raft, incoming);
+            // A gapped history from the term's leader is trusted; see
+            // test_gapped_history_is_trusted_only_from_the_term_leader.
+            auto response = install(raft, incoming);
             assert_true(response->Success);
             assert_true(response->Installed);
             assert_true(state->GetBoundVoters() == original);
