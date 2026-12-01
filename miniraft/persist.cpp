@@ -1515,10 +1515,10 @@ void TDiskState::ValidateStoredVoteMembershipHistory() const {
         historicalVoters.insert(historicalVoters.end(), history->OldVoters().begin(), history->OldVoters().end());
         historicalVoters.insert(historicalVoters.end(), history->NewVoters().begin(), history->NewVoters().end());
     }
-    std::sort(historicalVoters.begin(), historicalVoters.end());
-    historicalVoters.erase(std::unique(historicalVoters.begin(), historicalVoters.end()), historicalVoters.end());
-    if (VotedFor && !std::binary_search(historicalVoters.begin(), historicalVoters.end(), VotedFor))
-        throw std::invalid_argument("Stored vote is outside the validated membership history");
+    // Which peer the vote names is checked by TRaft, which knows the
+    // configured peers: a node may vote for any up-to-date candidate, even one
+    // its own log does not name (randomized simulation, seed 439).
+    (void)historicalVoters;
 }
 
 bool TDiskState::CanBindVotersFromTrustedHistory(const std::vector<uint32_t>& voters,

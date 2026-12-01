@@ -536,7 +536,14 @@ void test_disk_truncated_snapshot_history_can_use_trusted_external_anchor(void**
     assert_false(scan.Committed.IsJoint());
     assert_false(scan.HasUncommittedConfiguration());
 }
-void test_disk_vote_outside_original_binding_requires_committed_membership_proof(void**) {
+void test_disk_vote_outside_original_binding_requires_a_known_peer(void**) {
+    // A node may vote for any up-to-date candidate, including a peer that
+    // only a configuration it has not received makes a voter. Raft accepts
+    // the stored vote when it names a configured peer and rejects any other.
+    struct TNull : INode {
+        void Send(TMessageHolder<TMessage>) override {}
+        void Drain() override {}
+    };
     TFiles files;
     {
         TDiskState state(files.Name, 1);
@@ -545,10 +552,19 @@ void test_disk_vote_outside_original_binding_requires_committed_membership_proof
         state.VotedFor = 4;
         state.Commit();
     }
-    bool rejected = false;
-    try { TDiskState recovered(files.Name, 1); }
-    catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
+    auto voters = TNodeDict{{2, std::make_shared<TNull>()}, {3, std::make_shared<TNull>()}};
+    {
+        auto recovered = std::make_shared<TDiskState>(files.Name, 1);
+        bool rejected = false;
+        try { TRaft raft(recovered, 1, voters); }
+        catch (const std::exception&) { rejected = true; }
+        assert_true(rejected);
+    }
+    auto withPeer = voters;
+    withPeer.emplace(4, std::make_shared<TNull>());
+    auto recovered = std::make_shared<TDiskState>(files.Name, 1);
+    TRaft raft(recovered, 1, withPeer, std::vector<uint32_t>{4});
+    assert_int_equal(recovered->VotedFor, 4);
 }
 void test_disk_snapshot_generation_recovers_suffix_and_replaces_conflict(void**) {
     TFiles files;
@@ -1978,7 +1994,7 @@ int main() {
         cmocka_unit_test(test_versioned_metadata_persists_commit_and_voter_baseline),
         cmocka_unit_test(test_disk_legacy_membership_history_can_be_bound_and_recovered),
         cmocka_unit_test(test_disk_truncated_snapshot_history_can_use_trusted_external_anchor),
-        cmocka_unit_test(test_disk_vote_outside_original_binding_requires_committed_membership_proof),
+        cmocka_unit_test(test_disk_vote_outside_original_binding_requires_a_known_peer),
         cmocka_unit_test(test_disk_snapshot_generation_recovers_suffix_and_replaces_conflict),
         cmocka_unit_test(test_disk_suffix_replacement_publishes_one_generation),
         cmocka_unit_test(test_disk_suffix_replacement_preserves_installed_snapshot),

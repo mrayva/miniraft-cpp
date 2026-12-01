@@ -4823,14 +4823,15 @@ void test_empty_bootstrap_learner_installs_snapshot_after_voter_changes(void**) 
 #endif
 }
 
-void test_followed_leader_outside_snapshot_voters_can_send_snapshot(void**) {
+void test_leader_outside_snapshot_voters_can_send_snapshot(void**) {
 #ifdef __linux__
     // Node 5's configuration still names voters {1, 2, 3}. Node 4, promoted
-    // later, leads term 5 and has compacted to an image from before its own
-    // promotion. Node 5 follows node 4's AppendEntries and must then accept
-    // its snapshot; any other sender must be one of the snapshot's voters
-    // (randomized simulation, seed 271).
-    auto dir = std::filesystem::temp_directory_path() / ("miniraft-followed-leader-snapshot-" +
+    // later, leads a newer term and has compacted to an image from before its
+    // own promotion. Like AppendEntries, its snapshot request comes from the
+    // leader of that term, so node 5 accepts it although node 4 is not among
+    // the snapshot's voters, unless another node is already known to lead the
+    // term (randomized simulation, seeds 271 and 525).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-leader-outside-snapshot-voters-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     assert_true(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 5);
@@ -4860,22 +4861,21 @@ void test_followed_leader_outside_snapshot_voters_can_send_snapshot(void**) {
         memcpy(request->Data, bytes.data(), bytes.size());
         raft->Process(ITimeSource::Time{}, request);
     };
-    // Not followed yet, at a higher term: node 4 is not among the voters.
+    // Node 2 already leads term 5 here, so node 4 cannot be its leader.
+    raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 5, .Term = 5, .Seqno = 1},
+        TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 2, .LeaderCommit = 2, .LeaderId = 2}));
+    assert_int_equal(raft->GetLeaderId(), 2);
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(5);
     assert_true(static_cast<TStateFields>(*state) == before);
     assert_true(toLeader.empty());
 
-    raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 4, .Dst = 5, .Term = 5, .Seqno = 1},
-        TAppendEntriesRequest{.PrevLogIndex = 30, .PrevLogTerm = 4, .LeaderCommit = 30, .LeaderId = 4}));
-    assert_int_equal(state->CurrentTerm, 5);
-    assert_int_equal(raft->GetLeaderId(), 4);
-    assert_int_equal(toLeader.size(), 1);  // The mismatch reply.
-
-    sendSnapshot(5);
+    sendSnapshot(6);
+    assert_false(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
     assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
     assert_true(reply->Installed); assert_true(reply->Success);
+    assert_int_equal(state->CurrentTerm, 6);
     assert_int_equal(state->SnapshotIndex, 10);
     assert_int_equal(app->LastAppliedIndex, 10);
     assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
@@ -6732,7 +6732,7 @@ int main() {
         cmocka_unit_test(test_removed_voter_votes_for_new_voters_until_they_learn_the_removal),
         cmocka_unit_test(test_candidates_always_mark_vote_requests_joint_capable),
         cmocka_unit_test(test_empty_bootstrap_learner_installs_snapshot_after_voter_changes),
-        cmocka_unit_test(test_followed_leader_outside_snapshot_voters_can_send_snapshot),
+        cmocka_unit_test(test_leader_outside_snapshot_voters_can_send_snapshot),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

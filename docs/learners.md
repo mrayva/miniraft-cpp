@@ -72,8 +72,9 @@ Otherwise every node processes requests without consulting its own role (Raft
 dissertation, section 4.1), because its configuration can be stale: a learner
 grants its vote to an up-to-date candidate, which may count it as a voter of a
 newer configuration, and records that vote; and any node follows AppendEntries
-from a sender whose term is at least its own, and accepts that current-term
-leader's snapshot, even if its configuration predates the leader's promotion.
+from a sender whose term is at least its own, and accepts a snapshot from the
+leader of the request's term, even if its configuration predates the leader's
+promotion.
 Safety rests on candidates and leaders counting votes and acknowledgements
 against their own configuration, one vote per term for an up-to-date log, and
 learners never campaigning. A peer that sends higher terms can disrupt

@@ -1083,14 +1083,19 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
          previousJointIndex != committedConfiguration->PreviousJointIndex() ||
          previousJointTerm != committedConfiguration->PreviousJointTerm()))
         return {true, false, 0};
-    // The current-term leader this node already follows may send a snapshot
-    // older than its own promotion, whose voters do not include it (Raft
-    // dissertation, section 4.1; randomized simulation, seed 271). Any other
-    // sender must be one of the snapshot's voters.
+    // The leader of the request's term may send a snapshot older than its own
+    // promotion, whose voters do not include it (see FollowsLeader). Any
+    // other sender must be one of the snapshot's voters.
     const auto activeVoters = ConfigurationVoterUnion(*committedConfiguration);
     if (!followedLeader && !std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId))
         return {true, false, 0};
-    if (!SnapshotMetadataContinuesKnown(knownSnapshot, joint, stableImage,
+    // The image matches the committed configuration, which the retained log
+    // validated as continuing from the local snapshot. A local snapshot from
+    // before that configuration cannot describe it (randomized simulation,
+    // seed 525).
+    const auto* continuedSnapshot = knownSnapshot &&
+        knownSnapshot->Index < committedConfiguration->ConfigurationIndex() ? nullptr : knownSnapshot;
+    if (!SnapshotMetadataContinuesKnown(continuedSnapshot, joint, stableImage,
         expectedOld, expectedNew, configurationIndex, configurationTerm))
         return {true, false, 0};
     return {true, true, size_t(headerBytes)};
@@ -1819,16 +1824,17 @@ TRaft::TRaft(std::shared_ptr<IState> state, uint32_t node, const TNodeDict& node
     if (hasRetainedConfiguration && (!State->SupportsVoterBinding() || bound.empty() ||
         !State->SupportsCommitIndexPersistence()))
         throw std::invalid_argument("Retained membership changes require bound voters and a persisted commit index");
-    // A persisted vote may name a voter removed by a committed transition, or
-    // one that only the retained uncommitted suffix adds (joint consensus lets
-    // it campaign; randomized simulation, seed 1757), but it must name a voter
-    // that occurs in the retained configuration history. Learners vote too
-    // (see OnRequestVote), so a learner store may hold a vote.
-    const bool voteWasCastForKnownVoter = State->VotedFor &&
-        (std::binary_search(InitialVoters.begin(), InitialVoters.end(), State->VotedFor) ||
+    // A node votes for any up-to-date candidate (see OnRequestVote), which may
+    // be a voter only in a configuration this node has not received yet
+    // (randomized simulation, seeds 439 and 1757). The vote must still name
+    // this node, a configured peer, or a voter the retained history names.
+    // Learners vote too, so a learner store may hold a vote.
+    const bool voteWasCastForKnownNode = State->VotedFor &&
+        (State->VotedFor == Id || Nodes.contains(State->VotedFor) ||
+            std::binary_search(InitialVoters.begin(), InitialVoters.end(), State->VotedFor) ||
             ConfigurationHistoryContainsVoter(Configuration->Committed, State->VotedFor) ||
             ConfigurationHistoryContainsVoter(Configuration->Latest, State->VotedFor));
-    if (State->VotedFor && !voteWasCastForKnownVoter)
+    if (State->VotedFor && !voteWasCastForKnownNode)
         throw std::invalid_argument("Stored vote is outside the validated membership history");
     if (bindInitialVoters) State->BindVoters(InitialVoters);
     if (commitFloorAdded) {
@@ -2779,9 +2785,16 @@ void TRaft::Process(ITimeSource::Time now, TMessageHolder<TMessage> message, con
     }
 }
 
+// A snapshot request comes from the leader of its term, like AppendEntries
+// (Raft dissertation, section 4.1): the receiver may not have learned yet
+// that the sender became a voter, so the snapshot's voters need not include
+// it. That holds for a higher term, or for this term unless another node is
+// already known to lead it or this node does (randomized simulation, seeds 271
+// and 525).
 bool TRaft::FollowsLeader(uint64_t term, uint32_t leaderId) const {
-    return StateName == EState::FOLLOWER && term == State->CurrentTerm &&
-        VolatileState->LeaderId == leaderId;
+    if (term > State->CurrentTerm) return true;
+    return term == State->CurrentTerm && StateName != EState::LEADER &&
+        (VolatileState->LeaderId == leaderId || VolatileState->LeaderId == 0);
 }
 
 bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer) const {

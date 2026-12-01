@@ -498,6 +498,7 @@ struct TSimulation {
             const auto configuration = node.Raft->GetConfigurationState();
             out << " state " << int(node.Raft->CurrentStateName()) << " term " << node.State->CurrentTerm
                 << " commit " << node.Raft->GetVolatileState()->CommitIndex << " last " << node.State->LastLogIndex
+                << "/" << node.State->LastLogTerm
                 << " snapshot " << node.State->SnapshotIndex << " applied " << node.Rsm->LastAppliedIndex
                 << " voters " << List(configuration.Committed.OldVoters());
             if (configuration.Committed.IsJoint()) out << "->" << List(configuration.Committed.NewVoters());
@@ -684,7 +685,7 @@ void test_randomized_cluster_simulation(void**) {
     std::map<std::string, uint64_t> totals;
     uint64_t failures = 0, livenessFailures = 0;
     // Seeds that found bugs now fixed; they must also recover.
-    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153, 271, 443, 475, 546, 1757};
+    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153, 271, 439, 443, 475, 525, 546, 1757};
     std::vector<uint64_t> schedule(regressionSeeds.begin(), regressionSeeds.end());
     for (uint64_t seed = first; seed < first + seeds; ++seed)
         if (!regressionSeeds.contains(seed)) schedule.push_back(seed);

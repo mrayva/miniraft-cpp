@@ -170,23 +170,40 @@ under ASan and UBSan, with the seed range moving with the run number.
 
   Nodes now process requests without consulting their own role: any node
   grants its vote to an up-to-date candidate, follows AppendEntries from a
-  sender whose term is at least its own, and accepts that followed leader's
-  snapshot in the same term even if the leader is not among the snapshot's
-  voters; startup accepts a stored vote for any voter the retained log names,
-  including an uncommitted entry. Learners still never campaign, and
+  sender whose term is at least its own, and accepts a snapshot from the
+  leader of the request's term even if that leader is not among the
+  snapshot's voters (unless another node is already known to lead the term);
+  startup accepts a stored vote that names this node, a configured peer, or a
+  voter the retained log names. Learners still never campaign, and
   candidates and leaders count only their own configuration's voters. Five
   existing tests asserted the old role checks and now assert the new rule;
-  `test_followed_leader_outside_snapshot_voters_can_send_snapshot` is new.
+  `test_leader_outside_snapshot_voters_can_send_snapshot` is new.
   Legacy-store migration keeps its stricter vote check. Clusters that did not
   recover fell from 51 to 39 of 3000 seeds; a further 10,000 seeds found no
   safety violation.
 
-The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 271, 443, 475, 546,
-1757) run in every test run and must recover.
+- **Fixed: follow-ups to that rule.** A node may vote for a candidate its own
+  log does not name, so startup could still reject such a vote (seed 439); the
+  vote must now name this node, a configured peer, or a voter in the retained
+  log, and `TDiskState` leaves that check to `TRaft`, which knows the peers
+  (`test_disk_vote_outside_original_binding_requires_a_known_peer`). A
+  lagging node that the leader reached only with snapshots never followed it,
+  so it dropped a snapshot whose voters omit the leader (seed 525); a
+  snapshot request now counts as coming from the leader of its term, like
+  AppendEntries. The same node's own snapshot predated its committed
+  configuration, and the check that an incoming image continues the local
+  snapshot then failed although the image matched the committed
+  configuration exactly; that check now uses the local snapshot only when it
+  is not older than the committed configuration. Clusters that did not
+  recover fell from 39 to 28 of 3000 seeds; 10,000 more seeds found no safety
+  violation.
 
-Still open, reported as liveness failures (39 of 3000 seeds): about 1.3% of
-seeds, in smaller groups not yet diagnosed, each needing the same kind of
-diagnosis as the bugs above.
+The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 271, 439, 443, 475, 525,
+546, 1757) run in every test run and must recover.
+
+Still open, reported as liveness failures (28 of 3000 seeds, about 1%), in
+smaller groups not yet diagnosed, each needing the same kind of diagnosis as
+the bugs above.
 
 ## Limits
 
