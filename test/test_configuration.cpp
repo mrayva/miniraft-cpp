@@ -4964,6 +4964,149 @@ void test_snapshot_older_than_committed_configuration_is_not_the_continuity_refe
 #endif
 }
 
+void test_leader_fence_marks_snapshots_after_membership_changed(void**) {
+#ifdef __linux__
+    // Node 1's snapshot predates the change to voters {1, 2}, which its log
+    // committed. A lagging peer may still hold the joint entry as pending and
+    // then accepts only fence-marked snapshots, so the leader marks the
+    // older image too (randomized simulation, seed 880).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-fence-marked-snapshot-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    const auto name = (dir / "raft").string();
+    auto toTwo = std::make_shared<TEndpoint>();
+    auto toThree = std::make_shared<TEndpoint>();
+    TNodeDict peers{{2, toTwo}, {3, toThree}};
+    auto state = std::make_shared<TDurableState>(name, 1);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 2;
+    state->Commit();
+    {
+        auto raft = std::make_shared<TRaft>(state, 1, peers);
+        auto app = std::make_shared<TSnapshotRsm>();
+        TRequestProcessor processor(raft, app, peers);
+        const auto bytes = EncodeSnapshot(TSnapshot{2, 2, {1, 2, 3}, "2"});
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1; request->Src = 2; request->Dst = 1; request->Term = 2;
+        request->SnapshotIndex = 2; request->SnapshotTerm = 2;
+        request->TotalBytes = bytes.size(); request->Done = TInstallSnapshotRequest::DoneFlag;
+        request->LeaderId = 2;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+        assert_int_equal(state->SnapshotIndex, 2);
+        assert_false(state->GetSnapshot()->HasConfigurationMetadata());
+    }
+    state->CurrentTerm = 3;
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 3, 0, 0, {1, 2, 3}, {1, 2}}));
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Stable, 3, 3, 3, {1, 2, 3}, {1, 2}}));
+    state->CommitIndex = 4; state->Commit();
+    toTwo->Messages.clear(); toThree->Messages.clear();
+
+    auto raft = std::make_shared<TRaft>(state, 1, peers);
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    assert_int_equal(raft->GetConfigurationState().Committed.ConfigurationIndex(), 4);
+
+    // Win an election with node 2's pre-vote and vote.
+    auto now = ITimeSource::Time{} + std::chrono::hours(1);
+    auto last = [](TEndpoint& endpoint, EMessageType type) {
+        auto found = std::find_if(endpoint.Messages.rbegin(), endpoint.Messages.rend(),
+            [&](const auto& message) { return message->Type == uint32_t(type); });
+        assert_true(found != endpoint.Messages.rend());
+        return *found;
+    };
+    raft->ProcessTimeout(now);
+    const auto preVote = last(*toTwo, EMessageType::PRE_VOTE_REQUEST).Cast<TPreVoteRequest>();
+    raft->Process(now, NewHoldedMessage(
+        TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm, .Seqno = preVote->Seqno},
+        TPreVoteResponse{.ProspectiveTerm = preVote->ProspectiveTerm, .VoteGranted = 1}));
+    raft->ProcessTimeout(now += std::chrono::milliseconds(1));
+    raft->Process(now, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm},
+        TRequestVoteResponse{.VoteGranted = 1}));
+    raft->ProcessTimeout(now += std::chrono::milliseconds(1));
+    assert_true(raft->CurrentStateName() == EState::LEADER);
+
+    // Node 3 rejects the first probe; the leader backs off past its log to
+    // the snapshot.
+    for (int round = 0; round < 8; ++round) {
+        auto found = std::find_if(toThree->Messages.rbegin(), toThree->Messages.rend(), [](const auto& message) {
+            return message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_REQUEST);
+        });
+        if (found != toThree->Messages.rend()) {
+            const auto request = found->Cast<TInstallSnapshotRequest>();
+            assert_int_equal(request->SnapshotIndex, 2);
+            assert_true(request->Done & TInstallSnapshotRequest::JointElectionFenceLeader);
+            std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+            return;
+        }
+        const auto append = last(*toThree, EMessageType::APPEND_ENTRIES_REQUEST).Cast<TAppendEntriesRequest>();
+        raft->Process(now, NewHoldedMessage(
+            TMessageEx{.Src = 3, .Dst = 1, .Term = state->CurrentTerm, .Seqno = append->Seqno},
+            TAppendEntriesResponse{.MatchIndex = 0, .Success = 0,
+                .Padding = TAppendEntriesResponse::SupportsInstallSnapshot |
+                    TAppendEntriesResponse::SupportsApplicationSnapshotInstall |
+                    TAppendEntriesResponse::SupportsJointConsensus |
+                    TAppendEntriesResponse::SupportsJointElectionFence}));
+        raft->ProcessTimeout(now += std::chrono::seconds(1));
+    }
+    fail_msg("the leader never sent node 3 a snapshot");
+#endif
+}
+
+void test_snapshot_without_configuration_discards_newer_term_pending_entry(void**) {
+#ifdef __linux__
+    // A deposed leader's joint entry reached this follower only. The next
+    // leader never committed a configuration entry and compacted past that
+    // index, so its snapshot carries no configuration metadata. That proves
+    // the pending entry is not committed (randomized simulation, seed 233).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-legacy-discards-pending-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 2;
+    state->Append(Ordinary(2));
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {1, 2}}));
+    state->CommitIndex = 1; state->Commit();
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
+    auto leader = std::make_shared<TEndpoint>();
+    leader->Route = [&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); };
+    TNodeDict peers{{1, leader}, {3, std::make_shared<TEndpoint>()}};
+    auto raft = std::make_shared<TRaft>(state, 2, peers);
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+
+    auto sendSnapshot = [&](uint64_t index, uint64_t term, uint64_t rpcTerm) {
+        const auto bytes = EncodeSnapshot(TSnapshot{index, term, {1, 2, 3}, std::to_string(index)});
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1; request->Src = 1; request->Dst = 2; request->Term = rpcTerm;
+        request->SnapshotIndex = index; request->SnapshotTerm = term;
+        request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 1;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    // In the pending entry's own term the image cannot omit that entry.
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(3, 2, 4);
+    assert_true(static_cast<TStateFields>(*state) == before);
+
+    sendSnapshot(6, 4, 4);
+    assert_false(replies.empty());
+    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
+    assert_int_equal(state->SnapshotIndex, 6); assert_int_equal(state->LastLogIndex, 6);
+    assert_int_equal(app->LastAppliedIndex, 6);
+    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -6815,6 +6958,8 @@ int main() {
         cmocka_unit_test(test_empty_bootstrap_learner_installs_snapshot_after_voter_changes),
         cmocka_unit_test(test_leader_outside_snapshot_voters_can_send_snapshot),
         cmocka_unit_test(test_snapshot_older_than_committed_configuration_is_not_the_continuity_reference),
+        cmocka_unit_test(test_leader_fence_marks_snapshots_after_membership_changed),
+        cmocka_unit_test(test_snapshot_without_configuration_discards_newer_term_pending_entry),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

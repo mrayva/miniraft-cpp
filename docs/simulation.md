@@ -208,15 +208,26 @@ under ASan and UBSan, with the seed range moving with the run number.
   configuration entry: joint proposals require joint-consensus-capable
   voters, so such a cluster is past mixed-version operation, while a cluster
   that never changed membership keeps sending unmarked images to older
-  binaries. Clusters that did not recover fell from 28 to 14 of 3000 seeds,
-  and from 95 to 51 of 10,000 further seeds, with no safety violation.
+  binaries (`test_leader_fence_marks_snapshots_after_membership_changed`).
+  Clusters that did not recover fell from 28 to 14 of 3000 seeds, and from 95
+  to 51 of 10,000 further seeds, with no safety violation.
+- **Fixed: a snapshot without configuration metadata could not discard a
+  pending entry.** The rule that lets a newer-term snapshot discard a
+  follower's divergent pending configuration entry needed the snapshot to
+  name an earlier configuration. A snapshot with no configuration metadata
+  proves as much, because Raft writes that format only when no configuration
+  entry has committed up to its index, but the probe rejected it before
+  reading its term (seed 233). It now applies the same rule
+  (`test_snapshot_without_configuration_discards_newer_term_pending_entry`).
+  Clusters that did not recover fell from 14 to 8 of 3000 seeds, and from 51
+  to 32 of 10,000 further seeds, with no safety violation.
 
-The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 271, 439, 443, 475, 525,
-546, 880, 1757) run in every test run and must recover.
+The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 233, 271, 439, 443, 475,
+525, 546, 880, 1757) run in every test run and must recover.
 
-Still open, reported as liveness failures (14 of 3000 seeds, about 0.5%), in
-smaller groups not yet diagnosed, each needing the same kind of diagnosis as
-the bugs above.
+Still open, reported as liveness failures (8 of 3000 seeds, about 0.3%), in
+small groups not yet diagnosed, each needing the same kind of diagnosis as the
+bugs above.
 
 ## Limits
 

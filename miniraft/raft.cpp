@@ -754,7 +754,6 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         (joint != committedConfiguration->IsJoint() && !freshLearnerBootstrap &&
             !pendingConfigurationBoundary && !knownJointStableSuccessor && !staleJointHistoryCandidate))
         return {true, false, 0};
-    if (pendingConfigurationBoundary && !stableImage && !joint) return {true, false, 0};
 
     // Inspect only the bounded format header and voter list. Callers use this
     // before granting replication progress or accepting a higher term; payload
@@ -800,10 +799,14 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     // at that index is not this configuration entry. The entry came from a
     // deposed leader and is discarded with the conflicting log on install, so
     // validate the snapshot against the committed configuration instead.
-    const bool discardsPendingConfiguration = pendingConfigurationBoundary && (stableImage || joint) &&
-        configurationIndex < pendingConfiguration->ConfigurationIndex() &&
+    // A snapshot without configuration metadata proves the same: Raft writes
+    // that format only when no configuration entry has committed up to its
+    // index (randomized simulation, seed 233).
+    const bool discardsPendingConfiguration = pendingConfigurationBoundary &&
+        ((stableImage || joint) ? configurationIndex < pendingConfiguration->ConfigurationIndex() : true) &&
         embeddedTerm > pendingConfiguration->ConfigurationTerm();
     if (discardsPendingConfiguration) pendingConfigurationBoundary = false;
+    if (pendingConfigurationBoundary && !stableImage && !joint) return {true, false, 0};
     if (pendingConfigurationBoundary &&
         ((joint != pendingConfiguration->IsJoint()) ||
          configurationIndex != pendingConfiguration->ConfigurationIndex() ||
