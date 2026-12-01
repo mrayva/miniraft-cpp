@@ -793,7 +793,7 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         const TSnapshot* knownSnapshot, const TConfigurationHistory* committedConfiguration,
         const TConfigurationHistory* pendingConfiguration, bool allowFreshLearnerBootstrap,
         bool allowStaleStoreMembershipRecovery, uint32_t leaderId, uint32_t receiverId,
-        bool followedLeader = false) {
+        bool followedLeader = false, const TConfigurationHistory* discardedPending = nullptr) {
     // A snapshot past a locally pending joint entry may be that joint's stable
     // successor. Its lineage then names the entry by index and term, which
     // proves the entry is in the sender's committed log: validate the image
@@ -816,6 +816,19 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
                 false, allowStaleStoreMembershipRecovery, leaderId, receiverId, followedLeader);
             if (!asCommitted.Complete || asCommitted.Supported) return asCommitted;
         }
+    }
+    // A newer image whose membership history continues from the committed
+    // configuration lists every configuration entry committed since. If the
+    // pending entry is not among them it was never committed, and the image
+    // replaces it (randomized simulation, seed 18736). Validate without it;
+    // the retry rejects a history that names it or does not reach past it.
+    if (pendingConfiguration && committedConfiguration && allowStaleStoreMembershipRecovery &&
+        pendingConfiguration->ConfigurationIndex() > committedConfiguration->ConfigurationIndex() &&
+        index > pendingConfiguration->ConfigurationIndex() && term > pendingConfiguration->ConfigurationTerm()) {
+        const auto withoutPending = ProbeSnapshotMetadata(prefix, totalBytes, index, term, voters, knownSnapshot,
+            committedConfiguration, nullptr, false, true, leaderId, receiverId, followedLeader,
+            pendingConfiguration);
+        if (!withoutPending.Complete || withoutPending.Supported) return withoutPending;
     }
     if (prefix.size() < 8) return {false, false, 8};
     const auto magic = prefix.substr(0, 8);
@@ -1106,6 +1119,18 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
             return {true, false, 0};
     }
     if (headerBytes != metadataBytes) return {true, false, 0};
+    if (discardedPending) {
+        // Only a history may prove the pending entry absent here; it must not
+        // name the entry, and its configuration must be past the entry.
+        if (!configurationHistory || configurationIndex <= discardedPending->ConfigurationIndex())
+            return {true, false, 0};
+        for (const auto& transition : transitions)
+            if ((transition.JointIndex == discardedPending->ConfigurationIndex() &&
+                 transition.JointTerm == discardedPending->ConfigurationTerm()) ||
+                (transition.StableIndex == discardedPending->ConfigurationIndex() &&
+                 transition.StableTerm == discardedPending->ConfigurationTerm()))
+                return {true, false, 0};
+    }
     if (jointCompletionCandidate) {
         if (const auto completed = CompleteJointFromHistory(*committedConfiguration, transitions)) {
             if ((stableImage && SnapshotHistoryExtendsKnownStable(&*completed, true, transitions,
@@ -5347,8 +5372,22 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
             : pendingAtEntry && pendingAtEntry->IsJoint()
                 ? CompleteJointFromHistory(*pendingAtEntry, snapshot.ConfigurationTransitions)
                 : std::nullopt;
+        // A newer history that continues from the committed configuration
+        // without naming the pending entry proves it was never committed (see
+        // ProbeSnapshotMetadata); its checks then run from the committed one.
+        const bool pendingDiscardedByHistory = pendingConfiguration &&
+            snapshot.Term > pendingConfiguration->ConfigurationTerm() &&
+            snapshot.ConfigurationIndex > pendingConfiguration->ConfigurationIndex() &&
+            !snapshot.ConfigurationTransitions.empty() &&
+            std::none_of(snapshot.ConfigurationTransitions.begin(), snapshot.ConfigurationTransitions.end(),
+                [&](const auto& transition) {
+                    return (transition.JointIndex == pendingConfiguration->ConfigurationIndex() &&
+                            transition.JointTerm == pendingConfiguration->ConfigurationTerm()) ||
+                        (transition.StableIndex == pendingConfiguration->ConfigurationIndex() &&
+                         transition.StableTerm == pendingConfiguration->ConfigurationTerm());
+                });
         const TConfigurationHistory* lineageBase = completedJoint ? &*completedJoint :
-            !pendingConfiguration ? &Configuration->Committed :
+            !pendingConfiguration || pendingDiscardedByHistory ? &Configuration->Committed :
             pendingAtEntry && !pendingAtEntry->IsJoint() ? &*pendingAtEntry : nullptr;
         size_t staleStableHistoryAnchor = 0;
         const bool staleStableLineage = lineageBase &&

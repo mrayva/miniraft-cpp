@@ -4478,10 +4478,12 @@ void test_pending_joint_successor_replaces_longer_divergent_suffix(void**) {
         return image;
     };
 
-    // A successor of a different joint entry at the same index proves nothing
-    // about the local one.
+    // A successor of a different joint entry at the same index, in the pending
+    // entry's own term, proves nothing about the local one.
     const auto before = static_cast<TStateFields>(*state);
-    sendSnapshot(successor(2), 4);
+    auto sameTerm = successor(2);
+    sameTerm.Term = 3;
+    sendSnapshot(sameTerm, 4);
     assert_true(static_cast<TStateFields>(*state) == before);
     assert_true(replies.empty());
 
@@ -5443,9 +5445,14 @@ void test_pending_joint_follows_history_past_its_stable_successor(void**) {
         memcpy(request->Data, bytes.data(), bytes.size());
         raft->Process(ITimeSource::Time{}, request);
     };
-    // A history naming another joint entry at that index is not this one.
+    // A history naming this entry's index and term with other voters
+    // contradicts it.
     const auto before = static_cast<TStateFields>(*state);
-    sendSnapshot(image(1));
+    auto otherVoters = image(2);
+    otherVoters.PreviousVoters = {1, 3};
+    otherVoters.ConfigurationTransitions[0].NewVoters = {1, 3};
+    otherVoters.ConfigurationTransitions[1].OldVoters = {1, 3};
+    sendSnapshot(otherVoters);
     assert_true(static_cast<TStateFields>(*state) == before);
     assert_true(toLeader.empty());
 
@@ -5458,6 +5465,73 @@ void test_pending_joint_follows_history_past_its_stable_successor(void**) {
     assert_int_equal(state->SnapshotIndex, 10);
     assert_int_equal(app->LastAppliedIndex, 10);
     assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
+void test_history_without_pending_entry_discards_it(void**) {
+#ifdef __linux__
+    // Node 1 holds a deposed leader's joint entry at index 5 as pending. The
+    // leader's newer image has a history that continues from the committed
+    // configuration and lists every configuration entry committed since; the
+    // pending entry is not among them, so it was never committed (randomized
+    // simulation, seed 18736).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-discards-pending-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 2;
+    for (int i = 0; i < 4; ++i) state->Append(Ordinary(2));
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {3}}));
+    state->CommitIndex = 2; state->Commit();
+    std::vector<TMessageHolder<TMessage>> toLeader;
+    auto leader = std::make_shared<TEndpoint>();
+    leader->Route = [&](auto message) { toLeader.push_back(message); };
+    TNodeDict peers{{2, leader}, {3, std::make_shared<TEndpoint>()}};
+    auto raft = std::make_shared<TRaft>(state, 1, peers);
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+
+    auto image = [](uint64_t jointIndex, uint64_t jointTerm, std::vector<uint32_t> next) {
+        TSnapshot snapshot{50, 6, next, "50"};
+        snapshot.StableConfiguration = true;
+        snapshot.ConfigurationIndex = 44; snapshot.ConfigurationTerm = 5;
+        snapshot.PreviousVoters = {1, 2, 3};
+        snapshot.PreviousJointIndex = jointIndex; snapshot.PreviousJointTerm = jointTerm;
+        snapshot.ConfigurationTransitions = {{{1, 2, 3}, next, 0, 0, jointIndex, jointTerm, 44, 5}};
+        return snapshot;
+    };
+    auto sendSnapshot = [&](const TSnapshot& snapshot) {
+        const auto bytes = EncodeSnapshot(snapshot);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1; request->Src = 2; request->Dst = 1; request->Term = 6;
+        request->SnapshotIndex = snapshot.Index; request->SnapshotTerm = snapshot.Term;
+        request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 2;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    // A history that names this entry's index and term with other voters
+    // contradicts it.
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(image(5, 2, {2}));
+    assert_true(static_cast<TStateFields>(*state) == before);
+    assert_true(toLeader.empty());
+
+    const auto anchored = image(25, 4, {2});
+    sendSnapshot(anchored);
+    assert_false(toLeader.empty());
+    const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
+    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    assert_true(reply->Installed); assert_true(reply->Success);
+    assert_int_equal(state->SnapshotIndex, 50); assert_int_equal(state->LastLogIndex, 50);
+    assert_int_equal(app->LastAppliedIndex, 50);
+    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
@@ -7320,6 +7394,7 @@ int main() {
         cmocka_unit_test(test_leader_absent_from_image_can_send_history),
         cmocka_unit_test(test_committed_joint_follows_history_past_its_stable_successor),
         cmocka_unit_test(test_pending_joint_follows_history_past_its_stable_successor),
+        cmocka_unit_test(test_history_without_pending_entry_discards_it),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

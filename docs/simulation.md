@@ -243,7 +243,7 @@ under ASan and UBSan, with the seed range moving with the run number.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443,
 475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 3354, 3817, 5188, 6517,
-7933, 10323) run in every test run and must recover.
+7933, 10323, 18736, 21220) run in every test run and must recover.
 
 - **Fixed: elections used the committed joint configuration while its
   stable successor was pending.** In seed 1164 the only remaining voter,
@@ -321,9 +321,31 @@ the election-rule change, it fixed 7 and introduced 11.
 After these, every one of the 3000 default seeds and of the 10,000 further
 seeds (3001-13000) recovers. A fresh range (13001-23000) had 3 that did not
 (0.03%). No safety violation in any of them.
+- **Fixed: a newer history that omits a pending entry proves it discarded.**
+  A follower held a deposed leader's joint entry as pending, and the leader's
+  newer image named a later configuration whose history continues from the
+  follower's committed configuration (seed 18736). Such a history lists every
+  configuration entry committed since, so an entry it does not name was never
+  committed. When nothing else accepts the image, the probe now retries
+  without the pending entry, accepting only a history that continues from the
+  committed configuration, reaches past the entry and does not name it, from
+  a term newer than the entry's; installation then discards the entry with
+  the log it replaces (`test_history_without_pending_entry_discards_it`).
+  Two negative test cases that sent such an image now send one in the
+  pending entry's own term, or one naming the entry with other voters.
+  Seed 21220 recovered with it.
+- **Open, needs a decision: a leader that left and rejoined.** In seeds
+  21036, 30694 and 32685 the leader appears as an old voter but not a new one
+  in a transition of its own image's history: it was removed and later
+  re-added. The history checks require the sender to stay a voter through
+  every reported transition, and existing tests rely on that to reject an
+  invented history in which the sender drops out and returns. Accepting
+  these means trusting the current-term leader's history across a gap in its
+  own membership.
 
-Still open, reported as liveness failures (3 of 10,000 fresh seeds, 18736,
-21036 and 21220), in
+Still open, reported as liveness failures: 1 of seeds 13001-23000 and 4 of a
+further fresh range 23001-33000 (0.04%), three of them the case above and two
+(23007, 32421) not yet diagnosed, in
 small groups not yet diagnosed, each needing the same kind of diagnosis as the
 bugs above.
 
