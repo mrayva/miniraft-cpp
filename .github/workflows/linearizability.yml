@@ -56,8 +56,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        mode: [default, idempotent, membership, clock-skew, clock-drift, netem, membership-long]
         # Repeat each mode with a different seed to find rare failures.
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
+        # Each entry matches a mode and adds its flags and seed offset to
+        # every repeat of it.
         include:
           - mode: default
             flags: ""
