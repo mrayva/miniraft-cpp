@@ -175,11 +175,42 @@ history take 119 s to check. Such a write whose value no read returned is now
 left out of the search (placing it after everything else is always possible,
 so the verdict does not change); the same run then checked in under a second.
 
+## Power loss
+
+`--power-loss --lazyfs PATH` puts each server's working directory, which holds
+its durable state, on its own [LazyFS](https://github.com/dsrhaslab/lazyfs)
+mount. LazyFS keeps written data in its own cache until the application syncs
+it. Kills become power losses: the harness kills the server, sends
+`lazyfs::clear-cache` to drop everything it had not synced, and restarts it on
+the same mount (one or two servers at a time). Server logs stay outside the
+mounts. The harness unmounts everything when it ends, also after a failure.
+
+LazyFS builds from source with `libfuse3-dev`; it runs as the same user
+without `allow_other`, so `/etc/fuse.conf` needs no change:
+
+```sh
+git clone https://github.com/dsrhaslab/lazyfs && cd lazyfs
+(cd libs/libpcache && ./build.sh) && (cd lazyfs && ./build.sh)
+tools/faults/kv_linearizability.py --power-loss --lazyfs .../lazyfs/lazyfs/build/lazyfs
+```
+
+Results (2026-11-30, 60 s each): five seeds, one with `--idempotent`, passed
+with 2-6 power losses each. With the durable store's `fsync` and `fdatasync`
+turned into no-ops, three of four seeds failed (restarted servers rejected their
+truncated state, "Invalid durable state file size/type"), and one passed: a
+server that loses all its state can also restart empty and catch up, so a run
+does not always expose missing syncs.
+
+This drops unsynced data at a process boundary on one machine. It does not
+tear individual writes, reorder writes inside a file, or model a device that
+lies about flushes; LazyFS can inject torn writes, which the harness does not
+use yet.
+
 ## Limits
 
 One machine, so no clock skew and no real packet loss or delay; partitions are
-clean cuts of local proxies, and power loss is not simulated (SIGKILL keeps the
-page cache). Default and idempotent writes, consistent reads, restarts from
+clean cuts of local proxies, and power loss is simulated only with `--power-loss`
+(LazyFS), not in CI. Default and idempotent writes, consistent reads, restarts from
 disk with snapshots, leader pauses, ThreadSanitizer builds and voter changes
 (one promotion and one removal per run) are covered; learner removal and
 repeated or concurrent changes are not.

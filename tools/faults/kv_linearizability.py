@@ -10,7 +10,7 @@ algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
-        [--workdir DIR] [--keep]
+        [--power-loss --lazyfs PATH] [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
 library documents as possibly stale while two leaders overlap; it is there to
@@ -31,11 +31,20 @@ promotes node 5 after 12 s and removes voter 1 after 32 s, by rewriting the
 shared --membership-file and sending SIGUSR1 to every running server. The run
 fails unless a server reports the final voter set active within 30 s of the end.
 
+--power-loss puts each server's working directory, where its durable state
+lives, on its own LazyFS mount (https://github.com/dsrhaslab/lazyfs; --lazyfs
+names the binary, with libpcache next to its build directory). Kills become
+power losses: the server is killed, LazyFS drops everything it had not synced
+(lazyfs::clear-cache), and the server restarts on the same mount. Data that a
+server acknowledged before syncing it is then lost, which shows up as a
+non-linearizable history or a failed recovery.
+
 Exit status 0 means every key was linearizable and no server crashed.
 Writes whose outcome is unknown (timeout, connection loss, an error that may
 still commit) may or may not take effect; failed reads are discarded.
 """
 import argparse
+import atexit
 import asyncio
 import os
 import random
@@ -74,7 +83,8 @@ def server_ports(seed):
     proxies and clients get theirs), chosen by seed so that runs in parallel
     with different seeds do not race for the same port."""
     for attempt in range(2000):
-        base = 10000 + ((seed + attempt) % 2000) * 10
+        # A busy block falls back by a large stride, not into the next seed's.
+        base = 10000 + ((seed + attempt * 977) % 2000) * 10
         ports = {i: base + i for i in range(1, NODES + 1)}
         if all(port_is_free(port) for port in ports.values()):
             return ports
@@ -135,7 +145,10 @@ class Link:
 
 # ---------------------------------------------------------------- servers
 class Cluster:
-    def __init__(self, binary, workdir, idempotent=False, seed=0, membership=False):
+    def __init__(self, binary, workdir, idempotent=False, seed=0, membership=False, lazyfs=None):
+        self.lazyfs = lazyfs
+        self.mounts = {}
+        self.unmount_registered = False
         self.membership = membership
         self.membership_file = os.path.join(workdir, "membership")
         self.idempotent = idempotent
@@ -170,9 +183,69 @@ class Cluster:
         for link in self.links.values():
             await link.start()
 
+    def data_dir(self, i):
+        """Where server i keeps its durable state: a LazyFS mount with --power-loss."""
+        directory = os.path.join(self.workdir, f"n{i}")
+        return os.path.join(directory, "data") if self.lazyfs else directory
+
+    def mount(self, i):
+        directory = os.path.join(self.workdir, f"n{i}")
+        mount, root = os.path.join(directory, "data"), os.path.join(directory, "lazyfs-root")
+        os.makedirs(mount, exist_ok=True)
+        os.makedirs(root, exist_ok=True)
+        fifo = os.path.join(directory, "faults.fifo")
+        config = os.path.join(directory, "lazyfs.toml")
+        with open(config, "w") as handle:
+            handle.write(f'''[faults]
+fifo_path="{fifo}"
+[cache]
+apply_eviction=false
+[cache.simple]
+custom_size="512mb"
+blocks_per_page=1
+[filesystem]
+log_all_operations=false
+logfile="{os.path.join(directory, "lazyfs.log")}"
+''')
+        env = dict(os.environ)
+        libpcache = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(self.lazyfs))),
+                                 "libs", "libpcache", "build")
+        env["LD_LIBRARY_PATH"] = ":".join(filter(None, [libpcache, env.get("LD_LIBRARY_PATH")]))
+        output = open(os.path.join(directory, "lazyfs.out"), "ab")
+        process = subprocess.Popen([self.lazyfs, mount, "--config-path", config, "-o", "modules=subdir",
+                                    "-o", f"subdir={root}", "-f"], stdout=output, stderr=output, env=env)
+        deadline = time.monotonic() + 10
+        while not os.path.ismount(mount):
+            if process.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"LazyFS did not mount {mount}; see {directory}/lazyfs.out")
+            time.sleep(0.05)
+        self.mounts[i] = (process, mount, fifo)
+        if not self.unmount_registered:
+            atexit.register(self.unmount_all)  # Also when the run fails.
+            self.unmount_registered = True
+
+    def lose_power(self, i):
+        """Kill server i, then drop everything its LazyFS mount had not synced."""
+        self.kill(i)
+        _, _, fifo = self.mounts[i]
+        with open(fifo, "w") as handle:
+            handle.write("lazyfs::clear-cache\n")
+        time.sleep(0.2)
+
+    def unmount_all(self):
+        for process, mount, _ in self.mounts.values():
+            subprocess.run(["fusermount3", "-u", mount], capture_output=True)
+            try:
+                process.wait(timeout=10)
+            except Exception:
+                process.kill()
+        self.mounts.clear()
+
     def start(self, i):
         directory = os.path.join(self.workdir, f"n{i}")
         os.makedirs(directory, exist_ok=True)
+        if self.lazyfs and i not in self.mounts:
+            self.mount(i)
         log = open(os.path.join(directory, "server.log"), "ab")
         # Line-buffered, so the leader can be found from the log. stdbuf
         # preloads a library, which sanitizer builds must allow.
@@ -183,7 +256,7 @@ class Cluster:
             _, hard = resource.getrlimit(resource.RLIMIT_CORE)
             resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
         self.procs[i] = subprocess.Popen(
-            ["stdbuf", "-oL", "-eL", *self.args(i)], cwd=directory, stdout=log, stderr=log, env=env,
+            ["stdbuf", "-oL", "-eL", *self.args(i)], cwd=self.data_dir(i), stdout=log, stderr=log, env=env,
             preexec_fn=allow_core)
         self.expected_down.discard(i)
 
@@ -232,13 +305,16 @@ class Cluster:
         self.procs[i].wait()
 
     def pause(self, i):
+        if self.procs[i].poll() is not None:
+            return  # Already exited; check_alive reports it.
         self.paused.add(i)
         os.kill(self.procs[i].pid, signal.SIGSTOP)
 
     def resume(self, i):
         if i in self.paused:
             self.paused.discard(i)
-            os.kill(self.procs[i].pid, signal.SIGCONT)
+            if self.procs[i].poll() is None:
+                os.kill(self.procs[i].pid, signal.SIGCONT)
 
     def partition(self, group):
         for (i, j), link in self.links.items():
@@ -258,7 +334,7 @@ class Cluster:
         """gdb backtraces from core files left by crashed servers."""
         out = []
         for i in sorted({crash[0] for crash in self.crashes}):
-            for core in glob.glob(os.path.join(self.workdir, f"n{i}", "core*")):
+            for core in glob.glob(os.path.join(self.data_dir(i), "core*")):
                 result = subprocess.run(["gdb", "-batch", "-ex", "thread apply all bt 30", self.binary, core],
                                         capture_output=True, text=True, timeout=120)
                 out.append(f"--- n{i} {core}\n{result.stdout[-6000:]}")
@@ -275,6 +351,8 @@ class Cluster:
                 proc.wait(timeout=10)
             except Exception:
                 proc.kill()
+                # Never leave a server behind: it would keep its ports.
+                proc.wait(timeout=30)
 
 
 # ---------------------------------------------------------------- clients
@@ -469,9 +547,25 @@ async def nemesis(cluster, stats, deadline, rng, log):
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(2, 4))
         fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"])
+        if cluster.lazyfs:
+            fault = {"kill": "power-loss", "kill-two": "power-loss-two"}.get(fault, fault)
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
         nodes = list(cluster.ports)
-        if fault == "kill":
+        if fault == "power-loss":
+            victim = rng.choice(nodes)
+            log(f"power loss n{victim}")
+            cluster.lose_power(victim)
+            await asyncio.sleep(rng.uniform(1, 4))
+            cluster.start(victim)
+        elif fault == "power-loss-two":
+            victims = rng.sample(nodes, 2)
+            log(f"power loss n{victims[0]} n{victims[1]}")
+            for v in victims:
+                cluster.lose_power(v)
+            await asyncio.sleep(rng.uniform(1, 3))
+            for v in victims:
+                cluster.start(v)
+        elif fault == "kill":
             victim = rng.choice(nodes)
             log(f"kill -9 n{victim}")
             cluster.kill(victim)
@@ -602,7 +696,10 @@ async def run(args):
     def log(message):
         print(f"[{time.monotonic() - started:6.1f}s] {message}", flush=True)
 
-    cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership)
+    if args.power_loss and not args.lazyfs:
+        raise SystemExit("--power-loss needs --lazyfs PATH")
+    cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
+                      os.path.abspath(args.lazyfs) if args.power_loss else None)
     if args.membership:
         with open(cluster.membership_file, "w") as handle:
             handle.write("1 2 3 4\n")
@@ -630,7 +727,13 @@ async def run(args):
                 log(f"membership target {voters}")
                 cluster.set_voters(voters)
         tasks.append(asyncio.create_task(membership()))
-    await asyncio.gather(*tasks)
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # Never leave servers or mounts behind.
+        cluster.stop_all()
+        cluster.unmount_all()
+        raise
     membership_done = True
     if final_voters:
         wanted = "Membership: voters " + ",".join(map(str, final_voters)) + " active"
@@ -641,6 +744,7 @@ async def run(args):
         membership_done = any(line == wanted for _, line in cluster.membership_lines())
     cluster.check_alive("after the run")
     cluster.stop_all()
+    cluster.unmount_all()
     for i, proc in cluster.procs.items():
         if proc.returncode not in (0, -signal.SIGTERM, -signal.SIGKILL) and i not in cluster.expected_down:
             cluster.crashes.append((i, proc.returncode, "shutdown"))
@@ -735,6 +839,8 @@ def main():
     parser.add_argument("--reads", choices=["consistent", "leader", "stale"], default="consistent")
     parser.add_argument("--idempotent", action="store_true")
     parser.add_argument("--membership", action="store_true")
+    parser.add_argument("--power-loss", action="store_true")
+    parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")
     args = parser.parse_args()
     sys.exit(asyncio.run(run(args)))
 
