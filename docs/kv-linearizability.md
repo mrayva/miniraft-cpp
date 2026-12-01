@@ -201,14 +201,39 @@ truncated state, "Invalid durable state file size/type"), and one passed: a
 server that loses all its state can also restart empty and catch up, so a run
 does not always expose missing syncs.
 
-This drops unsynced data at a process boundary on one machine. It does not
-tear individual writes, reorder writes inside a file, or model a device that
-lies about flushes; LazyFS can inject torn writes, which the harness does not
-use yet.
+`--torn-writes` (with `--power-loss`) turns about half of the single-server
+power losses into torn writes. The harness arms LazyFS's `torn-op` fault on
+the server's current durable log generation: the next write to it is split in
+two, only the first part reaches the underlying file, and LazyFS crashes,
+losing all other unsynced data. The harness then kills the server, remounts
+the same root and restarts it. Servers compact every 2000 entries in this mode
+instead of 50, so the armed log generation is still current when the next
+append arrives. If no write arrives within 5 s, a plain power loss is applied
+instead.
+
+Recovery reads the log only up to the length its manifest published and
+checks it against the manifest's checksum; anything after that (an append
+whose manifest update never happened, torn or not) is truncated, and the
+server logs `Durable log: discarded N unpublished tail bytes`. The harness
+counts these lines.
+
+Results (2026-11-30, 60 s each): seven seeds, one idempotent, passed; four
+drew 8 torn writes between them, all of which crashed LazyFS mid-record, and
+every torn server recovered and rejoined. Plain power losses also left
+unpublished tails (synced log data, unsynced manifest) in two seeds. With tail
+truncation disabled, the idempotent seed failed: servers restarted on the
+torn log crashed on their next append ("Durable log length changed before
+append").
+
+This still runs on one machine and one filesystem. It does not reorder writes
+inside a file or model a device that lies about flushes, and tears only the
+log sidecar, not snapshot or manifest files, whose replacement is atomic by
+rename.
 
 The `Linearizability` workflow's `kv-faults-power-loss` job builds LazyFS from
 a pinned commit (`3edad01`) with `fuse3` and `libfuse3-dev` and runs this mode
-for 60 s nightly and on demand, uploading server and LazyFS logs on failure.
+with `--torn-writes` for 60 s nightly and on demand, uploading server and
+LazyFS logs on failure.
 
 ## Limits
 

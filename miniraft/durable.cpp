@@ -599,6 +599,7 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
         }
     };
     bool truncateLogTail = false;
+    uint64_t logFileSize = 0;
     TFd externalLogFile;
     if (externalLog) {
         if (position != bytes.size() || Impl->LogBytes > uint64_t(INT64_MAX))
@@ -612,7 +613,8 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
         if (!S_ISREG(logInfo.st_mode) || logInfo.st_size < 0 ||
             uint64_t(logInfo.st_size) < Impl->LogBytes)
             throw std::runtime_error("External durable log size does not match its manifest");
-        truncateLogTail = uint64_t(logInfo.st_size) > Impl->LogBytes;
+        logFileSize = uint64_t(logInfo.st_size);
+        truncateLogTail = logFileSize > Impl->LogBytes;
         {
             TReadOnlyMap logMap(externalLogFile.Value);
             const auto image = logMap.Bytes();
@@ -649,9 +651,13 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
     Sync(file.Value);
     Sync(Impl->Directory.Value);
     if (truncateLogTail) {
+        // Bytes past the manifest's length were never published: an append
+        // interrupted before its manifest update, possibly torn mid-record.
         Require(ftruncate(externalLogFile.Value, off_t(Impl->LogBytes)) == 0,
             "truncate uncommitted durable log tail");
         Sync(externalLogFile.Value);
+        std::cerr << "Durable log: discarded " << (logFileSize - Impl->LogBytes)
+                  << " unpublished tail bytes\n";
     }
     RemoveOrphanedSnapshotFiles(Impl->Directory.Value, Impl->File, Impl->PublishedSnapshotFile);
     RemoveOrphanedLogFiles(Impl->Directory.Value, Impl->File,

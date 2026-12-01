@@ -149,13 +149,13 @@ jobs:
           cmake --build lazyfs/build --parallel 2
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - run: cmake --build build --target kv --parallel 2
-      - name: Power losses of five durable KV servers on LazyFS
+      - name: Power losses and torn writes of five durable KV servers on LazyFS
         env:
           SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
           SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
         run: |
-          echo "fault schedule seed: $SEED (power loss)"
-          python3 tools/faults/kv_linearizability.py --binary build/examples/kv --power-loss \
+          echo "fault schedule seed: $SEED (power loss, torn writes)"
+          python3 tools/faults/kv_linearizability.py --binary build/examples/kv --power-loss --torn-writes \
             --lazyfs "$RUNNER_TEMP/lazyfs/lazyfs/build/lazyfs" \
             --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-power-loss"
       - name: Upload server and LazyFS logs
@@ -165,6 +165,6 @@ jobs:
           name: kv-faults-power-loss
           path: |
             ${{ runner.temp }}/kv-faults-power-loss/*/server.log
-            ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs.log
+            ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs*.log
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs.out
           if-no-files-found: ignore

@@ -10,7 +10,7 @@ algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
-        [--power-loss --lazyfs PATH] [--workdir DIR] [--keep]
+        [--power-loss --lazyfs PATH [--torn-writes]] [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
 library documents as possibly stale while two leaders overlap; it is there to
@@ -38,6 +38,14 @@ power losses: the server is killed, LazyFS drops everything it had not synced
 (lazyfs::clear-cache), and the server restarts on the same mount. Data that a
 server acknowledged before syncing it is then lost, which shows up as a
 non-linearizable history or a failed recovery.
+
+--torn-writes (with --power-loss) turns half of the power losses into torn
+writes: LazyFS splits the next write to the server's current durable log into
+two parts, persists only the first and crashes, losing all other unsynced
+data. The server is killed, the mount remounted on the same root, and the
+server restarted. Servers then compact every 2000 entries instead of 50, so the
+targeted log file is not replaced before the next write reaches it. It must recover, discarding the torn tail, without losing
+acknowledged entries; refusing to start counts as a crash.
 
 Exit status 0 means every key was linearizable and no server crashed.
 Writes whose outcome is unknown (timeout, connection loss, an error that may
@@ -147,6 +155,7 @@ class Link:
 class Cluster:
     def __init__(self, binary, workdir, idempotent=False, seed=0, membership=False, lazyfs=None):
         self.lazyfs = lazyfs
+        self.torn_writes = False
         self.mounts = {}
         self.unmount_registered = False
         self.membership = membership
@@ -176,7 +185,9 @@ class Cluster:
                     handle.write(f"{'learner' if j == NODES else 'voter'} 127.0.0.1:{via}:{j}\n")
             nodes = ["--peer-config", config, "--membership-file", self.membership_file]
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
-                "--snapshots", "50", "--election-timeout-ms", "300",
+                # Torn writes target the current log file, which each
+                # compaction replaces; compact less often so it stays current.
+                "--snapshots", "2000" if self.torn_writes else "50", "--election-timeout-ms", "300",
                 *(["--idempotent"] if self.idempotent else [])]
 
     async def start_links(self):
@@ -231,6 +242,46 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         with open(fifo, "w") as handle:
             handle.write("lazyfs::clear-cache\n")
         time.sleep(0.2)
+
+    async def torn_write(self, i, log):
+        """Tear the next write to server i's durable log, then crash its LazyFS
+        mount and restart everything on the same root. Returns False if no
+        write arrived in time (an ordinary power loss is applied instead)."""
+        process, mount, fifo = self.mounts[i]
+        root = os.path.join(self.workdir, f"n{i}", "lazyfs-root")
+        logs = sorted(glob.glob(os.path.join(root, f"state.durable.{i}.log.*")),
+                      key=lambda path: int(path.rsplit(".", 1)[1]))
+        self.expected_down.add(i)
+        torn = False
+        if logs:
+            log(f"  tearing the next write to {os.path.basename(logs[-1])}")
+            with open(fifo, "w") as handle:
+                handle.write(f"lazyfs::torn-op::file={logs[-1]}::persist=1::parts=2::occurrence=1\n")
+            # LazyFS kills itself after the torn write. Wait without blocking
+            # the event loop: the clients' writes are what reach the log.
+            for _ in range(50):
+                if process.poll() is not None:
+                    torn = True
+                    break
+                await asyncio.sleep(0.1)
+        if not torn:
+            log(f"  no write to n{i}'s log in time; plain power loss instead")
+            self.lose_power(i)
+        self.resume(i)
+        self.procs[i].kill()
+        self.procs[i].wait()
+        subprocess.run(["fusermount3", "-uz", mount], capture_output=True)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        del self.mounts[i]
+        # Keep the crashed mount's LazyFS log; the new mount starts its own.
+        directory = os.path.join(self.workdir, f"n{i}")
+        previous = len(glob.glob(os.path.join(directory, "lazyfs.*.log")))
+        os.replace(os.path.join(directory, "lazyfs.log"), os.path.join(directory, f"lazyfs.{previous + 1}.log"))
+        self.mount(i)
+        return torn
 
     def unmount_all(self):
         for process, mount, _ in self.mounts.values():
@@ -549,9 +600,18 @@ async def nemesis(cluster, stats, deadline, rng, log):
         fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"])
         if cluster.lazyfs:
             fault = {"kill": "power-loss", "kill-two": "power-loss-two"}.get(fault, fault)
+            if fault == "power-loss" and cluster.torn_writes and rng.random() < 0.5:
+                fault = "torn-write"
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
         nodes = list(cluster.ports)
-        if fault == "power-loss":
+        if fault == "torn-write":
+            victim = rng.choice(nodes)
+            log(f"torn write n{victim}")
+            if await cluster.torn_write(victim, log):
+                stats.faults["torn-write applied"] = stats.faults.get("torn-write applied", 0) + 1
+            await asyncio.sleep(rng.uniform(1, 4))
+            cluster.start(victim)
+        elif fault == "power-loss":
             victim = rng.choice(nodes)
             log(f"power loss n{victim}")
             cluster.lose_power(victim)
@@ -698,8 +758,11 @@ async def run(args):
 
     if args.power_loss and not args.lazyfs:
         raise SystemExit("--power-loss needs --lazyfs PATH")
+    if args.torn_writes and not args.power_loss:
+        raise SystemExit("--torn-writes needs --power-loss")
     cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
+    cluster.torn_writes = args.torn_writes
     if args.membership:
         with open(cluster.membership_file, "w") as handle:
             handle.write("1 2 3 4\n")
@@ -801,6 +864,10 @@ async def run(args):
             f"{stats.info} unresolved, {len(stats.protocol_errors)} protocol errors")
         for problem in stats.protocol_errors[:10]:
             print(f"  protocol error {problem}")
+    if args.torn_writes:
+        discarded = [line for path in glob.glob(os.path.join(cluster.workdir, "n*", "server.log"))
+                     for line in open(path, errors="replace") if line.startswith("Durable log: discarded")]
+        log(f"recoveries that discarded an unpublished log tail: {len(discarded)}")
     if cluster.crashes:
         log(f"servers exited unexpectedly (id, status, phase): {cluster.crashes}")
         for trace in cluster.backtraces():
@@ -840,6 +907,7 @@ def main():
     parser.add_argument("--idempotent", action="store_true")
     parser.add_argument("--membership", action="store_true")
     parser.add_argument("--power-loss", action="store_true")
+    parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")
     args = parser.parse_args()
     sys.exit(asyncio.run(run(args)))
