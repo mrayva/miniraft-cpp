@@ -186,6 +186,7 @@ struct TSimulation {
     std::deque<std::string> Trace;
     bool Verbose = false;
     std::map<std::string, uint64_t> Stats;
+    std::string LastReadiness;
 
     TSimulation(uint64_t seed, const std::filesystem::path& dir)
         : Seed(seed), Rng(seed), Dir(dir), Verbose(EnvNumber("SIM_VERBOSE", 0) != 0)
@@ -378,8 +379,33 @@ struct TSimulation {
             }
             return;
         }
-        if (committed.OldVoters() == Target) return;
-        if (!raft.CheckJointConfigurationReadiness(Target).Ready()) return;
+        if (committed.OldVoters() == Target) { LastReadiness.clear(); return; }
+        const auto readiness = raft.CheckJointConfigurationReadiness(Target);
+        if (!readiness.Ready()) {
+            std::string missing;
+            auto note = [&](bool ok, const std::string& what) {
+                if (!ok) missing += (missing.empty() ? "" : ", ") + what;
+            };
+            note(readiness.HasDurableMembershipStorage, "durable membership storage");
+            note(readiness.HasStableConfiguration, "stable configuration");
+            note(readiness.HasCommittedCurrentTermEntry, "committed current-term entry");
+            note(readiness.ChangesVoterSet, "changes voter set");
+            note(readiness.HasLogCapacity, "log capacity");
+            note(readiness.MissingPeerTargets.empty(), "peer targets " + List(readiness.MissingPeerTargets));
+            note(readiness.AddedVotersWithoutCommitAck.empty(),
+                "commit ack from " + List(readiness.AddedVotersWithoutCommitAck));
+            note(readiness.AddedVotersWithoutSnapshotInstallSupport.empty(),
+                "snapshot support of " + List(readiness.AddedVotersWithoutSnapshotInstallSupport));
+            note(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport.empty(),
+                "application snapshot support of " + List(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport));
+            note(readiness.VotersWithoutJointConsensusSupport.empty(),
+                "joint consensus support of " + List(readiness.VotersWithoutJointConsensusSupport));
+            note(readiness.HasOldSideJointElectionFenceQuorum, "old-side fence quorum");
+            LastReadiness = "n" + std::to_string(id) + " not ready for " + List(Target) + ": " +
+                (missing.empty() ? "other" : missing);
+            return;
+        }
+        LastReadiness.clear();
         Guard(id, "ProposeJointConfiguration", [&] {
             raft.ProposeJointConfiguration(Target);
             ++Stats["proposed"];
@@ -480,6 +506,23 @@ struct TSimulation {
                 out << " pending " << List(configuration.Latest.OldVoters()) << "->" << List(configuration.Latest.NewVoters())
                     << " @" << configuration.Latest.ConfigurationIndex() << "/" << configuration.Latest.ConfigurationTerm();
             out << "\n";
+            if (node.Raft->CurrentStateName() == EState::LEADER) {
+                const auto* volatileState = node.Raft->GetVolatileState();
+                auto value = [](const auto& map, uint32_t peer) -> std::string {
+                    const auto it = map.find(peer);
+                    return it == map.end() ? "-" : std::to_string(it->second);
+                };
+                out << "     peers (match/commit ack/last sent/last acked):";
+                for (uint32_t peer = 1; peer <= NodeCount; ++peer) {
+                    if (peer == id) continue;
+                    out << " n" << peer << " " << value(volatileState->MatchIndex, peer) << "/"
+                        << value(volatileState->CommitAckIndex, peer) << "/"
+                        << value(volatileState->LastSentSeqno, peer) << "/"
+                        << value(volatileState->ReadAckSeqno, peer)
+                        << (node.Raft->IsLearnerCommitAcknowledged(peer) ? " ack" : "");
+                }
+                out << "\n";
+            }
             if (const auto snapshot = node.State->GetSnapshot()) {
                 out << "     snapshot " << snapshot->Index << "/" << snapshot->Term << " config " << List(snapshot->Voters);
                 if (snapshot->IsJoint()) out << "->" << List(snapshot->JointVoters);
@@ -495,7 +538,10 @@ struct TSimulation {
 
     std::string Report() {
         std::ostringstream out;
-        out << "seed " << Seed << " step " << Step << ": " << Checker.Failure << "\n" << Describe()
+        out << "seed " << Seed << " step " << Step << ": " << Checker.Failure << "\n" << Describe();
+        if (!LastReadiness.empty()) out << "  last readiness: " << LastReadiness << "\n";
+        out << "  in flight: " << Network.size() << " messages\n";
+        out
             << "last actions:\n";
         for (const auto& line : Trace) out << "  " << line << "\n";
         out << "rerun: SIM_FIRST_SEED=" << Seed << " SIM_SEEDS=1 SIM_VERBOSE=1\n";
@@ -568,8 +614,13 @@ struct TSimulation {
         const auto deadline = Now + std::chrono::seconds(120);
         while (Now < deadline && Checker.Failure.empty()) {
             ++Step;
-            for (size_t i = 0; i < 64 && !Network.empty(); ++i) Deliver(Random(Network.size()));
+            // A healthy network: everything sent in a tick arrives within it,
+            // so a reconciling leader sees its peers' latest answers. (With
+            // a heartbeat always in flight to some peer, readiness, which
+            // needs every added voter to have answered the latest request,
+            // could never be reached.)
             TickAll();
+            for (size_t i = 0; i < 4096 && !Network.empty(); ++i) Deliver(Random(Network.size()));
             for (auto id : Leaders()) Reconcile(id);
             CheckInvariants();
             if (!finalIndex) {
@@ -633,7 +684,7 @@ void test_randomized_cluster_simulation(void**) {
     std::map<std::string, uint64_t> totals;
     uint64_t failures = 0, livenessFailures = 0;
     // Seeds that found bugs now fixed; they must also recover.
-    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81};
+    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153};
     std::vector<uint64_t> schedule(regressionSeeds.begin(), regressionSeeds.end());
     for (uint64_t seed = first; seed < first + seeds; ++seed)
         if (!regressionSeeds.contains(seed)) schedule.push_back(seed);

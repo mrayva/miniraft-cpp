@@ -116,16 +116,28 @@ under ASan and UBSan, with the seed range moving with the run number.
   (`test_removed_voter_votes_for_new_voters_until_they_learn_the_removal`).
   Clusters that did not recover fell from 106 to 101 of 3000 seeds.
 
-The seeds behind fixed bugs (5, 6, 18, 35, 81) run in every test run and
-must recover.
+- **Fixed in the simulation: a leader never became ready to add voters.**
+  `CheckJointConfigurationReadiness` requires every added voter to have
+  answered the leader's latest request. The final phase delivered messages
+  only on the next tick, after the leader had reconciled, so with heartbeats
+  to different peers in different ticks some peer always had one in flight,
+  and seeds such as 153 never proposed their target. The final phase now
+  delivers everything sent in a tick before reconciling, like a healthy
+  network. A deployment whose round trip is a large part of the heartbeat
+  interval could see the same starvation; the KV harness has not. A failure
+  report now shows the readiness checks the leader last failed and its
+  per-peer acknowledgement state. Clusters that did not recover fell from 101
+  to 76 of 3000 seeds.
 
-Still open, reported as liveness failures (101 of 3000 seeds):
+The seeds behind fixed bugs (5, 6, 18, 35, 81, 153) run in every test run
+and must recover.
 
-- **Not yet classified.** Most of the rest: some clusters have caught up
-  but the leader never proposes the target configuration (seed 153: a single
-  voter that does not add the four others), others have a node behind a
-  snapshot or no leader with a configuration entry pending. Each needs the
-  same diagnosis as the bugs above.
+Still open, reported as liveness failures (76 of 3000 seeds):
+
+- **Not yet classified.** The rest fall into smaller groups: a node behind
+  the leader's snapshot while the leader waits for its acknowledgement (for
+  example seeds 188, 1094), no leader with a configuration entry pending
+  (546, 227), or both (443). Each needs the same diagnosis as the bugs above.
 - **A node cannot restart after voting for a joint entry's new voter.** Recovery
   accepts a stored vote only for a voter in the committed membership history,
   so a node that voted for a candidate from a pending joint entry's new set
