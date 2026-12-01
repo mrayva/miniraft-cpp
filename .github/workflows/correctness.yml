@@ -21,8 +21,12 @@ jobs:
       # ctest runs 20 seeds; run more here, with a range that moves with
       # each run. Safety violations fail; clusters that do not recover are
       # reported (see docs/simulation.md).
+      # Storage on tmpfs: the simulation syncs every write, which is slow on
+      # the runner's disk (1000 seeds took over 6 minutes there).
       - name: Randomized cluster simulation
         if: matrix.build_type == 'Release'
+        env:
+          TMPDIR: /dev/shm
         run: |
           SIM_FIRST_SEED=$(( ${{ github.run_number }} * 1000 )) SIM_SEEDS=1000 \
             build/core/test/test_simulation
@@ -41,6 +45,8 @@ jobs:
       - run: cmake --build build/full --parallel 2
       - run: ctest --test-dir build/full --output-on-failure
       - name: Randomized cluster simulation under ASan and UBSan
+        env:
+          TMPDIR: /dev/shm
         run: |
           SIM_FIRST_SEED=$(( ${{ github.run_number }} * 1000 + 500 )) SIM_SEEDS=200 \
             build/full/test/test_simulation
