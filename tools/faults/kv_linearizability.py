@@ -11,7 +11,7 @@ algorithm Porcupine uses.
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
         [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
-        [--workdir DIR] [--keep]
+        [--netem] [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
 library documents as possibly stale while two leaders overlap; it is there to
@@ -34,6 +34,15 @@ n<i>/faketime.spec. Because libfaketime applies a rate from the process start,
 the harness shifts the offset with each change, so the clock never steps back
 (it may step forward by up to 0.05 s times the rate change). A restarted
 server begins at offset 0 with its current rate.
+
+--netem runs the whole cluster in a private network namespace (the harness
+re-executes itself under `unshare -rn`, which needs no root where unprivileged
+user namespaces are allowed) and, alongside the other faults, shapes its
+loopback with tc netem: episodes of 3-8 s with a random profile (delay 1-80 ms
+with jitter, which also reorders packets, up to 5% loss, up to 2% duplication,
+up to 20% reordering), separated by 1-4 s without shaping. Every message
+between servers and clients crosses it. The episodes come from their own
+random stream, so the other faults keep their schedule.
 
 --idempotent runs the servers with --idempotent and writes through the KV
 example's idempotent protocol: each client owns a session (epoch 1), and a
@@ -697,6 +706,35 @@ async def clock_drifter(cluster, stats, deadline, rng, log):
         stats.faults["clock-drift"] = stats.faults.get("clock-drift", 0) + 1
 
 
+def netem(spec):
+    """Replace the loopback's queueing discipline: a netem profile, or none."""
+    subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], capture_output=True)
+    if spec:
+        subprocess.run(["tc", "qdisc", "add", "dev", "lo", "root", "netem", *spec.split()],
+                       check=True, capture_output=True)
+
+
+async def network_shaper(stats, deadline, rng, log):
+    """Alternate random netem profiles with unshaped intervals."""
+    while time.monotonic() < deadline - 8:
+        await asyncio.sleep(rng.uniform(1, 4))
+        delay = rng.randint(1, 80)
+        parts = [f"delay {delay}ms {rng.randint(0, delay // 2)}ms"]
+        if rng.random() < 0.6:
+            parts.append(f"loss {rng.choice([0.5, 1, 2, 5])}%")
+        if rng.random() < 0.3:
+            parts.append(f"duplicate {rng.choice([0.5, 1, 2])}%")
+        if rng.random() < 0.3:
+            parts.append(f"reorder {rng.choice([5, 10, 20])}%")
+        spec = " ".join(parts)
+        log(f"netem {spec}")
+        netem(spec)
+        stats.faults["netem"] = stats.faults.get("netem", 0) + 1
+        await asyncio.sleep(rng.uniform(3, 8))
+        netem(None)
+    netem(None)
+
+
 async def nemesis(cluster, stats, deadline, rng, log):
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(2, 4))
@@ -898,6 +936,8 @@ async def run(args):
                                         args.idempotent))
              for n in range(CLIENTS)]
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
+    if args.netem:
+        tasks.append(asyncio.create_task(network_shaper(stats, deadline, random.Random(args.seed * 131 + 3), log)))
     if cluster.clock_drift:
         tasks.append(asyncio.create_task(clock_drifter(cluster, stats, deadline, random.Random(args.seed * 31 + 7), log)))
     final_voters = None
@@ -1053,9 +1093,27 @@ def main():
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")
     parser.add_argument("--clock-drift", action="store_true")
+    parser.add_argument("--netem", action="store_true")
     parser.add_argument("--faketime", default="/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1")
     parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")
     args = parser.parse_args()
+    if args.netem:
+        if args.power_loss:
+            raise SystemExit("--netem cannot be combined with --power-loss (FUSE mounts)")
+        if os.environ.get("MINIRAFT_NETNS") != "1":
+            # A private network namespace whose loopback netem may shape: the
+            # user namespace grants CAP_NET_ADMIN over it without root.
+            os.environ["MINIRAFT_NETNS"] = "1"
+            try:
+                os.execvp("unshare", ["unshare", "-rn", sys.executable, *sys.argv])
+            except OSError as error:
+                raise SystemExit(f"--netem needs unshare: {error}")
+        subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+        try:
+            netem("delay 1ms")
+            netem(None)
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(f"--netem: tc netem is not usable here: {error.stderr.decode().strip()}")
     sys.exit(asyncio.run(run(args)))
 
 

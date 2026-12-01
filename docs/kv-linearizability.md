@@ -289,9 +289,33 @@ every server.
 The `kv-faults` job's `clock-skew` and `clock-drift` matrix entries run these
 modes nightly with libfaketime from Ubuntu's `libfaketime` package.
 
+## Network delay, loss and reordering
+
+`--netem` runs the cluster in a private network namespace and shapes its
+loopback with `tc netem` while the other faults go on. The harness re-executes
+itself under `unshare -rn`: the user namespace gives it `CAP_NET_ADMIN` over
+the new network namespace, so no root is needed where unprivileged user
+namespaces are allowed. Episodes of 3-8 s apply a random profile (delay
+1-80 ms with up to half of it as jitter, which also reorders packets; up to 5%
+loss, 2% duplication, 20% reordering), with 1-4 s unshaped in between. Every
+packet between servers, proxies and clients crosses the shaped loopback, so
+TCP sees real retransmissions, reordering and duplicated segments. Episodes
+come from their own random stream; the other faults keep their schedule. The
+mode does not combine with `--power-loss`.
+
+Results (2026-11-30, 60 s each): four seeds, one idempotent and one with
+`--reads leader`, passed with 6-7 netem episodes each. Throughput fell to
+roughly half (5,700-8,400 successful operations against about 15,000 without
+shaping), and terms reached 6-8.
+
+The `kv-faults` job's `netem` matrix entry runs this mode nightly. GitHub's
+Ubuntu runners restrict unprivileged user namespaces through AppArmor, so
+that entry lifts the restriction and loads `sch_netem` first.
+
 ## Limits
 
-One machine, so no real packet loss or delay, and clock skew only as
+One machine, so network faults only as netem on one shared loopback (the same
+profile for every link at a time), and clock skew only as
 per-process rates between 0.5 and 2 (fixed or changing); partitions are
 clean cuts of local proxies, and power loss is simulated only with `--power-loss`
 (LazyFS). Default and idempotent writes, consistent reads, restarts from

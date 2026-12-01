@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000)
+        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000)
         default: ""
 permissions:
   contents: read
@@ -69,6 +69,9 @@ jobs:
           - mode: clock-drift
             flags: --clock-drift
             offset: 1100000
+          - mode: netem
+            flags: --netem
+            offset: 1300000
     steps:
       - uses: actions/checkout@v7
         with:
@@ -76,6 +79,17 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev gdb libfaketime
       # Leave cores in each server's directory, where the harness runs gdb on them.
       - run: sudo sysctl -w kernel.core_pattern=core
+      # --netem shapes the loopback of a private network namespace from an
+      # unprivileged user namespace, which Ubuntu's AppArmor policy forbids by
+      # default, and needs the netem queueing discipline.
+      - name: Allow unprivileged user namespaces and load sch_netem
+        if: matrix.mode == 'netem'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo modprobe sch_netem || {
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem
+          }
+          unshare -rn sh -c 'ip link set lo up && tc qdisc add dev lo root netem delay 1ms && tc qdisc show dev lo'
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - run: cmake --build build --target kv --parallel 2
       - name: Kill, pause and partition five durable KV servers (${{ matrix.mode }})
