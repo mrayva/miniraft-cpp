@@ -242,8 +242,8 @@ under ASan and UBSan, with the seed range moving with the run number.
   no safety violation.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443,
-475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 5188, 6517) run in every
-test run and must recover.
+475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 5188, 6517, 7933, 10323)
+run in every test run and must recover.
 
 - **Fixed: elections used the committed joint configuration while its
   stable successor was pending.** In seed 1164 the only remaining voter,
@@ -295,10 +295,17 @@ the election-rule change, it fixed 7 and introduced 11.
   apply (`test_committed_joint_follows_history_past_its_stable_successor`).
   12 of the 10,000 further seeds do not recover (was 22, and 20 before the
   election-rule change), and 1 of 3000; no safety violation.
+- **Fixed: the same with the joint entry still pending.** The last two
+  introduced stalls (seeds 7933, 10323) had the joint entry pending rather
+  than committed. When an image's history names a pending joint entry, the
+  probe already treats it as committed; it now also lets the history checks
+  run from it, so the history may report it finalized and later changes
+  (`test_pending_joint_follows_history_past_its_stable_successor`). No stall
+  introduced by the election-rule change remains; 9 of the 10,000 further
+  seeds do not recover, all of which also failed before it.
 
-Still open, reported as liveness failures (1 of 3000 seeds and 12 of a further
-10,000, about 0.1%), including two the election-rule change introduced
-(7933, 10323: a node with a pending stable entry behind a snapshot), in
+Still open, reported as liveness failures (1 of 3000 seeds and 9 of a further
+10,000, under 0.1%), in
 small groups not yet diagnosed, each needing the same kind of diagnosis as the
 bugs above.
 

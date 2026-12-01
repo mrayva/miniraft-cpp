@@ -781,10 +781,12 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     if (pendingConfiguration && committedConfiguration &&
         pendingConfiguration->ConfigurationIndex() > committedConfiguration->ConfigurationIndex() &&
         index > pendingConfiguration->ConfigurationIndex()) {
-        const bool pendingStable = !pendingConfiguration->IsJoint();
+        // Its history may also report the pending joint entry finalized and
+        // later changes (randomized simulation, seed 7933); the history paths
+        // then anchor at the entry's identity too (see CompleteJointFromHistory).
         const auto asCommitted = ProbeSnapshotMetadata(prefix, totalBytes, index, term,
             ConfigurationVoterUnion(*pendingConfiguration), nullptr, pendingConfiguration, nullptr,
-            false, pendingStable && allowStaleStoreMembershipRecovery, leaderId, receiverId, followedLeader);
+            false, allowStaleStoreMembershipRecovery, leaderId, receiverId, followedLeader);
         if (!asCommitted.Complete || asCommitted.Supported) return asCommitted;
     }
     if (prefix.size() < 8) return {false, false, 8};
@@ -5304,7 +5306,9 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         // CompleteJointFromHistory).
         const auto completedJoint = !pendingConfiguration
             ? CompleteJointFromHistory(Configuration->Committed, snapshot.ConfigurationTransitions)
-            : std::nullopt;
+            : pendingConfiguration->IsJoint() && snapshot.Index > pendingConfiguration->ConfigurationIndex()
+                ? CompleteJointFromHistory(*pendingConfiguration, snapshot.ConfigurationTransitions)
+                : std::nullopt;
         const TConfigurationHistory* lineageBase = completedJoint ? &*completedJoint :
             !pendingConfiguration ? &Configuration->Committed :
             !pendingConfiguration->IsJoint() && snapshot.Index > pendingConfiguration->ConfigurationIndex()
