@@ -1845,9 +1845,10 @@ void TRaft::RefreshConfiguration(uint64_t commitIndex) {
         quorum.emplace(quorumConfiguration->OldVoters());
         minVotes = int(quorumConfiguration->OldVoters().size() / 2 + 1);
     }
+    std::vector<uint32_t> missingTargets;
     for (auto id : voters)
-        if (id != Id && !Nodes.contains(id))
-            throw std::invalid_argument("Active configuration has no replication target for a voter");
+        if (id != Id && !Nodes.contains(id)) missingTargets.push_back(id);
+    if (!missingTargets.empty()) throw TMissingReplicationTargets(std::move(missingTargets));
 
     std::vector<uint32_t> learners;
     if (!std::binary_search(voters.begin(), voters.end(), Id)) learners.push_back(Id);

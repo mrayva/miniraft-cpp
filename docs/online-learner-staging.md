@@ -84,7 +84,13 @@ learner catch-up or proposing a voter change. Reload rejects bootstrap role
 edits, removal of an active voter (including either side of a pending joint
 configuration), address reassignment across node IDs, and local listener
 changes. Commit the stable voter configuration without a removed node before
-retiring its endpoint. Restart a node to change its own listener. Endpoint
+retiring its endpoint. A server that was down during the removal may restart
+with the new peer config while its own log still has the removed node as a
+voter; it then starts with an unreachable placeholder for that voter, logs
+`Peer config has no endpoint for voter N of the local configuration`, and
+learns the newer configuration by replication. If it is running instead, it
+rejects the reload until it has caught up; send `SIGHUP` again. Restart a node
+to change its own listener. Endpoint
 reload is local to each process; it does not distribute or persist addresses.
 
 Each process validates the file and creates replacement endpoints before

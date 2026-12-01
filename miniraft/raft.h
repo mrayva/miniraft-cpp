@@ -516,6 +516,17 @@ struct TCompactionMembershipReadiness {
     }
 };
 
+// The local active configuration names voters that have no replication
+// target. Ids lists them, so an embedding application can supply endpoints, or
+// placeholders, and construct again: TRaft writes no state before this check.
+class TMissingReplicationTargets : public std::invalid_argument {
+public:
+    explicit TMissingReplicationTargets(std::vector<uint32_t> ids)
+        : std::invalid_argument("Active configuration has no replication target for a voter")
+        , Ids(std::move(ids)) {}
+    std::vector<uint32_t> Ids;
+};
+
 class TRaftLogCapacityExceeded : public std::runtime_error {
 public:
     TRaftLogCapacityExceeded() : std::runtime_error("Uncommitted Raft log capacity exceeded") {}

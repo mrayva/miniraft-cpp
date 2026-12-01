@@ -175,6 +175,42 @@ history take 119 s to check. Such a write whose value no read returned is now
 left out of the search (placing it after everything else is always possible,
 so the verdict does not change); the same run then checked in under a second.
 
+### Longer schedule
+
+`--membership-long` (use `--seconds 70`) runs, under the same faults:
+promote learner 5 (10 s), demote voter 1 to a learner (20 s), demote voter 4
+(30 s), then remove learner 4 once voters 2,3,5 are active, re-promote learner
+1 (40 s), and finally demote voter 3 and, 0.3 s later, re-promote it, so the
+second target arrives while the first transition is in progress.
+
+Removing learner 4 means stopping it, rewriting every peer config without it
+and sending `SIGHUP`. Server n1 is kept down from just before the 2,3,5 change
+until then, so it restarts with a peer config that lacks 4 while its own log
+still has 4 as a voter. A running server in the same position rejects the
+reload ("cannot remove active voter 4"); the harness signals it again every
+2 s until it accepts. The run fails unless voters 1,2,3,5 become active after
+the back-to-back pair, learner 4 was removed, no server's latest reload
+failed, and at least one restart started with a placeholder for 4.
+
+The first runs found that such a restart aborted: `TRaft` requires a
+replication target for every voter in the local configuration, and the peer
+config no longer had one, so the server could never start to learn the newer
+configuration. `TRaft` now throws `TMissingReplicationTargets`, which lists
+the voters, and `kv` gives each an unreachable placeholder (logging "Peer config
+has no endpoint for voter N of the local configuration; it stays unreachable")
+and constructs again; nothing is written to the state before that check.
+
+Results (2026-11-30, 70 s each): with these changes, seeds 1-7 (one idempotent,
+one with `--netem`) passed in at least one run. In most, the leader proposed
+the first change of the back-to-back pair, finalized it and proposed the
+second; in some it transferred leadership in between. One run of seed 1 found
+a liveness bug and failed: two followers kept an uncommitted joint entry from
+a deposed term-5 leader (index 4924, `[2,3,5] -> [1,2,3,5]`), the term-8 leader
+had compacted past it, and the followers rejected its snapshot forever,
+because `ProbeSnapshotMetadata` accepts a snapshot reaching a locally pending
+configuration entry only if it describes exactly that entry. The mode is not
+in CI until that is fixed.
+
 ## Power loss
 
 `--power-loss --lazyfs PATH` puts each server's working directory, which holds

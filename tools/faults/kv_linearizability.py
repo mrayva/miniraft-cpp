@@ -61,6 +61,20 @@ promotes node 5 after 12 s and removes voter 1 after 32 s, by rewriting the
 shared --membership-file and sending SIGUSR1 to every running server. The run
 fails unless a server reports the final voter set active within 30 s of the end.
 
+--membership-long runs a longer schedule (use --seconds 70 or more): promote
+learner 5 at 10 s, demote voter 1 to a learner at 20 s, demote voter 4 at
+30 s and, once voters 2,3,5 are active, remove learner 4 (stop it, rewrite
+every peer config without it, SIGHUP); re-promote learner 1 at 40 s; at 52 s
+demote voter 3 and 0.3 s later re-promote it, so the second target lands
+while the first transition is in progress. A server that lags behind the removal rejects the
+reload (its log still has 4 as a voter) and is signalled again every 2 s; one
+that restarts meanwhile starts with an unreachable placeholder for 4; n1 is
+kept down from just before the 2,3,5 change until 4 is retired, so at least
+one restart must take that path. It fails
+unless voters 1,2,3,5 become active after that pair, learner 4 was removed and
+no server's latest reload failed; it reports which earlier targets became active and the status lines
+logged since the pair.
+
 --power-loss puts each server's working directory, where its durable state
 lives, on its own LazyFS mount (https://github.com/dsrhaslab/lazyfs; --lazyfs
 names the binary, with libpcache next to its build directory). Kills become
@@ -208,6 +222,9 @@ class Cluster:
         self.procs = {}
         self.expected_down = set()
         self.paused = set()
+        self.retired = set()  # Removed from the cluster during the run.
+        self.held = set()  # Kept down; the nemesis must not restart them.
+        self.pending_reload = set()
         self.crashes = []
 
     def args(self, i):
@@ -216,13 +233,7 @@ class Cluster:
             via = port if j == i else self.links[(i, j)].port
             nodes += ["--node", f"127.0.0.1:{via}:{j}"]
         if self.membership:
-            # Voters 1-4 and learner 5, each reached through this node's proxies.
-            config = os.path.join(self.workdir, f"n{i}", "peers.conf")
-            with open(config, "w") as handle:
-                for j, port in self.ports.items():
-                    via = port if j == i else self.links[(i, j)].port
-                    handle.write(f"{'learner' if j == NODES else 'voter'} 127.0.0.1:{via}:{j}\n")
-            nodes = ["--peer-config", config, "--membership-file", self.membership_file]
+            nodes = ["--peer-config", self.write_peer_config(i), "--membership-file", self.membership_file]
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
                 # Torn writes target the current log file, which each
                 # compaction replaces; compact less often so it stays current.
@@ -332,6 +343,8 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         self.mounts.clear()
 
     def start(self, i):
+        if i in self.retired or i in self.held:
+            return  # Removed, or held down by the membership schedule.
         directory = os.path.join(self.workdir, f"n{i}")
         os.makedirs(directory, exist_ok=True)
         if self.lazyfs and i not in self.mounts:
@@ -434,6 +447,48 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
                     best = (i, term)
         return best[0] if best else None
 
+    def write_peer_config(self, i):
+        """Server i's peer config: bootstrap voters 1-4 and learner 5, each
+        reached through i's proxies, without retired nodes."""
+        config = os.path.join(self.workdir, f"n{i}", "peers.conf")
+        with open(config + ".tmp", "w") as handle:
+            for j, port in self.ports.items():
+                if j in self.retired and j != i:
+                    continue
+                via = port if j == i else self.links[(i, j)].port
+                handle.write(f"{'learner' if j == NODES else 'voter'} 127.0.0.1:{via}:{j}\n")
+        os.replace(config + ".tmp", config)
+        return config
+
+    def retire(self, j):
+        """Remove non-voter j for good: stop it, drop its endpoint from every
+        peer config and tell the running servers to reload (SIGHUP)."""
+        self.retired.add(j)
+        self.kill(j)
+        for i, proc in self.procs.items():
+            if i in self.retired:
+                continue
+            self.write_peer_config(i)
+            if proc.poll() is None and i not in self.paused:
+                os.kill(proc.pid, signal.SIGHUP)
+            elif proc.poll() is None:
+                self.pending_reload.add(i)  # Paused: signal on resume.
+
+    def reload_status(self, i):
+        """'ok' or 'failed' for server i's latest peer config reload, or None."""
+        status = None
+        with open(os.path.join(self.workdir, f"n{i}", "server.log"), errors="replace") as handle:
+            for line in handle:
+                if line.startswith("Reloaded peer config"):
+                    status = "ok"
+                elif line.startswith("Peer config reload failed"):
+                    status = "failed"
+        return status
+
+    def active(self):
+        """Server ids that faults and clients may use."""
+        return [i for i in self.ports if i not in self.retired]
+
     def set_voters(self, voters):
         """Publish a target voter set and tell every running server to read it."""
         temporary = self.membership_file + ".tmp"
@@ -444,11 +499,18 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             if proc.poll() is None:
                 os.kill(proc.pid, signal.SIGUSR1)
 
-    def membership_lines(self):
+    def log_sizes(self):
+        return {i: os.path.getsize(os.path.join(self.workdir, f"n{i}", "server.log")) for i in self.ports}
+
+    def membership_lines(self, since=None):
+        """Each server's "Membership: ..." status lines, only those logged after
+        `since` (log sizes from log_sizes()) when given."""
         lines = []
         for i in self.ports:
             path = os.path.join(self.workdir, f"n{i}", "server.log")
             with open(path, errors="replace") as handle:
+                if since:
+                    handle.seek(since.get(i, 0))
                 for line in handle:
                     if line.startswith("Membership: ") and not line.startswith("Membership: waiting"):
                         lines.append((i, line.strip()))
@@ -471,6 +533,9 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             self.paused.discard(i)
             if self.procs[i].poll() is None:
                 os.kill(self.procs[i].pid, signal.SIGCONT)
+                if i in self.pending_reload:
+                    os.kill(self.procs[i].pid, signal.SIGHUP)
+        self.pending_reload.discard(i)
 
     def partition(self, group):
         for (i, j), link in self.links.items():
@@ -584,7 +649,7 @@ class Session:
         attempts = 0
         while time.monotonic() < give_up:
             attempts += 1
-            node = rng.choice(list(cluster.ports))
+            node = rng.choice(cluster.active())
             self.cookie = (self.cookie + 1) & 0xffffffff
             frame = struct.pack("<IIIIQQQQII", IDEMPOTENT_REQUEST, 56 + len(payload), 1, 0,
                                 *identity, 1, self.cookie) + payload
@@ -629,7 +694,7 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags, idemp
     sequence = 0
     while time.monotonic() < deadline:
         if connection is None:
-            node = rng.choice(list(cluster.ports))
+            node = rng.choice(cluster.active())
             try:
                 connection = await asyncio.wait_for(
                     asyncio.open_connection("127.0.0.1", cluster.ports[node]), 1)
@@ -813,7 +878,7 @@ async def nemesis(cluster, stats, deadline, rng, log):
             elif fault == "power-loss" and cluster.torn_writes and rng.random() < 0.5:
                 fault = "torn-write"
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
-        nodes = list(cluster.ports)
+        nodes = cluster.active()
         if fault == "torn-write":
             victim = rng.choice(nodes)
             log(f"torn write n{victim}")
@@ -970,6 +1035,8 @@ async def run(args):
         raise SystemExit("--power-loss needs --lazyfs PATH")
     if args.torn_writes and not args.power_loss:
         raise SystemExit("--torn-writes needs --power-loss")
+    if args.membership_long:
+        args.membership = True
     cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
     cluster.torn_writes = args.torn_writes
@@ -1008,7 +1075,70 @@ async def run(args):
     if cluster.clock_drift:
         tasks.append(asyncio.create_task(clock_drifter(cluster, stats, deadline, random.Random(args.seed * 31 + 7), log)))
     final_voters = None
-    if args.membership:
+    learner_removed = None  # Set by the long schedule's learner removal.
+    final_since = None  # Log sizes when the final target was written.
+
+    def reached(voters, since=None):
+        wanted = "Membership: voters " + ",".join(map(str, voters)) + " active"
+        return any(line == wanted for _, line in cluster.membership_lines(since))
+
+    if args.membership_long:
+        # Promote, demote twice, remove the demoted learner, then two changes
+        # back to back; the leader reconciles towards the newest target.
+        schedule = [(10, [1, 2, 3, 4, 5]), (20, [2, 3, 4, 5]), (30, [2, 3, 5]),
+                    (40, [1, 2, 3, 5]), (52, [1, 2, 5]), (52.3, [1, 2, 3, 5])]
+        final_voters = schedule[-1][1]
+        learner_removed = False
+
+        reload_retries = 0
+
+        async def retry_reloads():
+            """A lagging server rejects the reload while its own log still has
+            4 as a voter; signal it again until it accepts."""
+            nonlocal reload_retries
+            while time.monotonic() < deadline:
+                await asyncio.sleep(2)
+                for i in cluster.active():
+                    proc = cluster.procs.get(i)
+                    if proc and proc.poll() is None and i not in cluster.paused and \
+                            cluster.reload_status(i) == "failed":
+                        os.kill(proc.pid, signal.SIGHUP)
+                        reload_retries += 1
+
+        async def membership():
+            nonlocal learner_removed, final_since
+            retrier = None
+            for step, (delay, voters) in enumerate(schedule):
+                await asyncio.sleep(max(0, start + delay - time.monotonic()))
+                if step == len(schedule) - 2:
+                    final_since = cluster.log_sizes()  # The back-to-back pair starts here.
+                if voters == [2, 3, 5]:
+                    # Keep n1 down through the removal so it restarts with a
+                    # peer config lacking 4 while its log still has 4 as a voter.
+                    log("membership: n1 down through the removal of 4")
+                    cluster.held.add(1)
+                    cluster.kill(1)
+                log(f"membership target {voters}")
+                cluster.set_voters(voters)
+                if voters == [2, 3, 5]:
+                    # Retire learner 4 once the configuration without it commits.
+                    wait_until = start + schedule[3][0] - 1
+                    while time.monotonic() < wait_until and not reached(voters):
+                        await asyncio.sleep(0.5)
+                    if reached(voters):
+                        log("membership: retiring learner 4 (peer configs without it, SIGHUP)")
+                        cluster.retire(4)
+                        learner_removed = True
+                        retrier = asyncio.create_task(retry_reloads())
+                    else:
+                        log("membership: voters [2, 3, 5] not active in time; learner 4 not removed")
+                    cluster.held.discard(1)
+                    log("membership: restarting n1")
+                    cluster.start(1)
+            if retrier:
+                await retrier
+        tasks.append(asyncio.create_task(membership()))
+    elif args.membership:
         final_voters = [2, 3, 4, 5]
 
         async def membership():
@@ -1026,12 +1156,14 @@ async def run(args):
         raise
     membership_done = True
     if final_voters:
-        wanted = "Membership: voters " + ",".join(map(str, final_voters)) + " active"
+        # The long schedule's final set also occurred earlier: count only
+        # status lines logged since its back-to-back pair was written.
+        since = final_since if args.membership_long else None
         done_by = time.monotonic() + 30
-        while time.monotonic() < done_by and not any(line == wanted for _, line in cluster.membership_lines()):
+        while time.monotonic() < done_by and not reached(final_voters, since):
             cluster.set_voters(final_voters)  # Reach servers restarted since.
             await asyncio.sleep(1)
-        membership_done = any(line == wanted for _, line in cluster.membership_lines())
+        membership_done = reached(final_voters, since)
     cluster.check_alive("after the run")
     if cluster.clock_rates:
         cluster.check_faketime()  # Also covers servers restarted during the run.
@@ -1135,6 +1267,24 @@ async def run(args):
                 seen.add((i, line))
                 print(f"  n{i} {line}")
         log(f"membership {'reached' if membership_done else 'DID NOT reach'} voters {final_voters}")
+        if args.membership_long:
+            log("membership targets reached: " + ", ".join(
+                f"{voters} {'yes' if reached(voters) else 'no'}" for _, voters in schedule[:-2]))
+            pair = sorted({line for _, line in cluster.membership_lines(final_since)
+                           if not line.startswith("Membership: not ready")})
+            log("back-to-back [1, 2, 5] then [1, 2, 3, 5]: " + "; ".join(
+                line.removeprefix("Membership: ") for line in pair))
+            logs = {i: open(os.path.join(workdir, f"n{i}", "server.log"), errors="replace").read()
+                    for i in cluster.ports}
+            reloads = sorted(i for i, text in logs.items() if "\nReloaded peer config" in text)
+            rejected = sum(text.count("Peer config reload failed") for text in logs.values())
+            still_failed = sorted(i for i in cluster.active() if cluster.reload_status(i) == "failed")
+            placeholders = sum(text.count("stays unreachable") for text in logs.values())
+            log(f"learner 4 {'removed' if learner_removed else 'NOT removed'}; peer config reloaded on "
+                f"{reloads}; {rejected} reloads rejected while lagging, {reload_retries} retries, "
+                f"still failing on {still_failed}; {placeholders} restarts with an unreachable voter placeholder")
+            if not learner_removed or still_failed or not placeholders:
+                membership_done = False
     torn_ok = not args.torn_writes or stats.faults.get("torn-write applied", 0) > 0
     link_episodes = stats.faults.get("netem links", 0) + stats.faults.get("netem one-way", 0)
     if args.netem:
@@ -1163,6 +1313,7 @@ def main():
     parser.add_argument("--reads", choices=["consistent", "leader", "stale"], default="consistent")
     parser.add_argument("--idempotent", action="store_true")
     parser.add_argument("--membership", action="store_true")
+    parser.add_argument("--membership-long", action="store_true")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")

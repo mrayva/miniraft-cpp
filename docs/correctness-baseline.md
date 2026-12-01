@@ -112,10 +112,15 @@ is separate from hosted GitHub Actions results.
   fixed or changing clock rate between 0.5 and 2 with libfaketime and pass;
   clocks that stall or step backwards are out of scope for `steady_clock`, and
   no read path depends on time, so there is no lease to break.
-* Broader membership schedules in real processes. The KV fault harness promotes
-  a learner and removes a voter (including the leader, through leadership
-  transfer) under faults; learner removal, repeated and back-to-back changes
-  are covered by deterministic tests only.
+* Snapshot catch-up past a divergent pending configuration entry. A follower
+  holding an uncommitted configuration entry from a deposed leader rejects
+  every snapshot from the new leader that covers it, unless the snapshot
+  describes that exact entry, so once the leader has compacted past it the
+  follower never catches up (found by the KV fault harness's
+  `--membership-long` mode; not yet fixed).
+* Broader membership schedules in CI. `--membership-long` (promotion,
+  demotions, learner removal with lagging and restarting servers, and a
+  back-to-back pair) runs locally only until the item above is fixed.
 * Multi-machine networks: real NICs, routes and MTUs (the KV fault harness's
   `--netem` mode shapes one loopback, per link and direction, including
   one-way loss), load, backpressure and operational APIs.

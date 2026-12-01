@@ -316,6 +316,14 @@ static void RequestMembershipReload(int) {
     MembershipReloadRequested = 1;
 }
 
+// Stands in for a voter of the local configuration that the peer config no
+// longer lists: messages to it are dropped.
+struct TUnreachableNode : INode {
+    void Send(TMessageHolder<TMessage>) override {}
+    bool TrySend(TMessageHolder<TMessage>) override { return false; }
+    void Drain() override {}
+};
+
 // The target voter set: node IDs separated by spaces, commas or newlines;
 // '#' starts a comment.
 static std::vector<uint32_t> LoadMembershipTarget(const std::string& path) {
@@ -751,7 +759,27 @@ int main(int argc, char** argv) {
             if (durable) state = std::make_shared<TDurableState>("state", myHost.Id);
             else state = std::make_shared<TDiskState>("state", myHost.Id);
         }
-        auto raft = std::make_shared<TRaft>(state, myHost.Id, nodes, learners, logLimits);
+        // A server that was down while a voter was removed may restart with a
+        // peer config that no longer lists it while its own log still has the
+        // removal pending. Give such voters an unreachable placeholder so the
+        // server starts and learns the newer configuration by replication.
+        std::shared_ptr<TRaft> raft;
+        for (;;) {
+            try {
+                raft = std::make_shared<TRaft>(state, myHost.Id, nodes, learners, logLimits);
+                break;
+            } catch (const TMissingReplicationTargets& missing) {
+                bool added = false;
+                for (const auto voter : missing.Ids) {
+                    if (nodes.contains(voter)) continue;
+                    nodes[voter] = std::make_shared<TUnreachableNode>();
+                    added = true;
+                    std::cerr << "Peer config has no endpoint for voter " << voter
+                              << " of the local configuration; it stays unreachable\n";
+                }
+                if (!added) throw;
+            }
+        }
         std::shared_ptr<TSnapshotStore> snapshots;
         uint64_t savedSnapshot = state->SnapshotIndex;
         if (snapshotInterval) {

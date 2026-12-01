@@ -4959,6 +4959,48 @@ void test_restart_after_membership_removal_needs_only_active_endpoints(void**) {
     }
 #endif
 }
+void test_restart_with_pending_removal_reports_missing_endpoints(void**) {
+#ifdef __linux__
+    // A replica that was down during a removal: its joint entry committed but
+    // the stable successor did not, so removed voter 2 is still active here.
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-pending-removal-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    const auto name = (dir / "raft").string();
+    {
+        auto state = std::make_shared<TDurableState>(name, 1);
+        state->BindVoters({1, 2});
+        state->CurrentTerm = 3;
+        state->Commit();
+        TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1, 2}, {1, 3}};
+        state->Append(EncodeConfigurationEntry(joint));
+        auto stable = joint;
+        stable.Phase = EConfigurationPhase::Stable;
+        stable.Term = 3;
+        stable.PreviousIndex = 1;
+        stable.PreviousTerm = 2;
+        state->Append(EncodeConfigurationEntry(stable));
+        state->CommitIndex = 1;
+        state->Commit();
+    }
+    {
+        auto state = std::make_shared<TDurableState>(name, 1);
+        const auto fields = static_cast<TStateFields>(*state);
+        TNodeDict nodes{{3, std::make_shared<TEndpoint>()}};
+        try {
+            TRaft raft(state, 1, nodes);
+            fail_msg("a voter without a replication target was accepted");
+        } catch (const TMissingReplicationTargets& missing) {
+            assert_true(missing.Ids == (std::vector<uint32_t>{2}));
+        }
+        assert_true(static_cast<TStateFields>(*state) == fields); // Nothing written.
+        nodes[2] = std::make_shared<TEndpoint>(); // A placeholder lets it start.
+        TRaft raft(state, 1, nodes);
+        assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    }
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
 void test_configuration_application_advances_without_calling_state_machine(void**) {
     auto state = std::make_shared<TState>(); auto record = Joint(); record.Term = 1;
     record.PreviousIndex = record.PreviousTerm = 0;
@@ -6215,6 +6257,7 @@ int main() {
         cmocka_unit_test(test_durable_restart_recovers_stable_membership_roles),
         cmocka_unit_test(test_stable_snapshot_restart_accepts_persisted_vote_for_removed_voter),
         cmocka_unit_test(test_restart_after_membership_removal_needs_only_active_endpoints),
+        cmocka_unit_test(test_restart_with_pending_removal_reports_missing_endpoints),
         cmocka_unit_test(test_durable_restart_rejects_reserved_entry_without_rewriting),
         cmocka_unit_test(test_legacy_restart_uses_safe_flag_lookup_and_preserves_files),
         cmocka_unit_test(test_offline_history_scan_after_durable_snapshot_and_restart),
