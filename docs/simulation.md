@@ -99,13 +99,33 @@ under ASan and UBSan, with the seed range moving with the run number.
   (`test_snapshot_before_committed_joint_entry_accepts_its_stable_successor`).
   Clusters that did not recover fell from 132 to 106 of 3000 seeds.
 
-Still open, reported as liveness failures (106 of 3000 seeds):
+- **Fixed: an election could need a voter that had left.** After the stable
+  entry of a removal committed on the removed node but not on the remaining
+  voters, those voters elected with the committed joint quorum, which needs a
+  majority of the old voters, and the removed node refused every pre-vote and
+  vote (seed 81). A node that the committed stable configuration removed now
+  answers elections from that configuration's voters (`MayGrantVote`). Safety
+  does not depend on its vote: under the joint configuration and its stable
+  successor alike a candidate needs a majority of the new voters, so two
+  candidates cannot both win a term and the winner holds every committed
+  entry; the vote only completes the old-side majority, once per term and for
+  an up-to-date log, and the node never campaigns. The node also had to stop
+  keeping its leader-state "no leader contact expected" deadline when it
+  stepped down because of its removal, or it refused every pre-vote as if a
+  leader were still in touch
+  (`test_removed_voter_votes_for_new_voters_until_they_learn_the_removal`).
+  Clusters that did not recover fell from 106 to 101 of 3000 seeds.
 
-- **An election can need a voter that has left.** After the stable entry of a
-  removal commits on one node but not on the remaining voters, the remaining
-  voters elect with the committed joint quorum, which needs a majority of the
-  old voters; the removed node already applied the removal and refuses every
-  pre-vote, so no leader is ever elected (seed 81).
+The seeds behind fixed bugs (5, 6, 18, 35, 81) run in every test run and
+must recover.
+
+Still open, reported as liveness failures (101 of 3000 seeds):
+
+- **Not yet classified.** Most of the rest: some clusters have caught up
+  but the leader never proposes the target configuration (seed 153: a single
+  voter that does not add the four others), others have a node behind a
+  snapshot or no leader with a configuration entry pending. Each needs the
+  same diagnosis as the bugs above.
 - **A node cannot restart after voting for a joint entry's new voter.** Recovery
   accepts a stored vote only for a voter in the committed membership history,
   so a node that voted for a candidate from a pending joint entry's new set

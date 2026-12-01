@@ -1906,14 +1906,44 @@ void TRaft::RefreshConfiguration(uint64_t commitIndex) {
         VolatileState->PreVoting = false;
         VolatileState->PreVoteTerm = 0;
         if (StateName == EState::CANDIDATE || StateName == EState::LEADER) {
+            // A leader keeps no leader-contact deadline. Like the other
+            // step-downs, start without one so this node can answer the
+            // remaining voters' elections (see MayGrantVote).
+            if (StateName == EState::LEADER) VolatileState->LeaderContactDue = LastRaftTime;
             StateName = EState::FOLLOWER;
             VolatileState->LeaderId = 0;
         }
     }
 }
 
+// Voters vote. So does a node that the committed stable configuration has just
+// removed, for a candidate in that configuration: the remaining voters may
+// not have learned that the stable entry committed, and until they do their
+// elections use the committed joint configuration, which still needs a
+// majority of the old voters. Without this vote such a cluster can stay
+// leaderless (randomized simulation, seed 81).
+//
+// Safety does not depend on this vote. Under the joint configuration and
+// under its stable successor alike, a candidate needs a majority of the new
+// voters: two majorities of them overlap, so there is still at most one
+// leader per term, and every entry committed under either configuration
+// reached a majority of them, so a candidate that also holds their votes has
+// every committed entry. The vote only completes the old-side majority, and
+// it is still granted once per term and only to an up-to-date log. This
+// node never campaigns.
+bool TRaft::MayGrantVote(uint32_t candidate) const {
+    if (IsVoter(Id)) return true;
+    if (!Configuration || Configuration->HasUncommittedConfiguration()) return false;
+    const auto& committed = Configuration->Committed;
+    if (committed.IsJoint()) return false;
+    const auto& previous = committed.PreviousVoters();
+    const auto& current = committed.OldVoters();
+    return std::binary_search(previous.begin(), previous.end(), Id) &&
+        std::binary_search(current.begin(), current.end(), candidate);
+}
+
 void TRaft::OnRequestVote(ITimeSource::Time now, TMessageHolder<TRequestVoteRequest> message) {
-    if (!IsVoter(Id)) {
+    if (!MayGrantVote(message->CandidateId)) {
         (void)Nodes.at(message->Src)->TrySend(NewHoldedMessage(
             TMessageEx{.Src = Id, .Dst = message->Src, .Term = State->CurrentTerm}, TRequestVoteResponse{.VoteGranted = false}));
         return;
@@ -1957,7 +1987,7 @@ void TRaft::OnRequestVote(TMessageHolder<TRequestVoteResponse> message) {
 
 void TRaft::OnPreVote(ITimeSource::Time now, TMessageHolder<TPreVoteRequest> message) {
     bool accept = false;
-    if (IsVoter(Id) && State->CurrentTerm != UINT64_MAX &&
+    if (MayGrantVote(message->CandidateId) && State->CurrentTerm != UINT64_MAX &&
         message->ProspectiveTerm > State->CurrentTerm && VolatileState->LeaderContactDue <= now) {
         accept = message->LastLogTerm > State->LogTerm();
         if (message->LastLogTerm == State->LogTerm())

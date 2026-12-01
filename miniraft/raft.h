@@ -957,6 +957,7 @@ private:
     void Follower(ITimeSource::Time now, TMessageHolder<TMessage> message);
     void Leader(ITimeSource::Time now, TMessageHolder<TMessage> message);
 
+    bool MayGrantVote(uint32_t candidate) const;
     void OnRequestVote(ITimeSource::Time now, TMessageHolder<TRequestVoteRequest> message);
     void OnRequestVote(TMessageHolder<TRequestVoteResponse> message);
     void OnPreVote(ITimeSource::Time now, TMessageHolder<TPreVoteRequest> message);

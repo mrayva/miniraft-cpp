@@ -20,7 +20,8 @@
 // SIM_STEPS (default 2000), SIM_VERBOSE=1 prints the action trace of every
 // seed. Safety violations always fail the test. A cluster that does not
 // recover is reported but fails the test only with SIM_STRICT_LIVENESS=1,
-// until the known recovery bugs (docs/simulation.md) are fixed. A failure prints the seed and the last actions; rerun it with
+// until the known recovery bugs (docs/simulation.md) are fixed. Seeds that
+// found bugs since fixed always run, and must recover. A failure prints the seed and the last actions; rerun it with
 // SIM_FIRST_SEED=<seed> SIM_SEEDS=1 SIM_VERBOSE=1.
 #include <miniraft/configuration.h>
 #include <miniraft/durable.h>
@@ -631,7 +632,12 @@ void test_randomized_cluster_simulation(void**) {
     const bool strictLiveness = EnvNumber("SIM_STRICT_LIVENESS", 0) != 0;
     std::map<std::string, uint64_t> totals;
     uint64_t failures = 0, livenessFailures = 0;
-    for (uint64_t seed = first; seed < first + seeds; ++seed) {
+    // Seeds that found bugs now fixed; they must also recover.
+    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81};
+    std::vector<uint64_t> schedule(regressionSeeds.begin(), regressionSeeds.end());
+    for (uint64_t seed = first; seed < first + seeds; ++seed)
+        if (!regressionSeeds.contains(seed)) schedule.push_back(seed);
+    for (const auto seed : schedule) {
         const auto dir = root / std::to_string(seed);
         std::filesystem::create_directories(dir);
         bool ok = false, livenessOnly = false;
@@ -643,19 +649,20 @@ void test_randomized_cluster_simulation(void**) {
             if (!ok) report = simulation.Report();
             for (const auto& [name, count] : simulation.Stats) totals[name] += count;
         }
-        if (!ok && livenessOnly && !strictLiveness) {
+        const bool strict = strictLiveness || regressionSeeds.contains(seed);
+        if (!ok && livenessOnly && !strict) {
             ++livenessFailures;
             std::cerr << "SIMULATION LIVENESS " << report;
         } else if (!ok) {
             ++failures;
             std::cerr << "SIMULATION FAILURE " << report;
         }
-        if (ok || (livenessOnly && !strictLiveness)) {
+        if (ok || (livenessOnly && !strict)) {
             std::error_code ignored;
             std::filesystem::remove_all(dir, ignored);
         }
     }
-    std::cerr << "simulated " << seeds << " seeds of " << steps << " steps: " << failures <<
+    std::cerr << "simulated " << schedule.size() << " seeds of " << steps << " steps: " << failures <<
         " safety failures, " << livenessFailures << " clusters that did not recover;";
     for (const auto& [name, count] : totals) std::cerr << " " << name << "=" << count;
     std::cerr << "\n";

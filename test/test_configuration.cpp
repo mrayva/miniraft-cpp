@@ -4677,6 +4677,60 @@ void test_snapshot_before_committed_joint_entry_accepts_its_stable_successor(voi
 #endif
 }
 
+void test_removed_voter_votes_for_new_voters_until_they_learn_the_removal(void**) {
+#ifdef __linux__
+    // Node 3 has committed the stable entry that removed it; voters 1 and 2
+    // may not have, and then elect under the committed joint configuration,
+    // which still needs a majority of {1, 2, 3}. Node 3 must answer them
+    // (randomized simulation, seed 81).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-removed-voter-votes-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 3);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 2;
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {1, 2}}));
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Stable, 2, 1, 2, {1, 2, 3}, {1, 2}}));
+    state->CommitIndex = 2; state->Commit();
+
+    auto candidate = std::make_shared<TEndpoint>();
+    auto stranger = std::make_shared<TEndpoint>();
+    TNodeDict peers{{1, candidate}, {2, std::make_shared<TEndpoint>()}, {4, stranger}};
+    TRaft raft(state, 3, peers);
+    assert_false(raft.IsVoter(3));
+    const auto now = ITimeSource::Time{} + std::chrono::hours(1);
+
+    auto preVote = [&](uint32_t from, uint64_t lastIndex, uint64_t lastTerm) {
+        raft.Process(now, NewHoldedMessage(
+            TMessageEx{.Src = from, .Dst = 3, .Term = state->CurrentTerm, .Seqno = 7},
+            TPreVoteRequest{.ProspectiveTerm = state->CurrentTerm + 1, .LastLogIndex = lastIndex,
+                .LastLogTerm = lastTerm, .CandidateId = from}));
+    };
+    auto lastPreVote = [](TEndpoint& endpoint) {
+        assert_false(endpoint.Messages.empty());
+        auto reply = endpoint.Messages.back().Cast<TPreVoteResponse>();
+        assert_int_equal(reply->Type, uint32_t(EMessageType::PRE_VOTE_RESPONSE));
+        return reply->VoteGranted;
+    };
+    preVote(1, 2, 2);
+    assert_int_equal(lastPreVote(*candidate), 1);
+    preVote(1, 1, 2);  // Behind this node's log.
+    assert_int_equal(lastPreVote(*candidate), 0);
+    preVote(4, 2, 2);  // Not a voter: dropped without a reply.
+    assert_true(stranger->Messages.empty());
+
+    raft.Process(now, NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 3, .Term = 3},
+        TRequestVoteRequest{.LastLogIndex = 2, .LastLogTerm = 2, .CandidateId = 1}));
+    auto vote = candidate->Messages.back().Cast<TRequestVoteResponse>();
+    assert_int_equal(vote->Type, uint32_t(EMessageType::REQUEST_VOTE_RESPONSE));
+    assert_int_equal(vote->VoteGranted, 1);
+    assert_int_equal(state->CurrentTerm, 3);
+    assert_int_equal(state->VotedFor, 1);
+    assert_true(raft.CurrentStateName() == EState::FOLLOWER);
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -6523,6 +6577,7 @@ int main() {
         cmocka_unit_test(test_newer_snapshot_discards_divergent_pending_configuration),
         cmocka_unit_test(test_snapshot_of_stable_successor_completes_pending_joint_entry),
         cmocka_unit_test(test_snapshot_before_committed_joint_entry_accepts_its_stable_successor),
+        cmocka_unit_test(test_removed_voter_votes_for_new_voters_until_they_learn_the_removal),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),
