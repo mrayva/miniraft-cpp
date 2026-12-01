@@ -111,7 +111,7 @@ void test_invalid_learner_role_configurations_fail_before_binding(void**) {
         assert_true(state->GetBoundVoters().empty()); assert_int_equal(state->CurrentTerm, 1);
     }
 }
-void test_learner_never_campaigns_votes_or_proposes(void**) {
+void test_learner_never_campaigns_or_proposes_but_votes(void**) {
     std::vector<TMessageHolder<TRequestVoteResponse>> replies;
     auto peers = Peers(4);
     peers[1] = std::make_shared<TEndpoint>([&](auto message) { replies.push_back(message.template Cast<TRequestVoteResponse>()); });
@@ -123,29 +123,28 @@ void test_learner_never_campaigns_votes_or_proposes(void**) {
     auto request = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 4, .Term = 5},
         TRequestVoteRequest{.LastLogIndex = 0, .LastLogTerm = 0, .CandidateId = 1});
     learner.Process({}, request);
-    assert_int_equal(replies.size(), 1); assert_false(replies[0]->VoteGranted);
-    assert_int_equal(state->CurrentTerm, 5); assert_int_equal(state->VotedFor, 0);
+    // Requests are processed without consulting the node's own role (Raft
+    // dissertation, section 4.1): a learner may be a voter in the
+    // candidate's newer configuration, so it votes for an up-to-date log.
+    assert_int_equal(replies.size(), 1); assert_true(replies[0]->VoteGranted);
+    assert_int_equal(state->CurrentTerm, 5); assert_int_equal(state->VotedFor, 1);
     assert_int_equal(learner.CurrentStateName(), EState::FOLLOWER);
 }
-void test_learner_messages_cannot_change_voter_term_or_leadership(void**) {
+void test_higher_term_leader_outside_local_voters_is_followed(void**) {
+    // A node's configuration can predate the change that made the current
+    // leader a voter. It follows that leader's AppendEntries anyway (Raft
+    // dissertation, section 4.1); otherwise it never answers and cannot catch
+    // up (randomized simulation, seed 271). Its own voter set is unchanged
+    // until it receives the configuration entries.
     TCluster cluster; cluster.Elect(1); cluster.Pump();
-    const auto term = cluster.Nodes[0]->GetState()->CurrentTerm;
-    std::vector<TMessageHolder<TMessage>> messages;
-    const TMessageEx header{.Src = 4, .Dst = 1, .Term = 99};
-    messages.push_back(NewHoldedMessage(header, TRequestVoteRequest{.LastLogIndex = 0, .LastLogTerm = 0, .CandidateId = 4}));
-    messages.push_back(NewHoldedMessage(header, TRequestVoteResponse{.VoteGranted = 1}));
-    messages.push_back(NewHoldedMessage(header, TAppendEntriesRequest{.LeaderId = 4}));
-    messages.push_back(NewHoldedMessage(header, TAppendEntriesResponse{.MatchIndex = 0, .Success = 0}));
-    auto install = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + 1);
-    install->Seqno = 1;
-    install->Src = 4; install->Dst = 1; install->Term = 99; install->SnapshotIndex = 1; install->SnapshotTerm = 1;
-    install->TotalBytes = 44; install->LeaderId = 4; install->Data[0] = 'x'; messages.push_back(install);
-    messages.push_back(NewHoldedMessage(header, TInstallSnapshotResponse{.SnapshotIndex = 1}));
-    for (auto message : messages) {
-        cluster.Nodes[0]->Process(cluster.Now, message);
-        assert_int_equal(cluster.Nodes[0]->GetState()->CurrentTerm, term);
-        assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
-    }
+    auto& node = *cluster.Nodes[0];
+    const auto voters = node.GetVoterIds();
+    node.Process(cluster.Now, NewHoldedMessage(TMessageEx{.Src = 4, .Dst = 1, .Term = 99},
+        TAppendEntriesRequest{.PrevLogIndex = 0, .PrevLogTerm = 0, .LeaderId = 4}));
+    assert_int_equal(node.GetState()->CurrentTerm, 99);
+    assert_int_equal(node.CurrentStateName(), EState::FOLLOWER);
+    assert_int_equal(node.GetLeaderId(), 4);
+    assert_true(node.GetVoterIds() == voters);
 }
 void test_voter_commit_quorums_ignore_arbitrary_learner_matches(void**) {
     TState state; state.Append(NewHoldedMessage<TLogEntry>());
@@ -627,11 +626,12 @@ void test_local_peer_endpoint_registration_does_not_change_voter_membership(void
     assert_int_equal(raft->GetNservers(), 3);
     assert_int_equal(raft->GetNpeers(), 3);
 
-    // A locally registered endpoint is still a nonvoter and cannot raise the
-    // term or act as leader before a replicated joint configuration promotes it.
+    // A locally registered endpoint stays a nonvoter: following its
+    // higher-term AppendEntries (it may lead in a newer configuration) does
+    // not change the voter set until a replicated entry promotes it.
     raft->Process({}, NewHoldedMessage(TMessageEx{.Src = 4, .Dst = 1, .Term = term + 10},
         TAppendEntriesRequest{.LeaderId = 4}));
-    assert_int_equal(raft->GetState()->CurrentTerm, term);
+    assert_int_equal(raft->GetState()->CurrentTerm, term + 10);
     assert_true(raft->GetVoterIds() == voters);
     Reject([&] { raft->UnregisterPeerTarget(2); });
     assert_true(raft->UnregisterPeerTarget(4) == endpoint);
@@ -683,7 +683,7 @@ void test_legacy_recovered_vote_outside_voters_preserves_storage(void**) {
         assert_true(std::string(std::istreambuf_iterator<char>(input), {}) == before[i++]);
     }
 }
-void test_durable_recovered_vote_must_appear_in_committed_membership_history(void**) {
+void test_durable_recovered_vote_must_appear_in_retained_membership_history(void**) {
     auto checkCommittedHistoryVote = [](uint32_t vote, bool accepted) {
         TFiles files;
         {
@@ -723,8 +723,13 @@ void test_durable_recovered_vote_must_appear_in_committed_membership_history(voi
         state.VotedFor = 5; // Present only in the uncommitted configuration.
         state.Commit();
     }
+    // Joint consensus lets voter 5 campaign once the entry is in the log, so
+    // the vote is legitimate and the node must restart (randomized
+    // simulation, seed 1757). A vote for a node no configuration names is
+    // still rejected above.
     auto recovered = std::make_shared<TDurableState>(files.Name, 2);
-    Reject([&] { TRaft invalid(recovered, 2, Peers(2, 5), {4, 5}); });
+    TRaft restarted(recovered, 2, Peers(2, 5), {4, 5});
+    assert_int_equal(recovered->VotedFor, 5);
 
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> afterFirst{1, 2, 3, 4};
@@ -1128,8 +1133,8 @@ void test_online_learner_staging_does_not_change_durable_binding(void**) {
 int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_invalid_learner_role_configurations_fail_before_binding),
-        cmocka_unit_test(test_learner_never_campaigns_votes_or_proposes),
-        cmocka_unit_test(test_learner_messages_cannot_change_voter_term_or_leadership),
+        cmocka_unit_test(test_learner_never_campaigns_or_proposes_but_votes),
+        cmocka_unit_test(test_higher_term_leader_outside_local_voters_is_followed),
         cmocka_unit_test(test_voter_commit_quorums_ignore_arbitrary_learner_matches),
         cmocka_unit_test(test_single_voter_commits_and_reads_without_learner_acknowledgements),
         cmocka_unit_test(test_learner_grants_cannot_elect_candidate_and_no_votes_are_solicited),
@@ -1150,7 +1155,7 @@ int main() {
         cmocka_unit_test(test_recovered_hard_state_must_match_fixed_voters),
 #ifdef __linux__
         cmocka_unit_test(test_legacy_recovered_vote_outside_voters_preserves_storage),
-        cmocka_unit_test(test_durable_recovered_vote_must_appear_in_committed_membership_history),
+        cmocka_unit_test(test_durable_recovered_vote_must_appear_in_retained_membership_history),
         cmocka_unit_test(test_durable_voter_binding_is_atomic_before_first_vote),
         cmocka_unit_test(test_durable_learner_snapshot_suffix_and_role_survive_restart),
         cmocka_unit_test(test_durable_v7_corrupt_commit_or_roles_fail_without_rewriting),

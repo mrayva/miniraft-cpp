@@ -156,29 +156,37 @@ under ASan and UBSan, with the seed range moving with the run number.
   (`test_empty_bootstrap_learner_installs_snapshot_after_voter_changes`).
   Clusters that did not recover fell from 58 to 51 of 3000 seeds.
 
-The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 475, 546) run in every
-test run and must recover.
+- **Fixed: nodes filtering on a stale configuration (the Raft dissertation
+  rule, section 4.1).** Three stalls came from a node consulting its own,
+  possibly stale, configuration before processing a request:
+  - a node that voted for a voter only a pending joint entry added could not
+    restart: startup accepted a stored vote only for a voter in the committed
+    history (seed 1757);
+  - a node whose configuration predated the leader's promotion dropped the
+    leader's AppendEntries, and would have rejected its snapshot from before
+    that promotion, so it never caught up (seed 271);
+  - a voter added by a joint entry it had not received refused to vote as a
+    learner, while every candidate holding the entry needed its vote (seed 443).
 
-Still open, reported as liveness failures (51 of 3000 seeds):
+  Nodes now process requests without consulting their own role: any node
+  grants its vote to an up-to-date candidate, follows AppendEntries from a
+  sender whose term is at least its own, and accepts that followed leader's
+  snapshot in the same term even if the leader is not among the snapshot's
+  voters; startup accepts a stored vote for any voter the retained log names,
+  including an uncommitted entry. Learners still never campaign, and
+  candidates and leaders count only their own configuration's voters. Five
+  existing tests asserted the old role checks and now assert the new rule;
+  `test_followed_leader_outside_snapshot_voters_can_send_snapshot` is new.
+  Legacy-store migration keeps its stricter vote check. Clusters that did not
+  recover fell from 51 to 39 of 3000 seeds; a further 10,000 seeds found no
+  safety violation.
 
-- **A lagging node ignores a leader it does not know as a voter.** A node
-  whose configuration predates the change that made the leader a voter drops
-  the leader's AppendEntries (`ValidateRpc` accepts them from a non-voter only
-  when they carry the joint entry introducing that leader), so it never
-  answers and the leader never falls back to a snapshot (seed 271; 16 of the
-  lagging nodes in the 3000-seed run). It would also reject the leader's
-  snapshot if that snapshot predates the leader's promotion, because the
-  sender must be one of the snapshot's voters. Fixing it means relaxing one
-  of these sender checks, which needs a decision.
-- **Not yet classified.** The rest are smaller groups: no leader with a
-  configuration entry pending (227), or that and a node behind the snapshot
-  (443).
-- **A node cannot restart after voting for a joint entry's new voter.** Recovery
-  accepts a stored vote only for a voter in the committed membership history,
-  so a node that voted for a candidate from a pending joint entry's new set
-  throws "Stored vote is outside the validated membership history" at startup
-  (seed 1757). The check is deliberate, so this needs a decision about which
-  history may justify a vote.
+The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 271, 443, 475, 546,
+1757) run in every test run and must recover.
+
+Still open, reported as liveness failures (39 of 3000 seeds): about 1.3% of
+seeds, in smaller groups not yet diagnosed, each needing the same kind of
+diagnosis as the bugs above.
 
 ## Limits
 

@@ -1848,9 +1848,9 @@ void test_new_side_election_replays_joint_entry_to_old_peer(void**) {
     leader->ProcessTimeout(now);
     assert_true(leader->CurrentStateName() == EState::LEADER);
 
-    // The first replication request must include the prior-term joint record;
-    // an empty/no-op-only probe would be rejected by this old-config peer.
-    assert_int_equal(appendRequests, 1);
+    // The replication requests must carry the prior-term joint record. The
+    // old-config peer also answers a probe without it, so there may be more
+    // than one request.
     assert_true(replayedJoint);
     assert_int_equal(appendPrevIndex, 0);
     assert_int_equal(appendTerm, 3);
@@ -1860,7 +1860,7 @@ void test_new_side_election_replays_joint_entry_to_old_peer(void**) {
     assert_int_equal(appendLeaderId, 4);
     assert_int_equal(forwardedConfigurationTerm, 2);
     assert_true(appendEntryCount >= 1);
-    assert_int_equal(followerReplies, 1);
+    assert_true(followerReplies >= 1);
     assert_true(followerState->LastLogIndex >= jointIndex);
     assert_true(follower.IsVoter(4));
     assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
@@ -4716,8 +4716,8 @@ void test_removed_voter_votes_for_new_voters_until_they_learn_the_removal(void**
     assert_int_equal(lastPreVote(*candidate), 1);
     preVote(1, 1, 2);  // Behind this node's log.
     assert_int_equal(lastPreVote(*candidate), 0);
-    preVote(4, 2, 2);  // Not a voter: dropped without a reply.
-    assert_true(stranger->Messages.empty());
+    preVote(4, 2, 2);  // Outside this node's configurations, but up to date.
+    assert_int_equal(lastPreVote(*stranger), 1);
 
     raft.Process(now, NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 3, .Term = 3},
         TRequestVoteRequest{.LastLogIndex = 2, .LastLogTerm = 2, .CandidateId = 1}));
@@ -4819,6 +4819,66 @@ void test_empty_bootstrap_learner_installs_snapshot_after_voter_changes(void**) 
     assert_int_equal(app->LastAppliedIndex, 140);
     assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
     assert_false(raft->IsVoter(4));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
+void test_followed_leader_outside_snapshot_voters_can_send_snapshot(void**) {
+#ifdef __linux__
+    // Node 5's configuration still names voters {1, 2, 3}. Node 4, promoted
+    // later, leads term 5 and has compacted to an image from before its own
+    // promotion. Node 5 follows node 4's AppendEntries and must then accept
+    // its snapshot; any other sender must be one of the snapshot's voters
+    // (randomized simulation, seed 271).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-followed-leader-snapshot-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 5);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 2;
+    state->Append(Ordinary(2)); state->Append(Ordinary(2));
+    state->CommitIndex = 2; state->Commit();
+    std::vector<TMessageHolder<TMessage>> toLeader;
+    auto leader = std::make_shared<TEndpoint>();
+    leader->Route = [&](auto message) { toLeader.push_back(message); };
+    TNodeDict peers{{1, std::make_shared<TEndpoint>()}, {2, std::make_shared<TEndpoint>()},
+        {3, std::make_shared<TEndpoint>()}, {4, leader}};
+    auto raft = std::make_shared<TRaft>(state, 5, peers, std::vector<uint32_t>{4, 5});
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+
+    auto sendSnapshot = [&](uint64_t rpcTerm) {
+        const auto bytes = EncodeSnapshot(TSnapshot{10, 4, {1, 2, 3}, "10"});
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1;
+        request->Src = 4; request->Dst = 5; request->Term = rpcTerm;
+        request->SnapshotIndex = 10; request->SnapshotTerm = 4;
+        request->Offset = 0; request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag;
+        request->LeaderId = 4;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    // Not followed yet, at a higher term: node 4 is not among the voters.
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(5);
+    assert_true(static_cast<TStateFields>(*state) == before);
+    assert_true(toLeader.empty());
+
+    raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 4, .Dst = 5, .Term = 5, .Seqno = 1},
+        TAppendEntriesRequest{.PrevLogIndex = 30, .PrevLogTerm = 4, .LeaderCommit = 30, .LeaderId = 4}));
+    assert_int_equal(state->CurrentTerm, 5);
+    assert_int_equal(raft->GetLeaderId(), 4);
+    assert_int_equal(toLeader.size(), 1);  // The mismatch reply.
+
+    sendSnapshot(5);
+    const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
+    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    assert_true(reply->Installed); assert_true(reply->Success);
+    assert_int_equal(state->SnapshotIndex, 10);
+    assert_int_equal(app->LastAppliedIndex, 10);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
@@ -6672,6 +6732,7 @@ int main() {
         cmocka_unit_test(test_removed_voter_votes_for_new_voters_until_they_learn_the_removal),
         cmocka_unit_test(test_candidates_always_mark_vote_requests_joint_capable),
         cmocka_unit_test(test_empty_bootstrap_learner_installs_snapshot_after_voter_changes),
+        cmocka_unit_test(test_followed_leader_outside_snapshot_voters_can_send_snapshot),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

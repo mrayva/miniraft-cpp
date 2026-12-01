@@ -1504,14 +1504,17 @@ void TDiskState::ValidateStoredVoteMembershipHistory() const {
     }
 
     const auto configuration = ScanConfigurationHistory(*this, baseline, CommitIndex);
-    for (const auto& transition : configuration.Committed.ConfigurationTransitions()) {
-        historicalVoters.insert(historicalVoters.end(), transition.OldVoters.begin(), transition.OldVoters.end());
-        historicalVoters.insert(historicalVoters.end(), transition.NewVoters.begin(), transition.NewVoters.end());
+    // The retained uncommitted suffix counts too: joint consensus lets a
+    // voter that only it adds campaign, and others may have voted for it
+    // (randomized simulation, seed 1757).
+    for (const auto* history : {&configuration.Committed, &configuration.Latest}) {
+        for (const auto& transition : history->ConfigurationTransitions()) {
+            historicalVoters.insert(historicalVoters.end(), transition.OldVoters.begin(), transition.OldVoters.end());
+            historicalVoters.insert(historicalVoters.end(), transition.NewVoters.begin(), transition.NewVoters.end());
+        }
+        historicalVoters.insert(historicalVoters.end(), history->OldVoters().begin(), history->OldVoters().end());
+        historicalVoters.insert(historicalVoters.end(), history->NewVoters().begin(), history->NewVoters().end());
     }
-    historicalVoters.insert(historicalVoters.end(), configuration.Committed.OldVoters().begin(),
-        configuration.Committed.OldVoters().end());
-    historicalVoters.insert(historicalVoters.end(), configuration.Committed.NewVoters().begin(),
-        configuration.Committed.NewVoters().end());
     std::sort(historicalVoters.begin(), historicalVoters.end());
     historicalVoters.erase(std::unique(historicalVoters.begin(), historicalVoters.end()), historicalVoters.end());
     if (VotedFor && !std::binary_search(historicalVoters.begin(), historicalVoters.end(), VotedFor))

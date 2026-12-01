@@ -422,23 +422,6 @@ bool MayForwardPriorTermJointRecord(const TConfigurationRecord& record, uint64_t
         record.PreviousTerm == committed.ConfigurationTerm();
 }
 
-bool MayForwardPriorTermJointEntry(TMessageHolder<TAppendEntriesRequest> request,
-        const TConfigurationScan* configuration) {
-    if (request->Nentries != request.PayloadSize) return false;
-    for (uint32_t i = 0; i < request.PayloadSize; ++i) {
-        const auto entry = request.Payload[i].Cast<TLogEntry>();
-        if (!(entry->Flags & TLogEntry::EConfiguration)) continue;
-        try {
-            const auto record = DecodeConfigurationEntry(entry);
-            if (MayForwardPriorTermJointRecord(record, request->Term, request->LeaderId, configuration))
-                return true;
-        } catch (const std::exception&) {
-            return false;
-        }
-    }
-    return false;
-}
-
 const TConfigurationHistory& SnapshotLeaderConfiguration(
         const TConfigurationHistory& committed, const TConfigurationHistory& pending) {
     // An uncommitted joint transition already uses both sets for elections and
@@ -719,7 +702,8 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         uint64_t index, uint64_t term, const std::vector<uint32_t>& voters,
         const TSnapshot* knownSnapshot, const TConfigurationHistory* committedConfiguration,
         const TConfigurationHistory* pendingConfiguration, bool allowFreshLearnerBootstrap,
-        bool allowStaleStoreMembershipRecovery, uint32_t leaderId, uint32_t receiverId) {
+        bool allowStaleStoreMembershipRecovery, uint32_t leaderId, uint32_t receiverId,
+        bool followedLeader = false) {
     // A snapshot past a locally pending joint entry may be that joint's stable
     // successor. Its lineage then names the entry by index and term, which
     // proves the entry is in the sender's committed log: validate the image
@@ -731,7 +715,7 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         index > pendingConfiguration->ConfigurationIndex()) {
         const auto asCommitted = ProbeSnapshotMetadata(prefix, totalBytes, index, term,
             ConfigurationVoterUnion(*pendingConfiguration), nullptr, pendingConfiguration, nullptr,
-            false, false, leaderId, receiverId);
+            false, false, leaderId, receiverId, followedLeader);
         if (!asCommitted.Complete || asCommitted.Supported) return asCommitted;
     }
     if (prefix.size() < 8) return {false, false, 8};
@@ -1099,8 +1083,12 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
          previousJointIndex != committedConfiguration->PreviousJointIndex() ||
          previousJointTerm != committedConfiguration->PreviousJointTerm()))
         return {true, false, 0};
+    // The current-term leader this node already follows may send a snapshot
+    // older than its own promotion, whose voters do not include it (Raft
+    // dissertation, section 4.1; randomized simulation, seed 271). Any other
+    // sender must be one of the snapshot's voters.
     const auto activeVoters = ConfigurationVoterUnion(*committedConfiguration);
-    if (!std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId))
+    if (!followedLeader && !std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId))
         return {true, false, 0};
     if (!SnapshotMetadataContinuesKnown(knownSnapshot, joint, stableImage,
         expectedOld, expectedNew, configurationIndex, configurationTerm))
@@ -1831,16 +1819,17 @@ TRaft::TRaft(std::shared_ptr<IState> state, uint32_t node, const TNodeDict& node
     if (hasRetainedConfiguration && (!State->SupportsVoterBinding() || bound.empty() ||
         !State->SupportsCommitIndexPersistence()))
         throw std::invalid_argument("Retained membership changes require bound voters and a persisted commit index");
-    // A persisted vote may name a voter removed by a committed transition, but
-    // any such voter must actually occur in the trusted configuration history.
-    const bool hasMembershipHistory = hasRetainedConfiguration || baseline.ConfigurationIndex() != 0;
+    // A persisted vote may name a voter removed by a committed transition, or
+    // one that only the retained uncommitted suffix adds (joint consensus lets
+    // it campaign; randomized simulation, seed 1757), but it must name a voter
+    // that occurs in the retained configuration history. Learners vote too
+    // (see OnRequestVote), so a learner store may hold a vote.
     const bool voteWasCastForKnownVoter = State->VotedFor &&
         (std::binary_search(InitialVoters.begin(), InitialVoters.end(), State->VotedFor) ||
-            ConfigurationHistoryContainsVoter(Configuration->Committed, State->VotedFor));
+            ConfigurationHistoryContainsVoter(Configuration->Committed, State->VotedFor) ||
+            ConfigurationHistoryContainsVoter(Configuration->Latest, State->VotedFor));
     if (State->VotedFor && !voteWasCastForKnownVoter)
         throw std::invalid_argument("Stored vote is outside the validated membership history");
-    if (!IsVoter(Id) && State->VotedFor && !hasMembershipHistory)
-        throw std::invalid_argument("A learner store must not contain a vote");
     if (bindInitialVoters) State->BindVoters(InitialVoters);
     if (commitFloorAdded) {
         State->CommitIndex = State->SnapshotIndex;
@@ -1917,7 +1906,7 @@ void TRaft::RefreshConfiguration(uint64_t commitIndex) {
         if (StateName == EState::CANDIDATE || StateName == EState::LEADER) {
             // A leader keeps no leader-contact deadline. Like the other
             // step-downs, start without one so this node can answer the
-            // remaining voters' elections (see MayGrantVote).
+            // remaining voters' elections (see OnRequestVote).
             if (StateName == EState::LEADER) VolatileState->LeaderContactDue = LastRaftTime;
             StateName = EState::FOLLOWER;
             VolatileState->LeaderId = 0;
@@ -1925,38 +1914,16 @@ void TRaft::RefreshConfiguration(uint64_t commitIndex) {
     }
 }
 
-// Voters vote. So does a node that the committed stable configuration has just
-// removed, for a candidate in that configuration: the remaining voters may
-// not have learned that the stable entry committed, and until they do their
-// elections use the committed joint configuration, which still needs a
-// majority of the old voters. Without this vote such a cluster can stay
-// leaderless (randomized simulation, seed 81).
-//
-// Safety does not depend on this vote. Under the joint configuration and
-// under its stable successor alike, a candidate needs a majority of the new
-// voters: two majorities of them overlap, so there is still at most one
-// leader per term, and every entry committed under either configuration
-// reached a majority of them, so a candidate that also holds their votes has
-// every committed entry. The vote only completes the old-side majority, and
-// it is still granted once per term and only to an up-to-date log. This
-// node never campaigns.
-bool TRaft::MayGrantVote(uint32_t candidate) const {
-    if (IsVoter(Id)) return true;
-    if (!Configuration || Configuration->HasUncommittedConfiguration()) return false;
-    const auto& committed = Configuration->Committed;
-    if (committed.IsJoint()) return false;
-    const auto& previous = committed.PreviousVoters();
-    const auto& current = committed.OldVoters();
-    return std::binary_search(previous.begin(), previous.end(), Id) &&
-        std::binary_search(current.begin(), current.end(), candidate);
-}
-
+// Any node votes for an up-to-date candidate, whatever its own role
+// (Raft dissertation, section 4.1). Its configuration may be stale: a voter
+// removed by a stable entry the others have not yet committed is still needed
+// by their joint-quorum elections (randomized simulation, seed 81), and a
+// voter added by a joint entry it has not yet received is needed by
+// candidates that have it (seed 443). Safety does not rest on the voter's
+// role: a candidate counts only the votes of its own configuration's voters,
+// each node grants at most one vote per term and only to a log at least as
+// up to date as its own, and learners never campaign.
 void TRaft::OnRequestVote(ITimeSource::Time now, TMessageHolder<TRequestVoteRequest> message) {
-    if (!MayGrantVote(message->CandidateId)) {
-        (void)Nodes.at(message->Src)->TrySend(NewHoldedMessage(
-            TMessageEx{.Src = Id, .Dst = message->Src, .Term = State->CurrentTerm}, TRequestVoteResponse{.VoteGranted = false}));
-        return;
-    }
     if (message->Term < State->CurrentTerm) {
         auto reply = NewHoldedMessage(
             TMessageEx {.Src = Id, .Dst = message->Src, .Term = State->CurrentTerm},
@@ -1996,7 +1963,7 @@ void TRaft::OnRequestVote(TMessageHolder<TRequestVoteResponse> message) {
 
 void TRaft::OnPreVote(ITimeSource::Time now, TMessageHolder<TPreVoteRequest> message) {
     bool accept = false;
-    if (MayGrantVote(message->CandidateId) && State->CurrentTerm != UINT64_MAX &&
+    if (State->CurrentTerm != UINT64_MAX &&
         message->ProspectiveTerm > State->CurrentTerm && VolatileState->LeaderContactDue <= now) {
         accept = message->LastLogTerm > State->LogTerm();
         if (message->LastLogTerm == State->LogTerm())
@@ -2812,24 +2779,22 @@ void TRaft::Process(ITimeSource::Time now, TMessageHolder<TMessage> message, con
     }
 }
 
+bool TRaft::FollowsLeader(uint64_t term, uint32_t leaderId) const {
+    return StateName == EState::FOLLOWER && term == State->CurrentTerm &&
+        VolatileState->LeaderId == leaderId;
+}
+
 bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer) const {
     if (!message || !message.IsEx()) return false;
     try { ValidateMessageTree(message); } catch (const TMessageError&) { return false; }
     auto header = message.Cast<TMessageEx>();
     if (header->Dst != Id || !Nodes.contains(header->Src)) return false;
-    if (!IsVoter(header->Src)) {
-        const bool forwardingJoint = header->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST) &&
-            MayForwardPriorTermJointEntry(message.Cast<TAppendEntriesRequest>(),
-                Configuration ? &*Configuration : nullptr);
-        if (!forwardingJoint &&
-            ((header->Type != uint32_t(EMessageType::APPEND_ENTRIES_RESPONSE) &&
-             header->Type != uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE) &&
-             header->Type != uint32_t(EMessageType::CONFIGURATION_BARRIER_RESPONSE) &&
-             header->Type != uint32_t(EMessageType::INSTALL_SNAPSHOT_REQUEST)) ||
-            (header->Type != uint32_t(EMessageType::INSTALL_SNAPSHOT_REQUEST) &&
-             header->Term != State->CurrentTerm)))
-            return false; // Learners cannot campaign or lead; the joint-forward exception is checked below.
-    }
+    // Requests are processed without consulting this node's own, possibly
+    // stale, configuration (Raft dissertation, section 4.1): a follower whose
+    // configuration predates the leader's promotion must still accept its
+    // entries, and a voter that has not yet received the entry adding it must
+    // still vote. Candidates and leaders count votes and acknowledgements
+    // against their own configuration, and learners never campaign.
     constexpr uint64_t maxIndex = INT64_MAX;
     switch (EMessageType(message->Type)) {
     case EMessageType::REQUEST_VOTE_REQUEST: {
@@ -2921,7 +2886,7 @@ bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer)
                 CanBootstrapFreshLearnerSnapshot(Id, *State, GetVoterIds(), application.get(),
                     committedConfiguration, !pendingConfiguration),
                 MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), committedConfiguration),
-                request->LeaderId, Id);
+                request->LeaderId, Id, FollowsLeader(request->Term, request->LeaderId));
             // A higher-term continuation can be authenticated only against the
             // already recognized first chunk. The receiver joins it to the
             // bounded assembly and probes the combined metadata before contact.
@@ -4726,7 +4691,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
             probe = ProbeSnapshotMetadata(receivedPrefix, request->TotalBytes,
                 request->SnapshotIndex, request->SnapshotTerm, snapshotVoters, knownSnapshot.get(),
                 committedConfiguration, pendingConfiguration, false, allowStaleStoreRecovery,
-                request->LeaderId, Id);
+                request->LeaderId, Id, FollowsLeader(request->Term, request->LeaderId));
         } else {
             try {
                 candidatePrefix.reserve(size_t(receivedBytes) + count);
@@ -4741,7 +4706,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
             probe = ProbeSnapshotMetadata(candidatePrefix, request->TotalBytes,
                 request->SnapshotIndex, request->SnapshotTerm, snapshotVoters, knownSnapshot.get(),
                 committedConfiguration, pendingConfiguration, false, allowStaleStoreRecovery,
-                request->LeaderId, Id);
+                request->LeaderId, Id, FollowsLeader(request->Term, request->LeaderId));
             if (probe.Complete && !probe.Supported) {
                 DiscardIncomingSnapshot(); reply(false, false, 0); return;
             }
@@ -5050,7 +5015,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         request->SnapshotIndex, request->SnapshotTerm, snapshotVoters, knownSnapshot.get(),
         committedConfiguration, pendingConfiguration,
         metadataContext.AllowFreshLearnerBootstrap, metadataContext.AllowStaleStoreRecovery,
-        request->LeaderId, Id);
+        request->LeaderId, Id, FollowsLeader(request->Term, request->LeaderId));
     if (!probe.Complete) {
         // Term observation is independent of leader recognition: retain the
         // transfer after its base voter lists authenticate the sender, while

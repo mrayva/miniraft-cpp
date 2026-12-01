@@ -58,22 +58,29 @@ acknowledgement.
 
 Leaders replicate to every configured peer, tracking normal RPC-correlated
 MatchIndex/NextIndex and snapshot progress. Commit advancement selects indices
-only for explicit voter IDs. Election RPCs are sent only to voters, learner vote
-responses are ignored, and strong-read confirmation collects only voter ACKs.
+only for explicit voter IDs. Election RPCs are sent only to voters, a candidate
+counts only its own voters' grants, and strong-read confirmation collects only
+voter ACKs.
 One voter with multiple learners can still commit/read alone; a voter minority
 cannot make decisions merely because learners are available.
 The serving layer reads responses from every registered replication target,
 including staged learners. Their correlated append acknowledgements prove the
 learner has matched the leader's log and committed boundary before promotion.
 
-A learner acknowledges vote requests with a denial and never records a vote.
-It follows legitimate voter terms but cannot advance its own term by election
-timeout. Voters discard learner-origin vote/leader requests before term mutation.
-Replication ACKs from learners are accepted only in the voter's current term, so
-an outlier learner term cannot depose a healthy voter leader. A learner with an
-incompatible future term may remain unable to catch up; this does not force the
-voting quorum to adopt that term. This is a trusted-member protocol, not network
-authentication against forged voter IDs.
+A learner never campaigns and cannot advance its own term by election timeout.
+Otherwise every node processes requests without consulting its own role (Raft
+dissertation, section 4.1), because its configuration can be stale: a learner
+grants its vote to an up-to-date candidate, which may count it as a voter of a
+newer configuration, and records that vote; and any node follows AppendEntries
+from a sender whose term is at least its own, and accepts that current-term
+leader's snapshot, even if its configuration predates the leader's promotion.
+Safety rests on candidates and leaders counting votes and acknowledgements
+against their own configuration, one vote per term for an up-to-date log, and
+learners never campaigning. A peer that sends higher terms can disrupt
+leadership, as any Raft voter can. The
+[randomized cluster simulation](simulation.md) found permanent stalls caused by
+the earlier role checks, which discarded such requests. This is a
+trusted-member protocol, not network authentication against forged voter IDs.
 
 IsLearnerCaughtUp(id) is a leader-only, point-in-time log watermark: the configured
 learner must match the leader's current log end and the leader must already know
@@ -137,9 +144,9 @@ UUID, role negotiation or automatic migration from unknown membership is added.
 ## Validation and review
 
 Fifteen new deterministic unit tests cover malformed role lists, no learner
-campaign/vote/proposal, term isolation, voter-majority arithmetic for sizes 1–8
-with arbitrary learner matches, a single voter with several learners, ignored
-learner grants, commit/read isolation during voter partitions, ordinary and
+campaign/proposal (a learner does vote, see above), voter-majority arithmetic for sizes 1–8
+with arbitrary learner matches, a single voter with several learners,
+grants counted only from the candidate's voters, commit/read isolation during voter partitions, ordinary and
 snapshot replication, log catch-up status, restart role preservation, rejected
 manual promotion, learner-only transport expansion, unbound legacy rejection,
 v2 snapshot-backed adoption, v3 corruption with valid checksums, unsupported
