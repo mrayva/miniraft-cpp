@@ -4327,7 +4327,9 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         ? TConfigurationHistory::FromStableSnapshot(*snapshot)
         : snapshot->IsJoint()
             ? TConfigurationHistory::FromJointSnapshot(*snapshot)
-            : TConfigurationHistory::Stable(Voters, 0, 0, snapshot->Index, snapshot->Term);
+            // A snapshot without configuration metadata names the committed
+            // voters. Voters also includes a pending joint entry's new set.
+            : TConfigurationHistory::Stable(snapshot->Voters, 0, 0, snapshot->Index, snapshot->Term);
     RefreshConfiguration(VolatileState->CommitIndex);
     // Outstanding transfers own their immutable encoding metadata; discard any
     // otherwise-retained metadata for the old local snapshot.
