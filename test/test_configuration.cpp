@@ -4515,6 +4515,83 @@ void test_newer_snapshot_discards_divergent_pending_configuration(void**) {
 #endif
 }
 
+void test_snapshot_of_stable_successor_completes_pending_joint_entry(void**) {
+#ifdef __linux__
+    // The leader committed and finalized a joint entry that this follower
+    // still holds as pending, then compacted past both. Its snapshot's lineage
+    // names the follower's joint entry by index and term, which proves the
+    // entry committed (randomized simulation, seed 5).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-joint-successor-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    const auto name = (dir / "raft").string();
+    auto state = std::make_shared<TDurableState>(name, 3);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 3;
+    state->Append(Ordinary(2));
+    const auto joint = TConfigurationRecord{EConfigurationPhase::Joint, 3, 0, 0, {1, 2, 3}, {1, 2}};
+    state->Append(EncodeConfigurationEntry(joint));
+    state->Append(Ordinary(3));
+    state->CommitIndex = 1; state->Commit();
+
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
+    auto source = std::make_shared<TEndpoint>();
+    source->Route = [&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); };
+    TNodeDict peers{{1, source}, {2, std::make_shared<TEndpoint>()}};
+    auto raft = std::make_shared<TRaft>(state, 3, peers);
+    auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 1;
+    TRequestProcessor processor(raft, app, peers);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+
+    auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm) {
+        const auto bytes = EncodeSnapshot(image);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1;
+        request->Src = 1; request->Dst = 3; request->Term = rpcTerm;
+        request->SnapshotIndex = image.Index; request->SnapshotTerm = image.Term;
+        request->Offset = 0; request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag |
+            TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 1;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    auto successor = [](uint64_t jointTerm) {
+        TSnapshot image{6, 3, {1, 2}, "6"};
+        image.StableConfiguration = true;
+        image.ConfigurationIndex = 4; image.ConfigurationTerm = 3;
+        image.PreviousVoters = {1, 2, 3};
+        image.PreviousJointIndex = 2; image.PreviousJointTerm = jointTerm;
+        image.ConfigurationTransitions = {{{1, 2, 3}, {1, 2}, 0, 0, 2, jointTerm, 4, 3}};
+        return image;
+    };
+
+    // A successor of a different joint entry at the same index proves nothing
+    // about the local one.
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(successor(2), 4);
+    assert_true(static_cast<TStateFields>(*state) == before);
+    assert_true(replies.empty());
+
+    const auto image = successor(3);
+    sendSnapshot(image, 4);
+    assert_int_equal(replies.size(), 1);
+    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
+    assert_int_equal(state->CurrentTerm, 4);
+    assert_int_equal(state->SnapshotIndex, 6); assert_int_equal(state->CommitIndex, 6);
+    assert_int_equal(state->LastLogIndex, 6);
+    assert_true(*state->GetSnapshot() == image);
+    assert_int_equal(app->LastAppliedIndex, 6);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
+
+    auto restarted = std::make_shared<TRaft>(state, 3, peers);
+    assert_true(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -6359,6 +6436,7 @@ int main() {
         cmocka_unit_test(test_snapshot_install_validates_and_advances_committed_membership_history),
         cmocka_unit_test(test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix),
         cmocka_unit_test(test_newer_snapshot_discards_divergent_pending_configuration),
+        cmocka_unit_test(test_snapshot_of_stable_successor_completes_pending_joint_entry),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

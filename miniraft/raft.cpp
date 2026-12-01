@@ -710,6 +710,20 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         const TSnapshot* knownSnapshot, const TConfigurationHistory* committedConfiguration,
         const TConfigurationHistory* pendingConfiguration, bool allowFreshLearnerBootstrap,
         bool allowStaleStoreMembershipRecovery, uint32_t leaderId, uint32_t receiverId) {
+    // A snapshot past a locally pending joint entry may be that joint's stable
+    // successor. Its lineage then names the entry by index and term, which
+    // proves the entry is in the sender's committed log: validate the image
+    // with the entry treated as committed. Every acceptance in that probe is
+    // anchored to the entry's identity, and it allows neither fresh-learner
+    // bootstrap nor stale-store recovery.
+    if (pendingConfiguration && committedConfiguration && pendingConfiguration->IsJoint() &&
+        pendingConfiguration->ConfigurationIndex() > committedConfiguration->ConfigurationIndex() &&
+        index > pendingConfiguration->ConfigurationIndex()) {
+        const auto asCommitted = ProbeSnapshotMetadata(prefix, totalBytes, index, term,
+            ConfigurationVoterUnion(*pendingConfiguration), nullptr, pendingConfiguration, nullptr,
+            false, false, leaderId, receiverId);
+        if (!asCommitted.Complete || asCommitted.Supported) return asCommitted;
+    }
     if (prefix.size() < 8) return {false, false, 8};
     const auto magic = prefix.substr(0, 8);
     const bool stable = magic == "MRFTS003" || magic == "MRFTS014";
@@ -5137,6 +5151,18 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
                 snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId) &&
             SnapshotHistoryCompletesKnownJoint(snapshot.ConfigurationTransitions,
                 Configuration->Committed.ConfigurationTransitions());
+        // The image is the stable successor of the locally pending joint
+        // entry, which its lineage names by index and term (see
+        // ProbeSnapshotMetadata): that entry committed in the sender's log.
+        const bool pendingJointStableSuccessor = pendingConfiguration && pendingConfiguration->IsJoint() &&
+            SnapshotMetadataCompletesKnownJoint(nullptr, pendingConfiguration,
+                snapshot.StableConfiguration, snapshot.HasStablePredecessor(),
+                snapshot.Voters, snapshot.JointVoters, snapshot.PreviousVoters,
+                snapshot.PreviousConfigurationIndex, snapshot.PreviousConfigurationTerm,
+                snapshot.PreviousJointIndex, snapshot.PreviousJointTerm,
+                snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId) &&
+            SnapshotHistoryCompletesKnownJoint(snapshot.ConfigurationTransitions,
+                pendingConfiguration->ConfigurationTransitions());
         size_t staleStableHistoryAnchor = 0;
         const bool staleStableLineage = !pendingConfiguration &&
             (snapshot.ConfigurationTransitions.empty() && SnapshotMetadataExtendsKnownStable(&Configuration->Committed,
@@ -5183,8 +5209,8 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
                 request->LeaderId, Id);
         if (snapshot.Index != request->SnapshotIndex || snapshot.Term != request->SnapshotTerm ||
             (!committedConfigurationSnapshot && !pendingConfigurationSnapshot &&
-             !committedJointStableSuccessor && !staleStableLineage && !staleJointLineage &&
-             !freshSnapshotMatches))
+             !committedJointStableSuccessor && !pendingJointStableSuccessor &&
+             !staleStableLineage && !staleJointLineage && !freshSnapshotMatches))
             throw TMessageError("Snapshot metadata mismatch");
         if (!snapshot.HasConfigurationMetadata() && Configuration->Committed.ConfigurationIndex()) {
             // Legacy snapshots have no configuration identity. The bounded
@@ -5196,7 +5222,8 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         }
         const bool trustedConfigurationLineage = snapshot.HasConfigurationLineage() &&
             (committedConfigurationSnapshot || pendingConfigurationSnapshot ||
-             committedJointStableSuccessor || staleStableLineage || staleJointLineage || freshSnapshotMatches);
+             committedJointStableSuccessor || pendingJointStableSuccessor ||
+             staleStableLineage || staleJointLineage || freshSnapshotMatches);
         if (snapshot.HasConfigurationLineage() && !trustedConfigurationLineage)
             throw TMessageError("Snapshot predecessor lineage is not locally validated");
         if (!trustedConfigurationLineage) PreserveStableSnapshotIdentity(knownSnapshot.get(), snapshot);

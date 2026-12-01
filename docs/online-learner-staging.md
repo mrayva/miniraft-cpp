@@ -131,7 +131,9 @@ receiver's pending transition and its sender belongs to the governing quorum.
 The exception is a snapshot from a newer term than the pending entry that
 names an earlier configuration: the entry then cannot be committed, so the
 receiver validates the snapshot against its committed configuration and
-discards the entry with its conflicting log.
+discards the entry with its conflicting log. A stable snapshot whose lineage names a
+pending joint entry by index and term shows that the entry committed; the
+receiver validates it as that joint's stable successor.
 
 A newly staged learner can bootstrap from a configuration-bearing snapshot even
 when its committed log has already been compacted past the membership entry. For

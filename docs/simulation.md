@@ -77,15 +77,20 @@ under ASan and UBSan, with the seed range moving with the run number.
   after the snapshot was already installed. It now uses the snapshot's voters,
   as snapshot installation does (seed 35).
 
-Still open, reported as liveness failures (195 of 3000 seeds):
+- **Fixed: a pending joint entry blocked a snapshot of its stable
+  successor.** A follower held a joint entry that the leader committed and
+  then finalized; the leader had compacted past both, and its snapshot's
+  lineage named the follower's joint entry by index and term, but
+  `ProbeSnapshotMetadata` accepted a snapshot covering a pending entry only if
+  it described exactly that entry (seeds 5, 18). That lineage proves the entry
+  is in the sender's committed log, so the probe and the install path now
+  validate such an image with the pending joint entry treated as committed,
+  as the stable successor of a committed joint entry
+  (`test_snapshot_of_stable_successor_completes_pending_joint_entry`).
+  Clusters that did not recover fell from 195 to 132 of 3000 seeds.
 
-- **A pending joint entry blocks a snapshot of its stable successor.** A
-  follower holds a joint entry that the leader committed and then finalized;
-  the leader has compacted past both, and its snapshot's configuration history
-  names the follower's joint entry, but `ProbeSnapshotMetadata` accepts a
-  snapshot covering a pending entry only if it describes exactly that entry
-  (seeds 5, 18). This is the case left out by the fix for a snapshot that
-  proves the pending entry was discarded.
+Still open, reported as liveness failures (132 of 3000 seeds):
+
 - **A committed joint entry with an older snapshot blocks its successor.** A
   follower with the joint entry committed and a snapshot from before it does
   not install the leader's snapshot of the stable successor (seed 6).
