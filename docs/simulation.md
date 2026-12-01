@@ -194,14 +194,27 @@ under ASan and UBSan, with the seed range moving with the run number.
   configuration, and the check that an incoming image continues the local
   snapshot then failed although the image matched the committed
   configuration exactly; that check now uses the local snapshot only when it
-  is not older than the committed configuration. Clusters that did not
-  recover fell from 39 to 28 of 3000 seeds; 10,000 more seeds found no safety
-  violation.
+  is not older than the committed configuration
+  (`test_snapshot_older_than_committed_configuration_is_not_the_continuity_reference`).
+  Clusters that did not recover fell from 39 to 28 of 3000 seeds; 10,000
+  more seeds found no safety violation.
+- **Fixed: snapshots to a node with a joint entry pending lacked the fence
+  mark.** A node holding a joint entry as pending accepts snapshots only from
+  leaders that mark them as joint-election fenced. A leader that had
+  finalized the change and compacted to an image from before it saw no joint
+  configuration active and sent the image unmarked, so a removed voter still
+  holding the joint entry dropped every one (seed 880). Leaders now mark every
+  snapshot request once their committed configuration came from a
+  configuration entry: joint proposals require joint-consensus-capable
+  voters, so such a cluster is past mixed-version operation, while a cluster
+  that never changed membership keeps sending unmarked images to older
+  binaries. Clusters that did not recover fell from 28 to 14 of 3000 seeds,
+  and from 95 to 51 of 10,000 further seeds, with no safety violation.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 271, 439, 443, 475, 525,
-546, 1757) run in every test run and must recover.
+546, 880, 1757) run in every test run and must recover.
 
-Still open, reported as liveness failures (28 of 3000 seeds, about 1%), in
+Still open, reported as liveness failures (14 of 3000 seeds, about 0.5%), in
 smaller groups not yet diagnosed, each needing the same kind of diagnosis as
 the bugs above.
 

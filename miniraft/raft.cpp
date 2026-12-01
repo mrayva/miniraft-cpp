@@ -4518,7 +4518,14 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
     // that arrived after the first transmission.
     if (!rpc.Seqno) rpc.Seqno = NextSeqno();
     rpc.SentEnd = rpc.Offset + count;
+    // A receiver that still has a joint entry pending accepts snapshots only
+    // from fence-marked leaders, even after this leader has finalized it and
+    // compacted to an image from before it (randomized simulation, seed 880).
+    // Mark every request once the committed configuration came from a
+    // configuration entry: joint proposals require joint-consensus-capable
+    // voters, so the cluster is past mixed-version operation.
     const bool jointElectionFenceLeader = JointConsensusActive(Configuration ? &*Configuration : nullptr) ||
+        (Configuration && Configuration->Committed.ConfigurationIndex() != 0) ||
         snapshot->IsJoint() || snapshot->HasConfigurationLineage() ||
         !snapshot->ConfigurationTransitions.empty();
     if (useManifestProtocol) {
