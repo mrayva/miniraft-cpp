@@ -61,6 +61,6 @@ Maelstrom covers the consensus core and request processing only: nodes keep
 in-memory state, are never killed or restarted, and do not use the TCP/TLS
 transport, durable storage, snapshots or membership changes. The
 [KV fault harness](kv-linearizability.md) covers crashes, pauses and partitions
-of real processes on durable storage; Jepsen itself would add clock skew;
-the [correctness baseline](correctness-baseline.md) lists linearizability
-evidence among its remaining release gates.
+of real processes on durable storage; Jepsen itself would add clock skew. The
+[correctness baseline](correctness-baseline.md) lists what these checks cover
+and what remains open.

@@ -71,16 +71,45 @@ UBSan. The new tests fail against the upstream implementation: majority and
 read-order assertions fail, and queued write handling aborts. Local validation
 is separate from hosted GitHub Actions results.
 
-## Remaining release gates before production
+## Release gates before production
 
-* Add hardware power-cut and filesystem fault testing for persistence. The later
-  legacy `TDiskState` publication follow-up adds ordered file synchronization,
-  atomic hard-state replacement and deterministic process-crash coverage; it
-  does not establish behavior for every filesystem or storage device.
-* Audit strong-read quorum freshness, pending operations across leadership
-  changes, client retry/deduplication semantics and malformed message handling.
-  FIFO tests do not establish linearizability.
-* Add deterministic node restart and broader generated fault schedules, checking
-  election safety and committed application histories.
-* Implement and validate snapshots, compaction and safe membership changes.
-* Establish real-network load/failure testing, backpressure and operational APIs.
+### Covered since this baseline (status 2026-11-30)
+
+* Linearizability is checked, not only FIFO order. The
+  [Maelstrom checks](maelstrom.md) run a five-node lin-kv workload (read,
+  write, compare-and-swap) under network partitions and check every key with
+  Knossos. The [KV fault harness](kv-linearizability.md) runs five durable
+  `kv` servers with snapshots while it kills (SIGKILL) and restarts servers,
+  pauses them (including the leader) and partitions them, and checks every
+  key's history with a Wing-Gong/Lowe search; it also covers idempotent client
+  retries (every write resolved, none applied twice). Both run nightly and on
+  demand in the `Linearizability` workflow.
+* Strong reads: consistent reads stayed linearizable in every run above. Default
+  (flags 0) reads are documented as not linearizable, with a test that shows a
+  deposed leader answering one from older state
+  ([strong reads](strong-reads.md)).
+* Concurrency: a ThreadSanitizer build of `kv` runs the idempotent harness in CI
+  and fails on any report. It found two ways a connection node was destroyed on
+  the Raft worker and a coroio close-before-deregistration race, all fixed.
+* Restarts and generated schedules: seeded deterministic schedules restart
+  voters from durable storage across elections
+  ([compaction certificates](compaction-certificate-design.md)), and the
+  harness restarts real processes from disk.
+* Snapshots, compaction and joint membership changes are implemented with
+  deterministic tests ([compaction](compaction.md),
+  [configuration entries](configuration-entries.md)); the harness runs with
+  snapshots every 50 entries.
+
+### Still open
+
+* Power loss and filesystem faults. SIGKILL keeps the page cache, so the
+  harness does not show what reaches the disk; ordered synchronization and
+  deterministic process-crash tests do not establish behavior for every
+  filesystem or device.
+* Clock skew. Leadership expiration depends on time, and every check runs on
+  one machine with one clock.
+* Membership changes, learners and leadership transfer under faults in real
+  processes. They are covered by deterministic tests only.
+* Multi-machine networks: real packet loss, delay and reordering (the harness
+  partitions by cutting local proxies), load, backpressure and operational
+  APIs.

@@ -156,5 +156,7 @@ fail to bind and its clients reach another run's server.
 ## Limits
 
 One machine, so no clock skew and no real packet loss or delay; partitions are
-clean cuts. Membership changes, learners and the idempotent client are not
-exercised, and power loss is not simulated (SIGKILL keeps the page cache).
+clean cuts of local proxies. Membership changes, learners and leadership
+transfer are not exercised, and power loss is not simulated (SIGKILL keeps the
+page cache). Default and idempotent writes, consistent reads, restarts from
+disk with snapshots, leader pauses and ThreadSanitizer builds are covered.
