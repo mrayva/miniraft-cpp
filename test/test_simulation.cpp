@@ -19,9 +19,9 @@
 // Environment: SIM_SEEDS (default 20), SIM_FIRST_SEED (default 1),
 // SIM_STEPS (default 2000), SIM_VERBOSE=1 prints the action trace of every
 // seed. Safety violations always fail the test. A cluster that does not
-// recover is reported but fails the test only with SIM_STRICT_LIVENESS=1,
-// until the known recovery bugs (docs/simulation.md) are fixed. Seeds that
-// found bugs since fixed always run, and must recover. A failure prints the seed and the last actions; rerun it with
+// recover is reported, and fails the test with SIM_STRICT_LIVENESS=1 (set in
+// CI). Seeds that found bugs since fixed always run, and must recover. A
+// failure prints the seed and the last actions; rerun it with
 // SIM_FIRST_SEED=<seed> SIM_SEEDS=1 SIM_VERBOSE=1.
 #include <miniraft/configuration.h>
 #include <miniraft/durable.h>

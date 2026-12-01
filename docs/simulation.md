@@ -42,9 +42,9 @@ After every step:
   reported them ready, and Raft's own entry points must not throw.
 
 Safety violations always fail the test. A cluster that does not recover in
-time, or a node that cannot restart, is reported as `SIMULATION LIVENESS` and
-fails the test only with `SIM_STRICT_LIVENESS=1`, until the open bugs below are
-fixed.
+time, or a node that cannot restart, is reported as `SIMULATION LIVENESS`. It
+fails the test with `SIM_STRICT_LIVENESS=1`, which CI sets, and for the seeds
+of fixed bugs, which always run; a plain local run only reports it.
 
 To check the checker, a mutation that grants every vote request was caught in
 nearly every seed as two leaders in one term.
@@ -63,8 +63,10 @@ configuration history), the last 60 actions, and the command to replay it;
 the failing seed's storage is kept. `SIM_VERBOSE=1` also prints every
 delivered message.
 
-CI runs 20 seeds in every build, 1000 more in the Release core job, and 200
-under ASan and UBSan, with the seed range moving with the run number.
+CI runs 20 seeds and the seeds of fixed bugs in every build, 1000 more in the
+Release core job, and 200 under ASan and UBSan, with the seed range moving with
+the run number. The two extra steps set `SIM_STRICT_LIVENESS=1`, so a cluster
+that does not recover fails CI and its report names the seed to replay.
 
 ## Findings (2026-12-01)
 
