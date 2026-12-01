@@ -113,7 +113,7 @@ is separate from hosted GitHub Actions results.
   which runs real `TRaft` nodes under random message order, loss,
   duplication, partitions, crashes, membership changes and compaction, and has
   found no safety violation in 3000 seeds: a node that voted for a pending
-  joint entry's new voter cannot restart, and about 2.5% of seeds still do not
+  joint entry's new voter cannot restart, and about 2% of seeds still do not
   recover for reasons not yet diagnosed.
 
 * Filesystem faults beyond unsynced data and torn log appends. The KV fault

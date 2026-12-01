@@ -4731,6 +4731,37 @@ void test_removed_voter_votes_for_new_voters_until_they_learn_the_removal(void**
 #endif
 }
 
+void test_candidates_always_mark_vote_requests_joint_capable(void**) {
+    // A voter that still has a joint configuration committed drops unmarked
+    // vote requests as coming from a binary that ignores configuration
+    // entries. A candidate outside joint consensus, for example one that has
+    // already committed the stable successor, must still mark its requests
+    // (randomized simulation, seed 546).
+    auto state = std::make_shared<TState>();
+    auto peer1 = std::make_shared<TEndpoint>();
+    auto peer3 = std::make_shared<TEndpoint>();
+    TNodeDict peers{{1, peer1}, {3, peer3}};
+    TRaft raft(state, 2, peers);
+    assert_false(raft.GetConfigurationState().Committed.IsJoint());
+    auto now = ITimeSource::Time{} + std::chrono::hours(1);
+    raft.ProcessTimeout(now);
+    auto lastOf = [](TEndpoint& endpoint, EMessageType type) {
+        auto found = std::find_if(endpoint.Messages.rbegin(), endpoint.Messages.rend(),
+            [&](const auto& message) { return message->Type == uint32_t(type); });
+        assert_true(found != endpoint.Messages.rend());
+        return *found;
+    };
+    const auto preVote = lastOf(*peer1, EMessageType::PRE_VOTE_REQUEST).Cast<TPreVoteRequest>();
+    assert_true(preVote->Padding & TPreVoteRequest::JointConsensusCapable);
+
+    raft.Process(now, NewHoldedMessage(
+        TMessageEx{.Src = 1, .Dst = 2, .Term = state->CurrentTerm, .Seqno = preVote->Seqno},
+        TPreVoteResponse{.ProspectiveTerm = preVote->ProspectiveTerm, .VoteGranted = 1}));
+    raft.ProcessTimeout(now + std::chrono::milliseconds(1));
+    const auto vote = lastOf(*peer1, EMessageType::REQUEST_VOTE_REQUEST).Cast<TRequestVoteRequest>();
+    assert_true(vote->Padding & TRequestVoteRequest::JointConsensusCapable);
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -6578,6 +6609,7 @@ int main() {
         cmocka_unit_test(test_snapshot_of_stable_successor_completes_pending_joint_entry),
         cmocka_unit_test(test_snapshot_before_committed_joint_entry_accepts_its_stable_successor),
         cmocka_unit_test(test_removed_voter_votes_for_new_voters_until_they_learn_the_removal),
+        cmocka_unit_test(test_candidates_always_mark_vote_requests_joint_capable),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

@@ -465,6 +465,7 @@ void test_candidate_initiate_election(void**) {
         .LastLogIndex = 0,
         .LastLogTerm = 0,
         .CandidateId = raft->GetId(),
+        .Padding = TPreVoteRequest::JointConsensusCapable,
     });
     messages[0].Cast<TMessageEx>()->Dst = 0;
     assert_message_equal(messages[0], *preVote.Mes);
@@ -481,7 +482,8 @@ void test_candidate_initiate_election(void**) {
     assert_int_equal(raft->GetState()->VotedFor, 1);
     assert_int_equal(messages.size(), 4);
     auto vote = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 0, .Term = term+1},
-        TRequestVoteRequest{.LastLogIndex = 0, .LastLogTerm = 0, .CandidateId = 1});
+        TRequestVoteRequest{.LastLogIndex = 0, .LastLogTerm = 0, .CandidateId = 1,
+            .Padding = TRequestVoteRequest::JointConsensusCapable});
     for (size_t i = 2; i < messages.size(); ++i) {
         messages[i].Cast<TMessageEx>()->Dst = 0;
         assert_message_equal(messages[i], *vote.Mes);

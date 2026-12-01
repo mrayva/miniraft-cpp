@@ -2329,8 +2329,12 @@ TMessageHolder<TRequestVoteRequest> TRaft::CreateVote(uint32_t nodeId) {
             .LastLogIndex = State->LastLogIndex,
             .LastLogTerm = State->LastLogTerm,
             .CandidateId = Id,
-            .Padding = JointConsensusActive(Configuration ? &*Configuration : nullptr)
-                ? TRequestVoteRequest::JointConsensusCapable : 0u,
+            // Always: a voter still in a joint configuration drops unmarked
+            // requests as coming from a binary that ignores configuration
+            // entries, even from a candidate that has already committed the
+            // stable successor (randomized simulation, seed 546). Older
+            // binaries ignore this field.
+            .Padding = TRequestVoteRequest::JointConsensusCapable,
         });
     return mes;
 }
@@ -2343,8 +2347,7 @@ TMessageHolder<TPreVoteRequest> TRaft::CreatePreVote(uint32_t nodeId) {
             .LastLogIndex = State->LastLogIndex,
             .LastLogTerm = State->LastLogTerm,
             .CandidateId = Id,
-            .Padding = JointConsensusActive(Configuration ? &*Configuration : nullptr)
-                ? TPreVoteRequest::JointConsensusCapable : 0u,
+            .Padding = TPreVoteRequest::JointConsensusCapable,  // See CreateVote.
         });
 }
 

@@ -129,15 +129,29 @@ under ASan and UBSan, with the seed range moving with the run number.
   per-peer acknowledgement state. Clusters that did not recover fell from 101
   to 76 of 3000 seeds.
 
-The seeds behind fixed bugs (5, 6, 18, 35, 81, 153) run in every test run
-and must recover.
+- **Fixed: a voter in joint consensus ignored candidates that had left it.**
+  Candidates marked their vote and pre-vote requests as joint-consensus
+  capable only while they saw a joint configuration active themselves. A
+  voter with the joint configuration still committed drops unmarked requests,
+  as coming from a binary that ignores configuration entries, so a candidate
+  that had already committed the stable successor got no answer from it, and
+  the cluster stayed leaderless (seed 546). Candidates now always mark their
+  requests; older binaries ignore the field and still never set it, so the
+  fence against them holds. A candidate that never received the joint entry
+  stays safe the ordinary Raft way: if the entry committed, a majority of the
+  old voters hold it and refuse that candidate's shorter log
+  (`test_candidates_always_mark_vote_requests_joint_capable`). Clusters that
+  did not recover fell from 76 to 58 of 3000 seeds.
 
-Still open, reported as liveness failures (76 of 3000 seeds):
+The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 546) run in every test
+run and must recover.
+
+Still open, reported as liveness failures (58 of 3000 seeds):
 
 - **Not yet classified.** The rest fall into smaller groups: a node behind
   the leader's snapshot while the leader waits for its acknowledgement (for
   example seeds 188, 1094), no leader with a configuration entry pending
-  (546, 227), or both (443). Each needs the same diagnosis as the bugs above.
+  (227), or both (443). Each needs the same diagnosis as the bugs above.
 - **A node cannot restart after voting for a joint entry's new voter.** Recovery
   accepts a stored vote only for a voter in the committed membership history,
   so a node that voted for a candidate from a pending joint entry's new set
