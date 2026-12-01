@@ -685,7 +685,7 @@ void test_randomized_cluster_simulation(void**) {
     std::map<std::string, uint64_t> totals;
     uint64_t failures = 0, livenessFailures = 0;
     // Seeds that found bugs now fixed; they must also recover.
-    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443, 475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 3354, 3817, 5188, 6517, 7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685};
+    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443, 475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 3354, 3817, 5188, 6517, 7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685, 35455, 37778, 41793};
     std::vector<uint64_t> schedule(regressionSeeds.begin(), regressionSeeds.end());
     for (uint64_t seed = first; seed < first + seeds; ++seed)
         if (!regressionSeeds.contains(seed)) schedule.push_back(seed);

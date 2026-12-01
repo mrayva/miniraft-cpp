@@ -112,7 +112,7 @@ is separate from hosted GitHub Actions results.
 * Recovery bugs found by the [randomized cluster simulation](simulation.md),
   which runs real `TRaft` nodes under random message order, loss,
   duplication, partitions, crashes, membership changes and compaction, and has
-  found no safety violation in 13,000 seeds; every one of seeds 1-33000 now
+  found no safety violation in 13,000 seeds; every one of seeds 1-53000 now
   recovers as well.
 
 * Filesystem faults beyond unsynced data and torn log appends. The KV fault

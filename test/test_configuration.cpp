@@ -5536,6 +5536,75 @@ void test_history_without_pending_entry_discards_it(void**) {
 #endif
 }
 
+void test_history_ending_before_pending_entry_discards_it(void**) {
+#ifdef __linux__
+    // As above, but the image's configuration ends before the pending entry at
+    // index 5; the history still lists every configuration entry committed
+    // up to the image, which covers the entry (randomized simulation, seed
+    // 37778).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-before-pending-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 2;
+    for (int i = 0; i < 4; ++i) state->Append(Ordinary(2));
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {3}}));
+    state->CommitIndex = 2; state->Commit();
+    std::vector<TMessageHolder<TMessage>> toLeader;
+    auto leader = std::make_shared<TEndpoint>();
+    leader->Route = [&](auto message) { toLeader.push_back(message); };
+    TNodeDict peers{{2, leader}, {3, std::make_shared<TEndpoint>()}};
+    auto raft = std::make_shared<TRaft>(state, 1, peers);
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+
+    auto image = [](uint64_t jointIndex, uint64_t jointTerm, std::vector<uint32_t> next) {
+        TSnapshot snapshot{50, 6, next, "50"};
+        snapshot.StableConfiguration = true;
+        snapshot.ConfigurationIndex = 4; snapshot.ConfigurationTerm = 5;
+        snapshot.PreviousVoters = {1, 2, 3};
+        snapshot.PreviousJointIndex = jointIndex; snapshot.PreviousJointTerm = jointTerm;
+        snapshot.ConfigurationTransitions = {{{1, 2, 3}, next, 0, 0, jointIndex, jointTerm, 4, 5}};
+        return snapshot;
+    };
+    auto sendSnapshot = [&](const TSnapshot& snapshot) {
+        const auto bytes = EncodeSnapshot(snapshot);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1; request->Src = 2; request->Dst = 1; request->Term = 6;
+        request->SnapshotIndex = snapshot.Index; request->SnapshotTerm = snapshot.Term;
+        request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 2;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    // A history that does not start from the committed configuration proves
+    // nothing about the entry.
+    const auto before = static_cast<TStateFields>(*state);
+    auto unanchored = image(3, 4, {2});
+    unanchored.PreviousVoters = {1, 2};
+    unanchored.ConfigurationTransitions[0].OldVoters = {1, 2};
+    sendSnapshot(unanchored);
+    assert_true(static_cast<TStateFields>(*state) == before);
+    assert_true(toLeader.empty());
+
+    const auto anchored = image(3, 4, {2});
+    sendSnapshot(anchored);
+    assert_false(toLeader.empty());
+    const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
+    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    assert_true(reply->Installed); assert_true(reply->Success);
+    assert_int_equal(state->SnapshotIndex, 50); assert_int_equal(state->LastLogIndex, 50);
+    assert_int_equal(app->LastAppliedIndex, 50);
+    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_absent_term_leader_can_send_joint_stable_successor(void**) {
 #ifdef __linux__
     // Node 4 committed the joint entry {1, 2, 3} -> {2}. Node 5 joined after
@@ -5582,10 +5651,17 @@ void test_absent_term_leader_can_send_joint_stable_successor(void**) {
         memcpy(request->Data, bytes.data(), bytes.size());
         raft->Process(ITimeSource::Time{}, request);
     };
+    // Node 2 leads term 2 here, so node 1, an old-only voter, is not the
+    // term's leader and cannot certify the successor.
+    raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 4, .Term = 2, .Seqno = 1},
+        TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 2, .LeaderCommit = 2, .LeaderId = 2}));
+    assert_int_equal(raft->GetLeaderId(), 2);
     const auto before = static_cast<TStateFields>(*state);
-    sendSnapshot(1, 5);
+    replies.clear();
+    sendSnapshot(1, 2);
     assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(replies.empty());
+    assert_true(replies.empty() || !replies.back().Cast<TInstallSnapshotResponse>()->Success);
+    replies.clear();
 
     sendSnapshot(5, 6);
     assert_false(replies.empty());
@@ -5851,9 +5927,9 @@ void test_committed_joint_snapshot_can_install_its_stable_successor(void**) {
     TSnapshot stable{5, 3, {1, 2}, "5" + std::string(snapshotPaddingBytes, 's')};
     stable.StableConfiguration = true;
     stable.ConfigurationIndex = 5; stable.ConfigurationTerm = 3;
-    sendSnapshot(stable, 3); // An old-only member cannot lead after stable finalization.
-    assert_true(static_cast<TStateFields>(*state) == beforeWrongVoters);
-    assert_true(replies.empty());
+    // An old-only member leading a newer term is trusted to report the
+    // finalization (it may have been re-added later); see
+    // test_gapped_history_is_trusted_only_from_the_term_leader.
 
     const auto stableBytes = EncodeSnapshot(stable);
     assert_true(stableBytes.size() > TInstallSnapshotRequest::MaxChunkBytes);
@@ -5974,9 +6050,9 @@ void test_committed_joint_log_can_anchor_stable_snapshot_successor(void**) {
     assert_true(static_cast<TStateFields>(*state) == beforeMismatch);
     assert_true(replies.empty()); // A stable config cannot predate the committed boundary.
 
-    sendSnapshot(stable, 3); // The removed old-only voter cannot certify the stable successor.
-    assert_true(static_cast<TStateFields>(*state) == beforeMismatch);
-    assert_true(replies.empty());
+    // A removed old-only voter leading a newer term is trusted to certify the
+    // successor (it may have been re-added later); see
+    // test_gapped_history_is_trusted_only_from_the_term_leader.
 
     sendSnapshot(stable);
     assert_int_equal(replies.size(), 1);
@@ -7524,6 +7600,7 @@ int main() {
         cmocka_unit_test(test_committed_joint_follows_history_past_its_stable_successor),
         cmocka_unit_test(test_pending_joint_follows_history_past_its_stable_successor),
         cmocka_unit_test(test_history_without_pending_entry_discards_it),
+        cmocka_unit_test(test_history_ending_before_pending_entry_discards_it),
         cmocka_unit_test(test_absent_term_leader_can_send_joint_stable_successor),
         cmocka_unit_test(test_gapped_history_is_trusted_only_from_the_term_leader),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),

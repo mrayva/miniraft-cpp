@@ -243,8 +243,8 @@ under ASan and UBSan, with the seed range moving with the run number.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443,
 475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 3354, 3817, 5188, 6517,
-7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685) run in every test
-run and must recover.
+7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685, 35455, 37778, 41793) run
+in every test run and must recover.
 
 - **Fixed: elections used the committed joint configuration while its
   stable successor was pending.** In seed 1164 the only remaining voter,
@@ -352,10 +352,23 @@ seeds (3001-13000) recovers. A fresh range (13001-23000) had 3 that did not
   term's leader; those cases were removed in favour of the new test.
 
 After these, every seed in 1-33000 recovers, with no safety violation.
+- **Fixed: the same trust on the direct-successor path, and a history
+  ending before a pending entry.** In seeds 35455 and 41793 a follower with a
+  committed joint entry received its direct stable successor from a leader
+  that left in that joint and rejoined later; the successor check still
+  required the sender among the new voters, and now trusts the leader of the
+  request's term as the history checks do. Three more tests asserted that an
+  old-only member at a newer term cannot certify the successor; those cases
+  are removed in favour of the gap test. In seed 37778 the history that
+  proves a pending entry discarded ended before the entry; the discard retry
+  no longer requires the image's configuration to be past it, only that the
+  history does not name it
+  (`test_history_ending_before_pending_entry_discards_it`).
 
-Still open: nothing in seeds 1-33000; a fresh range 33001-43000 has 3 seeds
-that do not recover (0.03%), not yet diagnosed, each needing the same kind of
-diagnosis as the bugs above.
+Latest sweep (2026-12-01): every one of seeds 1-53000 recovers, including
+the fresh range 43001-53000 that no fix was tuned against, with no safety
+violation. Further fresh ranges may still find rare stalls, each needing the
+same kind of diagnosis as the bugs above.
 
 ## Limits
 

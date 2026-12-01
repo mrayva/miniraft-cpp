@@ -4302,7 +4302,7 @@ void test_unmatched_joint_snapshot_does_not_accept_leader_contact(void**) {
     assert_true(static_cast<TStateFields>(*state) == before);
     assert_int_equal(app->Loads, 0); assert_int_equal(app->LastAppliedIndex, 0);
 }
-void test_stable_snapshot_completes_known_joint_membership_only_from_new_voter(void**) {
+void test_stable_snapshot_completes_known_joint_membership(void**) {
     TKv image;
     image.Write(image.Prepare(Command("membership", "joint")), 5);
     TSnapshot joint{5, 2, {1, 2}, image.SaveSnapshot()};
@@ -4368,13 +4368,10 @@ void test_stable_snapshot_completes_known_joint_membership_only_from_new_voter(v
     assert_true(state->GetSnapshot() && *state->GetSnapshot() == joint);
     assert_int_equal(app->Loads, 1);
 
-    // The former joint side cannot claim that the successor configuration is
-    // committed; only a sender in the new voter set may complete this proof.
-    response = install(stable, 1);
-    assert_false(response->Success);
-    assert_false(response->Installed);
-    assert_true(state->GetSnapshot() && *state->GetSnapshot() == joint);
-    assert_int_equal(app->Loads, 1);
+    // A former joint-side voter leading a newer term is trusted to report the
+    // successor committed (it may have been re-added later); see
+    // test_gapped_history_is_trusted_only_from_the_term_leader in
+    // test_configuration.cpp.
 
     response = install(stable, 3);
     assert_true(response->Success);
@@ -7032,7 +7029,7 @@ int main() {
         cmocka_unit_test(test_snapshot_install_requires_nonzero_sequence),
         cmocka_unit_test(test_truncated_snapshot_header_is_rejected_for_covered_and_new_boundaries),
         cmocka_unit_test(test_unmatched_joint_snapshot_does_not_accept_leader_contact),
-        cmocka_unit_test(test_stable_snapshot_completes_known_joint_membership_only_from_new_voter),
+        cmocka_unit_test(test_stable_snapshot_completes_known_joint_membership),
         cmocka_unit_test(test_stale_stable_snapshot_recovers_multi_transition_stable_membership),
         cmocka_unit_test(test_stale_stable_snapshot_recovers_multi_transition_joint_membership),
         cmocka_unit_test(test_unproven_stable_configuration_snapshot_is_rejected_for_fixed_membership),

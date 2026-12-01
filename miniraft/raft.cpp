@@ -485,21 +485,6 @@ bool SnapshotMetadataContinuesKnown(const TSnapshot* known, bool joint, bool sta
     return false;
 }
 
-// The leader of the request's term may have joined after the image was
-// taken, so it appears in none of the image's voter sets (randomized
-// simulation, seed 5188). A sender that does appear must have stayed a voter
-// through every reported transition.
-bool SenderAbsentFromImage(const std::vector<TSnapshotConfigurationTransition>& transitions, size_t anchor,
-        const std::vector<uint32_t>& finalOld, const std::vector<uint32_t>& finalNew, uint32_t leaderId) {
-    auto contains = [leaderId](const std::vector<uint32_t>& voters) {
-        return std::binary_search(voters.begin(), voters.end(), leaderId);
-    };
-    if (contains(finalOld) || contains(finalNew)) return false;
-    for (size_t i = anchor; i < transitions.size(); ++i)
-        if (contains(transitions[i].OldVoters) || contains(transitions[i].NewVoters)) return false;
-    return true;
-}
-
 bool SnapshotMetadataCompletesKnownJoint(const TSnapshot* known,
         const TConfigurationHistory* committed, bool stable, bool stableLineage,
         const std::vector<uint32_t>& oldVoters, const std::vector<uint32_t>& newVoters,
@@ -539,14 +524,12 @@ bool SnapshotMetadataCompletesKnownJoint(const TSnapshot* known,
              previousJointIndex != known->PreviousJointIndex ||
              previousJointTerm != known->PreviousJointTerm))))
         return false;
-    // The image claims the stable successor has committed, so its sender must
-    // still be a voter after the transition, not only on the old joint side.
-    // The leader of the request's term may instead have joined after the
-    // image, appearing in neither voter set (randomized simulation, seeds
-    // 23007 and 32421; see SenderAbsentFromImage).
-    if (senderLeadsTerm &&
-        SenderAbsentFromImage({}, 0, committed->OldVoters(), committed->NewVoters(), leaderId))
-        return true;
+    // The image claims the stable successor has committed, so any other
+    // sender must still be a voter after the transition. The leader of the request's term is trusted for its committed history
+    // (see SnapshotHistoryExtendsKnownStable): it may have joined after the
+    // image or left in this transition and rejoined later (randomized
+    // simulation, seeds 23007, 32421, 35455, 41793).
+    if (senderLeadsTerm) return true;
     return std::binary_search(committed->NewVoters().begin(), committed->NewVoters().end(), leaderId);
 }
 
@@ -655,8 +638,8 @@ bool SnapshotMetadataExtendsKnownStable(const TConfigurationHistory* committed,
     // The leader of the request's term needs to be only one of the image's
     // voters: it may have joined in the transition it reports (see
     // FollowsLeader; randomized simulation, seed 2967).
-    if (senderLeadsTerm && SenderAbsentFromImage({}, 0, previousVoters, incomingVoters, leaderId)) return true;
-    return (senderLeadsTerm || std::binary_search(previousVoters.begin(), previousVoters.end(), leaderId)) &&
+    if (senderLeadsTerm) return true;  // See SnapshotHistoryExtendsKnownStable.
+    return std::binary_search(previousVoters.begin(), previousVoters.end(), leaderId) &&
         std::binary_search(incomingVoters.begin(), incomingVoters.end(), leaderId);
 }
 
@@ -1128,8 +1111,11 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     if (headerBytes != metadataBytes) return {true, false, 0};
     if (discardedPending) {
         // Only a history may prove the pending entry absent here; it must not
-        // name the entry, and its configuration must be past the entry.
-        if (!configurationHistory || configurationIndex <= discardedPending->ConfigurationIndex())
+        // name the entry. Its configuration may be before the entry, as long
+        // as the image covers it (randomized simulation, seed 37778).
+        if (!configurationHistory ||
+            (configurationIndex == discardedPending->ConfigurationIndex() &&
+             configurationTerm == discardedPending->ConfigurationTerm()))
             return {true, false, 0};
         for (const auto& transition : transitions)
             if ((transition.JointIndex == discardedPending->ConfigurationIndex() &&
@@ -5386,7 +5372,9 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         // ProbeSnapshotMetadata); its checks then run from the committed one.
         const bool pendingDiscardedByHistory = pendingConfiguration &&
             snapshot.Term > pendingConfiguration->ConfigurationTerm() &&
-            snapshot.ConfigurationIndex > pendingConfiguration->ConfigurationIndex() &&
+            snapshot.Index > pendingConfiguration->ConfigurationIndex() &&
+            !(snapshot.ConfigurationIndex == pendingConfiguration->ConfigurationIndex() &&
+              snapshot.ConfigurationTerm == pendingConfiguration->ConfigurationTerm()) &&
             !snapshot.ConfigurationTransitions.empty() &&
             std::none_of(snapshot.ConfigurationTransitions.begin(), snapshot.ConfigurationTransitions.end(),
                 [&](const auto& transition) {
