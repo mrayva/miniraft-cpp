@@ -38,10 +38,14 @@ server begins at offset 0 with its current rate.
 --netem runs the whole cluster in a private network namespace (the harness
 re-executes itself under `unshare -rn`, which needs no root where unprivileged
 user namespaces are allowed) and, alongside the other faults, shapes its
-loopback with tc netem: episodes of 3-8 s with a random profile (delay 1-80 ms
-with jitter, which also reorders packets, up to 5% loss, up to 2% duplication,
-up to 20% reordering), separated by 1-4 s without shaping. Every message
-between servers and clients crosses it. The episodes come from their own
+loopback with tc netem: episodes of 3-8 s, separated by 1-4 s without
+shaping. An episode applies a random profile (delay 1-80 ms with jitter, which
+also reorders packets, up to 5% loss, up to 2% duplication, up to 20%
+reordering) to the whole loopback, or up to three profiles to chosen directed
+server-to-server links, or 100% loss in one direction of one link (an
+asymmetric partition). Links are told apart by their proxies' ports, with u32
+filters into a prio qdisc's bands; the run reports how many packets crossed
+the per-link profiles and fails if they saw none. The episodes come from their own
 random stream, so the other faults keep their schedule.
 
 --idempotent runs the servers with --idempotent and writes through the KV
@@ -187,6 +191,7 @@ class Cluster:
         self.clock_rates = {}  # Server id -> libfaketime rate.
         self.faketime_checked = set()
         self.clock_drift = False
+        self.link_shaped_packets = 0  # Packets through per-link netem profiles.
         self.clock_offsets = {}
         self.clock_starts = {}
         self.faketime_missing = set()
@@ -706,33 +711,95 @@ async def clock_drifter(cluster, stats, deadline, rng, log):
         stats.faults["clock-drift"] = stats.faults.get("clock-drift", 0) + 1
 
 
+def tc(*args, check=True):
+    return subprocess.run(["tc", *args], check=check, capture_output=True, text=True)
+
+
 def netem(spec):
     """Replace the loopback's queueing discipline: a netem profile, or none."""
-    subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], capture_output=True)
+    tc("qdisc", "del", "dev", "lo", "root", check=False)
     if spec:
-        subprocess.run(["tc", "qdisc", "add", "dev", "lo", "root", "netem", *spec.split()],
-                       check=True, capture_output=True)
+        tc("qdisc", "add", "dev", "lo", "root", "netem", *spec.split())
 
 
-async def network_shaper(stats, deadline, rng, log):
-    """Alternate random netem profiles with unshaped intervals."""
+def shape_links(cluster, everywhere=None, links=()):
+    """Shape the loopback: `everywhere` (a netem spec or None) for traffic no
+    link profile claims, and `links`, up to three (spec, directed links) pairs.
+    Data from server i to server j crosses the loopback either to the port of
+    i's proxy towards j or from the port of j's proxy towards i; a u32 filter
+    pair per directed link sends both into that profile's band."""
+    tc("qdisc", "del", "dev", "lo", "root", check=False)
+    if not everywhere and not links:
+        return
+    # Bands 1-3 hold the link profiles; unmatched traffic takes band 4.
+    tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", "4",
+       "priomap", *["3"] * 16)
+    if everywhere:
+        tc("qdisc", "add", "dev", "lo", "parent", "1:4", "handle", "40:", "netem", *everywhere.split())
+    for band, (spec, directed) in enumerate(links, start=1):
+        tc("qdisc", "add", "dev", "lo", "parent", f"1:{band}", "handle", f"{band}0:", "netem", *spec.split())
+        for i, j in directed:
+            for field, port in (("dport", cluster.links[(i, j)].port), ("sport", cluster.links[(j, i)].port)):
+                tc("filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "prio", "1", "u32",
+                   "match", "ip", field, str(port), "0xffff", "flowid", f"1:{band}")
+
+
+def link_profile_packets():
+    """Packets the per-link netem qdiscs (handles 10-30) sent or dropped."""
+    out = tc("-s", "qdisc", "show", "dev", "lo", check=False).stdout
+    return sum(int(sent) + int(dropped) for sent, dropped in re.findall(
+        r"qdisc netem [123]0: .*\n\s*Sent \d+ bytes (\d+) pkt \(dropped (\d+)", out))
+
+
+def random_profile(rng):
+    delay = rng.randint(1, 80)
+    parts = [f"delay {delay}ms {rng.randint(0, delay // 2)}ms"]
+    if rng.random() < 0.6:
+        parts.append(f"loss {rng.choice([0.5, 1, 2, 5])}%")
+    if rng.random() < 0.3:
+        parts.append(f"duplicate {rng.choice([0.5, 1, 2])}%")
+    if rng.random() < 0.3:
+        parts.append(f"reorder {rng.choice([5, 10, 20])}%")
+    return " ".join(parts)
+
+
+async def network_shaper(cluster, stats, deadline, rng, log):
+    """Alternate shaping episodes with unshaped intervals. An episode shapes
+    the whole loopback, chosen directed links (one or both directions, up to
+    three profiles), or drops everything one way on one link."""
+    def count(name):
+        stats.faults[name] = stats.faults.get(name, 0) + 1
+    nodes = sorted(cluster.ports)
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(1, 4))
-        delay = rng.randint(1, 80)
-        parts = [f"delay {delay}ms {rng.randint(0, delay // 2)}ms"]
-        if rng.random() < 0.6:
-            parts.append(f"loss {rng.choice([0.5, 1, 2, 5])}%")
-        if rng.random() < 0.3:
-            parts.append(f"duplicate {rng.choice([0.5, 1, 2])}%")
-        if rng.random() < 0.3:
-            parts.append(f"reorder {rng.choice([5, 10, 20])}%")
-        spec = " ".join(parts)
-        log(f"netem {spec}")
-        netem(spec)
-        stats.faults["netem"] = stats.faults.get("netem", 0) + 1
+        kind = rng.choice(["everywhere", "links", "links", "one-way"])
+        if kind == "everywhere":
+            spec = random_profile(rng)
+            log(f"netem everywhere: {spec}")
+            shape_links(cluster, everywhere=spec)
+        elif kind == "links":
+            links = []
+            for _ in range(rng.randint(1, 3)):
+                directed = set()
+                for _ in range(rng.randint(1, 3)):
+                    i, j = rng.sample(nodes, 2)
+                    directed.add((i, j))
+                    if rng.random() < 0.5:
+                        directed.add((j, i))
+                links.append((random_profile(rng), sorted(directed)))
+            log("netem links: " + "; ".join(
+                f"{' '.join(f'{i}->{j}' for i, j in d)}: {spec}" for spec, d in links))
+            shape_links(cluster, links=links)
+        else:
+            i, j = rng.sample(nodes, 2)
+            log(f"netem one-way: {i}->{j} loss 100%")
+            shape_links(cluster, links=[("loss 100%", [(i, j)])])
+        count(f"netem {kind}")
         await asyncio.sleep(rng.uniform(3, 8))
-        netem(None)
-    netem(None)
+        if kind != "everywhere":
+            cluster.link_shaped_packets += link_profile_packets()
+        shape_links(cluster)
+    shape_links(cluster)
 
 
 async def nemesis(cluster, stats, deadline, rng, log):
@@ -937,7 +1004,7 @@ async def run(args):
              for n in range(CLIENTS)]
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
     if args.netem:
-        tasks.append(asyncio.create_task(network_shaper(stats, deadline, random.Random(args.seed * 131 + 3), log)))
+        tasks.append(asyncio.create_task(network_shaper(cluster, stats, deadline, random.Random(args.seed * 131 + 3), log)))
     if cluster.clock_drift:
         tasks.append(asyncio.create_task(clock_drifter(cluster, stats, deadline, random.Random(args.seed * 31 + 7), log)))
     final_voters = None
@@ -1069,6 +1136,13 @@ async def run(args):
                 print(f"  n{i} {line}")
         log(f"membership {'reached' if membership_done else 'DID NOT reach'} voters {final_voters}")
     torn_ok = not args.torn_writes or stats.faults.get("torn-write applied", 0) > 0
+    link_episodes = stats.faults.get("netem links", 0) + stats.faults.get("netem one-way", 0)
+    if args.netem:
+        log(f"packets through per-link netem profiles: {cluster.link_shaped_packets} "
+            f"in {link_episodes} episodes")
+        if link_episodes and not cluster.link_shaped_packets:
+            log("per-link netem profiles saw no packets: the link filters match nothing")
+            torn_ok = False
     modes_ok = torn_ok and not cluster.faketime_missing and \
         cluster.faketime_checked == set(cluster.clock_rates)
     ok = not bad and not cluster.crashes and not sanitizer and membership_done and modes_ok and \

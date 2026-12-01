@@ -295,18 +295,34 @@ modes nightly with libfaketime from Ubuntu's `libfaketime` package.
 loopback with `tc netem` while the other faults go on. The harness re-executes
 itself under `unshare -rn`: the user namespace gives it `CAP_NET_ADMIN` over
 the new network namespace, so no root is needed where unprivileged user
-namespaces are allowed. Episodes of 3-8 s apply a random profile (delay
-1-80 ms with up to half of it as jitter, which also reorders packets; up to 5%
-loss, 2% duplication, 20% reordering), with 1-4 s unshaped in between. Every
-packet between servers, proxies and clients crosses the shaped loopback, so
-TCP sees real retransmissions, reordering and duplicated segments. Episodes
+namespaces are allowed. Episodes of 3-8 s, with 1-4 s unshaped in between, are
+of three kinds:
+
+* the whole loopback gets a random profile (delay 1-80 ms with up to half of
+  it as jitter, which also reorders packets; up to 5% loss, 2% duplication,
+  20% reordering), so client traffic suffers too;
+* chosen directed server-to-server links, sometimes only one direction of a
+  pair, get up to three different random profiles;
+* one direction of one link loses every packet: an asymmetric partition,
+  where i hears j but j does not hear i.
+
+Links are told apart by their proxies' ports. Data from server i to server j
+crosses the loopback either to the port of i's proxy towards j or from the port
+of j's proxy towards i (replies on j's own connection). A pair of `u32` filters
+per directed link sends both into one band of a `prio` root qdisc, each band
+with its own netem child; unmatched traffic takes a fourth band. A namespace
+check confirmed that dropping 1->2 blocks connections to link (1,2)'s port and
+SYN-ACKs from link (2,1)'s port, while 2->1 stays open. The run sums the
+packets the per-link qdiscs sent or dropped and fails if link episodes ran but
+saw no packets. TCP sees real retransmissions, reordering and duplicated
+segments. Episodes
 come from their own random stream; the other faults keep their schedule. The
 mode does not combine with `--power-loss`.
 
 Results (2026-11-30, 60 s each): four seeds, one idempotent and one with
-`--reads leader`, passed with 6-7 netem episodes each. Throughput fell to
-roughly half (5,700-8,400 successful operations against about 15,000 without
-shaping), and terms reached 6-8.
+`--reads leader`, passed with 7-8 episodes each, including 2-4 one-way losses
+and 1-3 per-link episodes; the per-link profiles handled 3,300-10,700 packets
+per run.
 
 The `kv-faults` job's `netem` matrix entry runs this mode nightly. GitHub's
 Ubuntu runners restrict unprivileged user namespaces through AppArmor, so
@@ -314,8 +330,9 @@ that entry lifts the restriction and loads `sch_netem` first.
 
 ## Limits
 
-One machine, so network faults only as netem on one shared loopback (the same
-profile for every link at a time), and clock skew only as
+One machine, so network faults only as netem on one loopback (per link and
+direction, but ACKs and the proxies' second hop share the default band), and
+clock skew only as
 per-process rates between 0.5 and 2 (fixed or changing); partitions are
 clean cuts of local proxies, and power loss is simulated only with `--power-loss`
 (LazyFS). Default and idempotent writes, consistent reads, restarts from

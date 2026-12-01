@@ -116,7 +116,6 @@ is separate from hosted GitHub Actions results.
   a learner and removes a voter (including the leader, through leadership
   transfer) under faults; learner removal, repeated and back-to-back changes
   are covered by deterministic tests only.
-* Multi-machine networks: per-link and asymmetric delay and loss (the KV
-  fault harness's `--netem` mode shapes one shared loopback, the same for
-  every link at a time, and partitions by cutting local proxies), load,
-  backpressure and operational APIs.
+* Multi-machine networks: real NICs, routes and MTUs (the KV fault harness's
+  `--netem` mode shapes one loopback, per link and direction, including
+  one-way loss), load, backpressure and operational APIs.
