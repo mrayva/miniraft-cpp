@@ -710,12 +710,17 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     // with the entry treated as committed. Every acceptance in that probe is
     // anchored to the entry's identity, and it allows neither fresh-learner
     // bootstrap nor stale-store recovery.
-    if (pendingConfiguration && committedConfiguration && pendingConfiguration->IsJoint() &&
+    //
+    // A pending stable entry works the same way when the image's history
+    // continues from it (randomized simulation, seed 2631): the history paths
+    // then require the image's transitions to start at the entry's identity.
+    if (pendingConfiguration && committedConfiguration &&
         pendingConfiguration->ConfigurationIndex() > committedConfiguration->ConfigurationIndex() &&
         index > pendingConfiguration->ConfigurationIndex()) {
+        const bool pendingStable = !pendingConfiguration->IsJoint();
         const auto asCommitted = ProbeSnapshotMetadata(prefix, totalBytes, index, term,
             ConfigurationVoterUnion(*pendingConfiguration), nullptr, pendingConfiguration, nullptr,
-            false, false, leaderId, receiverId, followedLeader);
+            false, pendingStable && allowStaleStoreMembershipRecovery, leaderId, receiverId, followedLeader);
         if (!asCommitted.Complete || asCommitted.Supported) return asCommitted;
     }
     if (prefix.size() < 8) return {false, false, 8};
@@ -5196,24 +5201,31 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
                 snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId) &&
             SnapshotHistoryCompletesKnownJoint(snapshot.ConfigurationTransitions,
                 pendingConfiguration->ConfigurationTransitions());
+        // Histories that continue a known stable configuration may also
+        // continue a pending stable entry: requiring the image's transitions
+        // to start at the entry's identity proves it committed (randomized
+        // simulation, seed 2631).
+        const TConfigurationHistory* lineageBase = !pendingConfiguration ? &Configuration->Committed :
+            !pendingConfiguration->IsJoint() && snapshot.Index > pendingConfiguration->ConfigurationIndex()
+                ? pendingConfiguration : nullptr;
         size_t staleStableHistoryAnchor = 0;
-        const bool staleStableLineage = !pendingConfiguration &&
-            (snapshot.ConfigurationTransitions.empty() && SnapshotMetadataExtendsKnownStable(&Configuration->Committed,
+        const bool staleStableLineage = lineageBase &&
+            (snapshot.ConfigurationTransitions.empty() && SnapshotMetadataExtendsKnownStable(lineageBase,
                 snapshot.HasStablePredecessor(),
-                MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), &Configuration->Committed),
+                MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), lineageBase),
                 snapshot.Voters, snapshot.PreviousVoters,
                 snapshot.PreviousConfigurationIndex, snapshot.PreviousConfigurationTerm,
                 snapshot.PreviousJointIndex, snapshot.PreviousJointTerm,
                 snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId) ||
-             SnapshotHistoryExtendsKnownStable(&Configuration->Committed,
-                MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), &Configuration->Committed),
+             SnapshotHistoryExtendsKnownStable(lineageBase,
+                MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), lineageBase),
                 snapshot.ConfigurationTransitions,
                 snapshot.Voters, snapshot.ConfigurationIndex, snapshot.ConfigurationTerm,
                 request->LeaderId, &staleStableHistoryAnchor));
         size_t staleJointHistoryAnchor = 0;
-        const bool staleJointLineage = !pendingConfiguration && snapshot.IsJoint() &&
-            SnapshotHistoryExtendsKnownStableToJoint(&Configuration->Committed,
-                MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), &Configuration->Committed),
+        const bool staleJointLineage = lineageBase && snapshot.IsJoint() &&
+            SnapshotHistoryExtendsKnownStableToJoint(lineageBase,
+                MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), lineageBase),
                 snapshot.ConfigurationTransitions,
                 snapshot.Voters, snapshot.JointVoters, snapshot.ConfigurationIndex,
                 snapshot.ConfigurationTerm, request->LeaderId, &staleJointHistoryAnchor);
@@ -5225,15 +5237,15 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
                 snapshot.PreviousJointIndex, snapshot.PreviousJointTerm,
                 snapshot.ConfigurationIndex, snapshot.ConfigurationTerm}};
             snapshot.ConfigurationTransitions = ExtendTrustedTransitionHistory(
-                Configuration->Committed.ConfigurationTransitions(), successor, 0);
+                lineageBase->ConfigurationTransitions(), successor, 0);
         } else if (staleStableLineage && !snapshot.ConfigurationTransitions.empty()) {
             snapshot.ConfigurationTransitions = ExtendTrustedTransitionHistory(
-                Configuration->Committed.ConfigurationTransitions(), snapshot.ConfigurationTransitions,
+                lineageBase->ConfigurationTransitions(), snapshot.ConfigurationTransitions,
                 staleStableHistoryAnchor);
         }
         if (staleJointLineage)
             snapshot.ConfigurationTransitions = ExtendTrustedTransitionHistory(
-                Configuration->Committed.ConfigurationTransitions(), snapshot.ConfigurationTransitions,
+                lineageBase->ConfigurationTransitions(), snapshot.ConfigurationTransitions,
                 staleJointHistoryAnchor);
         const bool committedConfigurationSnapshot =
             SnapshotMatchesCommittedConfiguration(snapshot, Configuration->Committed);

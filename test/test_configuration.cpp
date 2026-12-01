@@ -5107,6 +5107,73 @@ void test_snapshot_without_configuration_discards_newer_term_pending_entry(void*
 #endif
 }
 
+void test_snapshot_history_from_pending_stable_entry_installs(void**) {
+#ifdef __linux__
+    // Node 2 committed the joint entry {1, 2, 3} -> {1, 3} but not its stable
+    // successor. The leader committed that successor, began the next change
+    // and compacted past both. Its image's history starts at the pending
+    // stable entry's identity, which proves that entry committed (randomized
+    // simulation, seed 2631).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-from-pending-stable-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 3;
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {1, 3}}));
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Stable, 3, 1, 2, {1, 2, 3}, {1, 3}}));
+    state->CommitIndex = 1; state->Commit();
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
+    auto leader = std::make_shared<TEndpoint>();
+    leader->Route = [&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); };
+    TNodeDict peers{{1, leader}, {3, std::make_shared<TEndpoint>()}};
+    auto raft = std::make_shared<TRaft>(state, 2, peers);
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+    assert_true(raft->GetConfigurationState().Committed.IsJoint());
+    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+
+    auto image = [](uint64_t stableTerm) {
+        TSnapshot snapshot{6, 3, {1, 3}, "6"};
+        snapshot.JointVoters = {3};
+        snapshot.ConfigurationIndex = 4; snapshot.ConfigurationTerm = 3;
+        snapshot.PreviousVoters = {1, 3};
+        snapshot.PreviousConfigurationIndex = 2; snapshot.PreviousConfigurationTerm = stableTerm;
+        snapshot.PreviousJointIndex = 4; snapshot.PreviousJointTerm = 3;
+        snapshot.ConfigurationTransitions = {
+            {{1, 2, 3}, {1, 3}, 0, 0, 1, 2, 2, stableTerm},
+            {{1, 3}, {3}, 2, stableTerm, 4, 3, 0, 0},
+        };
+        return snapshot;
+    };
+    auto sendSnapshot = [&](const TSnapshot& snapshot) {
+        const auto bytes = EncodeSnapshot(snapshot);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1; request->Src = 1; request->Dst = 2; request->Term = 3;
+        request->SnapshotIndex = snapshot.Index; request->SnapshotTerm = snapshot.Term;
+        request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 1;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    // A stable entry with another term at that index is not the local one.
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(image(2));
+    assert_true(static_cast<TStateFields>(*state) == before);
+
+    sendSnapshot(image(3));
+    assert_false(replies.empty());
+    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
+    assert_int_equal(state->SnapshotIndex, 6);
+    assert_int_equal(app->LastAppliedIndex, 6);
+    assert_true(raft->GetConfigurationState().Committed.IsJoint());
+    assert_true(raft->GetConfigurationState().Committed.NewVoters() == (std::vector<uint32_t>{3}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -6960,6 +7027,7 @@ int main() {
         cmocka_unit_test(test_snapshot_older_than_committed_configuration_is_not_the_continuity_reference),
         cmocka_unit_test(test_leader_fence_marks_snapshots_after_membership_changed),
         cmocka_unit_test(test_snapshot_without_configuration_discards_newer_term_pending_entry),
+        cmocka_unit_test(test_snapshot_history_from_pending_stable_entry_installs),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

@@ -221,11 +221,22 @@ under ASan and UBSan, with the seed range moving with the run number.
   (`test_snapshot_without_configuration_discards_newer_term_pending_entry`).
   Clusters that did not recover fell from 14 to 8 of 3000 seeds, and from 51
   to 32 of 10,000 further seeds, with no safety violation.
+- **Fixed: a pending stable entry blocked a snapshot of the next change.** A
+  follower with a joint entry committed and its stable successor pending
+  rejected the leader's image of the following change, whose history starts
+  from that stable entry (seed 2631). The earlier rule that treats a pending
+  joint entry as committed when the image's lineage names it now covers a
+  pending stable entry too: the probe and the install path validate the
+  image's history as continuing from the pending entry, and the history
+  checks require its transitions to start at that entry's identity
+  (`test_snapshot_history_from_pending_stable_entry_installs`). Clusters that
+  did not recover fell from 8 to 6 of 3000 seeds, and from 32 to 20 of 10,000
+  further seeds, with no safety violation.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 233, 271, 439, 443, 475,
-525, 546, 880, 1757) run in every test run and must recover.
+525, 546, 880, 1757, 2631) run in every test run and must recover.
 
-Still open, reported as liveness failures (8 of 3000 seeds, about 0.3%), in
+Still open, reported as liveness failures (6 of 3000 seeds, about 0.2%), in
 small groups not yet diagnosed, each needing the same kind of diagnosis as the
 bugs above.
 
