@@ -2771,6 +2771,13 @@ void TRaft::Process(ITimeSource::Time now, TMessageHolder<TMessage> message, con
         const bool snapshotRequest = type == EMessageType::INSTALL_SNAPSHOT_REQUEST;
         if (!preVote && !snapshotRequest && messageEx->Term > State->CurrentTerm)
             AdvanceTerm(now, messageEx->Term);
+        // A pre-vote refused by a node in a newer term carries that term.
+        // Adopt it, or a candidate whose prospective term is not newer than
+        // the others' stays behind forever (randomized simulation, seed
+        // 1870). A granted pre-vote changes nothing, as before.
+        if (type == EMessageType::PRE_VOTE_RESPONSE && messageEx->Term > State->CurrentTerm &&
+            !message.Cast<TPreVoteResponse>()->VoteGranted)
+            AdvanceTerm(now, messageEx->Term);
     }
 
     if (snapshotTransfer) {

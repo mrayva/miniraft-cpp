@@ -5174,6 +5174,37 @@ void test_snapshot_history_from_pending_stable_entry_installs(void**) {
 #endif
 }
 
+void test_candidate_adopts_term_of_refused_pre_vote(void**) {
+    // A candidate whose prospective term is not newer than its peers' gets
+    // refused forever unless it adopts the newer term a refusal carries
+    // (randomized simulation, seed 1870).
+    auto state = std::make_shared<TState>();
+    auto peer1 = std::make_shared<TEndpoint>();
+    TNodeDict peers{{1, peer1}, {3, std::make_shared<TEndpoint>()}};
+    TRaft raft(state, 2, peers);
+    auto now = ITimeSource::Time{} + std::chrono::hours(1);
+    raft.ProcessTimeout(now);
+    const auto term = state->CurrentTerm;
+    auto preVote = std::find_if(peer1->Messages.rbegin(), peer1->Messages.rend(), [](const auto& message) {
+        return message->Type == uint32_t(EMessageType::PRE_VOTE_REQUEST);
+    });
+    assert_true(preVote != peer1->Messages.rend());
+    const auto request = preVote->Cast<TPreVoteRequest>();
+
+    // A granted pre-vote from a newer term changes nothing.
+    raft.Process(now, NewHoldedMessage(
+        TMessageEx{.Src = 3, .Dst = 2, .Term = term + 5, .Seqno = request->Seqno},
+        TPreVoteResponse{.ProspectiveTerm = request->ProspectiveTerm, .VoteGranted = 1}));
+    assert_int_equal(state->CurrentTerm, term);
+
+    raft.Process(now, NewHoldedMessage(
+        TMessageEx{.Src = 1, .Dst = 2, .Term = term + 5, .Seqno = request->Seqno},
+        TPreVoteResponse{.ProspectiveTerm = request->ProspectiveTerm, .VoteGranted = 0}));
+    assert_int_equal(state->CurrentTerm, term + 5);
+    assert_int_equal(state->VotedFor, 0);
+    assert_true(raft.CurrentStateName() == EState::FOLLOWER);
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -7028,6 +7059,7 @@ int main() {
         cmocka_unit_test(test_leader_fence_marks_snapshots_after_membership_changed),
         cmocka_unit_test(test_snapshot_without_configuration_discards_newer_term_pending_entry),
         cmocka_unit_test(test_snapshot_history_from_pending_stable_entry_installs),
+        cmocka_unit_test(test_candidate_adopts_term_of_refused_pre_vote),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

@@ -232,11 +232,27 @@ under ASan and UBSan, with the seed range moving with the run number.
   (`test_snapshot_history_from_pending_stable_entry_installs`). Clusters that
   did not recover fell from 8 to 6 of 3000 seeds, and from 32 to 20 of 10,000
   further seeds, with no safety violation.
+- **Fixed: a candidate stuck in an older term.** `Process` never applied the
+  term of a pre-vote message. A candidate whose prospective term was not
+  newer than its peers' terms was refused by them forever, and was the only
+  node that could win (seed 1870). A candidate now adopts the newer term that
+  a refused pre-vote carries, as etcd does; a granted pre-vote still changes
+  nothing (`test_candidate_adopts_term_of_refused_pre_vote`). Clusters that
+  did not recover fell from 6 to 3 of 3000 seeds; 10,000 further seeds found
+  no safety violation.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 233, 271, 439, 443, 475,
-525, 546, 880, 1757, 2631) run in every test run and must recover.
+525, 546, 880, 1757, 1870, 2631) run in every test run and must recover.
 
-Still open, reported as liveness failures (6 of 3000 seeds, about 0.2%), in
+- **Open, needs a decision: elections use the committed joint configuration
+  while its stable successor is pending.** In seed 1164 the only remaining
+  voter, node 2, has the joint entry {1,2} -> {2} committed and the stable
+  entry pending, so it needs node 1's vote; node 1, removed and unable to
+  campaign, has a longer log and refuses. The original Raft paper has a node
+  use the latest configuration in its log for elections, committed or not,
+  which would let node 2 win alone.
+
+Still open, reported as liveness failures (3 of 3000 seeds, about 0.1%), in
 small groups not yet diagnosed, each needing the same kind of diagnosis as the
 bugs above.
 
