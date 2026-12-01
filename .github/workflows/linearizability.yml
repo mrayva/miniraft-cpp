@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000)
+        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000, clock-skew 900000)
         default: ""
 permissions:
   contents: read
@@ -63,22 +63,25 @@ jobs:
           - mode: membership
             flags: --membership
             offset: 700000
+          - mode: clock-skew
+            flags: --clock-skew
+            offset: 900000
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev gdb
+      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev gdb libfaketime
       # Leave cores in each server's directory, where the harness runs gdb on them.
       - run: sudo sysctl -w kernel.core_pattern=core
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - run: cmake --build build --target kv --parallel 2
-      - name: Kill, pause and partition five durable KV servers (${{ matrix.mode }} writes)
+      - name: Kill, pause and partition five durable KV servers (${{ matrix.mode }})
         env:
           BASE_SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
           SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
         run: |
           SEED=$((BASE_SEED + ${{ matrix.offset }}))
-          echo "fault schedule seed: $SEED (${{ matrix.mode }} writes)"
+          echo "fault schedule seed: $SEED (${{ matrix.mode }})"
           python3 tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} \
             --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults"
       - name: Upload server logs and cores

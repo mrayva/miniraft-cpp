@@ -10,13 +10,21 @@ algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
-        [--power-loss --lazyfs PATH [--torn-writes]] [--workdir DIR] [--keep]
+        [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew [--faketime LIB]]
+        [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
 library documents as possibly stale while two leaders overlap; it is there to
 probe that window, chiefly after pause-leader. --reads stale lets followers
 answer from their own state (flags 2), which is not linearizable; the harness
 must report it, which shows that it detects stale reads end to end.
+
+--clock-skew runs each server under libfaketime with its own fixed clock rate:
+the rates 0.5, 0.75, 1, 1.5 and 2 are shuffled over the five servers from the
+seed. libfaketime scales the monotonic clock and the process's sleeps alike,
+so a server at rate 2 lives through its election timeouts, heartbeats and
+leadership expiration twice as fast as real time. Raft must stay safe under
+any rates; only availability may suffer. A restarted server keeps its rate.
 
 --idempotent runs the servers with --idempotent and writes through the KV
 example's idempotent protocol: each client owns a session (epoch 1), and a
@@ -157,6 +165,8 @@ class Cluster:
     def __init__(self, binary, workdir, idempotent=False, seed=0, membership=False, lazyfs=None):
         self.lazyfs = lazyfs
         self.torn_writes = False
+        self.faketime = None
+        self.clock_rates = {}  # Server id -> libfaketime rate.
         self.mounts = {}
         self.unmount_registered = False
         self.membership = membership
@@ -303,12 +313,21 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         # preloads a library, which sanitizer builds must allow.
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = ":".join(filter(None, [env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"]))
+        command = self.args(i)
+        if i in self.clock_rates:
+            # Some stdbuf implementations replace LD_PRELOAD rather than add to
+            # it, so add libfaketime after stdbuf; exec keeps the process id.
+            env["MINIRAFT_FAKETIME"] = self.faketime
+            env["FAKETIME"] = f"+0 x{self.clock_rates[i]}"
+            env["FAKETIME_NO_CACHE"] = "1"
+            command = ["sh", "-c", 'LD_PRELOAD="$LD_PRELOAD${LD_PRELOAD:+:}$MINIRAFT_FAKETIME" exec "$@"',
+                       "kv", *command]
         def allow_core():
             # A crash leaves a core file in the server's directory for gdb.
             _, hard = resource.getrlimit(resource.RLIMIT_CORE)
             resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
         self.procs[i] = subprocess.Popen(
-            ["stdbuf", "-oL", "-eL", *self.args(i)], cwd=self.data_dir(i), stdout=log, stderr=log, env=env,
+            ["stdbuf", "-oL", "-eL", *command], cwd=self.data_dir(i), stdout=log, stderr=log, env=env,
             preexec_fn=allow_core)
         self.expected_down.discard(i)
 
@@ -766,6 +785,13 @@ async def run(args):
     cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
     cluster.torn_writes = args.torn_writes
+    if args.clock_skew:
+        if not os.path.exists(args.faketime):
+            raise SystemExit(f"--clock-skew needs libfaketime: {args.faketime} not found (--faketime LIB)")
+        cluster.faketime = os.path.abspath(args.faketime)
+        rates = [0.5, 0.75, 1, 1.5, 2]
+        random.Random(args.seed * 7919 + 1).shuffle(rates)
+        cluster.clock_rates = dict(zip(sorted(cluster.ports), rates))
     if args.membership:
         with open(cluster.membership_file, "w") as handle:
             handle.write("1 2 3 4\n")
@@ -774,6 +800,8 @@ async def run(args):
         cluster.start(i)
     await asyncio.sleep(2)  # First election.
     log(f"servers up in {workdir} (monotonic {started:.3f})")
+    if cluster.clock_rates:
+        log("clock rates: " + ", ".join(f"n{i} x{rate}" for i, rate in sorted(cluster.clock_rates.items())))
 
     ops, stats = [], Stats()
     start = time.monotonic()
@@ -915,6 +943,8 @@ def main():
     parser.add_argument("--membership", action="store_true")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
+    parser.add_argument("--clock-skew", action="store_true")
+    parser.add_argument("--faketime", default="/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1")
     parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")
     args = parser.parse_args()
     sys.exit(asyncio.run(run(args)))

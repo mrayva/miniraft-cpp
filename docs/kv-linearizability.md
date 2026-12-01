@@ -237,9 +237,38 @@ a pinned commit (`3edad01`) with `fuse3` and `libfuse3-dev` and runs this mode
 with `--torn-writes` for 60 s nightly and on demand, uploading server and
 LazyFS logs on failure.
 
+## Clock skew
+
+Raft here reads time only from `steady_clock`, and nodes never compare clocks,
+so an offset between machines does not matter; the rate at which each clock
+runs does. Election timeouts, heartbeats and leadership expiration are all
+measured on the local clock. `--clock-skew` runs each server under
+[libfaketime](https://github.com/wolfcw/libfaketime) at its own fixed rate:
+0.5, 0.75, 1, 1.5 and 2 shuffled over the five servers from the seed. A
+restarted server keeps its rate. libfaketime scales the monotonic clock and the
+process's sleeps together, so a server at rate 2 runs its whole timer
+schedule twice as fast as real time. The path defaults to Ubuntu's
+`libfaketimeMT.so.1`; `--faketime LIB` overrides it. The library is added to
+`LD_PRELOAD` after `stdbuf`, because some `stdbuf` implementations replace
+`LD_PRELOAD` instead of extending it.
+
+Consistent reads confirm leadership with a quorum round instead of a time
+lease, so skew should cost only availability. Results (2026-11-30, 60 s each):
+four seeds passed, one idempotent and one with `--reads leader`. Leadership
+moved to the fast servers (the rate-2 server led most often in three of the
+four), and the highest term reached 10. Where a rate-0.5 server led, pre-vote
+kept the fast followers from disrupting it: the other followers still heard
+from the leader and rejected their pre-votes. There is no time-based read
+path to break with a mutation, so this mode has not been shown to catch a
+clock-dependent safety bug.
+
+The `kv-faults` job's `clock-skew` matrix entry runs this mode nightly with
+libfaketime from Ubuntu's `libfaketime` package.
+
 ## Limits
 
-One machine, so no clock skew and no real packet loss or delay; partitions are
+One machine, so no real packet loss or delay, and clock skew only as fixed
+per-process rates; partitions are
 clean cuts of local proxies, and power loss is simulated only with `--power-loss`
 (LazyFS). Default and idempotent writes, consistent reads, restarts from
 disk with snapshots, leader pauses, ThreadSanitizer builds and voter changes

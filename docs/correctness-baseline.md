@@ -107,8 +107,10 @@ is separate from hosted GitHub Actions results.
   (and fails without `fsync`), and `--torn-writes` tears durable log appends
   (and fails without tail truncation on recovery); reordered writes, devices
   that lie about flushes, and other filesystems are untested.
-* Clock skew. Leadership expiration depends on time, and every check runs on
-  one machine with one clock.
+* Clock drift that varies over time, and time-based read paths. The KV fault
+  harness's `--clock-skew` mode runs each server at a fixed clock rate between
+  0.5 and 2 with libfaketime and passes; rates that change during a run are
+  untested, and no read path depends on time, so there is no lease to break.
 * Broader membership schedules in real processes. The KV fault harness promotes
   a learner and removes a voter (including the leader, through leadership
   transfer) under faults; learner removal, repeated and back-to-back changes
