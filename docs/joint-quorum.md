@@ -12,8 +12,13 @@ the same value for a voter throughout a call. TVolatileState can apply this
 arithmetic to commit advancement, retaining the current-term commit restriction
 and monotonic commit index. Validated retained configuration history now selects
 the runtime quorum used by elections, commit advancement and strong-read
-confirmation. An uncommitted joint entry uses both voter sets; after that entry
-commits, the joint quorum remains active until its stable successor commits.
+confirmation. The latest configuration entry in the log governs, committed or
+not (Raft paper, section 6): an appended joint entry uses both voter sets, and
+an appended stable successor uses only the new set, even before it commits. A
+node that the latest entry leaves out stops campaigning. (Earlier versions kept
+the committed joint quorum until the successor committed, which could leave
+the remaining voters needing a removed node's vote; see
+[randomized simulation](simulation.md), seed 1164.)
 The later [joint snapshot follow-up](configuration-entries.md) allows snapshots
 at a committed joint boundary when both voter sets and configuration identity
 match the receiver's history.

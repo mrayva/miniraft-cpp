@@ -1721,9 +1721,9 @@ void test_new_voter_leader_can_forward_prior_term_joint_entry(void**) {
     stableForward.Payload[0] = EncodeConfigurationEntry(stable);
     follower.Process({}, std::move(stableForward));
     assert_int_equal(state->LastLogIndex, 2);
-    assert_int_equal(state->CommitIndex, 1); // The successor remains pending until the joint quorum commits it.
+    assert_int_equal(state->CommitIndex, 1); // The successor is pending, but already governs this node's quorum.
     assert_true(DecodeConfigurationEntry(state->Get(2)) == stable);
-    assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{3, 4, 5}));
 
     // But an old-side leader still cannot originate a stable successor.
     auto sameTermStable = stable;
@@ -2648,7 +2648,8 @@ void test_joint_membership_addition_and_finalization_replicate_deterministically
         assert_false(membership.Latest.IsJoint());
         assert_true(membership.Latest.OldVoters() == (std::vector<uint32_t>{1}));
         assert_true(membership.HasUncommittedConfiguration());
-        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        // The appended stable successor already governs the quorum.
+        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1}));
         leaderTimeout(std::chrono::seconds(80));
         assert_int_equal(leader.GetVolatileState()->CommitIndex, removalStable);
         membership = leader.GetConfigurationState();
@@ -3654,215 +3655,44 @@ void test_timeout_now_retries_and_falls_back_under_joint_quorum(void**) {
     }
 #endif
 }
-void test_old_side_leader_can_transfer_after_joint_snapshot_with_pending_stable_successor(void**) {
+void test_old_side_node_with_pending_stable_successor_does_not_campaign(void**) {
 #ifdef __linux__
-    auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-stable-transfer-" +
+    // Elections use the latest configuration in the log (Raft paper,
+    // section 6). Node 3 holds the stable successor {4, 5, 6}, which leaves it
+    // out, so it no longer campaigns, even though the successor is not
+    // committed; a node in the new set leads instead. (Before, the committed
+    // joint configuration governed until the successor committed, and node 3
+    // led and then transferred leadership.)
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-stable-no-campaign-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     assert_true(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
-    const std::vector<uint32_t> originalVoters{1, 2, 3};
-    const TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0,
-        {1, 2, 3}, {4, 5, 6}};
+    const TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {4, 5, 6}};
     TSnapshot jointSnapshot{1, 2, joint.OldVoters, "1"};
     jointSnapshot.JointVoters = joint.NewVoters;
     jointSnapshot.ConfigurationIndex = 1;
     jointSnapshot.ConfigurationTerm = 2;
-    const TConfigurationRecord stable{EConfigurationPhase::Stable, 3, 1, 2,
-        joint.OldVoters, joint.NewVoters};
-    auto makeState = [&](uint32_t id, bool includePendingStable) {
-        auto state = std::make_shared<TDurableState>(name, id);
-        state->BindVoters(originalVoters);
-        state->CurrentTerm = 4;
-        state->InstallSnapshot(jointSnapshot); // Both nodes restart from the committed joint boundary.
-        if (includePendingStable)
-            state->Append(EncodeConfigurationEntry(stable)); // The old-side leader inherits the successor.
-        state->Commit();
-        return state;
-    };
-    auto leaderState = makeState(3, true);
-    auto targetState = makeState(5, false);
-    assert_true(leaderState->GetSnapshot() && leaderState->GetSnapshot()->IsJoint());
-    assert_true(targetState->GetSnapshot() && targetState->GetSnapshot()->IsJoint());
-    assert_int_equal(leaderState->CommitIndex, jointSnapshot.Index);
-    assert_int_equal(targetState->CommitIndex, jointSnapshot.Index);
-    assert_int_equal(leaderState->LastLogIndex, stable.PreviousIndex + 1);
-    assert_int_equal(targetState->LastLogIndex, jointSnapshot.Index);
-
+    const TConfigurationRecord stable{EConfigurationPhase::Stable, 3, 1, 2, joint.OldVoters, joint.NewVoters};
+    auto state = std::make_shared<TDurableState>(name, 3);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 4;
+    state->InstallSnapshot(jointSnapshot);
+    state->Append(EncodeConfigurationEntry(stable));
+    state->Commit();
     auto toOne = std::make_shared<TEndpoint>();
-    auto toTwo = std::make_shared<TEndpoint>();
-    auto toFour = std::make_shared<TEndpoint>();
-    auto toTarget = std::make_shared<TEndpoint>();
-    auto toSix = std::make_shared<TEndpoint>();
-    TNodeDict leaderPeers{{1, toOne}, {2, toTwo}, {4, toFour}, {5, toTarget}, {6, toSix}};
-    auto leader = std::make_shared<TRaft>(leaderState, 3, leaderPeers);
-
-    auto targetToOne = std::make_shared<TEndpoint>();
-    auto targetToTwo = std::make_shared<TEndpoint>();
-    auto targetToLeader = std::make_shared<TEndpoint>();
-    auto targetToFour = std::make_shared<TEndpoint>();
-    auto targetToSix = std::make_shared<TEndpoint>();
-    TNodeDict targetPeers{{1, targetToOne}, {2, targetToTwo}, {3, targetToLeader},
-        {4, targetToFour}, {6, targetToSix}};
-    auto target = std::make_shared<TRaft>(targetState, 5, targetPeers);
-
-    const ITimeSource::Time start{};
-    leader->ProcessTimeout(start);
-    assert_true(leader->CurrentStateName() == EState::CANDIDATE);
-    auto grantPreVote = [&](uint32_t voter, const std::shared_ptr<TEndpoint>& endpoint) {
-        const auto request = std::find_if(endpoint->Messages.rbegin(), endpoint->Messages.rend(), [](const auto& item) {
-            return item->Type == uint32_t(EMessageType::PRE_VOTE_REQUEST);
-        });
-        assert_true(request != endpoint->Messages.rend());
-        const auto preVote = request->Cast<TPreVoteRequest>();
-        assert_true(preVote->Padding & TPreVoteRequest::JointConsensusCapable);
-        leader->Process(start + std::chrono::milliseconds(1),
-            NewHoldedMessage(TMessageEx{.Src = voter, .Dst = 3, .Term = preVote->Term,
-                    .Seqno = preVote->Seqno},
-                TPreVoteResponse{.ProspectiveTerm = preVote->ProspectiveTerm, .VoteGranted = 1}));
-    };
-    grantPreVote(1, toOne);
-    grantPreVote(4, toFour);
-    grantPreVote(5, toTarget);
-    leader->ProcessTimeout(start + std::chrono::milliseconds(2));
-    auto grantVote = [&](uint32_t voter, const std::shared_ptr<TEndpoint>& endpoint) {
-        const auto request = std::find_if(endpoint->Messages.rbegin(), endpoint->Messages.rend(), [](const auto& item) {
-            return item->Type == uint32_t(EMessageType::REQUEST_VOTE_REQUEST);
-        });
-        assert_true(request != endpoint->Messages.rend());
-        const auto vote = request->Cast<TRequestVoteRequest>();
-        assert_true(vote->Padding & TRequestVoteRequest::JointConsensusCapable);
-        leader->Process(start + std::chrono::milliseconds(3),
-            NewHoldedMessage(TMessageEx{.Src = voter, .Dst = 3, .Term = vote->Term,
-                .Seqno = request->Cast<TMessageEx>()->Seqno},
-                TRequestVoteResponse{.VoteGranted = 1}));
-        assert_true(leader->GetVolatileState()->Votes.contains(voter));
-    };
-    grantVote(1, toOne);
-    grantVote(4, toFour);
-    grantVote(5, toTarget); // Old-side 3 leads with votes from both disjoint majorities.
-    leader->ProcessTimeout(start + std::chrono::milliseconds(4));
-    assert_true(leader->CurrentStateName() == EState::LEADER);
-    assert_true(leaderState->CurrentTerm == 5);
-    assert_int_equal(leaderState->CommitIndex, 1); // Current-term no-op remains uncommitted.
-
-    auto replicateLatestTargetAppend = [&](ITimeSource::Time now) {
-        const auto append = std::find_if(toTarget->Messages.rbegin(), toTarget->Messages.rend(), [](const auto& item) {
-            return item->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
-        });
-        assert_true(append != toTarget->Messages.rend());
-        target->Process(now, *append);
-        const auto appendReply = std::find_if(targetToLeader->Messages.rbegin(), targetToLeader->Messages.rend(),
-            [](const auto& item) { return item->Type == uint32_t(EMessageType::APPEND_ENTRIES_RESPONSE); });
-        assert_true(appendReply != targetToLeader->Messages.rend());
-        leader->Process(now, *appendReply);
-    };
-    auto replicationNow = start + std::chrono::milliseconds(3);
-    for (unsigned attempt = 0; attempt < 4 &&
-        leader->GetVolatileState()->MatchIndex.at(5) < leaderState->LastLogIndex; ++attempt) {
-        if (attempt) {
-            replicationNow += std::chrono::seconds(1);
-            leader->ProcessTimeout(replicationNow);
-        }
-        replicationNow += std::chrono::milliseconds(1);
-        replicateLatestTargetAppend(replicationNow);
-    }
-    assert_int_equal(leader->GetVolatileState()->MatchIndex.at(5), leaderState->LastLogIndex);
-    assert_int_equal(leader->GetVolatileState()->CommitAckIndex.at(5), 1);
-    assert_true(DecodeConfigurationEntry(targetState->Get(stable.PreviousIndex + 1)) == stable);
-
-    // The old-side leader first forwards the pending stable successor and its
-    // current-term no-op. Once the target has the complete suffix, it can
-    // transfer leadership before that successor commits.
-    leader->TransferLeadership(5, start + std::chrono::seconds(1) + std::chrono::milliseconds(2));
-    assert_true(leader->CurrentStateName() == EState::FOLLOWER);
-    const auto timeoutNow = std::find_if(toTarget->Messages.rbegin(), toTarget->Messages.rend(), [](const auto& item) {
-        return item->Type == uint32_t(EMessageType::TIMEOUT_NOW_REQUEST);
-    });
-    assert_true(timeoutNow != toTarget->Messages.rend());
-    target->Process(start + std::chrono::seconds(1) + std::chrono::milliseconds(2), *timeoutNow);
-    assert_true(target->CurrentStateName() == EState::CANDIDATE);
-    assert_int_equal(targetState->CurrentTerm, 6);
-    // The former leader has transferred and now crashes before the new leader
-    // commits the inherited stable successor.
-    leader.reset();
-    leaderState.reset();
-
-    auto grantTargetVote = [&](uint32_t voter, const std::shared_ptr<TEndpoint>& endpoint) {
-        const auto request = std::find_if(endpoint->Messages.rbegin(), endpoint->Messages.rend(), [](const auto& item) {
-            return item->Type == uint32_t(EMessageType::REQUEST_VOTE_REQUEST);
-        });
-        assert_true(request != endpoint->Messages.rend());
-        const auto vote = request->Cast<TRequestVoteRequest>();
-        target->Process(start + std::chrono::seconds(1) + std::chrono::milliseconds(3),
-            NewHoldedMessage(TMessageEx{.Src = voter, .Dst = 5, .Term = vote->Term,
-                .Seqno = request->Cast<TMessageEx>()->Seqno}, TRequestVoteResponse{.VoteGranted = 1}));
-    };
-    grantTargetVote(1, targetToOne);
-    grantTargetVote(2, targetToTwo);
-    grantTargetVote(4, targetToFour);
-    target->ProcessTimeout(start + std::chrono::seconds(1) + std::chrono::milliseconds(4));
-    assert_true(target->CurrentStateName() == EState::LEADER);
-    assert_int_equal(targetState->CommitIndex, 1); // The stable successor still needs joint replication.
-
-    auto acknowledgeTargetAppend = [&](uint32_t voter, const std::shared_ptr<TEndpoint>& endpoint) {
-        const auto append = std::find_if(endpoint->Messages.rbegin(), endpoint->Messages.rend(), [](const auto& item) {
-            return item->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
-        });
-        assert_true(append != endpoint->Messages.rend());
-        const auto request = append->Cast<TAppendEntriesRequest>();
-        const auto matchIndex = request->PrevLogIndex + request->Nentries;
-        target->Process(start + std::chrono::seconds(1) + std::chrono::milliseconds(5),
-            NewHoldedMessage(TMessageEx{.Src = voter, .Dst = 5, .Term = targetState->CurrentTerm,
-                .Seqno = append->Cast<TMessageEx>()->Seqno},
-                TAppendEntriesResponse{.MatchIndex = matchIndex, .Success = 1,
-                    .Padding = TAppendEntriesResponse::SupportsConfigurationBarrier |
-                        TAppendEntriesResponse::SupportsInstallSnapshot |
-                        TAppendEntriesResponse::SupportsApplicationSnapshotInstall}));
-        return matchIndex;
-    };
-    const auto firstProbe = acknowledgeTargetAppend(1, targetToOne);
-    assert_int_equal(firstProbe, targetState->LastLogIndex - 1);
-    assert_int_equal(acknowledgeTargetAppend(2, targetToTwo), firstProbe);
-    assert_int_equal(acknowledgeTargetAppend(4, targetToFour), firstProbe);
-    // The new leader first probes the followers' known prefix, then retries
-    // with its current-term no-op after those match ACKs advance NextIndex.
-    target->ProcessTimeout(start + std::chrono::seconds(1) + std::chrono::milliseconds(6));
-    assert_int_equal(acknowledgeTargetAppend(1, targetToOne), targetState->LastLogIndex);
-    assert_int_equal(acknowledgeTargetAppend(2, targetToTwo), targetState->LastLogIndex);
-    assert_int_equal(acknowledgeTargetAppend(4, targetToFour), targetState->LastLogIndex);
-    assert_int_equal(targetState->CommitIndex, targetState->LastLogIndex);
-    assert_true(targetState->CommitIndex > jointSnapshot.Index);
-    assert_true(target->GetVoterIds() == joint.NewVoters);
-
-    // Restart the crashed old-side voter from its durable joint snapshot and
-    // pending stable entry. Catch it up from the new leader, including the
-    // commit metadata that finalizes the stable voter set.
-    auto recoveredState = std::make_shared<TDurableState>(name, 3);
-    assert_int_equal(recoveredState->CommitIndex, jointSnapshot.Index);
-    assert_int_equal(recoveredState->LastLogIndex, stable.PreviousIndex + 2);
-    auto recovered = std::make_shared<TRaft>(recoveredState, 3, leaderPeers);
-    assert_true(recovered->GetConfigurationState().Committed.IsJoint());
-    auto recoveryNow = start + std::chrono::seconds(2);
-    for (unsigned attempt = 0; attempt < 8 && recoveredState->CommitIndex < targetState->CommitIndex; ++attempt) {
-        recoveryNow += std::chrono::seconds(1);
-        target->ProcessTimeout(recoveryNow);
-        const auto append = std::find_if(targetToLeader->Messages.rbegin(), targetToLeader->Messages.rend(),
-            [](const auto& item) { return item->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST); });
-        assert_true(append != targetToLeader->Messages.rend());
-        const auto seqno = append->Cast<TMessageEx>()->Seqno;
-        recovered->Process(recoveryNow, *append);
-        const auto response = std::find_if(toTarget->Messages.rbegin(), toTarget->Messages.rend(),
-            [&](auto& item) {
-                return item->Type == uint32_t(EMessageType::APPEND_ENTRIES_RESPONSE) &&
-                    item.template Cast<TMessageEx>()->Seqno == seqno;
-            });
-        assert_true(response != toTarget->Messages.rend());
-        target->Process(recoveryNow, *response);
-    }
-    assert_true(recoveredState->CommitIndex >= targetState->CommitIndex);
-    assert_true(recovered->GetVoterIds() == joint.NewVoters);
-    assert_false(recovered->GetConfigurationState().Committed.IsJoint());
-    assert_true(recoveredState->GetBoundVoters() == originalVoters);
+    TNodeDict peers{{1, toOne}, {2, std::make_shared<TEndpoint>()}, {4, std::make_shared<TEndpoint>()},
+        {5, std::make_shared<TEndpoint>()}, {6, std::make_shared<TEndpoint>()}};
+    TRaft raft(state, 3, peers);
+    assert_true(raft.GetConfigurationState().HasUncommittedConfiguration());
+    assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{4, 5, 6}));
+    assert_false(raft.IsVoter(3));
+    for (int i = 1; i <= 5; ++i) raft.ProcessTimeout(ITimeSource::Time{} + std::chrono::hours(i));
+    assert_true(raft.CurrentStateName() == EState::FOLLOWER);
+    assert_int_equal(state->CurrentTerm, 4);
+    assert_true(std::none_of(toOne->Messages.begin(), toOne->Messages.end(), [](const auto& message) {
+        return message->Type == uint32_t(EMessageType::PRE_VOTE_REQUEST) ||
+            message->Type == uint32_t(EMessageType::REQUEST_VOTE_REQUEST);
+    }));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
@@ -5205,6 +5035,63 @@ void test_candidate_adopts_term_of_refused_pre_vote(void**) {
     assert_true(raft.CurrentStateName() == EState::FOLLOWER);
 }
 
+void test_leader_that_joined_in_reported_transition_can_send_history(void**) {
+#ifdef __linux__
+    // Node 4 committed voters {2, 3} and then missed the change that added
+    // node 5. Node 5 leads a newer term and sends an image whose history
+    // reports that change. As the leader of the term it needs to be a voter
+    // only after the transitions it reports, not before (randomized
+    // simulation, seed 2967).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-joined-leader-history-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 3;
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 3, 0, 0, {1, 2, 3}, {2, 3}}));
+    state->Append(EncodeConfigurationEntry({EConfigurationPhase::Stable, 3, 1, 3, {1, 2, 3}, {2, 3}}));
+    state->Append(Ordinary(3));
+    state->CommitIndex = 3; state->Commit();
+    std::vector<TMessageHolder<TMessage>> toLeader;
+    auto leader = std::make_shared<TEndpoint>();
+    leader->Route = [&](auto message) { toLeader.push_back(message); };
+    TNodeDict peers{{1, std::make_shared<TEndpoint>()}, {2, std::make_shared<TEndpoint>()},
+        {3, std::make_shared<TEndpoint>()}, {5, leader}};
+    auto raft = std::make_shared<TRaft>(state, 4, peers, std::vector<uint32_t>{4, 5});
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
+
+    TSnapshot image{10, 5, {2, 3, 5}, "10"};
+    image.StableConfiguration = true;
+    image.ConfigurationIndex = 8; image.ConfigurationTerm = 5;
+    image.PreviousVoters = {2, 3};
+    image.PreviousConfigurationIndex = 2; image.PreviousConfigurationTerm = 3;
+    image.PreviousJointIndex = 6; image.PreviousJointTerm = 4;
+    image.ConfigurationTransitions = {
+        {{1, 2, 3}, {2, 3}, 0, 0, 1, 3, 2, 3},
+        {{2, 3}, {2, 3, 5}, 2, 3, 6, 4, 8, 5},
+    };
+    const auto bytes = EncodeSnapshot(image);
+    auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+    request->Seqno = 1; request->Src = 5; request->Dst = 4; request->Term = 5;
+    request->SnapshotIndex = 10; request->SnapshotTerm = 5; request->TotalBytes = bytes.size();
+    request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+    request->LeaderId = 5;
+    memcpy(request->Data, bytes.data(), bytes.size());
+    raft->Process(ITimeSource::Time{}, request);
+    assert_false(toLeader.empty());
+    const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
+    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    assert_true(reply->Installed); assert_true(reply->Success);
+    assert_int_equal(state->SnapshotIndex, 10);
+    assert_int_equal(app->LastAppliedIndex, 10);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3, 5}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -5762,8 +5649,8 @@ void test_restart_after_membership_removal_needs_only_active_endpoints(void**) {
 }
 void test_restart_with_pending_removal_reports_missing_endpoints(void**) {
 #ifdef __linux__
-    // A replica that was down during a removal: its joint entry committed but
-    // the stable successor did not, so removed voter 2 is still active here.
+    // A replica that was down during a removal: its log ends at the
+    // committed joint entry, so removed voter 2 is still active here.
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-pending-removal-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     assert_true(std::filesystem::create_directory(dir));
@@ -5775,12 +5662,6 @@ void test_restart_with_pending_removal_reports_missing_endpoints(void**) {
         state->Commit();
         TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1, 2}, {1, 3}};
         state->Append(EncodeConfigurationEntry(joint));
-        auto stable = joint;
-        stable.Phase = EConfigurationPhase::Stable;
-        stable.Term = 3;
-        stable.PreviousIndex = 1;
-        stable.PreviousTerm = 2;
-        state->Append(EncodeConfigurationEntry(stable));
         state->CommitIndex = 1;
         state->Commit();
     }
@@ -6110,7 +5991,10 @@ void test_joint_election_generated_reply_orders(void**) {
     run({1, 2, 3}, {4, 5, 6});
 #endif
 }
-void test_raft_keeps_joint_quorum_until_stable_successor_commits(void**) {
+void test_raft_uses_stable_successor_once_appended(void**) {
+    // Elections and commits use the latest configuration in the log,
+    // committed or not (Raft paper, section 6; randomized simulation, seed
+    // 1164).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-finalize-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     assert_true(std::filesystem::create_directory(dir));
@@ -6132,10 +6016,10 @@ void test_raft_keeps_joint_quorum_until_stable_successor_commits(void**) {
     TNodeDict peers;
     for (uint32_t id : {1, 2, 3, 5}) peers.emplace(id, std::make_shared<TEndpoint>());
     {
-        TRaft inJoint(state, 4, peers, std::vector<uint32_t>{4, 5});
-        assert_true(inJoint.IsVoter(1));
-        assert_true(inJoint.IsVoter(5));
-        assert_int_equal(inJoint.GetNservers(), 5);
+        TRaft pendingStable(state, 4, peers, std::vector<uint32_t>{4, 5});
+        assert_false(pendingStable.IsVoter(1));
+        assert_true(pendingStable.IsVoter(5));
+        assert_int_equal(pendingStable.GetNservers(), 3);
     }
 
     state->CommitIndex = 2;
@@ -7044,7 +6928,7 @@ int main() {
         cmocka_unit_test(test_live_disjoint_joint_entry_waits_for_old_majority_over_network),
         cmocka_unit_test(test_joint_strong_read_waits_for_both_disjoint_majorities),
         cmocka_unit_test(test_timeout_now_retries_and_falls_back_under_joint_quorum),
-        cmocka_unit_test(test_old_side_leader_can_transfer_after_joint_snapshot_with_pending_stable_successor),
+        cmocka_unit_test(test_old_side_node_with_pending_stable_successor_does_not_campaign),
         cmocka_unit_test(test_stable_membership_compaction_recovers_active_voters),
         cmocka_unit_test(test_snapshot_install_validates_and_advances_committed_membership_history),
         cmocka_unit_test(test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix),
@@ -7060,6 +6944,7 @@ int main() {
         cmocka_unit_test(test_snapshot_without_configuration_discards_newer_term_pending_entry),
         cmocka_unit_test(test_snapshot_history_from_pending_stable_entry_installs),
         cmocka_unit_test(test_candidate_adopts_term_of_refused_pre_vote),
+        cmocka_unit_test(test_leader_that_joined_in_reported_transition_can_send_history),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),
@@ -7076,7 +6961,7 @@ int main() {
         cmocka_unit_test(test_offline_history_scan_after_durable_snapshot_and_restart),
         cmocka_unit_test(test_raft_recovers_joint_quorum_for_candidate_election),
         cmocka_unit_test(test_joint_election_generated_reply_orders),
-        cmocka_unit_test(test_raft_keeps_joint_quorum_until_stable_successor_commits),
+        cmocka_unit_test(test_raft_uses_stable_successor_once_appended),
         cmocka_unit_test(test_raft_rejects_snapshot_when_configured_bootstrap_binding_mismatches),
         cmocka_unit_test(test_persisted_commit_boundary_drives_committed_configuration_scan),
         cmocka_unit_test(test_configuration_snapshots_preserve_original_binding_across_transitions),

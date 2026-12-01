@@ -241,18 +241,37 @@ under ASan and UBSan, with the seed range moving with the run number.
   did not recover fell from 6 to 3 of 3000 seeds; 10,000 further seeds found
   no safety violation.
 
-The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 233, 271, 439, 443, 475,
-525, 546, 880, 1757, 1870, 2631) run in every test run and must recover.
+The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443,
+475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967) run in every test run and
+must recover.
 
-- **Open, needs a decision: elections use the committed joint configuration
-  while its stable successor is pending.** In seed 1164 the only remaining
-  voter, node 2, has the joint entry {1,2} -> {2} committed and the stable
-  entry pending, so it needs node 1's vote; node 1, removed and unable to
-  campaign, has a longer log and refuses. The original Raft paper has a node
-  use the latest configuration in its log for elections, committed or not,
-  which would let node 2 win alone.
+- **Fixed: elections used the committed joint configuration while its
+  stable successor was pending.** In seed 1164 the only remaining voter,
+  node 2, had the joint entry {1,2} -> {2} committed and the stable entry
+  pending, so it needed node 1's vote; node 1, removed and unable to
+  campaign, had a longer log and refused. Elections and commits now use the
+  latest configuration in the log, committed or not, as in the original Raft
+  paper (section 6), so node 2 wins alone. A node that its latest entry leaves
+  out no longer campaigns, so an old-side leader no longer leads with a
+  pending successor and then transfers; a new-set node leads instead. Five
+  tests asserted the old rule and now assert the new one
+  (`test_raft_uses_stable_successor_once_appended`,
+  `test_old_side_node_with_pending_stable_successor_does_not_campaign`).
+- **Fixed: a leader that joined in a reported change could not send its
+  history.** A snapshot whose history continues a follower's configuration
+  was accepted only if its sender was a voter on both sides of every reported
+  transition. The leader of the request's term may have been added by one of
+  them (seed 2967), so it now needs to be among each transition's new voters
+  only; a sender missing from an intermediate new voter set is still rejected
+  (`test_leader_that_joined_in_reported_transition_can_send_history`).
 
-Still open, reported as liveness failures (3 of 3000 seeds, about 0.1%), in
+After these two changes, 2 of 3000 seeds did not recover (was 3) and 24 of
+10,000 further seeds (was 20 before the election-rule change, 28 just after
+it), with no safety violation. The election rule fixes seed 1164 but exposes
+some other stalls, which still need diagnosis.
+
+Still open, reported as liveness failures (2 of 3000 seeds and 24 of a further
+10,000, about 0.1% to 0.2%), in
 small groups not yet diagnosed, each needing the same kind of diagnosis as the
 bugs above.
 

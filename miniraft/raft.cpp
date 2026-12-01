@@ -561,7 +561,7 @@ bool SnapshotMetadataExtendsKnownStable(const TConfigurationHistory* committed,
         const std::vector<uint32_t>& previousVoters, uint64_t previousConfigurationIndex,
         uint64_t previousConfigurationTerm, uint64_t previousJointIndex,
         uint64_t previousJointTerm, uint64_t configurationIndex, uint64_t configurationTerm,
-        uint32_t leaderId) {
+        uint32_t leaderId, bool senderLeadsTerm = false) {
     if (!stableLineage || !staleState || !committed || committed->IsJoint() ||
         incomingVoters == committed->OldVoters() || previousVoters != committed->OldVoters() ||
         previousConfigurationIndex != committed->ConfigurationIndex() ||
@@ -570,14 +570,18 @@ bool SnapshotMetadataExtendsKnownStable(const TConfigurationHistory* committed,
         previousJointTerm < committed->ThroughTerm() ||
         configurationIndex <= previousJointIndex || configurationTerm < previousJointTerm)
         return false;
-    return std::binary_search(previousVoters.begin(), previousVoters.end(), leaderId) &&
+    // The leader of the request's term needs to be only one of the image's
+    // voters: it may have joined in the transition it reports (see
+    // FollowsLeader; randomized simulation, seed 2967).
+    return (senderLeadsTerm || std::binary_search(previousVoters.begin(), previousVoters.end(), leaderId)) &&
         std::binary_search(incomingVoters.begin(), incomingVoters.end(), leaderId);
 }
 
 bool SnapshotHistoryExtendsKnownStable(const TConfigurationHistory* committed,
         bool staleState, const std::vector<TSnapshotConfigurationTransition>& transitions,
         const std::vector<uint32_t>& incomingVoters, uint64_t configurationIndex,
-        uint64_t configurationTerm, uint32_t leaderId, size_t* anchorIndex = nullptr) {
+        uint64_t configurationTerm, uint32_t leaderId, size_t* anchorIndex = nullptr,
+        bool senderLeadsTerm = false) {
     if (!staleState || !committed || committed->IsJoint() || transitions.empty() ||
         transitions.size() > TSnapshot::MaxConfigurationTransitions)
         return false;
@@ -595,15 +599,21 @@ bool SnapshotHistoryExtendsKnownStable(const TConfigurationHistory* committed,
     }
     if (anchor == transitions.size())
         return false;
+    // The sender must have been a voter through every reported transition.
+    // The leader of the request's term may have joined in one of them, so it
+    // need not be among that transition's old voters (see
+    // SnapshotMetadataExtendsKnownStable).
     for (size_t i = anchor; i < transitions.size(); ++i) {
         const auto& transition = transitions[i];
-        if (!std::binary_search(transition.OldVoters.begin(), transition.OldVoters.end(), leaderId) ||
+        if ((!senderLeadsTerm &&
+             !std::binary_search(transition.OldVoters.begin(), transition.OldVoters.end(), leaderId)) ||
             !std::binary_search(transition.NewVoters.begin(), transition.NewVoters.end(), leaderId))
             return false;
     }
     const auto& last = transitions.back();
     if (last.StableIndex != configurationIndex || last.StableTerm != configurationTerm ||
-        last.NewVoters != incomingVoters)
+        last.NewVoters != incomingVoters ||
+        !std::binary_search(incomingVoters.begin(), incomingVoters.end(), leaderId))
         return false;
     if (anchorIndex) *anchorIndex = anchor;
     return true;
@@ -613,7 +623,7 @@ bool SnapshotHistoryExtendsKnownStableToJoint(const TConfigurationHistory* commi
         bool staleState, const std::vector<TSnapshotConfigurationTransition>& transitions,
         const std::vector<uint32_t>& incomingOld, const std::vector<uint32_t>& incomingNew,
         uint64_t configurationIndex, uint64_t configurationTerm, uint32_t leaderId,
-        size_t* anchorIndex = nullptr) {
+        size_t* anchorIndex = nullptr, bool senderLeadsTerm = false) {
     if (!staleState || !committed || committed->IsJoint() || transitions.empty() ||
         transitions.size() > TSnapshot::MaxConfigurationTransitions)
         return false;
@@ -632,7 +642,8 @@ bool SnapshotHistoryExtendsKnownStableToJoint(const TConfigurationHistory* commi
     if (anchor == transitions.size()) return false;
     for (size_t i = anchor; i + 1 < transitions.size(); ++i) {
         const auto& transition = transitions[i];
-        if (!std::binary_search(transition.OldVoters.begin(), transition.OldVoters.end(), leaderId) ||
+        if ((!senderLeadsTerm &&
+             !std::binary_search(transition.OldVoters.begin(), transition.OldVoters.end(), leaderId)) ||
             !std::binary_search(transition.NewVoters.begin(), transition.NewVoters.end(), leaderId))
             return false;
     }
@@ -1047,17 +1058,18 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     if (!configurationHistory && SnapshotMetadataExtendsKnownStable(committedConfiguration, stableLineage,
             allowStaleStoreMembershipRecovery, incomingOld, incomingPrevious,
             previousConfigurationIndex, previousConfigurationTerm, previousJointIndex,
-            previousJointTerm, configurationIndex, configurationTerm, leaderId))
+            previousJointTerm, configurationIndex, configurationTerm, leaderId, followedLeader))
         return {true, true, size_t(headerBytes)};
 
     if (stableImage && configurationHistory && SnapshotHistoryExtendsKnownStable(
             committedConfiguration, allowStaleStoreMembershipRecovery, transitions,
-            incomingOld, configurationIndex, configurationTerm, leaderId))
+            incomingOld, configurationIndex, configurationTerm, leaderId, nullptr, followedLeader))
         return {true, true, size_t(headerBytes)};
 
     if (joint && configurationHistory && SnapshotHistoryExtendsKnownStableToJoint(
             committedConfiguration, allowStaleStoreMembershipRecovery, transitions,
-            incomingOld, incomingNew, configurationIndex, configurationTerm, leaderId))
+            incomingOld, incomingNew, configurationIndex, configurationTerm, leaderId, nullptr,
+            followedLeader))
         return {true, true, size_t(headerBytes)};
 
     if (pendingConfigurationBoundary) {
@@ -1859,14 +1871,14 @@ void TRaft::RefreshConfiguration(uint64_t commitIndex) {
         throw std::logic_error("Missing trusted configuration baseline");
     auto scan = ScanConfigurationHistory(*State, *ConfigurationBaseline, commitIndex);
 
-    // An uncommitted joint entry already requires both majorities to commit.
-    // Once the joint entry commits, keep joint consensus until its stable
-    // successor commits as well. This makes truncating either suffix restore
-    // the quorum implied by the surviving log.
-    const TConfigurationHistory* quorumConfiguration = nullptr;
-    if (scan.Committed.IsJoint()) quorumConfiguration = &scan.Committed;
-    else if (scan.Latest.IsJoint()) quorumConfiguration = &scan.Latest;
-    else quorumConfiguration = &scan.Committed;
+    // Elections and commits use the latest configuration in the log,
+    // committed or not (Raft paper, section 6). A stable successor of a
+    // committed joint entry therefore takes effect once it is appended:
+    // keeping the joint quorum until it commits could leave the remaining
+    // voters needing a removed node's vote, which a longer log lets it
+    // refuse (randomized simulation, seed 1164). Truncating an uncommitted
+    // entry restores the quorum of the surviving log.
+    const TConfigurationHistory* quorumConfiguration = &scan.Latest;
 
     std::vector<uint32_t> voters = quorumConfiguration->OldVoters();
     std::optional<TQuorum> quorum;
@@ -5223,19 +5235,21 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
                 snapshot.Voters, snapshot.PreviousVoters,
                 snapshot.PreviousConfigurationIndex, snapshot.PreviousConfigurationTerm,
                 snapshot.PreviousJointIndex, snapshot.PreviousJointTerm,
-                snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId) ||
+                snapshot.ConfigurationIndex, snapshot.ConfigurationTerm, request->LeaderId,
+                FollowsLeader(request->Term, request->LeaderId)) ||
              SnapshotHistoryExtendsKnownStable(lineageBase,
                 MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), lineageBase),
                 snapshot.ConfigurationTransitions,
                 snapshot.Voters, snapshot.ConfigurationIndex, snapshot.ConfigurationTerm,
-                request->LeaderId, &staleStableHistoryAnchor));
+                request->LeaderId, &staleStableHistoryAnchor, FollowsLeader(request->Term, request->LeaderId)));
         size_t staleJointHistoryAnchor = 0;
         const bool staleJointLineage = lineageBase && snapshot.IsJoint() &&
             SnapshotHistoryExtendsKnownStableToJoint(lineageBase,
                 MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), lineageBase),
                 snapshot.ConfigurationTransitions,
                 snapshot.Voters, snapshot.JointVoters, snapshot.ConfigurationIndex,
-                snapshot.ConfigurationTerm, request->LeaderId, &staleJointHistoryAnchor);
+                snapshot.ConfigurationTerm, request->LeaderId, &staleJointHistoryAnchor,
+                FollowsLeader(request->Term, request->LeaderId));
         if (staleStableLineage && snapshot.ConfigurationTransitions.empty() &&
             snapshot.HasStablePredecessor()) {
             const std::vector<TSnapshotConfigurationTransition> successor{{
