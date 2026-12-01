@@ -226,3 +226,20 @@ jobs:
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs*.log
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs.out
           if-no-files-found: ignore
+  # One table of the jobs that failed and their fault schedule seeds, so a
+  # nightly failure shows up in one place on the run's summary page.
+  report:
+    needs: [lin-kv, kv-faults, kv-faults-tsan, kv-faults-power-loss]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Failing jobs and their seeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tools/faults/ci_failure_summary.sh "${{ github.repository }}" "${{ github.run_id }}" \
+            "${{ github.run_attempt }}" | tee -a "$GITHUB_STEP_SUMMARY"

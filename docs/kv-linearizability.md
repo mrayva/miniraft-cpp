@@ -44,7 +44,10 @@ run repeats every one of these configurations three times, and repeat N adds
 (N-1)*50000 to the seed; a manual run takes a `repeats` input (1-3, default 1).
 A `seed` input replays a given base seed. Each job writes its mode, repeat,
 seed and result to the run's summary page, with a local command that
-reproduces a failure. Cores stay in each server's directory
+reproduces a failure. A final `report` job lists every job that did not
+succeed, with the seed it printed, in one table on the same page
+(`tools/faults/ci_failure_summary.sh OWNER/REPO RUN_ID [ATTEMPT]` prints that
+table for any run). Cores stay in each server's directory
 (`kernel.core_pattern=core`), the harness prints gdb backtraces from them, and
 server logs, cores and the `kv` binary are uploaded when a run fails.
 A third job, `kv-faults-tsan`, builds `kv` with `-fsanitize=thread` and runs
