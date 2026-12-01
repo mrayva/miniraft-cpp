@@ -242,8 +242,8 @@ under ASan and UBSan, with the seed range moving with the run number.
   no safety violation.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443,
-475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967) run in every test run and
-must recover.
+475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 5188) run in every test run
+and must recover.
 
 - **Fixed: elections used the committed joint configuration while its
   stable successor was pending.** In seed 1164 the only remaining voter,
@@ -267,10 +267,32 @@ must recover.
 
 After these two changes, 2 of 3000 seeds did not recover (was 3) and 24 of
 10,000 further seeds (was 20 before the election-rule change, 28 just after
-it), with no safety violation. The election rule fixes seed 1164 but exposes
-some other stalls, which still need diagnosis.
+it), with no safety violation. Comparing the 10,000 seeds before and after
+the election-rule change, it fixed 7 and introduced 11.
 
-Still open, reported as liveness failures (2 of 3000 seeds and 24 of a further
+- **Fixed: a leader that joined after an image, or forwards older entries.**
+  Of the introduced stalls, seed 5188 had two causes. The leader had joined
+  after the image it sent, so it appeared in none of its voter sets, and the
+  history checks required it to; a leader of the request's term absent from
+  the whole image is now accepted (a sender that appears must still have
+  stayed a voter through every reported transition). The follower then
+  rejected that leader's AppendEntries because they forwarded an earlier
+  term's configuration entry whose voter sets omit the leader; only the
+  leader's own-term entries must now be ones it could originate
+  (`test_leader_absent_from_image_can_send_history`). Two tests that asserted
+  the old checks at a newer term now send at the receiver's term. 22 of the
+  10,000 seeds do not recover.
+- **Open: a committed joint configuration behind a snapshot two changes
+  later.** Eight of the ten remaining introduced stalls (for example seed
+  6517) have a node with a joint configuration committed behind a leader
+  whose image's history shows that joint finalized and a further change. The
+  probe compares the image with the committed configuration before it parses
+  the history, so it rejects the image before the history could prove the
+  joint finalized. Fixing it means validating such an image against the
+  committed joint advanced through its stable successor, which needs that
+  check moved after the history is parsed.
+
+Still open, reported as liveness failures (2 of 3000 seeds and 22 of a further
 10,000, about 0.1% to 0.2%), in
 small groups not yet diagnosed, each needing the same kind of diagnosis as the
 bugs above.

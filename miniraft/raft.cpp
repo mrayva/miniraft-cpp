@@ -556,6 +556,21 @@ bool MayRecoverMembershipFromSnapshot(uint32_t receiverId, const IState& state,
         HasTrustedEmptyVoterBaseline(receiverId, state, localVoters, committed);
 }
 
+// The leader of the request's term may have joined after the image was
+// taken, so it appears in none of the image's voter sets (randomized
+// simulation, seed 5188). A sender that does appear must have stayed a voter
+// through every reported transition.
+bool SenderAbsentFromImage(const std::vector<TSnapshotConfigurationTransition>& transitions, size_t anchor,
+        const std::vector<uint32_t>& finalOld, const std::vector<uint32_t>& finalNew, uint32_t leaderId) {
+    auto contains = [leaderId](const std::vector<uint32_t>& voters) {
+        return std::binary_search(voters.begin(), voters.end(), leaderId);
+    };
+    if (contains(finalOld) || contains(finalNew)) return false;
+    for (size_t i = anchor; i < transitions.size(); ++i)
+        if (contains(transitions[i].OldVoters) || contains(transitions[i].NewVoters)) return false;
+    return true;
+}
+
 bool SnapshotMetadataExtendsKnownStable(const TConfigurationHistory* committed,
         bool stableLineage, bool staleState, const std::vector<uint32_t>& incomingVoters,
         const std::vector<uint32_t>& previousVoters, uint64_t previousConfigurationIndex,
@@ -573,6 +588,7 @@ bool SnapshotMetadataExtendsKnownStable(const TConfigurationHistory* committed,
     // The leader of the request's term needs to be only one of the image's
     // voters: it may have joined in the transition it reports (see
     // FollowsLeader; randomized simulation, seed 2967).
+    if (senderLeadsTerm && SenderAbsentFromImage({}, 0, previousVoters, incomingVoters, leaderId)) return true;
     return (senderLeadsTerm || std::binary_search(previousVoters.begin(), previousVoters.end(), leaderId)) &&
         std::binary_search(incomingVoters.begin(), incomingVoters.end(), leaderId);
 }
@@ -599,11 +615,13 @@ bool SnapshotHistoryExtendsKnownStable(const TConfigurationHistory* committed,
     }
     if (anchor == transitions.size())
         return false;
+    const bool absentLeader = senderLeadsTerm &&
+        SenderAbsentFromImage(transitions, anchor, incomingVoters, {}, leaderId);
     // The sender must have been a voter through every reported transition.
     // The leader of the request's term may have joined in one of them, so it
     // need not be among that transition's old voters (see
     // SnapshotMetadataExtendsKnownStable).
-    for (size_t i = anchor; i < transitions.size(); ++i) {
+    for (size_t i = anchor; !absentLeader && i < transitions.size(); ++i) {
         const auto& transition = transitions[i];
         if ((!senderLeadsTerm &&
              !std::binary_search(transition.OldVoters.begin(), transition.OldVoters.end(), leaderId)) ||
@@ -613,7 +631,7 @@ bool SnapshotHistoryExtendsKnownStable(const TConfigurationHistory* committed,
     const auto& last = transitions.back();
     if (last.StableIndex != configurationIndex || last.StableTerm != configurationTerm ||
         last.NewVoters != incomingVoters ||
-        !std::binary_search(incomingVoters.begin(), incomingVoters.end(), leaderId))
+        (!absentLeader && !std::binary_search(incomingVoters.begin(), incomingVoters.end(), leaderId)))
         return false;
     if (anchorIndex) *anchorIndex = anchor;
     return true;
@@ -640,7 +658,9 @@ bool SnapshotHistoryExtendsKnownStableToJoint(const TConfigurationHistory* commi
         }
     }
     if (anchor == transitions.size()) return false;
-    for (size_t i = anchor; i + 1 < transitions.size(); ++i) {
+    const bool absentLeader = senderLeadsTerm &&
+        SenderAbsentFromImage(transitions, anchor, incomingOld, incomingNew, leaderId);
+    for (size_t i = anchor; !absentLeader && i + 1 < transitions.size(); ++i) {
         const auto& transition = transitions[i];
         if ((!senderLeadsTerm &&
              !std::binary_search(transition.OldVoters.begin(), transition.OldVoters.end(), leaderId)) ||
@@ -651,7 +671,7 @@ bool SnapshotHistoryExtendsKnownStableToJoint(const TConfigurationHistory* commi
     const bool extends = !activeJoint.StableIndex && !activeJoint.StableTerm &&
         activeJoint.JointIndex == configurationIndex && activeJoint.JointTerm == configurationTerm &&
         activeJoint.OldVoters == incomingOld && activeJoint.NewVoters == incomingNew &&
-        (std::binary_search(incomingOld.begin(), incomingOld.end(), leaderId) ||
+        (absentLeader || std::binary_search(incomingOld.begin(), incomingOld.end(), leaderId) ||
          std::binary_search(incomingNew.begin(), incomingNew.end(), leaderId));
     if (extends && anchorIndex) *anchorIndex = anchor;
     return extends;
@@ -3058,8 +3078,15 @@ bool TRaft::ValidateAppendConfiguration(TMessageHolder<TAppendEntriesRequest> me
             // leadership transfer.
             const bool forwardingStable = record.Phase == EConfigurationPhase::Stable &&
                 leaderInOld && entry->Term < message->Term;
-            if ((record.Phase == EConfigurationPhase::Joint && !leaderInOld && !forwardingJoint) ||
-                (record.Phase == EConfigurationPhase::Stable && !leaderInNew && !forwardingStable))
+            // An entry from an earlier term was written by that term's leader;
+            // any later leader replicates its whole log, even one outside the
+            // entry's voter sets (Raft dissertation, section 4.1; randomized
+            // simulation, seed 5188). Only the leader's own entries must be
+            // ones it could originate.
+            const bool priorTerm = entry->Term < message->Term;
+            if (!priorTerm &&
+                ((record.Phase == EConfigurationPhase::Joint && !leaderInOld && !forwardingJoint) ||
+                 (record.Phase == EConfigurationPhase::Stable && !leaderInNew && !forwardingStable)))
                 return false;
         } catch (const std::exception&) {
             return false;
