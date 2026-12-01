@@ -73,7 +73,7 @@ is separate from hosted GitHub Actions results.
 
 ## Release gates before production
 
-### Covered since this baseline (status 2026-11-30)
+### Covered since this baseline (status 2026-12-01)
 
 * Linearizability is checked, not only FIFO order. The
   [Maelstrom checks](maelstrom.md) run a five-node lin-kv workload (read,
@@ -99,6 +99,13 @@ is separate from hosted GitHub Actions results.
   deterministic tests ([compaction](compaction.md),
   [configuration entries](configuration-entries.md)); the harness runs with
   snapshots every 50 entries.
+* Membership changes in real processes: the KV fault harness's `--membership`
+  and `--membership-long` modes run in CI. The longer one promotes and demotes
+  voters, removes a learner while servers lag or restart, and makes two
+  changes back to back. It found that a follower holding an uncommitted
+  configuration entry from a deposed leader rejected every snapshot covering
+  it, so it could never catch up once the leader had compacted; fixed, with a
+  deterministic test ([KV fault harness](kv-linearizability.md)).
 
 ### Still open
 
@@ -112,15 +119,6 @@ is separate from hosted GitHub Actions results.
   fixed or changing clock rate between 0.5 and 2 with libfaketime and pass;
   clocks that stall or step backwards are out of scope for `steady_clock`, and
   no read path depends on time, so there is no lease to break.
-* Snapshot catch-up past a divergent pending configuration entry. A follower
-  holding an uncommitted configuration entry from a deposed leader rejects
-  every snapshot from the new leader that covers it, unless the snapshot
-  describes that exact entry, so once the leader has compacted past it the
-  follower never catches up (found by the KV fault harness's
-  `--membership-long` mode; not yet fixed).
-* Broader membership schedules in CI. `--membership-long` (promotion,
-  demotions, learner removal with lagging and restarting servers, and a
-  back-to-back pair) runs locally only until the item above is fixed.
 * Multi-machine networks: real NICs, routes and MTUs (the KV fault harness's
   `--netem` mode shapes one loopback, per link and direction, including
   one-way loss), load, backpressure and operational APIs.

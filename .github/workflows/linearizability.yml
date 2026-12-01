@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000)
+        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000)
         default: ""
 permissions:
   contents: read
@@ -72,6 +72,11 @@ jobs:
           - mode: netem
             flags: --netem
             offset: 1300000
+          # Its schedule makes the last membership change at 52 s.
+          - mode: membership-long
+            flags: --membership-long
+            offset: 1500000
+            seconds: 70
     steps:
       - uses: actions/checkout@v7
         with:
@@ -95,7 +100,7 @@ jobs:
       - name: Kill, pause and partition five durable KV servers (${{ matrix.mode }})
         env:
           BASE_SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
-          SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
+          SECONDS_LIMIT: ${{ inputs.time_limit || matrix.seconds || '60' }}
         run: |
           SEED=$((BASE_SEED + ${{ matrix.offset }}))
           echo "fault schedule seed: $SEED (${{ matrix.mode }})"

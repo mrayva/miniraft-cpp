@@ -128,6 +128,10 @@ application's responsibility. Snapshot transfer may
 advance through the committed prefix before a pending configuration entry, but
 may cover the entry only when its configuration identity exactly matches the
 receiver's pending transition and its sender belongs to the governing quorum.
+The exception is a snapshot from a newer term than the pending entry that
+names an earlier configuration: the entry then cannot be committed, so the
+receiver validates the snapshot against its committed configuration and
+discards the entry with its conflicting log.
 
 A newly staged learner can bootstrap from a configuration-bearing snapshot even
 when its committed log has already been compacted past the membership entry. For

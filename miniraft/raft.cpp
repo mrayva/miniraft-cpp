@@ -729,7 +729,7 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     if (!stableImage && !joint && magic != "MRFTS001" && magic != "MRFTS012")
         return {true, false, 0};
     const bool freshLearnerBootstrap = allowFreshLearnerBootstrap && (stableImage || joint);
-    const bool pendingConfigurationBoundary = pendingConfiguration && committedConfiguration &&
+    bool pendingConfigurationBoundary = pendingConfiguration && committedConfiguration &&
         pendingConfiguration->ConfigurationIndex() > committedConfiguration->ConfigurationIndex() &&
         index >= pendingConfiguration->ConfigurationIndex();
     const bool committedConfigurationBoundary = committedConfiguration &&
@@ -787,6 +787,15 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         (jointLineage ? configurationTerm != previousJointTerm : configurationTerm < previousJointTerm) ||
         ((previousConfigurationIndex == 0) != (previousConfigurationTerm == 0))))
         return {true, false, 0};
+    // A snapshot newer than the pending entry's term that covers the entry's
+    // index but names an earlier configuration proves that the committed entry
+    // at that index is not this configuration entry. The entry came from a
+    // deposed leader and is discarded with the conflicting log on install, so
+    // validate the snapshot against the committed configuration instead.
+    const bool discardsPendingConfiguration = pendingConfigurationBoundary && (stableImage || joint) &&
+        configurationIndex < pendingConfiguration->ConfigurationIndex() &&
+        embeddedTerm > pendingConfiguration->ConfigurationTerm();
+    if (discardsPendingConfiguration) pendingConfigurationBoundary = false;
     if (pendingConfigurationBoundary &&
         ((joint != pendingConfiguration->IsJoint()) ||
          configurationIndex != pendingConfiguration->ConfigurationIndex() ||
@@ -984,7 +993,7 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     if (headerBytes != metadataBytes) return {true, false, 0};
     if (configurationHistory && !knownJointStableSuccessor && !staleStableLineageMetadata &&
         !staleJointHistoryMetadata) {
-        const auto& trustedTransitions = pendingConfiguration
+        const auto& trustedTransitions = pendingConfiguration && !discardsPendingConfiguration
             ? pendingConfiguration->ConfigurationTransitions()
             : committedConfiguration->ConfigurationTransitions();
         if (!SnapshotHistorySharesKnownTail(transitions, trustedTransitions))

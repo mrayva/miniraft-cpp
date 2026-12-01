@@ -208,8 +208,20 @@ a liveness bug and failed: two followers kept an uncommitted joint entry from
 a deposed term-5 leader (index 4924, `[2,3,5] -> [1,2,3,5]`), the term-8 leader
 had compacted past it, and the followers rejected its snapshot forever,
 because `ProbeSnapshotMetadata` accepts a snapshot reaching a locally pending
-configuration entry only if it describes exactly that entry. The mode is not
-in CI until that is fixed.
+configuration entry only if it describes exactly that entry.
+
+That is now fixed: a snapshot whose term is newer than the pending entry's
+and that covers the entry's index while naming an earlier configuration shows
+that the leader's committed entry at that index is a different one, so the
+follower validates it against its committed configuration and discards the
+pending entry with the rest of its conflicting log. A snapshot in the pending
+entry's own term cannot omit it (that term's only leader appended it) and is
+still rejected. `test_newer_snapshot_discards_divergent_pending_configuration`
+in `test/test_configuration.cpp` reproduces the stuck follower, and restarting
+the preserved cluster from the failed run with the fixed binary let both
+followers install the leader's snapshot and the leader finalize
+`[1,2,3,5]`. After the fix, seeds 1-6 passed (2026-12-01), and the mode runs
+in CI (`membership-long`, 70 s).
 
 ## Power loss
 

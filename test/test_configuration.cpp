@@ -4404,6 +4404,95 @@ void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(vo
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
+void test_newer_snapshot_discards_divergent_pending_configuration(void**) {
+#ifdef __linux__
+    // A deposed leader appended a joint entry that reached only this follower.
+    // The next leader committed different entries at that index and compacted
+    // past them, so the follower can only catch up from a snapshot whose
+    // configuration predates its pending entry.
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-divergent-pending-config-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    const auto name = (dir / "raft").string();
+    auto state = std::make_shared<TDurableState>(name, 2);
+    state->BindVoters({1, 2, 3});
+    state->CurrentTerm = 3;
+    auto addJoint = TConfigurationRecord{EConfigurationPhase::Joint, 2, 0, 0,
+        {1, 2, 3}, {1, 2, 3, 4}};
+    state->Append(EncodeConfigurationEntry(addJoint));
+    auto addStable = addJoint; addStable.Phase = EConfigurationPhase::Stable;
+    addStable.PreviousIndex = 1; addStable.PreviousTerm = 2;
+    state->Append(EncodeConfigurationEntry(addStable));
+    state->Append(Ordinary(2));
+    auto pendingJoint = TConfigurationRecord{EConfigurationPhase::Joint, 3, 2, 2,
+        {1, 2, 3, 4}, {1, 2, 4, 5}};
+    state->Append(EncodeConfigurationEntry(pendingJoint));
+    state->Append(Ordinary(3));
+    state->CommitIndex = 3; state->Commit();
+
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
+    auto source = std::make_shared<TEndpoint>();
+    source->Route = [&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); };
+    TNodeDict peers{{1, source}, {3, std::make_shared<TEndpoint>()},
+        {4, std::make_shared<TEndpoint>()}, {5, std::make_shared<TEndpoint>()}};
+    auto raft = std::make_shared<TRaft>(state, 2, peers);
+    auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 3;
+    TRequestProcessor processor(raft, app, peers);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+
+    auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm) {
+        const auto bytes = EncodeSnapshot(image);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1;
+        request->Src = 1; request->Dst = 2; request->Term = rpcTerm;
+        request->SnapshotIndex = image.Index; request->SnapshotTerm = image.Term;
+        request->Offset = 0; request->TotalBytes = bytes.size();
+        // The pending joint entry is active locally, so only a leader that
+        // fences joint elections may send it a snapshot.
+        request->Done = TInstallSnapshotRequest::DoneFlag |
+            TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 1;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    auto committedImage = [](uint64_t index, uint64_t term) {
+        TSnapshot image{index, term, {1, 2, 3, 4}, std::to_string(index)};
+        image.StableConfiguration = true;
+        image.ConfigurationIndex = 2; image.ConfigurationTerm = 2;
+        image.PreviousVoters = {1, 2, 3};
+        image.PreviousJointIndex = 1; image.PreviousJointTerm = 2;
+        image.ConfigurationTransitions.push_back({{1, 2, 3}, {1, 2, 3, 4}, 0, 0, 1, 2, 2, 2});
+        return image;
+    };
+
+    // A snapshot in the pending entry's own term cannot omit that entry: the
+    // only leader of term 3 appended it, so this metadata is inconsistent.
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(committedImage(5, 3), 6);
+    assert_true(static_cast<TStateFields>(*state) == before);
+    assert_true(replies.empty());
+
+    // A newer-term snapshot covering index 4 with the older configuration
+    // proves that the committed entry at index 4 is not this configuration
+    // entry, so the pending joint entry is discarded with the conflicting log.
+    const auto image = committedImage(7, 5);
+    sendSnapshot(image, 6);
+    assert_int_equal(replies.size(), 1);
+    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
+    assert_int_equal(state->CurrentTerm, 6);
+    assert_int_equal(state->SnapshotIndex, 7); assert_int_equal(state->CommitIndex, 7);
+    assert_int_equal(state->LastLogIndex, 7);
+    assert_true(*state->GetSnapshot() == image);
+    assert_int_equal(app->LastAppliedIndex, 7);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
+
+    // Restart recovers the same configuration without the discarded entry.
+    auto restarted = std::make_shared<TRaft>(state, 2, peers);
+    assert_true(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -6247,6 +6336,7 @@ int main() {
         cmocka_unit_test(test_stable_membership_compaction_recovers_active_voters),
         cmocka_unit_test(test_snapshot_install_validates_and_advances_committed_membership_history),
         cmocka_unit_test(test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix),
+        cmocka_unit_test(test_newer_snapshot_discards_divergent_pending_configuration),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),
