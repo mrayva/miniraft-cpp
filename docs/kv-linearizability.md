@@ -34,11 +34,17 @@ server log has a sanitizer report or a `Checkpoint failed` line (a failed
 compaction or checkpoint export).
 
 The `Linearizability` workflow (`.github/workflows/linearizability.yml`) also
-runs this harness nightly and on demand for 60 s with default writes, with
-`--idempotent` and with `--membership`. The seed is the run number followed by
-the attempt (plus 500000 for the idempotent run and 700000 for the membership
-run), printed in the log; a `seed` input
-replays a given schedule. Cores stay in each server's directory
+runs this harness nightly and on demand: 60 s with default writes,
+`--idempotent`, `--membership`, `--clock-skew`, `--clock-drift` and `--netem`,
+70 s with `--membership-long`, and power loss with torn writes. The base seed
+is the run number followed by the attempt; each mode adds its own offset
+(500000 for idempotent, 700000 for membership, 900000 for clock-skew, 1100000
+for clock-drift, 1300000 for netem, 1500000 for membership-long). The nightly
+run repeats every one of these configurations three times, and repeat N adds
+(N-1)*50000 to the seed; a manual run takes a `repeats` input (1-3, default 1).
+A `seed` input replays a given base seed. Each job writes its mode, repeat,
+seed and result to the run's summary page, with a local command that
+reproduces a failure. Cores stay in each server's directory
 (`kernel.core_pattern=core`), the harness prints gdb backtraces from them, and
 server logs, cores and the `kv` binary are uploaded when a run fails.
 A third job, `kv-faults-tsan`, builds `kv` with `-fsanitize=thread` and runs
