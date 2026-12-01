@@ -10,7 +10,7 @@ algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
-        [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew [--faketime LIB]]
+        [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
         [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
@@ -27,6 +27,13 @@ leadership expiration twice as fast as real time. Raft must stay safe under
 any rates; only availability may suffer. A restarted server keeps its rate.
 The run reports each server's leadership by rate, and fails if a skewed
 server's process does not have libfaketime mapped.
+
+--clock-drift starts from the same rates and then, every 3-8 s, gives one
+server a different rate while it runs. Each server reads its spec from
+n<i>/faketime.spec. Because libfaketime applies a rate from the process start,
+the harness shifts the offset with each change, so the clock never steps back
+(it may step forward by up to 0.05 s times the rate change). A restarted
+server begins at offset 0 with its current rate.
 
 --idempotent runs the servers with --idempotent and writes through the KV
 example's idempotent protocol: each client owns a session (epoch 1), and a
@@ -170,6 +177,9 @@ class Cluster:
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
         self.faketime_checked = set()
+        self.clock_drift = False
+        self.clock_offsets = {}
+        self.clock_starts = {}
         self.faketime_missing = set()
         self.mounts = {}
         self.unmount_registered = False
@@ -322,18 +332,46 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             # Some stdbuf implementations replace LD_PRELOAD rather than add to
             # it, so add libfaketime after stdbuf; exec keeps the process id.
             env["MINIRAFT_FAKETIME"] = self.faketime
-            env["FAKETIME"] = f"+0 x{self.clock_rates[i]}"
             env["FAKETIME_NO_CACHE"] = "1"
+            if self.clock_drift:
+                # A new process starts its fake clock afresh: offset 0.
+                self.clock_offsets[i] = 0.0
+                env["FAKETIME_TIMESTAMP_FILE"] = self.write_clock_spec(i)
+            else:
+                env["FAKETIME"] = f"+0 x{self.clock_rates[i]}"
             command = ["sh", "-c", 'LD_PRELOAD="$LD_PRELOAD${LD_PRELOAD:+:}$MINIRAFT_FAKETIME" exec "$@"',
                        "kv", *command]
         def allow_core():
             # A crash leaves a core file in the server's directory for gdb.
             _, hard = resource.getrlimit(resource.RLIMIT_CORE)
             resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
+        # Recorded just before the fork, so never after libfaketime's start.
+        self.clock_starts[i] = time.monotonic()
         self.procs[i] = subprocess.Popen(
             ["stdbuf", "-oL", "-eL", *command], cwd=self.data_dir(i), stdout=log, stderr=log, env=env,
             preexec_fn=allow_core)
         self.expected_down.discard(i)
+
+    def write_clock_spec(self, i):
+        """Write server i's libfaketime spec (offset and rate) atomically."""
+        path = os.path.join(self.workdir, f"n{i}", "faketime.spec")
+        with open(path + ".tmp", "w") as handle:
+            handle.write(f"{self.clock_offsets[i]:+.6f} x{self.clock_rates[i]}\n")
+        os.replace(path + ".tmp", path)
+        return path
+
+    def change_clock_rate(self, i, rate):
+        """Change a running server's clock rate without stepping its clock back.
+        libfaketime computes fake time as start + (real - start) * rate + offset,
+        so a new rate alone would apply retroactively from the process start;
+        shift the offset to keep the clock continuous. The start is estimated
+        no later than the real one, and the margin turns the remaining error
+        (startup delay, the server's next clock read) into a short step forward."""
+        old = self.clock_rates[i]
+        elapsed = time.monotonic() - self.clock_starts[i]
+        self.clock_offsets[i] += elapsed * (old - rate) + 0.05 * abs(old - rate)
+        self.clock_rates[i] = rate
+        self.write_clock_spec(i)
 
     def check_faketime(self):
         """Record skewed servers whose process does not have libfaketime
@@ -647,6 +685,18 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags, idemp
 
 
 # ---------------------------------------------------------------- nemesis
+async def clock_drifter(cluster, stats, deadline, rng, log):
+    """Every 3-8 s, give one server a different clock rate. A server that is
+    down gets the rate when it restarts."""
+    while time.monotonic() < deadline - 8:
+        await asyncio.sleep(rng.uniform(3, 8))
+        i = rng.choice(sorted(cluster.clock_rates))
+        rate = rng.choice([r for r in (0.5, 0.75, 1, 1.5, 2) if r != cluster.clock_rates[i]])
+        log(f"clock n{i} x{cluster.clock_rates[i]} -> x{rate}")
+        cluster.change_clock_rate(i, rate)
+        stats.faults["clock-drift"] = stats.faults.get("clock-drift", 0) + 1
+
+
 async def nemesis(cluster, stats, deadline, rng, log):
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(2, 4))
@@ -818,9 +868,12 @@ async def run(args):
     cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
     cluster.torn_writes = args.torn_writes
+    if args.clock_drift:
+        args.clock_skew = True
+        cluster.clock_drift = True
     if args.clock_skew:
         if not os.path.exists(args.faketime):
-            raise SystemExit(f"--clock-skew needs libfaketime: {args.faketime} not found (--faketime LIB)")
+            raise SystemExit(f"--clock-skew and --clock-drift need libfaketime: {args.faketime} not found (--faketime LIB)")
         cluster.faketime = os.path.abspath(args.faketime)
         rates = [0.5, 0.75, 1, 1.5, 2]
         random.Random(args.seed * 7919 + 1).shuffle(rates)
@@ -845,6 +898,8 @@ async def run(args):
                                         args.idempotent))
              for n in range(CLIENTS)]
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
+    if cluster.clock_drift:
+        tasks.append(asyncio.create_task(clock_drifter(cluster, stats, deadline, random.Random(args.seed * 31 + 7), log)))
     final_voters = None
     if args.membership:
         final_voters = [2, 3, 4, 5]
@@ -938,11 +993,16 @@ async def run(args):
         torn_applied = stats.faults.get("torn-write applied", 0)
         if not torn_applied:
             log("no torn write was applied: the run did not test torn appends")
-    if cluster.clock_rates:
+    if cluster.clock_drift:
+        share = cluster.leadership()
+        log("terms led (rates changed during the run): " +
+            ", ".join(f"n{i} {share[i][0]}" for i in sorted(share)))
+    if cluster.clock_rates and not cluster.clock_drift:
         share = cluster.leadership()
         log("leadership by clock rate: " + ", ".join(
             f"n{i} x{cluster.clock_rates[i]}: {share[i][0]} terms, {share[i][1]:.0%} of leader time"
             for i in sorted(cluster.clock_rates, key=lambda i: cluster.clock_rates[i])))
+    if cluster.clock_rates:
         if cluster.faketime_missing or cluster.faketime_checked != set(cluster.clock_rates):
             log(f"libfaketime NOT loaded in servers {sorted(cluster.faketime_missing)} "
                 f"(checked {sorted(cluster.faketime_checked)}): the clocks were not skewed")
@@ -992,6 +1052,7 @@ def main():
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")
+    parser.add_argument("--clock-drift", action="store_true")
     parser.add_argument("--faketime", default="/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1")
     parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")
     args = parser.parse_args()

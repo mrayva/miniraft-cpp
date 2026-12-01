@@ -268,13 +268,31 @@ way. There is no time-based read
 path to break with a mutation, so this mode has not been shown to catch a
 clock-dependent safety bug.
 
-The `kv-faults` job's `clock-skew` matrix entry runs this mode nightly with
-libfaketime from Ubuntu's `libfaketime` package.
+`--clock-drift` starts from the same rates and then, every 3-8 s, gives one
+server a new rate while it runs (from its own random stream, so the fault
+schedule is the same as without it). Each server reads its libfaketime spec
+from `n<i>/faketime.spec`, rewritten atomically. libfaketime computes fake
+time as `start + (real - start) * rate + offset`, so a new rate alone applies
+retroactively from the process start: changing x2 to x0.5 after 1.2 s stepped
+a probe's monotonic clock back by 1.7 s. The harness therefore also shifts the
+offset by `(real - start) * (old - new)`, taking the start just before the
+fork (never after libfaketime's), plus `0.05 * |old - new|`, so the remaining
+error is a short forward step. With 7 changes, a probe reading
+`std::chrono::steady_clock` in 4 threads saw no backward step, and its largest
+step was 0.08 s. A restarted server starts at offset 0 with its current rate.
+The run reports how many terms each server led.
+
+Results (2026-11-30, 60 s each): four seeds with 9-12 rate changes each, one
+idempotent and one with `--reads leader`, passed, with libfaketime mapped in
+every server.
+
+The `kv-faults` job's `clock-skew` and `clock-drift` matrix entries run these
+modes nightly with libfaketime from Ubuntu's `libfaketime` package.
 
 ## Limits
 
-One machine, so no real packet loss or delay, and clock skew only as fixed
-per-process rates; partitions are
+One machine, so no real packet loss or delay, and clock skew only as
+per-process rates between 0.5 and 2 (fixed or changing); partitions are
 clean cuts of local proxies, and power loss is simulated only with `--power-loss`
 (LazyFS). Default and idempotent writes, consistent reads, restarts from
 disk with snapshots, leader pauses, ThreadSanitizer builds and voter changes
