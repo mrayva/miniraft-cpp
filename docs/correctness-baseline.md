@@ -112,8 +112,8 @@ is separate from hosted GitHub Actions results.
 * Recovery bugs found by the [randomized cluster simulation](simulation.md),
   which runs real `TRaft` nodes under random message order, loss,
   duplication, partitions, crashes, membership changes and compaction, and has
-  found no safety violation in 13,000 seeds; about 0.1% to 0.2% of seeds
-  still do not recover for reasons not yet diagnosed.
+  found no safety violation in 13,000 seeds; about 0.1% of seeds still do
+  not recover for reasons not yet diagnosed.
 
 * Filesystem faults beyond unsynced data and torn log appends. The KV fault
   harness's `--power-loss` mode drops each server's unsynced data with LazyFS

@@ -556,6 +556,39 @@ bool MayRecoverMembershipFromSnapshot(uint32_t receiverId, const IState& state,
         HasTrustedEmptyVoterBaseline(receiverId, state, localVoters, committed);
 }
 
+// A committed joint configuration whose finalization an image's history
+// reports, advanced through that stable entry. Later transitions in the
+// history can then be checked as continuing from it (randomized simulation,
+// seed 6517).
+std::optional<TConfigurationHistory> CompleteJointFromHistory(const TConfigurationHistory& committed,
+        const std::vector<TSnapshotConfigurationTransition>& transitions) {
+    if (!committed.IsJoint()) return std::nullopt;
+    for (size_t i = 0; i < transitions.size(); ++i) {
+        const auto& transition = transitions[i];
+        if (transition.JointIndex != committed.ConfigurationIndex() ||
+            transition.JointTerm != committed.ConfigurationTerm() ||
+            transition.OldVoters != committed.OldVoters() || transition.NewVoters != committed.NewVoters() ||
+            !transition.StableIndex || transition.StableIndex <= committed.ThroughIndex())
+            continue;
+        TSnapshot stable{transition.StableIndex, transition.StableTerm, transition.NewVoters, {}};
+        stable.StableConfiguration = true;
+        stable.ConfigurationIndex = transition.StableIndex;
+        stable.ConfigurationTerm = transition.StableTerm;
+        stable.PreviousVoters = transition.OldVoters;
+        stable.PreviousConfigurationIndex = committed.PreviousConfigurationIndex();
+        stable.PreviousConfigurationTerm = committed.PreviousConfigurationTerm();
+        stable.PreviousJointIndex = transition.JointIndex;
+        stable.PreviousJointTerm = transition.JointTerm;
+        stable.ConfigurationTransitions.assign(transitions.begin(), transitions.begin() + i + 1);
+        try {
+            return TConfigurationHistory::FromStableSnapshot(stable);
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
 // The leader of the request's term may have joined after the image was
 // taken, so it appears in none of the image's voter sets (randomized
 // simulation, seed 5188). A sender that does appear must have stayed a voter
@@ -783,6 +816,11 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
         (knownSnapshot || stableLineage);
     const bool staleJointHistoryCandidate = jointHistory && allowStaleStoreMembershipRecovery &&
         committedConfiguration && !committedConfiguration->IsJoint() && !pendingConfiguration;
+    // A committed joint configuration may be behind an image whose history
+    // reports that joint finalized and later changes. That can be judged only
+    // after the history is parsed (see CompleteJointFromHistory).
+    const bool jointCompletionCandidate = configurationHistory && allowStaleStoreMembershipRecovery &&
+        committedConfiguration && committedConfiguration->IsJoint() && !pendingConfiguration;
     // The active configuration phase is already trusted from local committed
     // history. A boundary that reaches a locally pending entry must identify
     // that exact validated entry; all other unknown boundaries are rejected.
@@ -880,7 +918,7 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
             configurationTerm < committedConfiguration->ConfigurationTerm())
             return {true, false, 0};
     } else if (!pendingConfigurationBoundary && !stableSuccessorMetadata && !staleStableLineageMetadata &&
-        !staleJointHistoryMetadata) {
+        !staleJointHistoryMetadata && !jointCompletionCandidate) {
         std::vector<uint32_t> activeVoters = committedConfiguration->OldVoters();
         if (committedConfiguration->IsJoint()) {
             activeVoters.insert(activeVoters.end(), committedConfiguration->NewVoters().begin(),
@@ -1038,6 +1076,16 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
             return {true, false, 0};
     }
     if (headerBytes != metadataBytes) return {true, false, 0};
+    if (jointCompletionCandidate) {
+        if (const auto completed = CompleteJointFromHistory(*committedConfiguration, transitions)) {
+            if ((stableImage && SnapshotHistoryExtendsKnownStable(&*completed, true, transitions,
+                    incomingOld, configurationIndex, configurationTerm, leaderId, nullptr, followedLeader)) ||
+                (joint && SnapshotHistoryExtendsKnownStableToJoint(&*completed, true, transitions,
+                    incomingOld, incomingNew, configurationIndex, configurationTerm, leaderId, nullptr,
+                    followedLeader)))
+                return {true, true, size_t(headerBytes)};
+        }
+    }
     if (configurationHistory && !knownJointStableSuccessor && !staleStableLineageMetadata &&
         !staleJointHistoryMetadata) {
         const auto& trustedTransitions = pendingConfiguration && !discardsPendingConfiguration
@@ -5251,7 +5299,14 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         // continue a pending stable entry: requiring the image's transitions
         // to start at the entry's identity proves it committed (randomized
         // simulation, seed 2631).
-        const TConfigurationHistory* lineageBase = !pendingConfiguration ? &Configuration->Committed :
+        // A committed joint configuration counts as advanced through its
+        // stable successor when the image's history reports it (see
+        // CompleteJointFromHistory).
+        const auto completedJoint = !pendingConfiguration
+            ? CompleteJointFromHistory(Configuration->Committed, snapshot.ConfigurationTransitions)
+            : std::nullopt;
+        const TConfigurationHistory* lineageBase = completedJoint ? &*completedJoint :
+            !pendingConfiguration ? &Configuration->Committed :
             !pendingConfiguration->IsJoint() && snapshot.Index > pendingConfiguration->ConfigurationIndex()
                 ? pendingConfiguration : nullptr;
         size_t staleStableHistoryAnchor = 0;

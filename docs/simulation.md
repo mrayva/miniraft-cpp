@@ -242,8 +242,8 @@ under ASan and UBSan, with the seed range moving with the run number.
   no safety violation.
 
 The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443,
-475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 5188) run in every test run
-and must recover.
+475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 5188, 6517) run in every
+test run and must recover.
 
 - **Fixed: elections used the committed joint configuration while its
   stable successor was pending.** In seed 1164 the only remaining voter,
@@ -282,18 +282,23 @@ the election-rule change, it fixed 7 and introduced 11.
   (`test_leader_absent_from_image_can_send_history`). Two tests that asserted
   the old checks at a newer term now send at the receiver's term. 22 of the
   10,000 seeds do not recover.
-- **Open: a committed joint configuration behind a snapshot two changes
+- **Fixed: a committed joint configuration behind a snapshot two changes
   later.** Eight of the ten remaining introduced stalls (for example seed
-  6517) have a node with a joint configuration committed behind a leader
+  6517) had a node with a joint configuration committed behind a leader
   whose image's history shows that joint finalized and a further change. The
-  probe compares the image with the committed configuration before it parses
-  the history, so it rejects the image before the history could prove the
-  joint finalized. Fixing it means validating such an image against the
-  committed joint advanced through its stable successor, which needs that
-  check moved after the history is parsed.
+  probe compared the image with the committed configuration before it parsed
+  the history, so it rejected the image first. For a committed joint
+  configuration it now defers that comparison: once the history is parsed,
+  if it reports the joint finalized, the probe and the install path check the
+  rest of the history as continuing from the committed joint advanced through
+  that stable entry (`CompleteJointFromHistory`); otherwise the usual checks
+  apply (`test_committed_joint_follows_history_past_its_stable_successor`).
+  12 of the 10,000 further seeds do not recover (was 22, and 20 before the
+  election-rule change), and 1 of 3000; no safety violation.
 
-Still open, reported as liveness failures (2 of 3000 seeds and 22 of a further
-10,000, about 0.1% to 0.2%), in
+Still open, reported as liveness failures (1 of 3000 seeds and 12 of a further
+10,000, about 0.1%), including two the election-rule change introduced
+(7933, 10323: a node with a pending stable entry behind a snapshot), in
 small groups not yet diagnosed, each needing the same kind of diagnosis as the
 bugs above.
 
