@@ -549,11 +549,18 @@ bool HasPersistedRecoveryState(const IState& state) {
     return state.LastLogIndex || state.SnapshotIndex || state.CommitIndex || state.VotedFor || state.GetSnapshot();
 }
 
+// An empty store whose persisted binding names the configured bootstrap
+// voters can anchor a snapshot's membership history at those voters. This
+// holds for a bootstrap learner as for a voter: TRaft binds the same set on
+// either's first start, and the history must still continue from it.
+// Without it a learner that received nothing before the voters changed and
+// the cluster compacted could never catch up (randomized simulation, seed
+// 475).
 bool HasTrustedEmptyVoterBaseline(uint32_t receiverId, const IState& state,
         const std::vector<uint32_t>& localVoters, const TConfigurationHistory* committed) {
+    (void)receiverId;
     return state.SupportsVoterBinding() && state.SupportsCommitIndexPersistence() &&
         state.GetBoundVoters() == localVoters &&
-        std::binary_search(localVoters.begin(), localVoters.end(), receiverId) &&
         !state.LastLogIndex && !state.LastLogTerm && !state.CommitIndex && !state.VotedFor &&
         !state.SnapshotIndex && !state.SnapshotTerm && !state.GetSnapshot() &&
         committed && !committed->IsJoint() && committed->OldVoters() == localVoters &&
@@ -1027,13 +1034,15 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
             std::sort(activeVoters.begin(), activeVoters.end());
             activeVoters.erase(std::unique(activeVoters.begin(), activeVoters.end()), activeVoters.end());
         }
-        if (activeVoters != voters ||
-            !std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId) ||
-            std::binary_search(activeVoters.begin(), activeVoters.end(), receiverId) ||
-            configurationIndex <= committedConfiguration->ConfigurationIndex() ||
-            configurationTerm < committedConfiguration->ConfigurationTerm())
-            return {true, false, 0};
-        return {true, true, size_t(headerBytes), true};
+        const bool freshMatches = activeVoters == voters &&
+            std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId) &&
+            !std::binary_search(activeVoters.begin(), activeVoters.end(), receiverId) &&
+            configurationIndex > committedConfiguration->ConfigurationIndex() &&
+            configurationTerm >= committedConfiguration->ConfigurationTerm();
+        if (freshMatches) return {true, true, size_t(headerBytes), true};
+        // An empty learner configured with the bootstrap voters can still
+        // follow a history that starts from its bound voters (below).
+        if (!staleStableLineageMetadata && !staleJointHistoryMetadata) return {true, false, 0};
     }
 
     if (!pendingConfiguration && !pendingConfigurationBoundary && stableImage && committedConfiguration->IsJoint() &&

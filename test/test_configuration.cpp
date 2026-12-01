@@ -4762,6 +4762,67 @@ void test_candidates_always_mark_vote_requests_joint_capable(void**) {
     assert_true(vote->Padding & TRequestVoteRequest::JointConsensusCapable);
 }
 
+void test_empty_bootstrap_learner_installs_snapshot_after_voter_changes(void**) {
+#ifdef __linux__
+    // Learner 4 started with the bootstrap voters {1, 2, 3} and received
+    // nothing before the cluster changed to voters {3} and compacted past the
+    // change. The snapshot's history starts from the learner's bound voters,
+    // so it is anchored (randomized simulation, seed 475).
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-empty-learner-history-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
+    auto leader = std::make_shared<TEndpoint>();
+    leader->Route = [&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); };
+    TNodeDict peers{{1, std::make_shared<TEndpoint>()}, {2, std::make_shared<TEndpoint>()}, {3, leader}};
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
+    auto raft = std::make_shared<TRaft>(state, 4, peers, std::vector<uint32_t>{4});
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+    assert_false(raft->IsVoter(4));
+
+    auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm) {
+        const auto bytes = EncodeSnapshot(image);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1;
+        request->Src = 3; request->Dst = 4; request->Term = rpcTerm;
+        request->SnapshotIndex = image.Index; request->SnapshotTerm = image.Term;
+        request->Offset = 0; request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag |
+            TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 3;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+    };
+    auto image = [](std::vector<uint32_t> from) {
+        TSnapshot snapshot{140, 3, {3}, "140"};
+        snapshot.StableConfiguration = true;
+        snapshot.ConfigurationIndex = 9; snapshot.ConfigurationTerm = 3;
+        snapshot.PreviousVoters = from;
+        snapshot.PreviousJointIndex = 8; snapshot.PreviousJointTerm = 3;
+        snapshot.ConfigurationTransitions = {{from, {3}, 0, 0, 8, 3, 9, 3}};
+        return snapshot;
+    };
+    // A history that does not start from the learner's bound voters is not
+    // anchored.
+    const auto before = static_cast<TStateFields>(*state);
+    sendSnapshot(image({2, 3}), 3);
+    assert_true(static_cast<TStateFields>(*state) == before);
+
+    const auto anchored = image({1, 2, 3});
+    sendSnapshot(anchored, 3);
+    assert_false(replies.empty());
+    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
+    assert_int_equal(state->SnapshotIndex, 140);
+    assert_true(*state->GetSnapshot() == anchored);
+    assert_int_equal(app->LastAppliedIndex, 140);
+    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
+    assert_false(raft->IsVoter(4));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
@@ -6610,6 +6671,7 @@ int main() {
         cmocka_unit_test(test_snapshot_before_committed_joint_entry_accepts_its_stable_successor),
         cmocka_unit_test(test_removed_voter_votes_for_new_voters_until_they_learn_the_removal),
         cmocka_unit_test(test_candidates_always_mark_vote_requests_joint_capable),
+        cmocka_unit_test(test_empty_bootstrap_learner_installs_snapshot_after_voter_changes),
         cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
         cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
         cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),

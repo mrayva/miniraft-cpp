@@ -136,7 +136,9 @@ pending joint entry by index and term shows that the entry committed; the
 receiver validates it as that joint's stable successor.
 
 A newly staged learner can bootstrap from a configuration-bearing snapshot even
-when its committed log has already been compacted past the membership entry. For
+when its committed log has already been compacted past the membership entry.
+An empty bootstrap learner, configured with the original voters, also accepts a
+snapshot whose membership history continues from its persisted voter binding. For
 a stable snapshot, configure the empty learner with the exact active voter set.
 For a joint snapshot, configure it with the union of the old and new voter sets.
 The learner must have no log, commit, snapshot, vote, or applied application

@@ -143,15 +143,36 @@ under ASan and UBSan, with the seed range moving with the run number.
   (`test_candidates_always_mark_vote_requests_joint_capable`). Clusters that
   did not recover fell from 76 to 58 of 3000 seeds.
 
-The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 546) run in every test
-run and must recover.
+- **Fixed: an empty bootstrap learner could not install a snapshot after the
+  voters changed.** A learner that started with the bootstrap voters and
+  received nothing before the cluster changed its voters and compacted
+  rejected every snapshot: fresh-learner bootstrap needs the snapshot's
+  voters to equal the learner's configured voters, and the path that accepts
+  a snapshot whose history continues from the node's persisted voter binding
+  was open only to empty voters (seed 475). An empty learner's binding is the
+  same trusted bootstrap set, so that path now accepts it too, and the
+  fresh-learner check falls through to it instead of rejecting first; a
+  history that does not start from the bound voters is still rejected
+  (`test_empty_bootstrap_learner_installs_snapshot_after_voter_changes`).
+  Clusters that did not recover fell from 58 to 51 of 3000 seeds.
 
-Still open, reported as liveness failures (58 of 3000 seeds):
+The seeds behind fixed bugs (5, 6, 18, 35, 81, 153, 475, 546) run in every
+test run and must recover.
 
-- **Not yet classified.** The rest fall into smaller groups: a node behind
-  the leader's snapshot while the leader waits for its acknowledgement (for
-  example seeds 188, 1094), no leader with a configuration entry pending
-  (227), or both (443). Each needs the same diagnosis as the bugs above.
+Still open, reported as liveness failures (51 of 3000 seeds):
+
+- **A lagging node ignores a leader it does not know as a voter.** A node
+  whose configuration predates the change that made the leader a voter drops
+  the leader's AppendEntries (`ValidateRpc` accepts them from a non-voter only
+  when they carry the joint entry introducing that leader), so it never
+  answers and the leader never falls back to a snapshot (seed 271; 16 of the
+  lagging nodes in the 3000-seed run). It would also reject the leader's
+  snapshot if that snapshot predates the leader's promotion, because the
+  sender must be one of the snapshot's voters. Fixing it means relaxing one
+  of these sender checks, which needs a decision.
+- **Not yet classified.** The rest are smaller groups: no leader with a
+  configuration entry pending (227), or that and a node behind the snapshot
+  (443).
 - **A node cannot restart after voting for a joint entry's new voter.** Recovery
   accepts a stored vote only for a voter in the committed membership history,
   so a node that voted for a candidate from a pending joint entry's new set
