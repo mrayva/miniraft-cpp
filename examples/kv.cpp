@@ -783,6 +783,7 @@ int main(int argc, char** argv) {
             server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {
                 return makeEndpoint(THost(address + ":" + std::to_string(id)));
             });
+            server.SetMembershipTargetFile("state.membership-target." + std::to_string(myHost.Id));
         }
         server.Serve();
         if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot);

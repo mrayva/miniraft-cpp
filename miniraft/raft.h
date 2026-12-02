@@ -848,6 +848,9 @@ public:
     // compaction; a restart from a snapshot that covers it loses it until
     // snapshots carry targets.
     std::optional<std::pair<uint64_t, TMembershipTarget>> GetCommittedMembershipTarget() const;
+    // Restore a committed target saved before a restart (TRaftServer keeps it
+    // in a local file). Ignored unless newer than the one already known.
+    void SeedCommittedMembershipTarget(uint64_t index, const TMembershipTarget& target);
     bool CanAppendIdempotencyControlEntries() const;
     // Start a joint-consensus transition. Every newly added voter must already
     // be staged as a learner and have acknowledged this leader's committed
@@ -1027,6 +1030,9 @@ private:
     mutable std::optional<std::pair<uint64_t, TMembershipTarget>> CommittedMembershipTarget;
     uint32_t PriorityOf(uint32_t id) const;
     void MaybeYieldToHigherPriority(ITimeSource::Time now);
+    // Keep a copy of the committed membership target in the leader's retained
+    // log, so a follower that catches up from a snapshot still receives one.
+    void ReanchorMembershipTarget();
     void CandidateTimeout(ITimeSource::Time now);
     void FollowerTimeout(ITimeSource::Time now);
     std::optional<ITimeSource::Time> LatestLeadershipQuorumResponse(ITimeSource::Time now) const;

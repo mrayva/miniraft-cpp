@@ -125,3 +125,23 @@ TMembershipTarget DecodeMembershipTargetLogEntry(TMessageHolder<TLogEntry> entry
         Invalid("Invalid membership target log entry");
     return DecodeMembershipTarget(std::string_view(entry->Data, entry->Len - sizeof(TLogEntry)));
 }
+
+namespace {
+constexpr std::string_view CommittedMagic = "MRFTMT01";
+}
+
+std::string EncodeCommittedMembershipTarget(uint64_t index, const TMembershipTarget& target) {
+    if (!index) Invalid("A committed membership target needs an index");
+    std::string bytes(CommittedMagic);
+    NSnapshotCodec::Put(bytes, index, 8);
+    return bytes + EncodeMembershipTarget(target);
+}
+
+std::pair<uint64_t, TMembershipTarget> DecodeCommittedMembershipTarget(std::string_view bytes) {
+    if (bytes.size() < CommittedMagic.size() + 8 || bytes.substr(0, CommittedMagic.size()) != CommittedMagic)
+        Invalid("Not a saved membership target");
+    TReader reader{bytes.substr(CommittedMagic.size(), 8)};
+    const auto index = reader.Take(8);
+    if (!index) Invalid("Saved membership target without an index");
+    return {index, DecodeMembershipTarget(bytes.substr(CommittedMagic.size() + 8))};
+}

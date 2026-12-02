@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 struct TMembershipEndpoint {
@@ -36,5 +37,8 @@ void ValidateMembershipTarget(const TMembershipTarget& target);
 std::string EncodeMembershipTarget(const TMembershipTarget& target);
 TMembershipTarget DecodeMembershipTarget(std::string_view bytes);
 TMessageHolder<TLogEntry> EncodeMembershipTargetLogEntry(const TMembershipTarget& target, uint64_t term);
+// A committed target with its log index, as a server saves it across restarts.
+std::string EncodeCommittedMembershipTarget(uint64_t index, const TMembershipTarget& target);
+std::pair<uint64_t, TMembershipTarget> DecodeCommittedMembershipTarget(std::string_view bytes);
 // Throws std::invalid_argument for a malformed or corrupted entry.
 TMembershipTarget DecodeMembershipTargetLogEntry(TMessageHolder<TLogEntry> entry);

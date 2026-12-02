@@ -98,9 +98,9 @@ node knows.
   `MissingPeerTargets` on that replica, and the status shows it.
 - Record the target as the newest committed one. This must be deterministic:
   it depends only on the log, never on local endpoint state.
-- Persist the target and catalog with the snapshot. A node that catches up
-  from a snapshot must learn both, so the snapshot metadata gains a section;
-  this needs a new format version, negotiated like the history formats.
+- Keep the target and catalog available to a node that catches up from a
+  snapshot or restarts (implemented by re-anchoring a copy in the leader's
+  log and a saved file; see Implementation status).
 
 ## Reconciler (leader only)
 
@@ -181,10 +181,24 @@ Slice 2 (2026-12-02):
   harness sends its membership targets as admin requests to any running
   server (`--membership-file-target` keeps the file and `SIGUSR1`).
 
-Not yet: retiring endpoints, carrying the target in snapshots (a follower
-that installs a snapshot covering it, or a restarted node, does not know it),
-compare-and-set on the configuration index, admin authentication, and
-simulator coverage.
+Slice 3 (2026-12-02), decided against a snapshot format section, which
+would add variants to the 22-format magic table and the snapshot acceptance
+code:
+- a leader keeps a copy of the committed target in its retained log: when
+  the newest committed target entry is at or below its snapshot (after it
+  compacts, or after winning an election without one), it appends the same
+  target again. It never does while any target entry is uncommitted, so a
+  copy cannot supersede a newer request. A follower that catches up from the
+  leader's snapshot receives the copy after it;
+- `TRaftServer::SetMembershipTargetFile` saves the newest committed target
+  (`EncodeCommittedMembershipTarget`: index and target, synced and renamed into
+  place) and seeds `TRaft::SeedCommittedMembershipTarget` from it on restart, so
+  a restarted node keeps the target and its endpoints even when its own
+  snapshot covers every copy. The KV example uses
+  `state.membership-target.<id>`.
+
+Not yet: retiring endpoints, compare-and-set on the configuration index,
+admin authentication, and simulator coverage.
 
 ## Decisions (2026-12-02)
 

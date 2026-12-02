@@ -1,3 +1,8 @@
+#include <iterator>
+#include <system_error>
+#include <unistd.h>
+#include <fcntl.h>
+#include <fstream>
 #include <chrono>
 #include <coroutine>
 #include <exception>
@@ -691,10 +696,47 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
     co_return;
 }
 
+namespace {
+// Write-then-rename, with the file synced first, so a crash leaves the old or
+// the new contents.
+void SaveMembershipTargetFile(const std::string& path, const std::string& bytes) {
+    const auto temporary = path + ".tmp";
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "create membership target file");
+    size_t written = 0;
+    while (written < bytes.size()) {
+        const auto result = ::write(fd, bytes.data() + written, bytes.size() - written);
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) { const int error = errno; ::close(fd); throw std::system_error(error, std::generic_category(), "write membership target file"); }
+        written += size_t(result);
+    }
+    if (::fsync(fd) != 0) { const int error = errno; ::close(fd); throw std::system_error(error, std::generic_category(), "sync membership target file"); }
+    ::close(fd);
+    if (::rename(temporary.c_str(), path.c_str()) != 0)
+        throw std::system_error(errno, std::generic_category(), "publish membership target file");
+}
+} // namespace
+
 template<typename TSocket>
 NNet::TValueTask<void> TRaftServer<TSocket>::FollowMembershipTarget(ITimeSource::Time now) {
+    if (!MembershipTargetFileLoaded && !MembershipTargetFile.empty()) {
+        MembershipTargetFileLoaded = true;
+        std::ifstream in(MembershipTargetFile, std::ios::binary);
+        if (in) {
+            const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const auto saved = DecodeCommittedMembershipTarget(bytes);
+            SavedMembershipTargetIndex = saved.first;
+            co_await RunOnRaftWorker([this, saved] {
+                Raft->SeedCommittedMembershipTarget(saved.first, saved.second);
+            });
+        }
+    }
     const auto target = co_await RunOnRaftWorker([this] { return Raft->GetCommittedMembershipTarget(); });
     if (!target) co_return;
+    if (!MembershipTargetFile.empty() && target->first > SavedMembershipTargetIndex) {
+        SaveMembershipTargetFile(MembershipTargetFile, EncodeCommittedMembershipTarget(target->first, target->second));
+        SavedMembershipTargetIndex = target->first;
+    }
     // Endpoints first, on every replica: registration serializes with Raft work
     // itself. A failure leaves readiness reporting the missing target.
     for (const auto& endpoint : target->second.Endpoints) {

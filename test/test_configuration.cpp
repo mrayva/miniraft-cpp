@@ -2441,6 +2441,13 @@ void test_membership_target_entry_encoding(void**) {
     plain->Flags = TLogEntry::ENone;
     Reject([&] { (void)DecodeMembershipTargetLogEntry(plain); });
 
+    const auto saved = EncodeCommittedMembershipTarget(42, target);
+    assert_true(DecodeCommittedMembershipTarget(saved) == std::make_pair(uint64_t(42), target));
+    auto damaged = saved;
+    damaged.back() ^= 1;
+    Reject([&] { (void)DecodeCommittedMembershipTarget(damaged); });
+    Reject([&] { (void)DecodeCommittedMembershipTarget("MRFTMT02" + saved.substr(8)); });
+
     for (auto invalid : {TMembershipTarget{}, TMembershipTarget{{2, 1}, {}, {}},
             TMembershipTarget{{1, 2}, {}, {2}}, TMembershipTarget{{1}, {{2, ""}}, {}},
             TMembershipTarget{{1}, {{2, std::string(257, 'a')}}, {}},
@@ -2621,9 +2628,20 @@ void test_membership_requests_through_request_processor(void**) {
         assert_true(leader->CheckCompactionMembershipReadiness().Ready());
         const auto snapshot = leader->CompactShared();
         assert_true(snapshot->Index >= replies.back()->Index);
-        const auto committed = leader->GetCommittedMembershipTarget();
-        assert_true(committed && committed->first == replies.back()->Index);
+        const auto compacted = leader->GetCommittedMembershipTarget();
+        assert_true(compacted && compacted->first == replies.back()->Index);
         assert_int_equal(leaderApp->LastAppliedIndex, leader->GetVolatileState()->CommitIndex);
+
+        // Snapshots do not carry targets: the leader appends one copy past
+        // its snapshot, so a follower catching up from it still gets one.
+        for (int i = 0; i < 4; ++i) tick();
+        const auto committed = leader->GetCommittedMembershipTarget();
+        assert_true(committed && committed->first > snapshot->Index && committed->second == compacted->second);
+        const auto leaderState = leader->GetState();
+        int copies = 0;
+        for (auto index = leaderState->SnapshotIndex + 1; index <= leaderState->LastLogIndex; ++index)
+            copies += leaderState->RetainedLogFlags(int64_t(index)) == TLogEntry::EMembershipTarget;
+        assert_int_equal(copies, 1);
 
         // Status, on a follower, once it learned the commit.
         for (int i = 0; i < 8; ++i) tick();
@@ -2634,6 +2652,15 @@ void test_membership_requests_through_request_processor(void**) {
         assert_true(report.find("leader 1\n") != std::string::npos);
         assert_true(report.find("configuration 0 1,3\n") != std::string::npos);
         assert_true(report.find("target " + std::to_string(committed->first) + " 1,2,3\n") != std::string::npos);
+
+        // A target saved before a restart: an older one is ignored, a newer
+        // one adopted, and later scans do not revert it.
+        voter->SeedCommittedMembershipTarget(1, TMembershipTarget{{1, 3}, {}, {}});
+        assert_true(voter->GetCommittedMembershipTarget()->second == committed->second);
+        const auto newer = voter->GetVolatileState()->CommitIndex + 100;
+        voter->SeedCommittedMembershipTarget(newer, TMembershipTarget{{1, 3}, {}, {2}});
+        for (int i = 0; i < 2; ++i) tick();
+        assert_int_equal(voter->GetCommittedMembershipTarget()->first, newer);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);

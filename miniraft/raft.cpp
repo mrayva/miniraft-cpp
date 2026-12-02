@@ -3394,6 +3394,7 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
     ExpireLeadership(now);
     ProgressDrainingTransfer(now);
     MaybeYieldToHigherPriority(now);
+    ReanchorMembershipTarget();
 }
 
 bool TRaft::HasRecentLeadershipQuorum(ITimeSource::Time now) const {
@@ -3990,11 +3991,41 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
 std::optional<std::pair<uint64_t, TMembershipTarget>> TRaft::GetCommittedMembershipTarget() const {
     const auto commit = std::min(VolatileState->CommitIndex, State->LastLogIndex);
     for (auto index = std::max(MembershipTargetScannedThrough, State->SnapshotIndex) + 1; index <= commit; ++index) {
-        if (State->RetainedLogFlags(int64_t(index)) == TLogEntry::EMembershipTarget)
+        // A target seeded at restart may be newer than entries scanned later.
+        if (State->RetainedLogFlags(int64_t(index)) == TLogEntry::EMembershipTarget &&
+            (!CommittedMembershipTarget || CommittedMembershipTarget->first < index))
             CommittedMembershipTarget = std::make_pair(index, DecodeMembershipTargetLogEntry(State->Get(index)));
     }
     MembershipTargetScannedThrough = std::max(MembershipTargetScannedThrough, commit);
     return CommittedMembershipTarget;
+}
+
+void TRaft::SeedCommittedMembershipTarget(uint64_t index, const TMembershipTarget& target) {
+    ValidateMembershipTarget(target);
+    if (!index) throw std::invalid_argument("A committed membership target needs an index");
+    (void)GetCommittedMembershipTarget();
+    if (CommittedMembershipTarget && CommittedMembershipTarget->first >= index) return;
+    CommittedMembershipTarget = std::make_pair(index, target);
+}
+
+// Snapshots do not carry membership targets. A follower that catches up from
+// a leader's snapshot therefore relies on the leader's retained log holding a
+// copy: when the newest committed target's entry is at or below the snapshot,
+// the leader appends the same target again. Not while any target entry is
+// uncommitted: a copy appended after a newer request would supersede it.
+void TRaft::ReanchorMembershipTarget() {
+    if (StateName != EState::LEADER || VolatileState->DrainingTransfer) return;
+    const auto target = GetCommittedMembershipTarget();
+    if (!target || target->first > State->SnapshotIndex) return;
+    for (auto index = std::max(VolatileState->CommitIndex, State->SnapshotIndex) + 1;
+            index <= State->LastLogIndex; ++index)
+        if (State->RetainedLogFlags(int64_t(index)) == TLogEntry::EMembershipTarget) return;
+    if (!CanAppendMembershipTargets()) return;
+    try {
+        (void)Append(EncodeMembershipTargetLogEntry(target->second, State->CurrentTerm));
+    } catch (const TRaftLogCapacityExceeded&) {
+        // Retried on a later tick.
+    }
 }
 
 bool TRaft::CanAppendIdempotentLogEntries() const {

@@ -1148,6 +1148,10 @@ public:
     }
     // The last reconciliation status, for logs and status requests.
     std::string GetMembershipStatus() const { return MembershipStatus; }
+    // Save the newest committed membership target in this file and reload it
+    // on restart: snapshots do not carry targets, and endpoints registered
+    // from one are otherwise lost with the process. Set before Serve().
+    void SetMembershipTargetFile(std::string path) { MembershipTargetFile = std::move(path); }
     // Replace a local transport without changing the peer's Raft role. Active
     // response readers are retired before a reader starts for the new endpoint.
     std::shared_ptr<TNode<TSocket>> ReplacePeerTarget(
@@ -1242,6 +1246,9 @@ private:
     NNet::TValueTask<void> FollowMembershipTarget(ITimeSource::Time now);
     TMembershipEndpointFactory MembershipEndpointFactory;
     std::string MembershipStatus;
+    std::string MembershipTargetFile;
+    bool MembershipTargetFileLoaded = false;
+    uint64_t SavedMembershipTargetIndex = 0;
     // Group commit: flush staged entries in a worker job queued behind the work
     // already submitted, so that one flush covers all of it.
     void ScheduleFlush() {
