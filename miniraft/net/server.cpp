@@ -739,8 +739,11 @@ NNet::TValueTask<void> TRaftServer<TSocket>::FollowMembershipTarget(ITimeSource:
     }
     // Endpoints first, on every replica: registration serializes with Raft work
     // itself. A failure leaves readiness reporting the missing target.
+    const auto& retire = target->second.Retire;
     for (const auto& endpoint : target->second.Endpoints) {
-        if (endpoint.Id == Raft->GetId() || PeerNodes.contains(endpoint.Id)) continue;
+        if (endpoint.Id == Raft->GetId() || PeerNodes.contains(endpoint.Id) ||
+            std::binary_search(retire.begin(), retire.end(), endpoint.Id))
+            continue;
         try {
             RegisterPeerTarget(endpoint.Id, MembershipEndpointFactory(endpoint.Id, endpoint.Address));
         } catch (const std::exception& ex) {
@@ -753,6 +756,24 @@ NNet::TValueTask<void> TRaftServer<TSocket>::FollowMembershipTarget(ITimeSource:
     if (status != MembershipStatus) {
         std::cerr << "Membership: " << status << "\n";
         MembershipStatus = std::move(status);
+    }
+    // Retire endpoints once a stable configuration equal to the target, and so
+    // without them, has committed. UnregisterPeerTarget refuses active voters.
+    if (!retire.empty()) {
+        const bool settled = co_await RunOnRaftWorker([this, voters = target->second.Voters] {
+            const auto configuration = Raft->GetConfigurationState();
+            return !configuration.HasUncommittedConfiguration() && !configuration.Committed.IsJoint() &&
+                configuration.Committed.OldVoters() == voters;
+        });
+        for (auto id : retire) {
+            if (!settled || id == Raft->GetId() || !PeerNodes.contains(id)) continue;
+            try {
+                UnregisterPeerTarget(id);
+                std::cerr << "Membership: retired peer " << id << "\n";
+            } catch (const std::exception& ex) {
+                std::cerr << "Membership target: cannot retire peer " << id << ": " << ex.what() << "\n";
+            }
+        }
     }
     co_return;
 }

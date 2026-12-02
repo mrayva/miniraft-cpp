@@ -2441,6 +2441,15 @@ void test_membership_target_entry_encoding(void**) {
     plain->Flags = TLogEntry::ENone;
     Reject([&] { (void)DecodeMembershipTargetLogEntry(plain); });
 
+    // A compare-and-set expectation switches to version 2; without one the
+    // bytes stay version 1.
+    assert_int_equal(uint8_t(EncodeMembershipTarget(target)[0]), 1);
+    auto expecting = target;
+    expecting.ExpectedConfigurationIndex = 0;
+    const auto expectingBytes = EncodeMembershipTarget(expecting);
+    assert_int_equal(uint8_t(expectingBytes[0]), 2);
+    assert_true(DecodeMembershipTarget(expectingBytes) == expecting);
+
     const auto saved = EncodeCommittedMembershipTarget(42, target);
     assert_true(DecodeCommittedMembershipTarget(saved) == std::make_pair(uint64_t(42), target));
     auto damaged = saved;
@@ -2615,9 +2624,20 @@ void test_membership_requests_through_request_processor(void**) {
         assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
         Reject([&] { request(leaderProcessor, TCommandRequest::EMembership | TCommandRequest::EWrite, "", 3); });
 
+        // Compare-and-set: refused unless the committed configuration entry
+        // is at the expected index (0: the bootstrap configuration).
+        auto stale = TMembershipTarget{{1, 2, 3}, {}, {}};
+        stale.ExpectedConfigurationIndex = 5;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(stale), 6);
+        assert_int_equal(replies.size(), 3);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        assert_true(text(replies.back()).find("not the expected 5") != std::string::npos);
+        replies.pop_back();
+
         // Accepted: answered with the entry's index once it commits.
-        request(leaderProcessor, TCommandRequest::EMembership,
-            EncodeMembershipTarget(TMembershipTarget{{1, 2, 3}, {}, {}}), 4);
+        auto expected = TMembershipTarget{{1, 2, 3}, {}, {}};
+        expected.ExpectedConfigurationIndex = 0;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(expected), 4);
         assert_int_equal(replies.size(), 2);
         for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
         assert_int_equal(replies.size(), 3);
@@ -2637,6 +2657,7 @@ void test_membership_requests_through_request_processor(void**) {
         for (int i = 0; i < 4; ++i) tick();
         const auto committed = leader->GetCommittedMembershipTarget();
         assert_true(committed && committed->first > snapshot->Index && committed->second == compacted->second);
+        assert_false(committed->second.ExpectedConfigurationIndex.has_value());  // Not logged.
         const auto leaderState = leader->GetState();
         int copies = 0;
         for (auto index = leaderState->SnapshotIndex + 1; index <= leaderState->LastLogIndex; ++index)

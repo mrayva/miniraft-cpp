@@ -25,7 +25,7 @@
 // seed, SIM_GROUP_COMMIT=1 enables leader group commit, SIM_CLIENTS=1 sends
 // client requests through the request processor, SIM_TRANSFERS=1 makes
 // leaders hand leadership to random voters, SIM_PRIORITY=1 gives nodes
-// election priorities. Safety violations always fail the test. A cluster that does not
+// election priorities, SIM_ADMIN=1 sends membership targets as admin requests. Safety violations always fail the test. A cluster that does not
 // recover is reported, and fails the test with SIM_STRICT_LIVENESS=1 (set in
 // CI). Seeds that found bugs since fixed always run, and must recover. A
 // failure prints the seed and the last actions; rerun it with
@@ -33,6 +33,7 @@
 #include <miniraft/configuration.h>
 #include <miniraft/durable.h>
 #include <miniraft/raft.h>
+#include <miniraft/membership_target.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -223,6 +224,10 @@ struct TSimulation {
     std::array<double, NodeCount + 1> ClockRate{};
     // With SIM_TRANSFERS=1 leaders also hand leadership to a random voter.
     bool Transfers = false;
+    // With SIM_ADMIN=1 membership targets go to a leader as admin requests
+    // (TCommandRequest::EMembership) and leaders follow committed targets.
+    bool Admin = false;
+    std::set<uint32_t> AdminCookies;
     // With SIM_PRIORITY=1 every node has an election priority from 1 to 3.
     std::map<uint32_t, uint32_t> Priorities;
     struct TRequest {
@@ -245,6 +250,7 @@ struct TSimulation {
         , GroupCommit(EnvNumber("SIM_GROUP_COMMIT", 0) != 0)
         , Clients(EnvNumber("SIM_CLIENTS", 0) != 0)
         , Transfers(EnvNumber("SIM_TRANSFERS", 0) != 0)
+        , Admin(EnvNumber("SIM_ADMIN", 0) != 0)
     {
         Client = std::make_shared<TClient>();
         Client->Simulation = this;
@@ -447,9 +453,32 @@ struct TSimulation {
         });
     }
 
+    // Send the current target to a random leader as an admin request.
+    void SendTarget() {
+        const auto leaders = Leaders();
+        if (leaders.empty()) return;
+        const auto id = leaders[Random(leaders.size())];
+        const auto bytes = EncodeMembershipTarget(TMembershipTarget{Target, {}, {}});
+        auto command = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + bytes.size());
+        command->Flags = TCommandRequest::EMembership;
+        command->Cookie = NextCookie++;
+        memcpy(command->Data, bytes.data(), bytes.size());
+        AdminCookies.insert(command->Cookie);
+        ++Stats["admin requests"];
+        Guard(id, "OnCommandRequest", [&] {
+            Nodes[id].Processor->OnCommandRequest(std::move(command), Client);
+            Settle(Nodes[id]);
+        });
+    }
+
     void OnReply(TMessageHolder<TMessage> message) {
         if (message->Type != uint32_t(EMessageType::COMMAND_RESPONSE)) return;
         const auto reply = message.template Cast<TCommandResponse>();
+        if (AdminCookies.erase(reply->Cookie)) {
+            ++Stats[reply->ErrorCode == TCommandResponse::Success ? "admin requests accepted" :
+                "admin requests refused or failed"];
+            return;
+        }
         auto it = Requests.find(reply->Cookie);
         if (it == Requests.end()) {
             Checker.Fail("reply to unknown or already answered client request " + std::to_string(reply->Cookie));
@@ -519,6 +548,13 @@ struct TSimulation {
     void Reconcile(uint32_t id) {
         auto& raft = *Nodes[id].Raft;
         if (raft.CurrentStateName() != EState::LEADER) return;
+        // With admin requests the leader follows its committed target.
+        std::vector<uint32_t> Target = this->Target;
+        if (Admin) {
+            const auto committedTarget = raft.GetCommittedMembershipTarget();
+            if (!committedTarget) return;
+            Target = committedTarget->second.Voters;
+        }
         const auto configuration = raft.GetConfigurationState();
         if (configuration.HasUncommittedConfiguration()) return;
         const auto& committed = configuration.Committed;
@@ -827,6 +863,7 @@ struct TSimulation {
             Target = target;
             Note("membership target " + List(Target));
             ++Stats["targets"];
+            if (Admin) SendTarget();
         } else if (roll < 960) {
             for (auto id : Leaders()) Reconcile(id);
         } else {
@@ -879,12 +916,34 @@ struct TSimulation {
             for (size_t i = 0; i < 4096 && !Network.empty(); ++i) Deliver(Random(Network.size()));
             for (auto id : Leaders()) Reconcile(id);
             CheckInvariants();
+            if (Admin && (Step % 20) == 0) {
+                bool committed = false;
+                for (auto id : Leaders()) {
+                    const auto commit = Nodes[id].Raft->GetVolatileState()->CommitIndex;
+                    const auto target = Nodes[id].Raft->GetCommittedMembershipTarget();
+                    committed = committed || (Nodes[id].State->LogTerm(commit) == Nodes[id].State->CurrentTerm &&
+                        target && target->second.Voters == Target);
+                }
+                if (!committed) SendTarget();
+            }
             if (!finalIndex) {
                 for (auto id : Leaders()) {
                     const auto configuration = Nodes[id].Raft->GetConfigurationState();
                     if (configuration.HasUncommittedConfiguration() || configuration.Committed.IsJoint() ||
                         configuration.Committed.OldVoters() != Target)
                         continue;
+                    // With admin requests the leader must also have committed
+                    // the final target; an older committed one would still
+                    // move it away (seed 450 with every mode).
+                    if (Admin) {
+                        // Only once it committed an entry of its own term does
+                        // a new leader know every committed target (seed 450).
+                        const auto& raft = *Nodes[id].Raft;
+                        const auto commit = raft.GetVolatileState()->CommitIndex;
+                        if (Nodes[id].State->LogTerm(commit) != Nodes[id].State->CurrentTerm) continue;
+                        const auto target = raft.GetCommittedMembershipTarget();
+                        if (!target || target->second.Voters != Target) continue;
+                    }
                     if (ClientAppend(id)) finalIndex = Nodes[id].State->LastLogIndex;
                 }
                 continue;
@@ -1155,6 +1214,7 @@ void test_deposed_leader_consistent_read(void**) {
         std::filesystem::create_directories(dir);
         TSimulation simulation(seed, dir);
         simulation.Clients = true;
+        simulation.Admin = false;  // The scenarios drive Reconcile with their own Target.
         for (simulation.Step = 1; simulation.Step <= steps && simulation.Checker.Failure.empty(); ++simulation.Step) {
             simulation.RandomStep();
             simulation.CheckInvariants();
@@ -1192,6 +1252,7 @@ void test_isolated_leadership_transfer(void**) {
         std::filesystem::create_directories(dir);
         TSimulation simulation(seed, dir);
         simulation.Clients = true;
+        simulation.Admin = false;  // The scenarios drive Reconcile with their own Target.
         for (simulation.Step = 1; simulation.Step <= steps && simulation.Checker.Failure.empty(); ++simulation.Step) {
             simulation.RandomStep();
             simulation.CheckInvariants();

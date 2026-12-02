@@ -197,8 +197,23 @@ code:
   snapshot covers every copy. The KV example uses
   `state.membership-target.<id>`.
 
-Not yet: retiring endpoints, compare-and-set on the configuration index,
-admin authentication, and simulator coverage.
+Slice 4 (2026-12-02):
+- a target's `Retire` ids: every replica's `TRaftServer` drops their endpoints
+  (`UnregisterPeerTarget`, which refuses active voters) once a stable
+  configuration equal to the target commits, and never registers them from
+  the catalog. The KV harness's `--membership` run retires node 1 with its
+  final target and requires every other server to log it;
+- compare-and-set: `TMembershipTarget::ExpectedConfigurationIndex` (payload
+  version 2, written only when set). The leader refuses the target with
+  `Unsupported` unless its committed configuration entry has that index (0 for
+  the bootstrap configuration), and logs the target without it;
+- the simulation's `SIM_ADMIN=1` mode sends each membership target to a random
+  leader as an admin request, and leaders reconcile towards their committed
+  target; CI's combined simulation step enables it.
+
+Not yet: admin authentication, `AddServer`/`RemoveServer` client wrappers, and
+forwarding in the simulation (requests go to leaders there; the KV harness
+covers forwarding).
 
 ## Decisions (2026-12-02)
 

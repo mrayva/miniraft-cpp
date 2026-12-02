@@ -10,6 +10,7 @@
 #include "messages.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,11 +24,18 @@ struct TMembershipEndpoint {
 
 struct TMembershipTarget {
     static constexpr uint32_t Version = 1;
+    // Written only with ExpectedConfigurationIndex, so other targets keep
+    // their version 1 bytes.
+    static constexpr uint32_t VersionWithExpectation = 2;
     static constexpr size_t MaxMembers = 1024;
     static constexpr size_t MaxAddressBytes = 256;
     std::vector<uint32_t> Voters;               // Sorted, distinct, nonzero, nonempty.
     std::vector<TMembershipEndpoint> Endpoints; // Sorted by id, distinct.
     std::vector<uint32_t> Retire;               // Sorted, distinct, disjoint from Voters.
+    // Compare-and-set for admin requests: the leader refuses the target
+    // unless its committed configuration entry has this index (0 for the
+    // bootstrap configuration). Not kept in the log entry.
+    std::optional<uint64_t> ExpectedConfigurationIndex;
     bool operator==(const TMembershipTarget&) const = default;
 };
 

@@ -67,7 +67,9 @@ void ValidateMembershipTarget(const TMembershipTarget& target) {
 std::string EncodeMembershipTarget(const TMembershipTarget& target) {
     ValidateMembershipTarget(target);
     std::string bytes;
-    NSnapshotCodec::Put(bytes, TMembershipTarget::Version, 4);
+    NSnapshotCodec::Put(bytes, target.ExpectedConfigurationIndex
+        ? TMembershipTarget::VersionWithExpectation : TMembershipTarget::Version, 4);
+    if (target.ExpectedConfigurationIndex) NSnapshotCodec::Put(bytes, *target.ExpectedConfigurationIndex, 8);
     PutIds(bytes, target.Voters);
     NSnapshotCodec::Put(bytes, target.Endpoints.size(), 4);
     for (const auto& endpoint : target.Endpoints) {
@@ -87,8 +89,11 @@ TMembershipTarget DecodeMembershipTarget(std::string_view bytes) {
     if (NSnapshotCodec::Checksum(body) != checksum.Take(4)) Invalid("Membership target checksum mismatch");
 
     TReader reader{body};
-    if (reader.Take(4) != TMembershipTarget::Version) Invalid("Unknown membership target version");
+    const auto version = reader.Take(4);
+    if (version != TMembershipTarget::Version && version != TMembershipTarget::VersionWithExpectation)
+        Invalid("Unknown membership target version");
     TMembershipTarget target;
+    if (version == TMembershipTarget::VersionWithExpectation) target.ExpectedConfigurationIndex = reader.Take(8);
     target.Voters = reader.Ids();
     const auto endpoints = reader.Take(4);
     if (endpoints > TMembershipTarget::MaxMembers) Invalid("Too many endpoints in membership target");

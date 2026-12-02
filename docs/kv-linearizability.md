@@ -191,7 +191,8 @@ Servers run with `--membership-admin`, and the harness sends each membership
 target as an admin request (`EMembership`) to a random running server, which
 forwards it to the leader if needed, retrying until one accepts it; the
 summary lists each request's outcome, and a target no server accepted within
-30 s fails the run. `--membership-file-target` instead writes the target to
+30 s fails the run. In `--membership` the final target also retires node 1, and
+the run requires every other server to log "retired peer 1". `--membership-file-target` instead writes the target to
 the membership file and signals every server with `SIGUSR1`.
 
 `--membership-long` (use `--seconds 70`) runs, under the same faults:

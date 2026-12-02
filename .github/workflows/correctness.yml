@@ -37,7 +37,7 @@ jobs:
           # Client writes and consistent reads checked against what clients
           # saw, with per-node clock rates, group commit, leaders handing
           # leadership to random voters and election priorities.
-          SIM_CLIENTS=1 SIM_CLOCK_SKEW=1 SIM_GROUP_COMMIT=1 SIM_TRANSFERS=1 SIM_PRIORITY=1 \
+          SIM_CLIENTS=1 SIM_CLOCK_SKEW=1 SIM_GROUP_COMMIT=1 SIM_TRANSFERS=1 SIM_PRIORITY=1 SIM_ADMIN=1 \
             SIM_FIRST_SEED=$(( ${{ github.run_number }} * 1000 )) SIM_SEEDS=500 \
             build/core/test/test_simulation
   sanitizers:

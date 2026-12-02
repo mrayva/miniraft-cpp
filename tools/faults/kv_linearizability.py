@@ -501,12 +501,13 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         """Server ids that faults and clients may use."""
         return [i for i in self.ports if i not in self.retired]
 
-    def set_voters(self, voters):
+    def set_voters(self, voters, retire=()):
         """Publish a target voter set: as an admin request to the servers, or
         in the membership file that every running server rereads."""
         if self.membership_admin:
             self.target_generation += 1
-            asyncio.get_running_loop().create_task(self.request_voters(list(voters), self.target_generation))
+            asyncio.get_running_loop().create_task(
+                self.request_voters(list(voters), self.target_generation, list(retire)))
             return
         temporary = self.membership_file + ".tmp"
         with open(temporary, "w") as handle:
@@ -516,10 +517,10 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             if proc.poll() is None:
                 os.kill(proc.pid, signal.SIGUSR1)
 
-    async def request_voters(self, voters, generation):
+    async def request_voters(self, voters, generation, retire=()):
         """Send a membership target to running servers, any of them (a
         follower forwards it), until one accepts it or a newer target is set."""
-        frame_data = encode_membership_target(voters)
+        frame_data = encode_membership_target(voters, retire=retire)
         outcome = "superseded"
         deadline = time.monotonic() + 30
         while generation == self.target_generation and time.monotonic() < deadline:
@@ -1230,11 +1231,16 @@ async def run(args):
     elif args.membership:
         final_voters = [2, 3, 4, 5]
 
+        # With admin requests the final target also retires node 1: every
+        # other replica drops its endpoint once voters 2,3,4,5 commit.
+        retire_final = [1] if cluster.membership_admin else []
+
         async def membership():
             for delay, voters in ((12, [1, 2, 3, 4, 5]), (32, final_voters)):
                 await asyncio.sleep(max(0, start + delay - time.monotonic()))
-                log(f"membership target {voters}")
-                cluster.set_voters(voters)
+                retire = retire_final if voters == final_voters else []
+                log(f"membership target {voters}" + (f", retiring {retire}" if retire else ""))
+                cluster.set_voters(voters, retire)
         tasks.append(asyncio.create_task(membership()))
     try:
         await asyncio.gather(*tasks)
@@ -1368,6 +1374,12 @@ async def run(args):
         if cluster.membership_admin:
             log("admin requests: " + "; ".join(f"{voters} {outcome}" for voters, outcome in cluster.admin_requests))
             if any(outcome.startswith("not accepted") for _, outcome in cluster.admin_requests):
+                membership_done = False
+        if args.membership and not args.membership_long and cluster.membership_admin:
+            retired_on = sorted(i for i in cluster.ports if i != 1 and "Membership: retired peer 1" in open(
+                os.path.join(workdir, f"n{i}", "server.log"), errors="replace").read())
+            log(f"peer 1 retired on {retired_on}")
+            if retired_on != [i for i in sorted(cluster.ports) if i != 1]:
                 membership_done = False
         if args.membership_long:
             log("membership targets reached: " + ", ".join(

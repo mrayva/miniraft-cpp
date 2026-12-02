@@ -3985,7 +3985,15 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
             throw std::invalid_argument("Membership target voter " + std::to_string(voter) +
                 " is neither a known peer nor listed with an endpoint");
     }
-    return Append(EncodeMembershipTargetLogEntry(target, State->CurrentTerm));
+    if (target.ExpectedConfigurationIndex && (!Configuration ||
+            Configuration->Committed.ConfigurationIndex() != *target.ExpectedConfigurationIndex))
+        throw std::invalid_argument("Committed configuration entry is at index " +
+            std::to_string(Configuration ? Configuration->Committed.ConfigurationIndex() : 0) +
+            ", not the expected " + std::to_string(*target.ExpectedConfigurationIndex));
+    // The expectation belongs to the request; the log keeps the target.
+    auto logged = target;
+    logged.ExpectedConfigurationIndex.reset();
+    return Append(EncodeMembershipTargetLogEntry(logged, State->CurrentTerm));
 }
 
 std::optional<std::pair<uint64_t, TMembershipTarget>> TRaft::GetCommittedMembershipTarget() const {

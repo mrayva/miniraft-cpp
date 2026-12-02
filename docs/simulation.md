@@ -49,6 +49,11 @@ With `SIM_PRIORITY=1`, every node gets an election priority from 1 to 3
 (`TLogLimits::ElectionPriority`), and after converging a cluster must move
 leadership to a voter of the highest priority within 10 simulated seconds.
 
+With `SIM_ADMIN=1`, each new membership target goes to a random leader as an
+admin request (`TCommandRequest::EMembership`), leaders reconcile towards their
+committed membership target instead of the simulation's, and convergence
+resends the final target until a leader has committed it.
+
 With `SIM_CLIENTS=1`, leaders receive client writes and consistent reads
 through `TRequestProcessor`, as a server passes them on, instead of entries
 appended directly. Writes go to the leader of the newest term; a node that
