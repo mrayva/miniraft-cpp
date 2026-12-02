@@ -538,6 +538,13 @@ class TRaftLogCapacityExceeded : public std::runtime_error {
 public:
     TRaftLogCapacityExceeded() : std::runtime_error("Uncommitted Raft log capacity exceeded") {}
 };
+// A leader waiting for a transfer target to catch up refuses client writes;
+// request processors answer them as overloaded, so clients retry.
+class TLeadershipTransferInProgress : public TRaftLogCapacityExceeded {
+public:
+    TLeadershipTransferInProgress() = default;
+    const char* what() const noexcept override { return "Leadership transfer in progress"; }
+};
 
 struct TVolatileState {
     struct TAppendRpc { uint64_t Seqno, PrevIndex, LastIndex, LeaderCommit; };
@@ -602,6 +609,13 @@ struct TVolatileState {
         ITimeSource::Time RetryDue{};
     };
     std::optional<TLeadershipTransfer> LeadershipTransfer;
+    // A transfer waiting for its target to catch up (Raft dissertation 3.10):
+    // the leader accepts no client writes until it hands over or gives up.
+    struct TDrainingTransfer {
+        uint32_t TargetId = 0;
+        ITimeSource::Time Deadline{};
+    };
+    std::optional<TDrainingTransfer> DrainingTransfer;
     // A follower may compact only after the current leader certifies that all
     // active voters support snapshot installation. The zero-index baseline
     // needs a separate marker because its configuration index cannot encode it.
@@ -826,7 +840,14 @@ public:
     // Step down and ask a caught-up voter in the committed new set to campaign
     // immediately. If that election fails, this node can campaign again after
     // its election timeout.
+    // Hands leadership to target at once if it has acknowledged this
+    // leader's complete log and commit index. Otherwise the leader stops
+    // accepting client writes and hands over once the target catches up,
+    // giving up after one election timeout; calling again for the same target
+    // while it waits changes nothing.
     void TransferLeadership(uint32_t target, ITimeSource::Time now);
+    // True while a transfer waits for its target and writes are refused.
+    bool IsDrainingForTransfer() const;
     uint32_t GetLeaderId() const;
     void EnableGroupCommitByDefault() noexcept {
         if (!LogLimits.GroupCommit) LogLimits.GroupCommit = true;
@@ -972,6 +993,11 @@ private:
     void OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntriesResponse> message);
 
     void LeaderTimeout(ITimeSource::Time now);
+    // Throws unless a transfer to target is allowed now; returns whether the
+    // target has acknowledged this leader's complete log and commit index.
+    bool CheckTransferTarget(uint32_t target) const;
+    void HandOverLeadership(uint32_t target, ITimeSource::Time now);
+    void ProgressDrainingTransfer(ITimeSource::Time now);
     void CandidateTimeout(ITimeSource::Time now);
     void FollowerTimeout(ITimeSource::Time now);
     std::optional<ITimeSource::Time> LatestLeadershipQuorumResponse(ITimeSource::Time now) const;

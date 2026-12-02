@@ -3373,6 +3373,7 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
     // Do this after due replication work. A response delivered synchronously
     // by an in-memory transport at this tick is valid fresh quorum activity.
     ExpireLeadership(now);
+    ProgressDrainingTransfer(now);
 }
 
 bool TRaft::HasRecentLeadershipQuorum(ITimeSource::Time now) const {
@@ -3785,6 +3786,7 @@ void TRaft::RaiseUncommittedLogLimits(uint64_t maxBytes, size_t maxEntries) {
 uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
     if (!IsVoter(Id)) throw std::logic_error("A learner cannot propose log entries");
     if (StateName != EState::LEADER) throw std::logic_error("Only a leader can propose log entries");
+    if (VolatileState->DrainingTransfer) throw TLeadershipTransferInProgress();
     if (State->LastLogIndex >= uint64_t(INT64_MAX)) throw std::overflow_error("Raft log index exhausted");
     if (Configuration && Configuration->Latest.IsJoint()) {
         const auto remainingIndexes = uint64_t(INT64_MAX) - State->LastLogIndex;
@@ -4082,7 +4084,7 @@ uint64_t TRaft::FinalizeConfiguration() {
     return State->LastLogIndex;
 }
 
-void TRaft::TransferLeadership(uint32_t target, ITimeSource::Time now) {
+bool TRaft::CheckTransferTarget(uint32_t target) const {
     if (StateName != EState::LEADER) throw std::logic_error("Only a leader can transfer leadership");
     RequireLiveConfigurationStorage();
     if (State->CurrentTerm == UINT64_MAX) throw std::overflow_error("Raft term exhausted");
@@ -4100,10 +4102,64 @@ void TRaft::TransferLeadership(uint32_t target, ITimeSource::Time now) {
         throw std::logic_error("A current-term entry must be committed before transferring leadership");
     const auto match = VolatileState->MatchIndex.find(target);
     const auto commitAck = VolatileState->CommitAckIndex.find(target);
-    if (match == VolatileState->MatchIndex.end() || match->second < State->LastLogIndex ||
-        commitAck == VolatileState->CommitAckIndex.end() || commitAck->second < VolatileState->CommitIndex)
-        throw std::logic_error("Transfer target must acknowledge the leader's complete committed log");
+    return match != VolatileState->MatchIndex.end() && match->second >= State->LastLogIndex &&
+        commitAck != VolatileState->CommitAckIndex.end() && commitAck->second >= VolatileState->CommitIndex;
+}
 
+bool TRaft::IsDrainingForTransfer() const {
+    return StateName == EState::LEADER && VolatileState->DrainingTransfer.has_value();
+}
+
+void TRaft::TransferLeadership(uint32_t target, ITimeSource::Time now) {
+    if (StateName == EState::LEADER && VolatileState->DrainingTransfer &&
+        VolatileState->DrainingTransfer->TargetId == target)
+        return;
+    if (CheckTransferTarget(target)) {
+        HandOverLeadership(target, now);
+        return;
+    }
+    // Under steady writes the target never holds the complete log, since
+    // each write moves it on (randomized simulation, isolated transfers).
+    // Stop accepting writes and hand over once it catches up.
+    VolatileState->DrainingTransfer = TVolatileState::TDrainingTransfer{
+        .TargetId = target,
+        .Deadline = now + LogLimits.ElectionTimeout,
+    };
+}
+
+void TRaft::ProgressDrainingTransfer(ITimeSource::Time now) {
+    if (StateName != EState::LEADER || !VolatileState->DrainingTransfer) return;
+    const auto target = VolatileState->DrainingTransfer->TargetId;
+    bool caughtUp = false;
+    try {
+        caughtUp = CheckTransferTarget(target);
+    } catch (const std::exception&) {
+        // The configuration no longer allows this transfer: resume writes.
+        VolatileState->DrainingTransfer.reset();
+        return;
+    }
+    if (caughtUp) {
+        VolatileState->DrainingTransfer.reset();
+        HandOverLeadership(target, now);
+    } else if (now >= VolatileState->DrainingTransfer->Deadline) {
+        VolatileState->DrainingTransfer.reset();
+    } else {
+        // A target that holds the whole log learns the commit index only from
+        // the next AppendEntries; send it now rather than at the heartbeat.
+        const auto match = VolatileState->MatchIndex.find(target);
+        const auto node = Nodes.find(target);
+        if (match != VolatileState->MatchIndex.end() && match->second >= State->LastLogIndex &&
+            node != Nodes.end() && VolatileState->NextIndex[target] > State->SnapshotIndex &&
+            VolatileState->HeartbeatDue[target] > now) {
+            VolatileState->HeartbeatDue[target] = now + LogLimits.HeartbeatInterval;
+            VolatileState->RpcDue[target] = now + LogLimits.RpcTimeout;
+            (void)node->second->TrySend(CreateAppendEntries(target));
+        }
+    }
+}
+
+void TRaft::HandOverLeadership(uint32_t target, ITimeSource::Time now) {
+    const auto& joint = Configuration->Committed;
     auto request = NewHoldedMessage(
         TMessageEx{.Src = Id, .Dst = target, .Term = State->CurrentTerm},
         TTimeoutNowRequest{

@@ -388,6 +388,8 @@ static std::string ReconcileMembership(TRaft& raft, const std::vector<uint32_t>&
         }
         if (raft.GetVolatileState()->LeadershipTransfer)
             return "waiting: leadership transfer in progress";
+        if (raft.IsDrainingForTransfer())
+            return "waiting: writes paused until the transfer target catches up";
         const auto& match = raft.GetVolatileState()->MatchIndex;
         uint32_t best = 0;
         uint64_t bestMatch = 0;

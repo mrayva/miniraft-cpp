@@ -528,9 +528,15 @@ struct TSimulation {
                 if (!best || index > bestMatch) { best = voter; bestMatch = index; }
             }
             try {
+                const bool wasDraining = raft.IsDrainingForTransfer();
                 raft.TransferLeadership(best, Clock(id));
-                ++Stats["leadership transfers"];
-                Note("n" + std::to_string(id) + " transfers leadership to n" + std::to_string(best));
+                if (raft.GetVolatileState()->LeadershipTransfer) {
+                    ++Stats["leadership transfers"];
+                    Note("n" + std::to_string(id) + " transfers leadership to n" + std::to_string(best));
+                } else if (!wasDraining && raft.IsDrainingForTransfer()) {
+                    ++Stats["transfers waiting for target"];
+                    Note("n" + std::to_string(id) + " stops writes until n" + std::to_string(best) + " catches up");
+                }
             } catch (const std::exception& error) {
                 Note("n" + std::to_string(id) + " transfer refused: " + error.what());
             }
@@ -932,24 +938,29 @@ struct TSimulation {
         Target = target;
         Note("membership target " + List(Target) + " without leader n" + std::to_string(old));
         std::set<uint32_t> toOld;  // Cookies of writes sent to the old leader.
-        const auto transfers = Stats["leadership transfers"];
-        for (int i = 0; i < 400 && Checker.Failure.empty(); ++i) {
+        // The old leader hands over in Reconcile, or on its timer once a
+        // draining transfer's target catches up.
+        auto handedOver = [&] {
+            return Nodes[old].Raft->CurrentStateName() != EState::LEADER &&
+                Nodes[old].Raft->GetVolatileState()->LeadershipTransfer.has_value();
+        };
+        bool transferred = false;
+        for (int i = 0; i < 400 && Checker.Failure.empty() && !transferred; ++i) {
             ++Step;
-            // Bursty writes: under a write every tick TransferLeadership never
-            // starts, since the target must first have acknowledged the
-            // leader's complete log and current commit index, and each write
-            // moves both on.
-            if (Nodes[old].Raft->CurrentStateName() == EState::LEADER && Chance(0.3)) {
+            // A write every tick: the transfer has to stop them to catch the
+            // target up (TRaft::TransferLeadership).
+            if (Nodes[old].Raft->CurrentStateName() == EState::LEADER) {
                 toOld.insert(NextCookie);
                 ClientRequest(old, true, true);
             }
             TickAll();
+            if ((transferred = handedOver())) break;
             for (size_t j = 0; j < 4096 && !Network.empty(); ++j) Deliver(Random(Network.size()));
             for (auto id : Leaders()) Reconcile(id);
             CheckInvariants();
-            if (Stats["leadership transfers"] != transfers) break;
+            transferred = handedOver();
         }
-        if (Stats["leadership transfers"] == transfers) {
+        if (!transferred) {
             Note("no transfer; " + LastReadiness);
             return false;
         }

@@ -19,6 +19,19 @@ allowed. The target must be a different configured voter in the joint
 configuration's new set. These checks prevent a voter with a stale log or
 commit watermark from starting the handoff election.
 
+If the target has not yet acknowledged the complete log and commit index, the
+leader does not refuse: as in the Raft dissertation (section 3.10), it stops
+accepting client writes (`TRaft::Append` throws
+`TLeadershipTransferInProgress`, which request processors answer as
+`Overloaded`, so clients retry) and keeps replicating, sending the target the
+commit index as soon as it holds the whole log. Once the target has
+acknowledged both, the leader hands over as below. If that takes longer than
+one election timeout, the leader gives up and accepts writes again; calling
+`TransferLeadership` for the same target while it waits changes nothing, and
+`IsDrainingForTransfer()` reports the wait. Before this, a leader under steady
+writes never transferred: each write moved the log past what the target had
+acknowledged (`test_transfer_drains_writes_until_target_catches_up`).
+
 The old leader steps down before sending a `TIMEOUT_NOW_REQUEST`. The target
 accepts it only from its recognized current leader, in the same term, while its
 committed joint configuration excludes that leader and matches the request's

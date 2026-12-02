@@ -116,9 +116,11 @@ acknowledgements always trail it by one entry. The leader was never ready to
 add a voter, because `IsLearnerCommitAcknowledged` required the learner to
 have acknowledged the current commit index; it now asks for a boundary that
 writes do not move (`test_learner_promotion_ready_under_steady_writes`). And
-`TransferLeadership` never starts, because the target must first have
-acknowledged the leader's complete log and current commit index; the scenario
-writes on 30% of ticks for that reason.
+`TransferLeadership` never started, because the target must first have
+acknowledged the leader's complete log and current commit index; a leader now
+stops accepting writes until the target catches up
+(`test_transfer_drains_writes_until_target_catches_up`), and the scenario
+writes on every tick.
 
 Seeds 1-5000 pass with clients, skewed clocks and group commit together
 (about 111,000 consistent reads answered and 98,000 writes acknowledged), as

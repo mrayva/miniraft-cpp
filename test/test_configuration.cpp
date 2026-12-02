@@ -2138,6 +2138,114 @@ void test_learner_promotion_ready_under_steady_writes(void**) {
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
+// Under steady writes a transfer target never holds the leader's complete
+// log, so the leader drains (Raft dissertation 3.10): it refuses client writes
+// until the target catches up, then hands over. A target that does not catch
+// up within an election timeout ends the drain and writes resume.
+void test_transfer_drains_writes_until_target_catches_up(void**) {
+#ifdef __linux__
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-transfer-drain-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    {
+        std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
+        bool targetReachable = true;
+        auto endpoint = [&](uint32_t to) {
+            auto result = std::make_shared<TEndpoint>();
+            result->Route = [&queue, &targetReachable, to](auto message) {
+                if (to == 2 && !targetReachable) return;
+                queue.emplace_back(to, std::move(message));
+            };
+            return result;
+        };
+        auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+        auto followerState = std::make_shared<TDurableState>((dir / "raft").string(), 3);
+        auto targetState = std::make_shared<TDurableState>((dir / "raft").string(), 2);
+        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2});
+        TRaft follower(followerState, 3, {{1, endpoint(1)}});
+        TRaft target(targetState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2});
+        for (auto* raft : {&leader, &follower, &target}) raft->SetLocalApplicationSnapshotInstallSupport(true);
+        follower.RegisterPeerTarget(2, endpoint(2));
+
+        ITimeSource::Time now{};
+        auto deliverAll = [&] {
+            while (!queue.empty()) {
+                auto [to, message] = std::move(queue.front());
+                queue.pop_front();
+                if (to == 2 && !targetReachable) continue;
+                (to == 1 ? leader : to == 2 ? target : follower).Process(now, std::move(message));
+            }
+        };
+        auto tick = [&](std::chrono::milliseconds at) {
+            now = ITimeSource::Time{} + at;
+            leader.ProcessTimeout(now);
+            deliverAll();
+        };
+        auto write = [&](uint64_t operation) {
+            auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + sizeof(uint64_t));
+            memcpy(entry->Data, &operation, sizeof(operation));
+            return leader.Append(std::move(entry));
+        };
+        now = ITimeSource::Time{} + std::chrono::seconds(20);
+        for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
+        assert_true(leader.CurrentStateName() == EState::LEADER);
+        tick(std::chrono::seconds(30));
+        tick(std::chrono::seconds(40));
+        // Leave the old leader out of the new set, so it must transfer.
+        const auto jointIndex = leader.ProposeJointConfiguration({2, 3});
+        tick(std::chrono::seconds(41));
+        tick(std::chrono::seconds(42));
+        assert_int_equal(leader.GetVolatileState()->CommitIndex, jointIndex);
+
+        // An unreachable target: the drain refuses writes, then ends.
+        targetReachable = false;
+        (void)write(1);
+        tick(std::chrono::seconds(43));
+        leader.TransferLeadership(2, now);
+        assert_true(leader.IsDrainingForTransfer());
+        assert_true(leader.CurrentStateName() == EState::LEADER);
+        bool refused = false;
+        try { (void)write(2); } catch (const TLeadershipTransferInProgress&) { refused = true; }
+        assert_true(refused);
+        leader.TransferLeadership(2, now);  // Waiting already: nothing changes.
+        assert_true(leader.IsDrainingForTransfer());
+        tick(std::chrono::seconds(43) + TTimeout::Election);
+        assert_false(leader.IsDrainingForTransfer());
+        assert_true(leader.CurrentStateName() == EState::LEADER);
+        targetReachable = true;
+        tick(std::chrono::seconds(50));
+        (void)write(3);
+
+        // Steady writes: one before every heartbeat, so the target is always
+        // one entry behind when the transfer is asked for.
+        for (int round = 0; round < 5; ++round) {
+            (void)write(10 + round);
+            tick(std::chrono::seconds(51 + round));
+        }
+        (void)write(20);
+        assert_true(leader.GetVolatileState()->MatchIndex.at(2) < leaderState->LastLogIndex);
+        leader.TransferLeadership(2, now);
+        assert_true(leader.IsDrainingForTransfer());
+        refused = false;
+        try { (void)write(21); } catch (const TLeadershipTransferInProgress&) { refused = true; }
+        assert_true(refused);
+        const auto lastIndex = leaderState->LastLogIndex;
+        for (int round = 1; round <= 10 && leader.CurrentStateName() == EState::LEADER; ++round)
+            tick(std::chrono::seconds(55) + std::chrono::milliseconds(200 * round));
+        assert_true(leader.CurrentStateName() == EState::FOLLOWER);
+        assert_false(leader.IsDrainingForTransfer());
+        // The target campaigns on TimeoutNow and counts its votes on its timer.
+        for (int i = 0; i < 3 && target.CurrentStateName() != EState::LEADER; ++i) {
+            target.ProcessTimeout(now);
+            deliverAll();
+        }
+        assert_true(target.CurrentStateName() == EState::LEADER);
+        assert_true(targetState->LastLogIndex >= lastIndex);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+#endif
+}
 void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-rejoin-after-compaction-" +
@@ -2757,8 +2865,8 @@ void test_joint_membership_addition_and_finalization_replicate_deterministically
         leaderTimeout(std::chrono::seconds(100));
         assert_int_equal(leader.GetVolatileState()->CommitIndex, leaderRemovalJoint);
         rpcNow = now + std::chrono::seconds(100);
-        Reject([&] { leader.TransferLeadership(2, rpcNow); });
-        assert_true(leader.CurrentStateName() == EState::LEADER); // Commit watermark has not reached node 2 yet.
+        // The commit watermark has not reached node 2 yet; a transfer now would
+        // wait for it (test_transfer_drains_writes_until_target_catches_up).
         leaderTimeout(std::chrono::seconds(104));
         assert_int_equal(learnerState->CommitIndex, leaderRemovalJoint);
         Reject([&] { learner.UnregisterPeerTarget(1); }); // Old-set voters remain active throughout joint consensus.
@@ -7822,6 +7930,7 @@ int main() {
         cmocka_unit_test(test_new_stable_leader_replays_transition_to_lagging_joiner),
         cmocka_unit_test(test_runtime_peer_provisioning_commits_joint_membership_across_replicas),
         cmocka_unit_test(test_learner_promotion_ready_under_steady_writes),
+        cmocka_unit_test(test_transfer_drains_writes_until_target_catches_up),
         cmocka_unit_test(test_removed_member_rejoins_from_fresh_snapshot_after_compaction),
         cmocka_unit_test(test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin),
         cmocka_unit_test(test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap),
