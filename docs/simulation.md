@@ -80,12 +80,19 @@ To check the checker, a mutation that grants every vote request was caught in
 nearly every seed as two leaders in one term. For the client checks, letting a
 node acknowledge a waiting write after losing leadership is caught in 11 of
 327 seeds as an acknowledged write the index does not hold. Two read mutations
-were not caught: answering consistent reads without the leadership quorum
-round needs a deposed leader asked to read after its successor acknowledged a
-write, which these schedules rarely reach (reads reached a deposed leader about 50
-times in 2,500 seeds, even with skewed clocks); and taking
-the read index from the commit index instead of the last log index cannot go
-wrong here, because the read is answered only after the quorum round, which
+were not caught by the random schedules: answering consistent reads without
+the leadership quorum round needs a deposed leader asked to read after its
+successor acknowledged a write, which they rarely reach (reads reached a
+deposed leader about 50 times in 2,500 seeds, even with skewed clocks). A
+targeted test, `test_deposed_leader_consistent_read`, builds that scenario
+from the state each seed's random schedule leaves: it isolates a leader with
+nothing uncommitted, waits for its successor to acknowledge a write, then
+asks the old leader, which still believes it leads, for a consistent read. It
+reaches the scenario in 149 of 200 seeds (117 with skewed clocks, 156 with
+group commit) and the real code passes; with that mutation the old leader
+answers from its older state, caught from the first seed on. The other read
+mutation, taking the read index from the commit index instead of the last log
+index, cannot go wrong here, because the read is answered only after the quorum round, which
 also commits the new leader's first entry and applies everything before it.
 
 Seeds 1-5000 pass with clients, skewed clocks and group commit together

@@ -401,10 +401,10 @@ struct TSimulation {
     // leads. Clients that still believe in a deposed leader send it reads;
     // writes go to the leader of the newest term, so a deposed leader can be
     // asked to read while it has nothing uncommitted to wait for.
-    void ClientRequest(uint32_t id, bool mayWrite) {
+    void ClientRequest(uint32_t id, bool mayWrite, bool forceWrite = false) {
         auto& node = Nodes[id];
         TRequest request;
-        request.Write = mayWrite && Chance(0.5);
+        request.Write = forceWrite || (mayWrite && Chance(0.5));
         request.Node = id;
         request.AcknowledgedBefore = Checker.AcknowledgedIndex;
         request.AnsweredBefore = Checker.AnsweredReadIndex;
@@ -848,6 +848,57 @@ struct TSimulation {
         }
     }
 
+    // A healthy network for one tick: every message sent arrives within it.
+    void HealthyTick() {
+        TickAll();
+        for (size_t i = 0; i < 4096 && !Network.empty(); ++i) Deliver(Random(Network.size()));
+        CheckInvariants();
+    }
+
+    // The read that a consistent read's leadership round exists for: isolate
+    // a leader with nothing uncommitted, let its successor acknowledge a
+    // write, then ask the old leader, which still believes it leads, for a
+    // consistent read. It must not answer from its older state. Returns
+    // whether the scenario was reached.
+    bool DeposedLeaderRead() {
+        uint32_t old = 0;
+        for (int i = 0; i < 400 && !old && Checker.Failure.empty(); ++i) {
+            ++Step;
+            HealthyTick();
+            for (auto id : Leaders()) {
+                const auto& node = Nodes[id];
+                const auto commit = node.Raft->GetVolatileState()->CommitIndex;
+                if (node.State->LastLogTerm == node.State->CurrentTerm && commit == node.State->LastLogIndex &&
+                    node.Rsm->LastAppliedIndex == commit)
+                    old = id;
+            }
+        }
+        if (!old) return false;
+        const auto oldTerm = Nodes[old].State->CurrentTerm;
+        const auto oldApplied = Nodes[old].Rsm->LastAppliedIndex;
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (id != old) { Cut.insert({old, id}); Cut.insert({id, old}); }
+        Note("isolate leader n" + std::to_string(old) + " (term " + std::to_string(oldTerm) + ")");
+        uint64_t writeCookie = 0;
+        for (int i = 0; i < 200 && Checker.Failure.empty(); ++i) {
+            ++Step;
+            HealthyTick();
+            if (Nodes[old].Raft->CurrentStateName() != EState::LEADER) return false;
+            if (Checker.AcknowledgedIndex > oldApplied) break;
+            for (auto id : Leaders())
+                if (id != old && Nodes[id].State->CurrentTerm > oldTerm && !Requests.contains(writeCookie)) {
+                    writeCookie = NextCookie;
+                    ClientRequest(id, true, true);
+                }
+        }
+        if (Checker.AcknowledgedIndex <= oldApplied || Nodes[old].Raft->CurrentStateName() != EState::LEADER)
+            return false;
+        Note("read from deposed leader n" + std::to_string(old));
+        ClientRequest(old, false);
+        for (int i = 0; i < 10 && Checker.Failure.empty(); ++i) { ++Step; HealthyTick(); }
+        return true;
+    }
+
     bool Run(uint64_t steps) {
         for (Step = 1; Step <= steps && Checker.Failure.empty(); ++Step) {
             RandomStep();
@@ -918,11 +969,51 @@ void test_randomized_cluster_simulation(void**) {
 #endif
 }
 
+// A deposed leader asked for a consistent read after its successor
+// acknowledged a write (TSimulation::DeposedLeaderRead), from the state each
+// seed's random schedule leaves. SIM_SCENARIO_SEEDS sets the number of seeds
+// (default 20); SIM_STEPS the random steps before it (default 300).
+void test_deposed_leader_consistent_read(void**) {
+#ifdef __linux__
+    const auto seeds = EnvNumber("SIM_SCENARIO_SEEDS", 20);
+    const auto steps = EnvNumber("SIM_STEPS", 300);
+    const auto root = std::filesystem::temp_directory_path() / ("miniraft-deposed-read-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    uint64_t reached = 0, failures = 0;
+    for (uint64_t seed = 1; seed <= seeds; ++seed) {
+        const auto dir = root / std::to_string(seed);
+        std::filesystem::create_directories(dir);
+        TSimulation simulation(seed, dir);
+        simulation.Clients = true;
+        for (simulation.Step = 1; simulation.Step <= steps && simulation.Checker.Failure.empty(); ++simulation.Step) {
+            simulation.RandomStep();
+            simulation.CheckInvariants();
+        }
+        // Start from a healed, fully running cluster.
+        simulation.Cut.clear();
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (!simulation.Nodes[id].Up) simulation.Restart(id);
+        if (simulation.Checker.Failure.empty() && simulation.DeposedLeaderRead()) ++reached;
+        if (!simulation.Checker.Failure.empty() && !simulation.Checker.LivenessOnly) {
+            ++failures;
+            std::cerr << "DEPOSED LEADER READ FAILURE " << simulation.Report();
+        }
+    }
+    std::cerr << "deposed-leader reads: reached in " << reached << " of " << seeds << " seeds, " <<
+        failures << " failures\n";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    assert_int_equal(failures, 0);
+    assert_true(reached * 4 >= seeds);  // The scenario must stay reachable.
+#endif
+}
+
 } // namespace
 
 int main() {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_randomized_cluster_simulation),
+        cmocka_unit_test(test_deposed_leader_consistent_read),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
