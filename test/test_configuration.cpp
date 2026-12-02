@@ -2246,6 +2246,89 @@ void test_transfer_drains_writes_until_target_catches_up(void**) {
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
+// Leadership can move between any voters of a committed stable
+// configuration, not only away from a leader that a joint change removes.
+// Under steady writes it drains first, as for removal; learners and the
+// leader itself are not targets.
+void test_transfer_between_voters_of_stable_configuration(void**) {
+#ifdef __linux__
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-stable-transfer-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    {
+        std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
+        auto endpoint = [&](uint32_t to) {
+            auto result = std::make_shared<TEndpoint>();
+            result->Route = [&queue, to](auto message) { queue.emplace_back(to, std::move(message)); };
+            return result;
+        };
+        auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+        auto voterState = std::make_shared<TDurableState>((dir / "raft").string(), 3);
+        auto learnerState = std::make_shared<TDurableState>((dir / "raft").string(), 2);
+        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2});
+        TRaft voter(voterState, 3, {{1, endpoint(1)}, {2, endpoint(2)}}, {2});
+        TRaft learner(learnerState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2});
+        for (auto* raft : {&leader, &voter, &learner}) raft->SetLocalApplicationSnapshotInstallSupport(true);
+
+        ITimeSource::Time now{};
+        auto deliverAll = [&] {
+            while (!queue.empty()) {
+                auto [to, message] = std::move(queue.front());
+                queue.pop_front();
+                (to == 1 ? leader : to == 2 ? learner : voter).Process(now, std::move(message));
+            }
+        };
+        auto tick = [&](std::chrono::milliseconds at) {
+            now = ITimeSource::Time{} + at;
+            leader.ProcessTimeout(now);
+            deliverAll();
+        };
+        auto write = [&](uint64_t operation) {
+            auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + sizeof(uint64_t));
+            memcpy(entry->Data, &operation, sizeof(operation));
+            return leader.Append(std::move(entry));
+        };
+        now = ITimeSource::Time{} + std::chrono::seconds(20);
+        for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
+        assert_true(leader.CurrentStateName() == EState::LEADER);
+        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 3}));
+        tick(std::chrono::seconds(30));
+        tick(std::chrono::seconds(40));
+
+        Reject([&] { leader.TransferLeadership(2, now); });  // A learner.
+        Reject([&] { leader.TransferLeadership(1, now); });  // Itself.
+        assert_false(leader.IsDrainingForTransfer());
+
+        for (int round = 0; round < 5; ++round) {
+            (void)write(round + 1);
+            tick(std::chrono::seconds(41 + round));
+        }
+        (void)write(10);
+        leader.TransferLeadership(3, now);
+        assert_true(leader.IsDrainingForTransfer());
+        const auto lastIndex = leaderState->LastLogIndex;
+        for (int round = 1; round <= 10 && leader.CurrentStateName() == EState::LEADER; ++round)
+            tick(std::chrono::seconds(45) + std::chrono::milliseconds(200 * round));
+        assert_true(leader.CurrentStateName() == EState::FOLLOWER);
+        for (int i = 0; i < 3 && voter.CurrentStateName() != EState::LEADER; ++i) {
+            voter.ProcessTimeout(now);
+            deliverAll();
+        }
+        assert_true(voter.CurrentStateName() == EState::LEADER);
+        assert_true(voterState->CurrentTerm > leaderState->CurrentTerm - 1);
+        assert_true(voterState->LastLogIndex >= lastIndex);
+
+        // The new leader replicates to the old one, which follows it.
+        now += std::chrono::seconds(1);
+        voter.ProcessTimeout(now);
+        deliverAll();
+        assert_int_equal(leader.GetLeaderId(), 3);
+        assert_int_equal(leaderState->CurrentTerm, voterState->CurrentTerm);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+#endif
+}
 void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-rejoin-after-compaction-" +
@@ -7931,6 +8014,7 @@ int main() {
         cmocka_unit_test(test_runtime_peer_provisioning_commits_joint_membership_across_replicas),
         cmocka_unit_test(test_learner_promotion_ready_under_steady_writes),
         cmocka_unit_test(test_transfer_drains_writes_until_target_catches_up),
+        cmocka_unit_test(test_transfer_between_voters_of_stable_configuration),
         cmocka_unit_test(test_removed_member_rejoins_from_fresh_snapshot_after_compaction),
         cmocka_unit_test(test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin),
         cmocka_unit_test(test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap),

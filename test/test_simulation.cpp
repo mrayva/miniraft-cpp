@@ -23,7 +23,8 @@
 // Environment: SIM_SEEDS (default 20), SIM_FIRST_SEED (default 1),
 // SIM_STEPS (default 2000), SIM_VERBOSE=1 prints the action trace of every
 // seed, SIM_GROUP_COMMIT=1 enables leader group commit, SIM_CLIENTS=1 sends
-// client requests through the request processor. Safety violations always fail the test. A cluster that does not
+// client requests through the request processor, SIM_TRANSFERS=1 makes
+// leaders hand leadership to random voters. Safety violations always fail the test. A cluster that does not
 // recover is reported, and fails the test with SIM_STRICT_LIVENESS=1 (set in
 // CI). Seeds that found bugs since fixed always run, and must recover. A
 // failure prints the seed and the last actions; rerun it with
@@ -219,6 +220,8 @@ struct TSimulation {
     // fixed rate between 0.5 and 2 of simulated time, so a deposed leader can
     // still believe it leads after a newer one is elected.
     std::array<double, NodeCount + 1> ClockRate{};
+    // With SIM_TRANSFERS=1 leaders also hand leadership to a random voter.
+    bool Transfers = false;
     struct TRequest {
         bool Write = false;
         uint64_t Operation = 0;
@@ -238,6 +241,7 @@ struct TSimulation {
         : Seed(seed), Rng(seed), Dir(dir), Verbose(EnvNumber("SIM_VERBOSE", 0) != 0)
         , GroupCommit(EnvNumber("SIM_GROUP_COMMIT", 0) != 0)
         , Clients(EnvNumber("SIM_CLIENTS", 0) != 0)
+        , Transfers(EnvNumber("SIM_TRANSFERS", 0) != 0)
     {
         Client = std::make_shared<TClient>();
         Client->Simulation = this;
@@ -369,10 +373,17 @@ struct TSimulation {
         Now += Tick;
         for (uint32_t id = 1; id <= NodeCount; ++id) {
             if (!Nodes[id].Up) continue;
+            const bool wasLeader = Nodes[id].Raft->CurrentStateName() == EState::LEADER;
             Guard(id, "ProcessTimeout", [&] {
                 Nodes[id].Raft->ProcessTimeout(Clock(id));
                 Settle(Nodes[id]);
             });
+            if (wasLeader && Nodes[id].Raft->CurrentStateName() != EState::LEADER &&
+                Nodes[id].Raft->GetVolatileState()->LeadershipTransfer) {
+                ++Stats["transfers handed over after draining"];
+                Note("n" + std::to_string(id) + " hands over to n" +
+                    std::to_string(Nodes[id].Raft->GetVolatileState()->LeadershipTransfer->TargetId));
+            }
             // TRaftServer flushes staged entries on its timer as well.
             if (GroupCommit && Nodes[id].Up) Flush(id);
         }
@@ -713,8 +724,34 @@ struct TSimulation {
         return out.str();
     }
 
+    // A leader asks a random other voter to take over. Refusals are expected
+    // while a configuration is uncommitted or the leader has nothing
+    // committed in its term.
+    void RandomTransfer(uint32_t id) {
+        auto& raft = *Nodes[id].Raft;
+        const auto voters = raft.GetVoterIds();
+        std::vector<uint32_t> others;
+        for (auto voter : voters) if (voter != id) others.push_back(voter);
+        if (others.empty()) return;
+        const auto target = others[Random(others.size())];
+        try {
+            raft.TransferLeadership(target, Clock(id));
+            ++Stats[raft.GetVolatileState()->LeadershipTransfer ? "random transfers handed over" :
+                "random transfers waiting for target"];
+            Note("n" + std::to_string(id) + " transfers leadership to n" + std::to_string(target) + " on request");
+        } catch (const std::invalid_argument&) {
+            ++Stats["random transfers refused"];
+        } catch (const std::logic_error&) {
+            ++Stats["random transfers refused"];
+        }
+    }
+
     void RandomStep() {
-        // Only with group commit, so other schedules stay as they were.
+        // Only in these modes, so other schedules stay as they were.
+        if (Transfers && Chance(0.01)) {
+            for (auto id : Leaders()) RandomTransfer(id);
+            return;
+        }
         if (GroupCommit && Chance(0.15)) {
             const uint32_t id = Random(NodeCount) + 1;
             if (Nodes[id].Up) Flush(id);

@@ -1,5 +1,15 @@
 # Leadership transfer for leader removal: v0.1.0-alpha.70
 
+`TRaft::TransferLeadership(target, now)` also moves leadership between any
+voters of a committed stable configuration, as NuRaft's leadership yield
+does, for example before restarting the leader's machine. The target is
+another voter of that configuration, not a learner; the same drain,
+TimeoutNow and election steps below apply, and the receiver checks that the
+sender is the leader it follows and that both are voters of its committed
+stable configuration, with nothing uncommitted
+(`test_transfer_between_voters_of_stable_configuration`). The simulation's
+`SIM_TRANSFERS=1` mode has leaders hand leadership to random voters.
+
 `TRaft::ProposeJointConfiguration(newVoters)` may now exclude the current
 leader. The leader remains active under the joint quorum until that entry
 commits. To finish a transition that removes it, call

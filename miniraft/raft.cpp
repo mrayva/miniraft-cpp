@@ -3088,16 +3088,24 @@ bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer)
         auto transfer = message.Cast<TTimeoutNowRequest>();
         const bool pendingStableSuccessor = Configuration && HasPendingStableSuccessor(*Configuration);
         if (StateName != EState::FOLLOWER || header->Term != State->CurrentTerm ||
-            State->CurrentTerm == UINT64_MAX || !Configuration ||
-            (Configuration->HasUncommittedConfiguration() && !pendingStableSuccessor) ||
-            !Configuration->Committed.IsJoint())
+            State->CurrentTerm == UINT64_MAX || !Configuration)
             return false;
         const auto& joint = Configuration->Committed;
-        return transfer->LeaderId == header->Src && transfer->TargetId == Id &&
+        // Either a leader leaving in a committed joint configuration, or any
+        // transfer between voters of a committed stable one.
+        bool members = false;
+        if (joint.IsJoint()) {
+            members = (!Configuration->HasUncommittedConfiguration() || pendingStableSuccessor) &&
+                std::binary_search(joint.OldVoters().begin(), joint.OldVoters().end(), header->Src) &&
+                !std::binary_search(joint.NewVoters().begin(), joint.NewVoters().end(), header->Src) &&
+                std::binary_search(joint.NewVoters().begin(), joint.NewVoters().end(), Id);
+        } else {
+            members = !Configuration->HasUncommittedConfiguration() && header->Src != Id &&
+                std::binary_search(joint.OldVoters().begin(), joint.OldVoters().end(), header->Src) &&
+                std::binary_search(joint.OldVoters().begin(), joint.OldVoters().end(), Id);
+        }
+        return members && transfer->LeaderId == header->Src && transfer->TargetId == Id &&
             VolatileState->LeaderId == header->Src &&
-            std::binary_search(joint.OldVoters().begin(), joint.OldVoters().end(), header->Src) &&
-            !std::binary_search(joint.NewVoters().begin(), joint.NewVoters().end(), header->Src) &&
-            std::binary_search(joint.NewVoters().begin(), joint.NewVoters().end(), Id) &&
             transfer->ConfigurationIndex == joint.ConfigurationIndex() &&
             transfer->ConfigurationTerm == joint.ConfigurationTerm() &&
             transfer->LastLogIndex == State->LastLogIndex && transfer->LastLogTerm == State->LastLogTerm &&
@@ -4089,14 +4097,25 @@ bool TRaft::CheckTransferTarget(uint32_t target) const {
     RequireLiveConfigurationStorage();
     if (State->CurrentTerm == UINT64_MAX) throw std::overflow_error("Raft term exhausted");
     const bool pendingStableSuccessor = Configuration && HasPendingStableSuccessor(*Configuration);
-    if (!Configuration || (Configuration->HasUncommittedConfiguration() && !pendingStableSuccessor) ||
-        !Configuration->Committed.IsJoint())
-        throw std::logic_error("Leadership transfer requires a committed joint configuration");
+    if (!Configuration)
+        throw std::logic_error("Leadership transfer requires a configuration");
     const auto& joint = Configuration->Committed;
-    if (std::binary_search(joint.NewVoters().begin(), joint.NewVoters().end(), Id) ||
-        !std::binary_search(joint.NewVoters().begin(), joint.NewVoters().end(), target) ||
-        target == Id || !Nodes.contains(target))
-        throw std::invalid_argument("Transfer target must be a different voter in the joint configuration's new set");
+    if (joint.IsJoint()) {
+        // A leader leaving the committed joint configuration's new set.
+        if (Configuration->HasUncommittedConfiguration() && !pendingStableSuccessor)
+            throw std::logic_error("Leadership transfer requires a committed configuration");
+        if (std::binary_search(joint.NewVoters().begin(), joint.NewVoters().end(), Id) ||
+            !std::binary_search(joint.NewVoters().begin(), joint.NewVoters().end(), target) ||
+            target == Id || !Nodes.contains(target))
+            throw std::invalid_argument("Transfer target must be a different voter in the joint configuration's new set");
+    } else {
+        // Any voter of a committed stable configuration.
+        if (Configuration->HasUncommittedConfiguration())
+            throw std::logic_error("Leadership transfer requires a committed configuration");
+        if (!std::binary_search(joint.OldVoters().begin(), joint.OldVoters().end(), target) ||
+            target == Id || !Nodes.contains(target))
+            throw std::invalid_argument("Transfer target must be a different voter in the configuration");
+    }
     if (!VolatileState->CommitIndex || (!pendingStableSuccessor &&
         State->LogTerm(VolatileState->CommitIndex) != State->CurrentTerm))
         throw std::logic_error("A current-term entry must be committed before transferring leadership");

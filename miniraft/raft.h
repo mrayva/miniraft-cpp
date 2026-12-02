@@ -837,9 +837,10 @@ public:
     uint64_t ProposeJointConfiguration(std::vector<uint32_t> newVoters);
     // Append the stable successor after the joint entry has committed.
     uint64_t FinalizeConfiguration();
-    // Step down and ask a caught-up voter in the committed new set to campaign
-    // immediately. If that election fails, this node can campaign again after
-    // its election timeout.
+    // Step down and ask a caught-up voter to campaign immediately: any other
+    // voter of a committed stable configuration, or, while a committed joint
+    // configuration removes this leader, a voter in its new set. If that
+    // election fails, this node can campaign again after its election timeout.
     // Hands leadership to target at once if it has acknowledged this
     // leader's complete log and commit index. Otherwise the leader stops
     // accepting client writes and hands over once the target catches up,

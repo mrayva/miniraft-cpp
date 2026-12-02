@@ -41,6 +41,10 @@ usually steps down before a newer one is elected; over 2,500 seeds, two nodes
 believed they led at once in about 1,200 steps with equal clocks and about
 3,600 with skewed ones.
 
+With `SIM_TRANSFERS=1`, on about 1% of steps every leader hands leadership
+to a random other voter (`TRaft::TransferLeadership`), draining writes first
+when the target is behind.
+
 With `SIM_CLIENTS=1`, leaders receive client writes and consistent reads
 through `TRequestProcessor`, as a server passes them on, instead of entries
 appended directly. Writes go to the leader of the newest term; a node that
