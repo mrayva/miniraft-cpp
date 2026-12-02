@@ -1,0 +1,159 @@
+# Membership admin API: design
+
+Status: accepted design (2026-12-02), being implemented in slices. Closes the NuRaft parity gap
+"cluster-wide administrator workflow" listed in the
+[capability matrix](capability-matrix.md).
+
+## Problem
+
+NuRaft offers `add_srv(id, endpoint)` and `remove_srv(id)`: any node accepts
+them, forwards them to the leader, and the cluster does the rest. miniraft has
+every safety mechanism a change needs (learner staging, readiness, joint
+consensus, draining leadership transfer, finalization, endpoint retirement),
+but an operator must still drive them from outside:
+
+- every replica needs the new peer's endpoint, registered locally
+  (`RegisterPeerTarget`, or the KV example's `--peer-config` file and
+  `SIGHUP`); nothing distributes it;
+- someone must run the change steps on whichever node leads. The KV example
+  does this with `ReconcileMembership` (`examples/kv.cpp`) and a target file
+  each server rereads on `SIGUSR1`. That target lives on each server's disk,
+  so a newly elected leader only continues the change if its own file was
+  updated too;
+- there is no result to wait for, only status lines in each server's log.
+
+## Proposal in one paragraph
+
+A membership request becomes a replicated control entry. It carries the
+target voter set and an endpoint catalog for any node the target adds. Any node
+accepts the request and forwards it to the leader over the existing
+forwarding path. The leader appends it, and every replica that applies the
+committed entry registers the catalog's endpoints. The leader, and every later
+leader, then reconciles towards the newest committed target with a library
+version of `ReconcileMembership`, called from the server's timer. Clients get
+two results: the request is accepted (committed), and the target is reached,
+which they observe through a status request. Quorum changes still go only
+through `ProposeJointConfiguration`, `TransferLeadership` and
+`FinalizeConfiguration`, so this adds no new safety argument.
+
+## Requests
+
+New client message types, routed like `TCommandRequest`:
+
+- `MEMBERSHIP_REQUEST`, with:
+  - `Voters`: the target voter set, sorted, with no duplicates;
+  - `Endpoints`: `(id, address)` pairs for nodes this replica set does not
+    know yet. An address is opaque bytes, at most 256, interpreted by the
+    embedding server's endpoint factory;
+  - `Retire`: ids whose endpoints every replica drops once a stable
+    configuration without them commits. The default is "removed voters stay
+    learners", matching today's behaviour;
+  - `ExpectedConfigurationIndex`: optional compare-and-set. The request is
+    refused if the committed configuration has moved on, so two operators
+    cannot overwrite each other's change unnoticed.
+- `MEMBERSHIP_STATUS`: returns the committed target, the active
+  configuration (stable or joint, with its index), the reconciler's current
+  step, and the readiness blockers from `CheckJointConfigurationReadiness`
+  that apply.
+
+`AddServer(id, address)` and `RemoveServer(id)` are client-library wrappers.
+They read the status, build the target (the current voters plus or minus one
+id), and send the request with `ExpectedConfigurationIndex` set, retrying on
+a conflict. A declarative target is the core rather than add and remove
+calls: it is idempotent, a later request simply supersedes an earlier one (as
+the KV harness's back-to-back changes already exercise), and it says what a
+new leader should converge to.
+
+## Forwarding
+
+A follower forwards `MEMBERSHIP_REQUEST` to the leader it knows, using the
+sessionized forwarding of [forwarded requests](forwarding.md), with one hop
+and the same rejection on term or leader change. A request in flight during a
+leader change fails with `Failed` and an unknown outcome; with
+`ExpectedConfigurationIndex` set, a retry is safe. `MEMBERSHIP_STATUS` is
+answered locally from committed state, and its reply names the leader the
+node knows.
+
+## Leader handling
+
+1. Validate the target:
+   - at least one voter, and every voter is either a known node or in the
+     request's catalog;
+   - retired ids are not in the target;
+   - the compare-and-set index matches.
+2. Append an `EMembershipTarget` control entry, a new `TLogEntry` flag. It is
+   gated like idempotency control entries (`CanAppendIdempotentLogEntries`):
+   every member must advertise support in a new AppendEntries capability bit,
+   so a mixed-version cluster refuses the request instead of replicating an
+   entry that old binaries cannot apply.
+3. Reply `Accepted` with the entry's index once it commits.
+
+## Applying a committed target (every replica)
+
+- Register each catalog endpoint through a factory callback that the
+  embedding server provides (`TRaftServer` already builds endpoints for
+  `--peer-config`). A node not in the current configuration starts as a
+  learner target, which also begins learner replication on the leader. If the
+  factory fails, nothing breaks: readiness keeps reporting
+  `MissingPeerTargets` on that replica, and the status shows it.
+- Record the target as the newest committed one. This must be deterministic:
+  it depends only on the log, never on local endpoint state.
+- Persist the target and catalog with the snapshot. A node that catches up
+  from a snapshot must learn both, so the snapshot metadata gains a section;
+  this needs a new format version, negotiated like the history formats.
+
+## Reconciler (leader only)
+
+`TRaftServer` calls a library `TMembershipReconciler::Step(raft, now)` from
+its timer, replacing the KV example's loop. Each step does one of these:
+
+- wait while a configuration entry is uncommitted;
+- in a committed joint configuration, finalize if the leader is in the new
+  set; otherwise `TransferLeadership` to the most caught-up new voter, which
+  drains writes until that voter catches up;
+- in a stable configuration different from the target, propose the joint
+  configuration once `CheckJointConfigurationReadiness` allows it. The relaxed
+  learner rule (`LearnerPromotionBoundary`) keeps this reachable under steady
+  writes;
+- once the stable target commits, retire the `Retire` ids' endpoints on every
+  replica. This is driven by the committed configuration, so each replica
+  does it locally.
+
+The reconciler's step string and blockers feed `MEMBERSHIP_STATUS`. A new
+leader picks up the committed target from its log, so a change survives
+leader loss without an operator.
+
+## Safety and liveness
+
+- **Quorums:** changes happen only through the existing joint consensus path.
+  The new entry is data and never changes quorums itself, so the TLA+ model
+  and the simulator's safety checks still cover the protocol.
+- **Endpoint registration** is a local side effect of applying a committed
+  entry, which is idempotent. A replica that restarts re-registers from its
+  log or snapshot.
+- **Unreachable added nodes:** a target that adds one never becomes ready;
+  readiness reports it. The operator supersedes the target, and nothing is
+  committed half-way.
+- **Authentication:** an admin request can change the cluster's membership,
+  so it must only be accepted from authenticated callers. The design requires
+  a server option that names the admin principals (the peer identity resolver
+  already authenticates peers); without it, admin requests are refused.
+
+## Testing plan
+
+- **Unit tests:** validation, compare-and-set conflicts, forwarding from a
+  follower, applying a catalog (endpoint registered, learner replication
+  started), a snapshot that carries the target, and the reconciler steps.
+- **Simulator:** replace the direct `Reconcile` with membership requests sent
+  to random nodes, including during leader changes, and check that each
+  committed target is eventually reached once the cluster heals.
+- **KV harness:** drive `--membership` and `--membership-long` through an admin
+  client instead of the membership file and `SIGUSR1`, and drop `--peer-config`
+  rewriting for added nodes.
+
+## Decisions (2026-12-02)
+
+- Removed voters stay learners, as today; only the request's explicit
+  `Retire` list drops endpoints.
+- The endpoint factory is a `TRaftServer` option that turns an address into
+  an endpoint, as `--peer-config` already does for host and port.
