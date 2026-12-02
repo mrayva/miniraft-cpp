@@ -95,6 +95,27 @@ mutation, taking the read index from the commit index instead of the last log
 index, cannot go wrong here, because the read is answered only after the quorum round, which
 also commits the new leader's first entry and applies everything before it.
 
+`test_isolated_leadership_transfer` sets a membership target without the
+current leader, so `Reconcile` commits a joint configuration and transfers
+leadership while clients write to the leader, then isolates the old leader as
+the transfer starts, before or after its TimeoutNow reaches the target. Every
+write sent to the old leader must be answered, and every acknowledged write
+must still hold its index after the cluster converges. It reaches the
+scenario in 200 of 200 seeds (199 with skewed clocks) and the real code
+passes. Two mutations of the transfer are not caught, because neither can
+lose an acknowledged write: an old leader that keeps leading and accepting
+writes during the transfer cannot commit them without a quorum, and a target
+that takes leadership on TimeoutNow without real votes (not caught in 2,065
+transfers over 4,000 random seeds either) holds the old leader's exact log,
+which TimeoutNow validation requires. Requiring real votes is defense in
+depth here.
+
+The scenario also found a liveness limit: under a client write on every tick,
+the leader never becomes ready to add a voter, because
+`IsLearnerCommitAcknowledged` requires the learner to have acknowledged the
+leader's current commit index, which each write moves past the learner's last
+acknowledgement. The scenario writes on 30% of ticks instead.
+
 Seeds 1-5000 pass with clients, skewed clocks and group commit together
 (about 111,000 consistent reads answered and 98,000 writes acknowledged), as
 do seeds 1-2500 with each of clients and skewed clocks alone.

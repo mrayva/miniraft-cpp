@@ -227,7 +227,8 @@ struct TSimulation {
         uint64_t AcknowledgedBefore = 0, AnsweredBefore = 0;
     };
     std::map<uint32_t, TRequest> Requests;  // By cookie, until answered.
-    std::array<uint64_t, NodeCount + 1> ReadLeaderTerm{};  // Newest term each leader was read in.
+    std::array<uint64_t, NodeCount + 1> ReadLeaderTerm{};
+    std::vector<std::pair<uint64_t, uint64_t>> Acknowledged;  // (index, operation) of acknowledged writes.  // Newest term each leader was read in.
     uint32_t NextCookie = 1;
     std::shared_ptr<TClient> Client;
     std::map<std::string, uint64_t> Stats;
@@ -444,6 +445,7 @@ struct TSimulation {
         const auto who = "n" + std::to_string(request.Node);
         if (request.Write) {
             ++Stats["client writes acknowledged"];
+            Acknowledged.emplace_back(index, request.Operation);
             auto applied = Checker.Applied.find(index);
             if (applied == Checker.Applied.end() || applied->second != request.Operation)
                 Checker.Fail(who + " acknowledged operation " + std::to_string(request.Operation) + " at index " +
@@ -899,6 +901,91 @@ struct TSimulation {
         return true;
     }
 
+    // Leadership transfer with the old leader isolated in the middle of it:
+    // a membership target without the current leader makes Reconcile commit
+    // a joint configuration and transfer leadership, while clients keep
+    // writing to the leader. When the transfer starts, the old leader is cut
+    // off, before or after its TimeoutNow reaches the target. Every write sent
+    // to it must then be answered, and every acknowledged write must still
+    // hold its index once the cluster converges. Returns whether a transfer
+    // was isolated.
+    bool IsolatedTransfer() {
+        uint32_t old = 0;
+        for (int i = 0; i < 400 && !old && Checker.Failure.empty(); ++i) {
+            ++Step;
+            HealthyTick();
+            for (auto id : Leaders()) Reconcile(id);
+            for (auto id : Leaders()) {
+                const auto configuration = Nodes[id].Raft->GetConfigurationState();
+                if (!configuration.HasUncommittedConfiguration() && !configuration.Committed.IsJoint() &&
+                    configuration.Committed.OldVoters() == Target)
+                    old = id;
+            }
+        }
+        if (!old) return false;
+        // Keep the other voters and add a learner, if there is one.
+        std::vector<uint32_t> target;
+        for (auto id : Target) if (id != old) target.push_back(id);
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (std::find(Target.begin(), Target.end(), id) == Target.end()) { target.push_back(id); break; }
+        std::sort(target.begin(), target.end());
+        Target = target;
+        Note("membership target " + List(Target) + " without leader n" + std::to_string(old));
+        std::set<uint32_t> toOld;  // Cookies of writes sent to the old leader.
+        const auto transfers = Stats["leadership transfers"];
+        for (int i = 0; i < 400 && Checker.Failure.empty(); ++i) {
+            ++Step;
+            // Bursty writes: under a write every tick the added voter never
+            // acknowledges the current commit index, so the change is never
+            // ready (IsLearnerCommitAcknowledged).
+            if (Nodes[old].Raft->CurrentStateName() == EState::LEADER && Chance(0.3)) {
+                toOld.insert(NextCookie);
+                ClientRequest(old, true, true);
+            }
+            TickAll();
+            for (size_t j = 0; j < 4096 && !Network.empty(); ++j) Deliver(Random(Network.size()));
+            for (auto id : Leaders()) Reconcile(id);
+            CheckInvariants();
+            if (Stats["leadership transfers"] != transfers) break;
+        }
+        if (Stats["leadership transfers"] == transfers) {
+            Note("no transfer; " + LastReadiness);
+            return false;
+        }
+        // Isolate the old leader before or after its TimeoutNow is delivered.
+        const bool delivered = Chance(0.5);
+        if (delivered)
+            for (size_t j = 0; j < 4096 && !Network.empty(); ++j) Deliver(Random(Network.size()));
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (id != old) { Cut.insert({old, id}); Cut.insert({id, old}); }
+        Note(std::string("isolate n") + std::to_string(old) + " during its transfer, TimeoutNow " +
+            (delivered ? "delivered" : "not delivered"));
+        for (int i = 0; i < 200 && Checker.Failure.empty(); ++i) {
+            ++Step;
+            HealthyTick();
+            for (auto id : Leaders()) {
+                if (id != old) {
+                    if (Chance(0.3)) ClientRequest(id, true, true);
+                    Reconcile(id);
+                }
+            }
+        }
+        for (const auto cookie : toOld)
+            if (Requests.contains(cookie))
+                Checker.Fail("a write sent to n" + std::to_string(old) + " before its transfer was never answered");
+        // A client gives up on a node it cannot reach; drop what was in flight to it.
+        for (auto it = Requests.begin(); it != Requests.end();)
+            it = it->second.Node == old ? Requests.erase(it) : std::next(it);
+        Converge();
+        for (const auto& [index, op] : Acknowledged) {
+            auto applied = Checker.Applied.find(index);
+            if (applied == Checker.Applied.end() || applied->second != op)
+                Checker.Fail("acknowledged operation " + std::to_string(op) + " at index " + std::to_string(index) +
+                    " is not there after the transfer");
+        }
+        return true;
+    }
+
     bool Run(uint64_t steps) {
         for (Step = 1; Step <= steps && Checker.Failure.empty(); ++Step) {
             RandomStep();
@@ -1008,12 +1095,49 @@ void test_deposed_leader_consistent_read(void**) {
 #endif
 }
 
+// Leadership transfer with the old leader isolated in the middle of it
+// (TSimulation::IsolatedTransfer). SIM_SCENARIO_SEEDS and SIM_STEPS as above.
+void test_isolated_leadership_transfer(void**) {
+#ifdef __linux__
+    const auto seeds = EnvNumber("SIM_SCENARIO_SEEDS", 20);
+    const auto steps = EnvNumber("SIM_STEPS", 300);
+    const auto root = std::filesystem::temp_directory_path() / ("miniraft-isolated-transfer-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    uint64_t reached = 0, failures = 0;
+    for (uint64_t seed = 1; seed <= seeds; ++seed) {
+        const auto dir = root / std::to_string(seed);
+        std::filesystem::create_directories(dir);
+        TSimulation simulation(seed, dir);
+        simulation.Clients = true;
+        for (simulation.Step = 1; simulation.Step <= steps && simulation.Checker.Failure.empty(); ++simulation.Step) {
+            simulation.RandomStep();
+            simulation.CheckInvariants();
+        }
+        simulation.Cut.clear();
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (!simulation.Nodes[id].Up) simulation.Restart(id);
+        if (simulation.Checker.Failure.empty() && simulation.IsolatedTransfer()) ++reached;
+        if (!simulation.Checker.Failure.empty()) {
+            ++failures;
+            std::cerr << "ISOLATED TRANSFER FAILURE " << simulation.Report();
+        }
+    }
+    std::cerr << "isolated transfers: reached in " << reached << " of " << seeds << " seeds, " <<
+        failures << " failures\n";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    assert_int_equal(failures, 0);
+    assert_true(reached * 4 >= seeds);  // The scenario must stay reachable.
+#endif
+}
+
 } // namespace
 
 int main() {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_randomized_cluster_simulation),
         cmocka_unit_test(test_deposed_leader_consistent_read),
+        cmocka_unit_test(test_isolated_leadership_transfer),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
