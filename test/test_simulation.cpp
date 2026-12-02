@@ -12,13 +12,18 @@
 //   - state machine safety: every node applies the same entry at each index,
 //     whether from the log or from an installed snapshot, and a snapshot
 //     contains every application entry before its index;
-//   - API calls that report readiness succeed (compaction, joint proposals).
+//   - API calls that report readiness succeed (compaction, joint proposals);
+//   - with SIM_CLIENTS=1, what clients see: writes and consistent reads go
+//     through TRequestProcessor, an acknowledged write is applied at the
+//     index it was acknowledged with, and a consistent read reflects every
+//     write acknowledged and every read answered before it was sent.
 // Finally the network heals, every node restarts, and each node must apply a
 // new entry within a time limit (liveness).
 //
 // Environment: SIM_SEEDS (default 20), SIM_FIRST_SEED (default 1),
 // SIM_STEPS (default 2000), SIM_VERBOSE=1 prints the action trace of every
-// seed. Safety violations always fail the test. A cluster that does not
+// seed, SIM_GROUP_COMMIT=1 enables leader group commit, SIM_CLIENTS=1 sends
+// client requests through the request processor. Safety violations always fail the test. A cluster that does not
 // recover is reported, and fails the test with SIM_STRICT_LIVENESS=1 (set in
 // CI). Seeds that found bugs since fixed always run, and must recover. A
 // failure prints the seed and the last actions; rerun it with
@@ -29,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -75,6 +81,11 @@ struct TChecker {
     // Committed log entries seen on any node: index -> (term, flags, operation id).
     std::map<uint64_t, std::tuple<uint64_t, uint32_t, uint64_t>> Committed;
     std::map<uint64_t, uint32_t> LeaderOfTerm;
+    // Client history. Every node applies the same operation at each index
+    // (checked above), so the state a read observes is fully described by the
+    // index its node had applied: reads return that index.
+    uint64_t AcknowledgedIndex = 0;  // Highest index of an acknowledged write.
+    uint64_t AnsweredReadIndex = 0;  // Highest index returned by a read.
 
     void Fail(const std::string& message) {
         if (Failure.empty()) Failure = message;
@@ -102,9 +113,15 @@ struct TCheckRsm : IRsm {
 
     TCheckRsm(TChecker& checker, uint32_t node) : Checker(checker), Node(node) { }
 
-    TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest>, uint64_t) override { return {}; }
-    TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest>) override {
-        throw std::logic_error("The simulation appends entries directly");
+    // A read answers with the index this node has applied: its whole state.
+    TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest>, uint64_t) override {
+        return NewHoldedMessage(TCommandResponse{.Index = LastAppliedIndex});
+    }
+    // A client write carries its operation id.
+    TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest> command) override {
+        auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + sizeof(uint64_t));
+        memcpy(entry->Data, command->Data, sizeof(uint64_t));
+        return entry;
     }
     TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry> entry, uint64_t index) override {
         if (index != LastAppliedIndex + 1 && !Log.empty() && index <= Log.back().first)
@@ -158,6 +175,13 @@ struct TEndpoint : INode {
     void Drain() override { }
 };
 
+// A client's connection: replies arrive as soon as a node sends them.
+struct TClient : INode {
+    TSimulation* Simulation = nullptr;
+    void Send(TMessageHolder<TMessage> message) override;
+    void Drain() override { }
+};
+
 struct TSimNode {
     std::shared_ptr<TDurableState> State;
     std::shared_ptr<TRaft> Raft;
@@ -189,13 +213,39 @@ struct TSimulation {
     // are staged in memory and published by a later flush, so a crash can
     // lose them before they are durable.
     bool GroupCommit = false;
+    // Client requests through TRequestProcessor, with their outcomes checked.
+    bool Clients = false;
+    // Per-node clock rates: with SIM_CLOCK_SKEW=1 each node's clock runs at a
+    // fixed rate between 0.5 and 2 of simulated time, so a deposed leader can
+    // still believe it leads after a newer one is elected.
+    std::array<double, NodeCount + 1> ClockRate{};
+    struct TRequest {
+        bool Write = false;
+        uint64_t Operation = 0;
+        uint32_t Node = 0;
+        // Acknowledged write and answered read indices when it was sent.
+        uint64_t AcknowledgedBefore = 0, AnsweredBefore = 0;
+    };
+    std::map<uint32_t, TRequest> Requests;  // By cookie, until answered.
+    std::array<uint64_t, NodeCount + 1> ReadLeaderTerm{};  // Newest term each leader was read in.
+    uint32_t NextCookie = 1;
+    std::shared_ptr<TClient> Client;
     std::map<std::string, uint64_t> Stats;
     std::string LastReadiness;
 
     TSimulation(uint64_t seed, const std::filesystem::path& dir)
         : Seed(seed), Rng(seed), Dir(dir), Verbose(EnvNumber("SIM_VERBOSE", 0) != 0)
         , GroupCommit(EnvNumber("SIM_GROUP_COMMIT", 0) != 0)
+        , Clients(EnvNumber("SIM_CLIENTS", 0) != 0)
     {
+        Client = std::make_shared<TClient>();
+        Client->Simulation = this;
+        ClockRate.fill(1.0);
+        if (EnvNumber("SIM_CLOCK_SKEW", 0) != 0) {
+            std::mt19937_64 clocks(seed ^ 0x5eed'c10c);
+            for (uint32_t id = 1; id <= NodeCount; ++id)
+                ClockRate[id] = std::exp2(std::uniform_real_distribution<double>(-1, 1)(clocks));
+        }
         for (uint32_t from = 1; from <= NodeCount; ++from)
             for (uint32_t to = 1; to <= NodeCount; ++to)
                 if (from != to) {
@@ -210,6 +260,13 @@ struct TSimulation {
     ~TSimulation() {
         Network.clear();
         for (uint32_t id = 1; id <= NodeCount; ++id) Stop(id);
+    }
+
+    // Node id's local clock.
+    ITimeSource::Time Clock(uint32_t id) const {
+        const auto elapsed = std::chrono::duration<double, std::nano>(Now.time_since_epoch()).count();
+        return ITimeSource::Time(std::chrono::duration_cast<ITimeSource::Time::duration>(
+            std::chrono::duration<double, std::nano>(elapsed * ClockRate[id])));
     }
 
     uint64_t Random(uint64_t bound) { return std::uniform_int_distribution<uint64_t>(0, bound - 1)(Rng); }
@@ -302,8 +359,8 @@ struct TSimulation {
                 (message.Message->Type == uint32_t(EMessageType::PRE_VOTE_RESPONSE)
                     ? " granted " + std::to_string(message.Message.template Cast<TPreVoteResponse>()->VoteGranted) : ""));
         Guard(message.To, "Process", [&] {
-            node.Raft->Process(Now, std::move(message.Message));
-            node.Processor->ProcessCommitted();
+            node.Raft->Process(Clock(message.To), std::move(message.Message));
+            Settle(node);
         });
     }
 
@@ -312,8 +369,8 @@ struct TSimulation {
         for (uint32_t id = 1; id <= NodeCount; ++id) {
             if (!Nodes[id].Up) continue;
             Guard(id, "ProcessTimeout", [&] {
-                Nodes[id].Raft->ProcessTimeout(Now);
-                Nodes[id].Processor->ProcessCommitted();
+                Nodes[id].Raft->ProcessTimeout(Clock(id));
+                Settle(Nodes[id]);
             });
             // TRaftServer flushes staged entries on its timer as well.
             if (GroupCommit && Nodes[id].Up) Flush(id);
@@ -328,8 +385,86 @@ struct TSimulation {
         if (node.Raft->HasStagedEntries()) ++Stats["flushes"];
         Guard(id, "FlushLog", [&] {
             node.Raft->FlushLog();
-            node.Processor->ProcessCommitted();
+            Settle(node);
         });
+    }
+
+    // What TRaftServer does after each Raft call: apply committed entries,
+    // dispatch requests waiting for a leader and answer finished ones.
+    void Settle(TSimNode& node) {
+        node.Processor->ProcessCommitted();
+        node.Processor->CheckStateChange();
+        node.Processor->ProcessWaiting();
+    }
+
+    // A client sends a write or a consistent read to a node that believes it
+    // leads. Clients that still believe in a deposed leader send it reads;
+    // writes go to the leader of the newest term, so a deposed leader can be
+    // asked to read while it has nothing uncommitted to wait for.
+    void ClientRequest(uint32_t id, bool mayWrite) {
+        auto& node = Nodes[id];
+        TRequest request;
+        request.Write = mayWrite && Chance(0.5);
+        request.Node = id;
+        request.AcknowledgedBefore = Checker.AcknowledgedIndex;
+        request.AnsweredBefore = Checker.AnsweredReadIndex;
+        const auto cookie = NextCookie++;
+        auto command = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(uint64_t));
+        command->Cookie = cookie;
+        if (request.Write) {
+            command->Flags = TCommandRequest::EWrite;
+            request.Operation = NextOperation++;
+            memcpy(command->Data, &request.Operation, sizeof(uint64_t));
+        } else {
+            command->Flags = TCommandRequest::EConsistent;
+        }
+        Requests.emplace(cookie, request);
+        ++Stats[request.Write ? "client writes" : "client reads"];
+        Guard(id, "OnCommandRequest", [&] {
+            node.Processor->OnCommandRequest(std::move(command), Client);
+            Settle(node);
+        });
+    }
+
+    void OnReply(TMessageHolder<TMessage> message) {
+        if (message->Type != uint32_t(EMessageType::COMMAND_RESPONSE)) return;
+        const auto reply = message.template Cast<TCommandResponse>();
+        auto it = Requests.find(reply->Cookie);
+        if (it == Requests.end()) {
+            Checker.Fail("reply to unknown or already answered client request " + std::to_string(reply->Cookie));
+            return;
+        }
+        const auto request = it->second;
+        Requests.erase(it);
+        if (reply->ErrorCode != TCommandResponse::Success) {
+            ++Stats["client requests failed"];
+            return;
+        }
+        const auto index = reply->Index;
+        const auto who = "n" + std::to_string(request.Node);
+        if (request.Write) {
+            ++Stats["client writes acknowledged"];
+            auto applied = Checker.Applied.find(index);
+            if (applied == Checker.Applied.end() || applied->second != request.Operation)
+                Checker.Fail(who + " acknowledged operation " + std::to_string(request.Operation) + " at index " +
+                    std::to_string(index) + ", which holds " +
+                    (applied == Checker.Applied.end() ? std::string("no client operation") :
+                        "operation " + std::to_string(applied->second)));
+            Checker.AcknowledgedIndex = std::max(Checker.AcknowledgedIndex, index);
+        } else {
+            ++Stats["client reads answered"];
+            if (index < request.AcknowledgedBefore)
+                Checker.Fail(who + " answered a consistent read with index " + std::to_string(index) +
+                    ", missing a write acknowledged at " + std::to_string(request.AcknowledgedBefore) +
+                    " before the read was sent");
+            if (index < request.AnsweredBefore)
+                Checker.Fail(who + " answered a consistent read with index " + std::to_string(index) +
+                    ", older than a read answered at " + std::to_string(request.AnsweredBefore) +
+                    " before it was sent");
+            Checker.AnsweredReadIndex = std::max(Checker.AnsweredReadIndex, index);
+        }
+        Note("client " + std::string(request.Write ? "write" : "read") + " answered by " + who +
+            " at index " + std::to_string(index));
     }
 
     std::vector<uint32_t> Leaders() {
@@ -350,7 +485,7 @@ struct TSimulation {
             ++NextOperation;
             ++Stats["appended"];
             Note("n" + std::to_string(id) + " appended op " + std::to_string(op) + " at " + std::to_string(index));
-            Guard(id, "ProcessCommitted", [&] { node.Processor->ProcessCommitted(); });
+            Guard(id, "ProcessCommitted", [&] { Settle(node); });
             return true;
         } catch (const std::exception& error) {
             ++Stats["append refused"];
@@ -391,7 +526,7 @@ struct TSimulation {
                 if (!best || index > bestMatch) { best = voter; bestMatch = index; }
             }
             try {
-                raft.TransferLeadership(best, Now);
+                raft.TransferLeadership(best, Clock(id));
                 ++Stats["leadership transfers"];
                 Note("n" + std::to_string(id) + " transfers leadership to n" + std::to_string(best));
             } catch (const std::exception& error) {
@@ -449,6 +584,7 @@ struct TSimulation {
     }
 
     void CheckInvariants() {
+        if (Leaders().size() > 1) ++Stats["steps with two leaders"];
         for (uint32_t id = 1; id <= NodeCount; ++id) {
             auto& node = Nodes[id];
             if (!node.Up) continue;
@@ -582,7 +718,18 @@ struct TSimulation {
         } else if (roll < 650) {
             TickAll();
         } else if (roll < 760) {
-            for (auto id : Leaders()) if (Chance(0.7)) ClientAppend(id);
+            const auto leaders = Leaders();
+            uint32_t newest = 0;
+            for (auto id : leaders)
+                if (!newest || Nodes[id].State->CurrentTerm > Nodes[newest].State->CurrentTerm) newest = id;
+            for (auto id : leaders)
+                if (Chance(0.7)) {
+                    if (Clients) {
+                        if (id != newest) ++Stats["client reads to older leaders"];
+                        ClientRequest(id, id == newest);
+                    }
+                    else ClientAppend(id);
+                }
         } else if (roll < 790) {
             if (!Network.empty()) {
                 Network.erase(Network.begin() + Random(Network.size()));
@@ -690,9 +837,21 @@ struct TSimulation {
                     "no leader with voters " + List(Target) + " appended an entry") + ")");
     }
 
+    // Clients that find a new leader read from it at once, while it may not
+    // yet know what its predecessors committed.
+    void ReadFromNewLeaders() {
+        for (auto id : Leaders()) {
+            const auto term = Nodes[id].State->CurrentTerm;
+            if (ReadLeaderTerm[id] == term) continue;
+            ReadLeaderTerm[id] = term;
+            ClientRequest(id, false);
+        }
+    }
+
     bool Run(uint64_t steps) {
         for (Step = 1; Step <= steps && Checker.Failure.empty(); ++Step) {
             RandomStep();
+            if (Clients) ReadFromNewLeaders();
             CheckInvariants();
         }
         if (Checker.Failure.empty()) Converge();
@@ -702,6 +861,10 @@ struct TSimulation {
 
 void TEndpoint::Send(TMessageHolder<TMessage> message) {
     Simulation->Send(From, To, std::move(message));
+}
+
+void TClient::Send(TMessageHolder<TMessage> message) {
+    Simulation->OnReply(std::move(message));
 }
 
 void test_randomized_cluster_simulation(void**) {

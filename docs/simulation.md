@@ -34,6 +34,19 @@ After 2000 steps the network heals and every node restarts. Within 120
 simulated seconds a leader with the target voters must append an entry, and
 every node must apply it.
 
+With `SIM_CLOCK_SKEW=1`, each node's clock runs at a fixed rate between 0.5
+and 2 of simulated time. Raft must not depend on clocks for safety. Message
+delivery here is slow next to the leadership expiration, so a deposed leader
+usually steps down before a newer one is elected; over 2,500 seeds, two nodes
+believed they led at once in about 1,200 steps with equal clocks and about
+3,600 with skewed ones.
+
+With `SIM_CLIENTS=1`, leaders receive client writes and consistent reads
+through `TRequestProcessor`, as a server passes them on, instead of entries
+appended directly. Writes go to the leader of the newest term; a node that
+still believes it leads in an older term receives reads, and every newly
+elected leader gets a read at once.
+
 ## What it checks
 
 After every step:
@@ -55,8 +68,29 @@ time, or a node that cannot restart, is reported as `SIMULATION LIVENESS`. It
 fails the test with `SIM_STRICT_LIVENESS=1`, which CI sets, and for the seeds
 of fixed bugs, which always run; a plain local run only reports it.
 
+- **What clients see** (with `SIM_CLIENTS=1`): an acknowledged write was
+  applied at the index it was acknowledged with, and a consistent read
+  reflects every write acknowledged and every read answered before it was
+  sent. Every node applies the same operation at each index (checked above),
+  so the state a read observes is described by the index its node had
+  applied, and reads answer with that index; these real-time checks then
+  amount to linearizability without a search over orderings.
+
 To check the checker, a mutation that grants every vote request was caught in
-nearly every seed as two leaders in one term.
+nearly every seed as two leaders in one term. For the client checks, letting a
+node acknowledge a waiting write after losing leadership is caught in 11 of
+327 seeds as an acknowledged write the index does not hold. Two read mutations
+were not caught: answering consistent reads without the leadership quorum
+round needs a deposed leader asked to read after its successor acknowledged a
+write, which these schedules rarely reach (reads reached a deposed leader about 50
+times in 2,500 seeds, even with skewed clocks); and taking
+the read index from the commit index instead of the last log index cannot go
+wrong here, because the read is answered only after the quorum round, which
+also commits the new leader's first entry and applies everything before it.
+
+Seeds 1-5000 pass with clients, skewed clocks and group commit together
+(about 111,000 consistent reads answered and 98,000 writes acknowledged), as
+do seeds 1-2500 with each of clients and skewed clocks alone.
 
 ## Running it
 
@@ -65,6 +99,7 @@ build/test/test_simulation                      # 20 seeds, part of ctest
 SIM_SEEDS=3000 build/test/test_simulation       # about 45 s
 SIM_FIRST_SEED=81 SIM_SEEDS=1 SIM_VERBOSE=1 build/test/test_simulation
 SIM_GROUP_COMMIT=1 SIM_SEEDS=2000 build/test/test_simulation
+SIM_CLIENTS=1 SIM_CLOCK_SKEW=1 SIM_GROUP_COMMIT=1 SIM_SEEDS=2000 build/test/test_simulation
 ```
 
 `SIM_STEPS` sets the steps per seed. A failure prints the seed, every node's
