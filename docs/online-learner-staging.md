@@ -7,10 +7,14 @@ binding do not change. Staged learners receive the ordinary log or a snapshot
 when needed, but never count toward election, commit, or strong-read quorums.
 `IsLearnerCaughtUp` remains a point-in-time log watermark, not an authorization
 to promote or a guarantee of application health.
-`IsLearnerCommitAcknowledged` separately reports whether a successful reply to
-the latest AppendEntries request confirms the leader's current Raft commit
-boundary while the learner also matches the leader's log. An unanswered newer
-request makes the prior acknowledgement stale. It does not report
+`IsLearnerCommitAcknowledged` separately reports whether the learner has
+acknowledged to this leader, and learned as committed, the log through
+`LearnerPromotionBoundary()`: the later of the committed configuration entry and
+the leader's first entry of its term. Client writes do not move that boundary,
+so it can be met under steady load (requiring the leader's current commit index
+could not: a new commit index travels with the next entry). The learner must
+also have answered AppendEntries successfully within the leadership
+expiration, so an unreachable learner is not promoted. It does not report
 application-applied progress and does not authorize promotion by itself.
 Before promotion, the leader also requires an InstallSnapshot capability
 advertisement from each added voter. A caught-up learner that cannot install

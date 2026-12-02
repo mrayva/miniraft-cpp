@@ -935,9 +935,10 @@ struct TSimulation {
         const auto transfers = Stats["leadership transfers"];
         for (int i = 0; i < 400 && Checker.Failure.empty(); ++i) {
             ++Step;
-            // Bursty writes: under a write every tick the added voter never
-            // acknowledges the current commit index, so the change is never
-            // ready (IsLearnerCommitAcknowledged).
+            // Bursty writes: under a write every tick TransferLeadership never
+            // starts, since the target must first have acknowledged the
+            // leader's complete log and current commit index, and each write
+            // moves both on.
             if (Nodes[old].Raft->CurrentStateName() == EState::LEADER && Chance(0.3)) {
                 toOld.insert(NextCookie);
                 ClientRequest(old, true, true);
@@ -1016,7 +1017,7 @@ void test_randomized_cluster_simulation(void**) {
     std::map<std::string, uint64_t> totals;
     uint64_t failures = 0, livenessFailures = 0;
     // Seeds that found bugs now fixed; they must also recover.
-    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443, 475, 525, 546, 880, 1164, 1757, 1870, 2631, 2967, 3354, 3817, 5188, 6517, 7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685, 35455, 37778, 41793};
+    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443, 475, 525, 544, 546, 880, 1164, 1757, 1870, 2631, 2967, 3354, 3817, 4094, 5021, 5188, 5904, 6517, 7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685, 35455, 37778, 41793};
     std::vector<uint64_t> schedule(regressionSeeds.begin(), regressionSeeds.end());
     for (uint64_t seed = first; seed < first + seeds; ++seed)
         if (!regressionSeeds.contains(seed)) schedule.push_back(seed);

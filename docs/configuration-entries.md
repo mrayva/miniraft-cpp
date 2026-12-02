@@ -13,8 +13,9 @@ Both APIs require storage that persists the commit index and original voter
 binding. `TDurableState` provides those guarantees. In-memory `TState` and legacy
 stores cannot start a live transition. The leader must have a committed entry in
 its current term. Every newly added voter must first be staged as a learner and
-have a correlated replication acknowledgement through the leader's committed
-boundary. If the leader remains in the new set, it can finalize the transition
+have acknowledged, within the leadership expiration, the log through the
+later of the committed configuration entry and the leader's first entry of its
+term (`LearnerPromotionBoundary()`), as committed. If the leader remains in the new set, it can finalize the transition
 after the joint entry commits. To remove the active leader, commit the joint
 entry, transfer leadership to a caught-up voter in the new set, then let that
 leader append the stable successor. If an old-set-only voter later becomes

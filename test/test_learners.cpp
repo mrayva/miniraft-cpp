@@ -204,24 +204,32 @@ void test_learner_replication_cannot_commit_or_satisfy_strong_read(void**) {
     cluster.Isolated = {3}; cluster.Pump(1, 80);
     assert_int_equal(replies, 1); assert_true(Read(*cluster.Apps[3], "x") == "new");
 }
-void test_learner_commit_ack_waits_for_commit_propagation(void**) {
+void test_learner_commit_ack_needs_boundary_and_recent_answer(void**) {
     TCluster cluster; cluster.Elect(1); cluster.Pump();
     auto leader = cluster.Nodes[0];
     const auto index = leader->Append(cluster.Apps[0]->Prepare(Command("pending", "value")));
 
     // The learner can have the complete log while the voters cannot yet commit
-    // this entry. Its ACK only proves the previous commit boundary.
+    // this entry. Its ACK proves the previous commit boundary.
     cluster.Isolated = {2, 3}; cluster.Pump(1, 40);
     assert_int_equal(leader->GetVolatileState()->CommitIndex, index - 1);
     assert_true(leader->GetVolatileState()->MatchIndex.at(4) >= index);
     assert_true(leader->IsLearnerCaughtUp(4));
     assert_true(leader->IsLearnerCommitAcknowledged(4));
 
-    // Now let the voter majority commit while the learner is partitioned. The
-    // log watermark remains true, but the correlated commit acknowledgement is
-    // stale until the leader sends the new boundary and receives a reply.
+    // The voter majority commits while the learner is partitioned. Its
+    // acknowledgement trails the new commit index, but it still covers the
+    // promotion boundary, which client entries do not move.
     cluster.Isolated = {4}; cluster.Pump(1, 40);
     assert_int_equal(leader->GetVolatileState()->CommitIndex, index);
+    assert_true(leader->GetVolatileState()->CommitAckIndex.at(4) < index);
+    assert_true(leader->GetVolatileState()->CommitAckIndex.at(4) >= leader->LearnerPromotionBoundary());
+    assert_true(leader->IsLearnerCommitAcknowledged(4));
+
+    // A learner that has not answered within the leadership expiration is not
+    // ready, however far it had caught up.
+    const int rounds = int(TTimeout::LeadershipExpiration / std::chrono::milliseconds(100)) + 5;
+    cluster.Pump(1, rounds);
     assert_true(leader->IsLearnerCaughtUp(4));
     assert_false(leader->IsLearnerCommitAcknowledged(4));
 
@@ -229,13 +237,13 @@ void test_learner_commit_ack_waits_for_commit_propagation(void**) {
     assert_true(leader->IsLearnerCommitAcknowledged(4));
     assert_int_equal(cluster.Apps[3]->LastAppliedIndex, index);
 }
-void test_learner_commit_ack_requires_latest_append_success(void**) {
+void test_learner_commit_ack_requires_recent_append_success(void**) {
     TCluster cluster; cluster.Elect(1); cluster.Pump();
     auto leader = cluster.Nodes[0];
     assert_true(leader->IsLearnerCommitAcknowledged(4));
 
-    // A successful catch-up reply does not stay current after a newer
-    // replication attempt goes unanswered.
+    // A successful catch-up reply does not stay current once the learner has
+    // not answered for longer than the leadership expiration.
     cluster.Isolated = {4};
     cluster.Now += std::chrono::seconds(30);
     leader->ProcessTimeout(cluster.Now);
@@ -1139,8 +1147,8 @@ int main() {
         cmocka_unit_test(test_single_voter_commits_and_reads_without_learner_acknowledgements),
         cmocka_unit_test(test_learner_grants_cannot_elect_candidate_and_no_votes_are_solicited),
         cmocka_unit_test(test_learner_replication_cannot_commit_or_satisfy_strong_read),
-        cmocka_unit_test(test_learner_commit_ack_waits_for_commit_propagation),
-        cmocka_unit_test(test_learner_commit_ack_requires_latest_append_success),
+        cmocka_unit_test(test_learner_commit_ack_needs_boundary_and_recent_answer),
+        cmocka_unit_test(test_learner_commit_ack_requires_recent_append_success),
         cmocka_unit_test(test_learner_snapshot_catchup_status_and_restart_preserve_role),
         cmocka_unit_test(test_fresh_learner_bootstraps_stable_and_joint_membership_snapshots),
         cmocka_unit_test(test_partial_snapshot_rechecks_fresh_learner_after_append),

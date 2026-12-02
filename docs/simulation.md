@@ -110,11 +110,15 @@ transfers over 4,000 random seeds either) holds the old leader's exact log,
 which TimeoutNow validation requires. Requiring real votes is defense in
 depth here.
 
-The scenario also found a liveness limit: under a client write on every tick,
-the leader never becomes ready to add a voter, because
-`IsLearnerCommitAcknowledged` requires the learner to have acknowledged the
-leader's current commit index, which each write moves past the learner's last
-acknowledgement. The scenario writes on 30% of ticks instead.
+The scenario also found two liveness limits under a client write on every
+tick, since a leader sends a new commit index only with the next entry, so
+acknowledgements always trail it by one entry. The leader was never ready to
+add a voter, because `IsLearnerCommitAcknowledged` required the learner to
+have acknowledged the current commit index; it now asks for a boundary that
+writes do not move (`test_learner_promotion_ready_under_steady_writes`). And
+`TransferLeadership` never starts, because the target must first have
+acknowledged the leader's complete log and current commit index; the scenario
+writes on 30% of ticks for that reason.
 
 Seeds 1-5000 pass with clients, skewed clocks and group commit together
 (about 111,000 consistent reads answered and 98,000 writes acknowledged), as
@@ -444,6 +448,34 @@ Latest sweep (2026-12-01): every one of seeds 1-53000 recovers, including
 the fresh range 43001-53000 that no fix was tuned against, with no safety
 violation. Further fresh ranges may still find rare stalls, each needing the
 same kind of diagnosis as the bugs above.
+
+## Findings (2026-12-02)
+
+Relaxing learner promotion readiness (see above) changed which membership
+changes happen when, and 20,000 seeds then found five clusters that did not
+recover, from three older bugs in snapshot acceptance:
+
+- **Fixed: an image ending before a pending entry was checked against the
+  pending history.** A follower that committed a joint entry and held its
+  stable successor pending compared an image's configuration history with
+  the pending entry's, which ends with the joint finalized, even when the
+  image ends before that entry and so still shows the joint open. It rejected
+  the image silently, and the leader resent it forever. Such an image now
+  continues the committed history (seeds 544 and 4094,
+  `test_snapshot_before_pending_stable_successor_continues_committed_history`).
+- **Fixed: a covered snapshot from an outside leader went unanswered.** A
+  same-term image that the receiver's committed log already covers, from a
+  leader outside the voters it knows, failed the metadata probe that
+  authenticates such senders and was dropped without a reply, so the leader
+  never learned where the node was. It now reaches the install path, which
+  answers it without installing anything (seeds 5021 and 5904,
+  `test_covered_snapshot_from_outside_leader_is_answered`).
+- **Fixed: an image that reaches a pending entry still required the leader
+  among the known voters.** As on the other acceptance paths, the leader of
+  the request's term is now trusted outside them, in both the probe and the
+  install path (seed 5465 with clients, skewed clocks and group commit;
+  `test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix`
+  now expects a newer term's leader to be accepted).
 
 ## Limits
 

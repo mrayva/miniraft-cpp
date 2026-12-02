@@ -440,7 +440,7 @@ bool HasPendingStableSuccessor(const TConfigurationScan& configuration) {
 
 bool SnapshotMatchesPendingConfiguration(const TSnapshot& snapshot,
         const TConfigurationHistory& committed, const TConfigurationHistory& pending,
-        uint32_t leaderId) {
+        uint32_t leaderId, bool followedLeader) {
     if (!snapshot.HasConfigurationMetadata() || snapshot.Index < pending.ConfigurationIndex() ||
         snapshot.ConfigurationIndex != pending.ConfigurationIndex() ||
         snapshot.ConfigurationTerm != pending.ConfigurationTerm() ||
@@ -462,6 +462,8 @@ bool SnapshotMatchesPendingConfiguration(const TSnapshot& snapshot,
          snapshot.PreviousJointIndex != pending.PreviousJointIndex() ||
          snapshot.PreviousJointTerm != pending.PreviousJointTerm()))
         return false;
+    // The term's leader is trusted outside the voters this node knows.
+    if (followedLeader) return true;
     const auto activeVoters = ConfigurationVoterUnion(SnapshotLeaderConfiguration(committed, pending));
     return std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId);
 }
@@ -1136,7 +1138,11 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     }
     if (configurationHistory && !knownJointStableSuccessor && !staleStableLineageMetadata &&
         !staleJointHistoryMetadata) {
-        const auto& trustedTransitions = pendingConfiguration && !discardsPendingConfiguration
+        // An image that ends before the pending entry continues the committed
+        // history, which has not reached that entry yet (randomized
+        // simulation, seed 544).
+        const auto& trustedTransitions = pendingConfiguration && !discardsPendingConfiguration &&
+                index >= pendingConfiguration->ConfigurationIndex()
             ? pendingConfiguration->ConfigurationTransitions()
             : committedConfiguration->ConfigurationTransitions();
         if (!SnapshotHistorySharesKnownTail(transitions, trustedTransitions))
@@ -1199,9 +1205,11 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
              previousJointIndex != pendingConfiguration->PreviousJointIndex() ||
              previousJointTerm != pendingConfiguration->PreviousJointTerm()))
             return {true, false, 0};
+        // The term's leader is trusted outside the voters this node knows, as
+        // on the other paths (randomized simulation, seed 5465).
         const auto activeVoters = ConfigurationVoterUnion(
             SnapshotLeaderConfiguration(*committedConfiguration, *pendingConfiguration));
-        if (!std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId) ||
+        if ((!followedLeader && !std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId)) ||
             !SnapshotMetadataContinuesKnown(knownSnapshot, joint, stableImage,
                 pendingConfiguration->OldVoters(), pendingConfiguration->NewVoters(),
                 configurationIndex, configurationTerm))
@@ -2406,6 +2414,7 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
             .SetBatchSize(nodeId, 1024)
             .SetBackOff(nodeId, 1);
         VolatileState->CommitAckIndex[nodeId] = commitAckIndex;
+        VolatileState->AppendSuccessTime[nodeId] = now;
         AdvanceLeaderCommit();
     } else if (message->MatchIndex > 0) {
         // A compacted-prefix hint is not replication evidence. Probe its boundary
@@ -3020,6 +3029,12 @@ bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer)
         if (!valid) return false;
         const auto application = SnapshotApplication.lock();
         if (!application || !application->SupportsApplicationSnapshotInstall()) return false;
+        // An image the committed log already covers changes nothing here; the
+        // install path answers it, so the leader learns where this node is.
+        // Dropping it left a leader resending an older image forever
+        // (randomized simulation, seed 5021).
+        if (header->Term == State->CurrentTerm && request->SnapshotIndex <= VolatileState->CommitIndex)
+            return true;
         if (header->Term > State->CurrentTerm || !IsVoter(header->Src)) {
             // Do not persist a higher term based on an InstallSnapshot request
             // whose format cannot be accepted by this runtime. A continuation
@@ -4422,19 +4437,51 @@ bool TRaft::IsLearnerCaughtUp(uint32_t id) const {
     return match != VolatileState->MatchIndex.end() && match->second >= State->LastLogIndex;
 }
 
+uint64_t TRaft::LearnerPromotionBoundary() const {
+    if (StateName != EState::LEADER || State->LastLogTerm != State->CurrentTerm) return 0;
+    // Terms never decrease along the log: find this term's first entry. When
+    // the snapshot already ends in this term, that entry lies inside it and
+    // the snapshot boundary, which is committed, stands in for it.
+    uint64_t termStart = 0;
+    if (State->SnapshotIndex && State->SnapshotTerm == State->CurrentTerm) {
+        termStart = State->SnapshotIndex;
+    } else {
+        uint64_t low = State->SnapshotIndex + 1, high = State->LastLogIndex;
+        while (low < high) {
+            const auto middle = low + (high - low) / 2;
+            if (State->LogTerm(middle) == State->CurrentTerm) high = middle;
+            else low = middle + 1;
+        }
+        if (low <= State->LastLogIndex && State->LogTerm(low) == State->CurrentTerm) termStart = low;
+    }
+    if (!termStart) return 0;
+    const auto configurationIndex = Configuration ? Configuration->Committed.ConfigurationIndex() : 0;
+    return std::max(termStart, configurationIndex);
+}
+
+// The learner has acknowledged, to this leader (whose volatile progress starts
+// empty in each term), the log through a boundary that client writes do not
+// move and learned that it is committed: the later of the committed
+// configuration entry, which the joint entry will name as its predecessor, and
+// this leader's first entry, which keeps the proof from an earlier leader out.
+// Requiring the current commit index instead would never be met under steady
+// writes, since a new commit index travels with the next entry. The learner
+// must also still be answering: a successful AppendEntries reply within the
+// leadership expiration, so that an unreachable learner is not promoted.
 bool TRaft::IsLearnerCommitAcknowledged(uint32_t id) const {
     if (StateName != EState::LEADER || !std::binary_search(Learners.begin(), Learners.end(), id) ||
         VolatileState->CommitIndex == 0 || State->LogTerm(VolatileState->CommitIndex) != State->CurrentTerm)
         return false;
+    const auto boundary = LearnerPromotionBoundary();
+    if (!boundary || boundary > VolatileState->CommitIndex) return false;
+    const auto answered = VolatileState->AppendSuccessTime.find(id);
+    if (answered == VolatileState->AppendSuccessTime.end() || (LastRaftTime > answered->second &&
+            LastRaftTime - answered->second >= LogLimits.LeadershipExpiration))
+        return false;
     const auto match = VolatileState->MatchIndex.find(id);
     const auto commitAck = VolatileState->CommitAckIndex.find(id);
-    const auto lastSent = VolatileState->LastSentSeqno.find(id);
-    const auto lastSuccessfulAck = VolatileState->ReadAckSeqno.find(id);
-    return match != VolatileState->MatchIndex.end() && match->second >= State->LastLogIndex &&
-        commitAck != VolatileState->CommitAckIndex.end() && commitAck->second >= VolatileState->CommitIndex &&
-        lastSent != VolatileState->LastSentSeqno.end() &&
-        lastSuccessfulAck != VolatileState->ReadAckSeqno.end() &&
-        lastSuccessfulAck->second >= lastSent->second;
+    return match != VolatileState->MatchIndex.end() && match->second >= boundary &&
+        commitAck != VolatileState->CommitAckIndex.end() && commitAck->second >= boundary;
 }
 
 TSnapshot TRaft::Compact() {
@@ -5329,7 +5376,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
                 committedConfiguration, !pendingConfiguration);
         const bool pendingConfigurationSnapshot = pendingConfiguration &&
             SnapshotMatchesPendingConfiguration(snapshot, Configuration->Committed,
-                *pendingConfiguration, request->LeaderId);
+                *pendingConfiguration, request->LeaderId, FollowsLeader(request->Term, request->LeaderId));
         const bool committedJointStableSuccessor = !pendingConfiguration &&
             SnapshotMetadataCompletesKnownJoint(knownSnapshot.get(), &Configuration->Committed,
                 snapshot.StableConfiguration, snapshot.HasStablePredecessor(),

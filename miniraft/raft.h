@@ -635,6 +635,8 @@ struct TVolatileState {
     ITimeSource::Time LeaderContactDue{};
     ITimeSource::Time LeadershipExpiryDue = ITimeSource::Max;
     std::unordered_map<uint32_t, ITimeSource::Time> QuorumResponseTime;
+    // When each peer, voter or learner, last answered AppendEntries successfully.
+    std::unordered_map<uint32_t, ITimeSource::Time> AppendSuccessTime;
 
     std::vector<uint64_t> Indices;
 
@@ -851,10 +853,14 @@ public:
     bool IsVoter(uint32_t id) const;
     // Leader-only, point-in-time log catch-up; not permission to promote.
     bool IsLearnerCaughtUp(uint32_t id) const;
-    // True when a correlated ACK confirms the learner's Raft commit boundary
-    // through this leader's current commit index, and its log matches the leader.
+    // True when the learner has acknowledged, to this leader, the log through
+    // LearnerPromotionBoundary() and learned that it is committed, and has
+    // answered AppendEntries successfully within the leadership expiration.
     // This does not attest to application progress or authorize promotion.
     bool IsLearnerCommitAcknowledged(uint32_t id) const;
+    // The log index a learner must have acknowledged as committed before it
+    // can be added as a voter; 0 when there is none yet.
+    uint64_t LearnerPromotionBoundary() const;
     // Register or remove a local peer endpoint on any Raft role. This changes
     // only this instance's transport targets; it does not change voter
     // membership or persist/distribute the endpoint. A registered nonvoter
