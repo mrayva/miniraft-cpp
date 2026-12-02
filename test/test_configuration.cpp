@@ -2329,6 +2329,97 @@ void test_transfer_between_voters_of_stable_configuration(void**) {
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
+// Election priority, as in NuRaft: a leader yields to a reachable voter of
+// higher priority, never to a learner or an unreachable voter, and that voter
+// does not yield on, since leadership moves only to higher priorities.
+void test_leader_yields_to_higher_priority_voter(void**) {
+#ifdef __linux__
+    {
+        TRaft::TLogLimits invalid;
+        invalid.ElectionPriority = {{2, 0}};
+        Reject([&] { invalid.ValidateTiming(); });
+    }
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-priority-yield-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    {
+        std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
+        bool voterReachable = false;
+        auto endpoint = [&](uint32_t to) {
+            auto result = std::make_shared<TEndpoint>();
+            result->Route = [&queue, &voterReachable, to](auto message) {
+                if (to == 3 && !voterReachable) return;
+                queue.emplace_back(to, std::move(message));
+            };
+            return result;
+        };
+        TRaft::TLogLimits limits;
+        limits.ElectionPriority = {{3, 5}, {2, 9}};  // 2 is a learner.
+        auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+        auto voterState = std::make_shared<TDurableState>((dir / "raft").string(), 3);
+        auto learnerState = std::make_shared<TDurableState>((dir / "raft").string(), 2);
+        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2}, limits);
+        TRaft voter(voterState, 3, {{1, endpoint(1)}, {2, endpoint(2)}}, {2}, limits);
+        TRaft learner(learnerState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2}, limits);
+        for (auto* raft : {&leader, &voter, &learner}) raft->SetLocalApplicationSnapshotInstallSupport(true);
+
+        ITimeSource::Time now{};
+        auto deliverAll = [&] {
+            while (!queue.empty()) {
+                auto [to, message] = std::move(queue.front());
+                queue.pop_front();
+                if (to == 3 && !voterReachable) continue;
+                (to == 1 ? leader : to == 2 ? learner : voter).Process(now, std::move(message));
+            }
+        };
+        // Node 1 wins while node 3 is unreachable: it needs 3's vote, so let
+        // 3 vote, then cut it off again.
+        voterReachable = true;
+        now = ITimeSource::Time{} + std::chrono::seconds(20);
+        for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
+        assert_true(leader.CurrentStateName() == EState::LEADER);
+        voterReachable = false;
+
+        // Unreachable for two yield attempts (one per election timeout),
+        // shorter than the leadership expiration: no yield.
+        for (int i = 1; i <= 24; ++i) {
+            now += std::chrono::milliseconds(500);
+            leader.ProcessTimeout(now);
+            deliverAll();
+        }
+        assert_true(leader.CurrentStateName() == EState::LEADER);
+        assert_false(leader.IsDrainingForTransfer());
+
+        // Reachable: the leader yields to 3 within a few election timeouts.
+        voterReachable = true;
+        for (int i = 1; i <= 80 && leader.CurrentStateName() == EState::LEADER; ++i) {
+            now += std::chrono::milliseconds(500);
+            leader.ProcessTimeout(now);
+            deliverAll();
+        }
+        assert_true(leader.CurrentStateName() == EState::FOLLOWER);
+        for (int i = 0; i < 3 && voter.CurrentStateName() != EState::LEADER; ++i) {
+            voter.ProcessTimeout(now);
+            deliverAll();
+        }
+        assert_true(voter.CurrentStateName() == EState::LEADER);
+        assert_true(learner.CurrentStateName() != EState::LEADER);
+
+        // Node 3 has the highest voter priority: it keeps leading.
+        const auto term = voterState->CurrentTerm;
+        for (int i = 1; i <= 60; ++i) {
+            now += std::chrono::milliseconds(500);
+            voter.ProcessTimeout(now);
+            leader.ProcessTimeout(now);
+            deliverAll();
+        }
+        assert_true(voter.CurrentStateName() == EState::LEADER);
+        assert_int_equal(voterState->CurrentTerm, term);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+#endif
+}
 void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-rejoin-after-compaction-" +
@@ -8015,6 +8106,7 @@ int main() {
         cmocka_unit_test(test_learner_promotion_ready_under_steady_writes),
         cmocka_unit_test(test_transfer_drains_writes_until_target_catches_up),
         cmocka_unit_test(test_transfer_between_voters_of_stable_configuration),
+        cmocka_unit_test(test_leader_yields_to_higher_priority_voter),
         cmocka_unit_test(test_removed_member_rejoins_from_fresh_snapshot_after_compaction),
         cmocka_unit_test(test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin),
         cmocka_unit_test(test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap),

@@ -45,6 +45,10 @@ With `SIM_TRANSFERS=1`, on about 1% of steps every leader hands leadership
 to a random other voter (`TRaft::TransferLeadership`), draining writes first
 when the target is behind.
 
+With `SIM_PRIORITY=1`, every node gets an election priority from 1 to 3
+(`TLogLimits::ElectionPriority`), and after converging a cluster must move
+leadership to a voter of the highest priority within 10 simulated seconds.
+
 With `SIM_CLIENTS=1`, leaders receive client writes and consistent reads
 through `TRequestProcessor`, as a server passes them on, instead of entries
 appended directly. Writes go to the leader of the newest term; a node that

@@ -10,6 +10,22 @@ stable configuration, with nothing uncommitted
 (`test_transfer_between_voters_of_stable_configuration`). The simulation's
 `SIM_TRANSFERS=1` mode has leaders hand leadership to random voters.
 
+Election priority, as in NuRaft, uses this transfer.
+`TLogLimits::ElectionPriority` maps node ids to priorities from 1 to 1000 (a
+node absent from it has priority 1); every node must be given the same map. A
+follower adds up to one election timeout to its election deadline, in
+proportion to how far its priority is below the highest among the voters, so
+the highest-priority reachable voter usually campaigns first. A leader waits
+one election timeout after winning, then, at most once per election timeout,
+yields to the highest-priority voter of its committed stable configuration
+that has a strictly higher priority than its own and answered AppendEntries
+within the last election timeout; it never yields to a learner, and since
+yields only go up, leadership cannot bounce between nodes
+(`test_leader_yields_to_higher_priority_voter`). The simulation's
+`SIM_PRIORITY=1` mode gives each node a priority from 1 to 3 and requires a
+healed cluster to reach a leader of the highest voter priority within 10
+simulated seconds.
+
 `TRaft::ProposeJointConfiguration(newVoters)` may now exclude the current
 leader. The leader remains active under the joint quorum until that entry
 commits. To finish a transition that removes it, call

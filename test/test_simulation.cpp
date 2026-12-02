@@ -24,7 +24,8 @@
 // SIM_STEPS (default 2000), SIM_VERBOSE=1 prints the action trace of every
 // seed, SIM_GROUP_COMMIT=1 enables leader group commit, SIM_CLIENTS=1 sends
 // client requests through the request processor, SIM_TRANSFERS=1 makes
-// leaders hand leadership to random voters. Safety violations always fail the test. A cluster that does not
+// leaders hand leadership to random voters, SIM_PRIORITY=1 gives nodes
+// election priorities. Safety violations always fail the test. A cluster that does not
 // recover is reported, and fails the test with SIM_STRICT_LIVENESS=1 (set in
 // CI). Seeds that found bugs since fixed always run, and must recover. A
 // failure prints the seed and the last actions; rerun it with
@@ -222,6 +223,8 @@ struct TSimulation {
     std::array<double, NodeCount + 1> ClockRate{};
     // With SIM_TRANSFERS=1 leaders also hand leadership to a random voter.
     bool Transfers = false;
+    // With SIM_PRIORITY=1 every node has an election priority from 1 to 3.
+    std::map<uint32_t, uint32_t> Priorities;
     struct TRequest {
         bool Write = false;
         uint64_t Operation = 0;
@@ -246,6 +249,11 @@ struct TSimulation {
         Client = std::make_shared<TClient>();
         Client->Simulation = this;
         ClockRate.fill(1.0);
+        if (EnvNumber("SIM_PRIORITY", 0) != 0) {
+            std::mt19937_64 priorities(seed ^ 0x9e37'79b9);
+            for (uint32_t id = 1; id <= NodeCount; ++id)
+                Priorities[id] = 1 + std::uniform_int_distribution<uint32_t>(0, 2)(priorities);
+        }
         if (EnvNumber("SIM_CLOCK_SKEW", 0) != 0) {
             std::mt19937_64 clocks(seed ^ 0x5eed'c10c);
             for (uint32_t id = 1; id <= NodeCount; ++id)
@@ -296,6 +304,7 @@ struct TSimulation {
     TRaft::TLogLimits Limits() const {
         TRaft::TLogLimits limits;
         limits.GroupCommit = GroupCommit;
+        limits.ElectionPriority = Priorities;
         limits.ElectionTimeout = std::chrono::milliseconds(300);
         limits.HeartbeatInterval = std::chrono::milliseconds(150);
         limits.RpcTimeout = std::chrono::milliseconds(600);
@@ -826,6 +835,30 @@ struct TSimulation {
         }
     }
 
+    // With priorities, a healed cluster must also move leadership to a
+    // voter of the highest priority within 10 simulated seconds.
+    void ConvergeOnPriority() {
+        auto topLeader = [&] {
+            for (auto id : Leaders()) {
+                uint32_t highest = 0;
+                for (auto voter : Nodes[id].Raft->GetVoterIds()) highest = std::max(highest, Priorities[voter]);
+                if (Priorities[id] == highest) return true;
+            }
+            return false;
+        };
+        if (topLeader()) { ++Stats["converged under a top-priority leader"]; return; }
+        const auto deadline = Now + std::chrono::seconds(10);
+        while (Now < deadline && Checker.Failure.empty()) {
+            ++Step;
+            HealthyTick();
+            if (topLeader()) { ++Stats["moved to a top-priority leader"]; return; }
+        }
+        if (Checker.Failure.empty()) {
+            Checker.LivenessOnly = true;
+            Checker.Fail("no leader of the highest voter priority within 10 s after converging");
+        }
+    }
+
     // Heal everything, restart every node and require a new entry to reach
     // every node's application within a bounded simulated time.
     void Converge() {
@@ -872,6 +905,7 @@ struct TSimulation {
                         if (x != y) Checker.Fail("n1 and n" + std::to_string(id) + " applied different histories");
                     }
                 Note("converged at index " + std::to_string(finalIndex));
+                if (!Priorities.empty()) ConvergeOnPriority();
                 return;
             }
         }

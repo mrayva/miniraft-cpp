@@ -1787,6 +1787,9 @@ void TRaft::TLogLimits::ValidateTiming() const {
         LeadershipExpiration > std::chrono::duration_cast<std::chrono::milliseconds>(
             ITimeSource::Time::duration::max()))
         throw std::invalid_argument("Leadership expiration must exceed the heartbeat interval");
+    for (const auto& [id, priority] : ElectionPriority)
+        if (!id || !priority || priority > 1000)
+            throw std::invalid_argument("Election priorities must be between 1 and 1000");
 }
 
 TRaft::TRaft(std::shared_ptr<IState> state, int node, const TNodeDict& nodes,
@@ -3382,6 +3385,7 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
     // by an in-memory transport at this tick is valid fresh quorum activity.
     ExpireLeadership(now);
     ProgressDrainingTransfer(now);
+    MaybeYieldToHigherPriority(now);
 }
 
 bool TRaft::HasRecentLeadershipQuorum(ITimeSource::Time now) const {
@@ -3750,7 +3754,54 @@ void TRaft::ProcessTimeout(ITimeSource::Time now) {
 
 ITimeSource::Time TRaft::MakeElection(ITimeSource::Time now) {
     uint64_t delta = (uint64_t)((1.0 + (double)rand_(&Seed) / (double)UINT_MAX) * LogLimits.ElectionTimeout.count());
+    if (!LogLimits.ElectionPriority.empty()) {
+        // A lower-priority node waits up to one more election timeout, so the
+        // highest-priority reachable voter usually campaigns first.
+        uint32_t highest = PriorityOf(Id);
+        for (auto voter : Voters) highest = std::max(highest, PriorityOf(voter));
+        delta += uint64_t(LogLimits.ElectionTimeout.count()) * (highest - PriorityOf(Id)) / highest;
+    }
     return now + std::chrono::milliseconds(delta);
+}
+
+uint32_t TRaft::PriorityOf(uint32_t id) const {
+    const auto found = LogLimits.ElectionPriority.find(id);
+    return found == LogLimits.ElectionPriority.end() ? 1 : found->second;
+}
+
+void TRaft::MaybeYieldToHigherPriority(ITimeSource::Time now) {
+    if (LogLimits.ElectionPriority.empty() || StateName != EState::LEADER ||
+        VolatileState->DrainingTransfer || VolatileState->LeadershipTransfer)
+        return;
+    // Settle for one election timeout after winning, then try at most once
+    // per election timeout: each attempt may pause writes while it drains.
+    if (!VolatileState->PriorityYieldDue) {
+        VolatileState->PriorityYieldDue = now + LogLimits.ElectionTimeout;
+        return;
+    }
+    if (now < *VolatileState->PriorityYieldDue) return;
+    VolatileState->PriorityYieldDue = now + LogLimits.ElectionTimeout;
+    if (!Configuration || Configuration->Committed.IsJoint() || Configuration->HasUncommittedConfiguration())
+        return;
+    // The highest-priority voter that answered within an election timeout
+    // (it answers every heartbeat while reachable); ties go to the lower id.
+    // Only a strictly higher priority, so leadership cannot bounce. A drain
+    // toward an unreachable voter would pause writes for nothing.
+    uint32_t best = 0;
+    for (auto voter : Configuration->Committed.OldVoters()) {
+        if (voter == Id || PriorityOf(voter) <= PriorityOf(Id)) continue;
+        const auto answered = VolatileState->AppendSuccessTime.find(voter);
+        if (answered == VolatileState->AppendSuccessTime.end() ||
+            (now > answered->second && now - answered->second >= LogLimits.ElectionTimeout))
+            continue;
+        if (!best || PriorityOf(voter) > PriorityOf(best)) best = voter;
+    }
+    if (!best) return;
+    try {
+        TransferLeadership(best, now);
+    } catch (const std::exception&) {
+        // Not allowed yet (for example nothing committed in this term).
+    }
 }
 
 bool TRaft::AppendLeaderNoopIfNeeded() {

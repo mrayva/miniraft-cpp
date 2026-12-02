@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -616,6 +617,8 @@ struct TVolatileState {
         ITimeSource::Time Deadline{};
     };
     std::optional<TDrainingTransfer> DrainingTransfer;
+    // When this leader may next yield to a higher-priority voter.
+    std::optional<ITimeSource::Time> PriorityYieldDue;
     // A follower may compact only after the current leader certifies that all
     // active voters support snapshot installation. The zero-index baseline
     // needs a separate marker because its configuration index cannot encode it.
@@ -750,6 +753,13 @@ public:
         // sync. Unset means off when driving TRaft directly, and on under
         // TRaftServer. A caller enabling it must call FlushLog().
         std::optional<bool> GroupCommit;
+        // Election priority by node id, as in NuRaft; a node absent here has
+        // priority 1, and every node must be given the same map. A follower
+        // waits longer before campaigning the further its priority is below
+        // the highest among the voters, and a leader yields to a reachable,
+        // higher-priority voter of a committed stable configuration through
+        // TransferLeadership. Priorities must be positive.
+        std::map<uint32_t, uint32_t> ElectionPriority;
         // The default budget is shared by Raft instances in this process.
         // A custom budget sets the Raft snapshot-local limit; process-root
         // category limits still apply to its reservations. The advertised
@@ -999,6 +1009,8 @@ private:
     bool CheckTransferTarget(uint32_t target) const;
     void HandOverLeadership(uint32_t target, ITimeSource::Time now);
     void ProgressDrainingTransfer(ITimeSource::Time now);
+    uint32_t PriorityOf(uint32_t id) const;
+    void MaybeYieldToHigherPriority(ITimeSource::Time now);
     void CandidateTimeout(ITimeSource::Time now);
     void FollowerTimeout(ITimeSource::Time now);
     std::optional<ITimeSource::Time> LatestLeadershipQuorumResponse(ITimeSource::Time now) const;
