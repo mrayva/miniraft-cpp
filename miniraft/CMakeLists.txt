@@ -9,6 +9,8 @@ add_library(miniraft
     snapshot.cpp
     configuration.cpp
     compaction_certificate.cpp
+    membership_target.cpp
+    membership_reconciler.cpp
 )
 
 target_include_directories(miniraft PUBLIC
@@ -42,6 +44,8 @@ install(FILES
     idempotent_client.h
     configuration.h
     compaction_certificate.h
+    membership_target.h
+    membership_reconciler.h
     raft.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/miniraft
 )

@@ -1,0 +1,36 @@
+#pragma once
+
+// A replicated membership target (docs/membership-admin-api-design.md): the
+// voter set the cluster should converge to, endpoints for nodes it adds, and
+// ids whose endpoints replicas drop once a stable configuration without them
+// commits. It is Raft metadata in a control log entry, never reaches the
+// application, and changes no quorum by itself: the leader reconciles towards
+// the newest committed target through the ordinary joint-consensus calls.
+
+#include "messages.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct TMembershipEndpoint {
+    uint32_t Id = 0;
+    std::string Address;  // Opaque to Raft; the server's endpoint factory reads it.
+    bool operator==(const TMembershipEndpoint&) const = default;
+};
+
+struct TMembershipTarget {
+    static constexpr uint32_t Version = 1;
+    static constexpr size_t MaxMembers = 1024;
+    static constexpr size_t MaxAddressBytes = 256;
+    std::vector<uint32_t> Voters;               // Sorted, distinct, nonzero, nonempty.
+    std::vector<TMembershipEndpoint> Endpoints; // Sorted by id, distinct.
+    std::vector<uint32_t> Retire;               // Sorted, distinct, disjoint from Voters.
+    bool operator==(const TMembershipTarget&) const = default;
+};
+
+// Throws std::invalid_argument for a target that breaks the rules above.
+void ValidateMembershipTarget(const TMembershipTarget& target);
+TMessageHolder<TLogEntry> EncodeMembershipTargetLogEntry(const TMembershipTarget& target, uint64_t term);
+// Throws std::invalid_argument for a malformed or corrupted entry.
+TMembershipTarget DecodeMembershipTargetLogEntry(TMessageHolder<TLogEntry> entry);

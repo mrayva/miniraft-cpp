@@ -3,6 +3,7 @@
 #include "configuration.h"
 #include "idempotency.h"
 #include "compaction_certificate.h"
+#include "membership_target.h"
 #include "snapshot_codec.h"
 #include <array>
 #include <climits>
@@ -1310,6 +1311,8 @@ void TDurableState::ValidateTrustedLegacyVoterHistory(const std::vector<uint32_t
             (void)DecodeIdempotencyControlLogEntry(entry);
         } else if (entry->Flags == TLogEntry::ECompactionCertificate) {
             (void)DecodeCompactionCertificateLogEntry(entry);
+        } else if (entry->Flags == TLogEntry::EMembershipTarget) {
+            (void)DecodeMembershipTargetLogEntry(entry);
         } else if (entry->Flags != TLogEntry::ENone && entry->Flags != TLogEntry::EStub) {
             throw std::invalid_argument("Legacy log contains unsupported entry flags");
         }
@@ -1440,6 +1443,8 @@ TLegacyDiskStateMigrationInfo InspectLegacyDiskState(const IState& source, uint3
             (void)DecodeIdempotencyControlLogEntry(entry);
         } else if (entry->Flags == TLogEntry::ECompactionCertificate) {
             (void)DecodeCompactionCertificateLogEntry(entry);
+        } else if (entry->Flags == TLogEntry::EMembershipTarget) {
+            (void)DecodeMembershipTargetLogEntry(entry);
         } else if (entry->Flags != TLogEntry::ENone && entry->Flags != TLogEntry::EStub) {
             throw std::invalid_argument("Legacy log contains unsupported entry flags");
         }

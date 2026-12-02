@@ -22,6 +22,7 @@
 #include "configuration.h"
 #include "idempotency.h"
 #include "compaction_certificate.h"
+#include "membership_target.h"
 
 struct INode {
     virtual ~INode() = default;
@@ -600,6 +601,7 @@ struct TVolatileState {
         bool JointConsensus = false, JointElectionFence = false;
         bool IdempotentLogEntries = false;
         bool IdempotencyControlEntries = false;
+        bool MembershipTargets = false;
     };
     std::unordered_map<uint32_t, TPeerCapabilities> PeerCapabilities;
     struct TLeadershipTransfer {
@@ -835,6 +837,17 @@ public:
         LocalApplicationSnapshotInstallSupport = supported;
     }
     bool CanAppendIdempotentLogEntries() const;
+    // Every current member advertised membership target support in this term.
+    bool CanAppendMembershipTargets() const;
+    // Leader only: append a membership target entry (membership_target.h).
+    // Every target voter must be a known peer, this node, or listed in the
+    // target's endpoints. Returns the entry's index.
+    uint64_t ProposeMembershipTarget(const TMembershipTarget& target);
+    // The newest committed membership target, with its index. It is found in
+    // the retained log and then remembered by this object, also after
+    // compaction; a restart from a snapshot that covers it loses it until
+    // snapshots carry targets.
+    std::optional<std::pair<uint64_t, TMembershipTarget>> GetCommittedMembershipTarget() const;
     bool CanAppendIdempotencyControlEntries() const;
     // Start a joint-consensus transition. Every newly added voter must already
     // be staged as a learner and have acknowledged this leader's committed
@@ -1009,6 +1022,9 @@ private:
     bool CheckTransferTarget(uint32_t target) const;
     void HandOverLeadership(uint32_t target, ITimeSource::Time now);
     void ProgressDrainingTransfer(ITimeSource::Time now);
+    // Committed entries never change: scan only past what was scanned.
+    mutable uint64_t MembershipTargetScannedThrough = 0;
+    mutable std::optional<std::pair<uint64_t, TMembershipTarget>> CommittedMembershipTarget;
     uint32_t PriorityOf(uint32_t id) const;
     void MaybeYieldToHigherPriority(ITimeSource::Time now);
     void CandidateTimeout(ITimeSource::Time now);

@@ -1,3 +1,5 @@
+#include <miniraft/membership_reconciler.h>
+#include <miniraft/membership_target.h>
 #include <miniraft/configuration.h>
 #include <miniraft/durable.h>
 #include <miniraft/raft.h>
@@ -2415,6 +2417,110 @@ void test_leader_yields_to_higher_priority_voter(void**) {
         }
         assert_true(voter.CurrentStateName() == EState::LEADER);
         assert_int_equal(voterState->CurrentTerm, term);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+#endif
+}
+// A membership target entry round-trips, rejects corruption and invalid
+// targets, and is never a plain application entry.
+void test_membership_target_entry_encoding(void**) {
+    TMembershipTarget target;
+    target.Voters = {1, 2, 4};
+    target.Endpoints = {{4, "10.0.0.4:7004"}};
+    target.Retire = {3};
+    auto entry = EncodeMembershipTargetLogEntry(target, 7);
+    assert_int_equal(entry->Flags, TLogEntry::EMembershipTarget);
+    assert_int_equal(entry->Term, 7);
+    assert_true(DecodeMembershipTargetLogEntry(entry) == target);
+
+    auto corrupted = EncodeMembershipTargetLogEntry(target, 7);
+    corrupted->Data[6] ^= 1;
+    Reject([&] { (void)DecodeMembershipTargetLogEntry(corrupted); });
+    auto plain = EncodeMembershipTargetLogEntry(target, 7);
+    plain->Flags = TLogEntry::ENone;
+    Reject([&] { (void)DecodeMembershipTargetLogEntry(plain); });
+
+    for (auto invalid : {TMembershipTarget{}, TMembershipTarget{{2, 1}, {}, {}},
+            TMembershipTarget{{1, 2}, {}, {2}}, TMembershipTarget{{1}, {{2, ""}}, {}},
+            TMembershipTarget{{1}, {{2, std::string(257, 'a')}}, {}},
+            TMembershipTarget{{1}, {{3, "a"}, {2, "b"}}, {}}})
+        Reject([&] { ValidateMembershipTarget(invalid); });
+}
+
+// A leader proposes a membership target only once every member advertised
+// support this term, and only for voters it knows or that come with an
+// endpoint. The committed target reaches every replica, and the library
+// reconciler drives the cluster to it: here, learner 2 becomes a voter.
+void test_committed_membership_target_is_reconciled(void**) {
+#ifdef __linux__
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-membership-target-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    {
+        std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
+        auto endpoint = [&](uint32_t to) {
+            auto result = std::make_shared<TEndpoint>();
+            result->Route = [&queue, to](auto message) { queue.emplace_back(to, std::move(message)); };
+            return result;
+        };
+        auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+        auto voterState = std::make_shared<TDurableState>((dir / "raft").string(), 3);
+        auto learnerState = std::make_shared<TDurableState>((dir / "raft").string(), 2);
+        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2});
+        TRaft voter(voterState, 3, {{1, endpoint(1)}, {2, endpoint(2)}}, {2});
+        TRaft learner(learnerState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2});
+        for (auto* raft : {&leader, &voter, &learner}) raft->SetLocalApplicationSnapshotInstallSupport(true);
+
+        ITimeSource::Time now{};
+        auto deliverAll = [&] {
+            while (!queue.empty()) {
+                auto [to, message] = std::move(queue.front());
+                queue.pop_front();
+                (to == 1 ? leader : to == 2 ? learner : voter).Process(now, std::move(message));
+            }
+        };
+        auto tick = [&] {
+            now += std::chrono::milliseconds(500);
+            leader.ProcessTimeout(now);
+            deliverAll();
+        };
+        now = ITimeSource::Time{} + std::chrono::seconds(20);
+        assert_false(leader.CanAppendMembershipTargets());
+        for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
+        assert_true(leader.CurrentStateName() == EState::LEADER);
+        TMembershipTarget target;
+        target.Voters = {1, 2, 3};
+        for (int i = 0; i < 4; ++i) tick();
+        assert_true(leader.CanAppendMembershipTargets());
+        // A member without a support answer in this term blocks the entry,
+        // until its next answer.
+        const_cast<TVolatileState*>(leader.GetVolatileState())->PeerCapabilities.erase(2);
+        assert_false(leader.CanAppendMembershipTargets());
+        Reject([&] { leader.ProposeMembershipTarget(target); });
+        for (int i = 0; i < 4; ++i) tick();
+        assert_true(leader.CanAppendMembershipTargets());
+
+        Reject([&] { leader.ProposeMembershipTarget(TMembershipTarget{{1, 2, 3, 9}, {}, {}}); });
+        Reject([&] { voter.ProposeMembershipTarget(target); });  // Not the leader.
+        const auto index = leader.ProposeMembershipTarget(target);
+        // The follower learns the commit index with the next heartbeat.
+        for (int i = 0; i < 8; ++i) tick();
+        const auto onLeader = leader.GetCommittedMembershipTarget();
+        assert_true(onLeader && onLeader->first == index && onLeader->second == target);
+        const auto onVoter = voter.GetCommittedMembershipTarget();
+        assert_true(onVoter && onVoter->first == index && onVoter->second == target);
+
+        // The reconciler proposes the joint configuration, finalizes it, and
+        // reports the target active.
+        std::string status;
+        for (int i = 0; i < 40 && status != "voters 1,2,3 active"; ++i) {
+            status = ReconcileMembershipStep(leader, onLeader->second.Voters, now);
+            tick();
+        }
+        assert_string_equal(status.c_str(), "voters 1,2,3 active");
+        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        assert_true(learner.IsVoter(2));
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -8107,6 +8213,8 @@ int main() {
         cmocka_unit_test(test_transfer_drains_writes_until_target_catches_up),
         cmocka_unit_test(test_transfer_between_voters_of_stable_configuration),
         cmocka_unit_test(test_leader_yields_to_higher_priority_voter),
+        cmocka_unit_test(test_membership_target_entry_encoding),
+        cmocka_unit_test(test_committed_membership_target_is_reconciled),
         cmocka_unit_test(test_removed_member_rejoins_from_fresh_snapshot_after_compaction),
         cmocka_unit_test(test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin),
         cmocka_unit_test(test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap),

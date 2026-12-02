@@ -41,6 +41,7 @@ uint32_t LocalAppendCapabilityBits(const IState& state, bool idempotentLogSuppor
         TAppendEntriesResponse::SupportsJointElectionFence |
         (idempotentLogSupport ? TAppendEntriesResponse::SupportsIdempotentLogEntries : 0u) |
         (idempotentLogSupport ? TAppendEntriesResponse::SupportsIdempotencyControlEntries : 0u) |
+        TAppendEntriesResponse::SupportsMembershipTargets |
         (applicationSnapshotInstallSupport
             ? TAppendEntriesResponse::SupportsApplicationSnapshotInstall : 0u);
 }
@@ -2396,6 +2397,8 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
             message->Padding & TAppendEntriesResponse::SupportsIdempotentLogEntries;
         capabilities.IdempotencyControlEntries =
             message->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries;
+        capabilities.MembershipTargets =
+            message->Padding & TAppendEntriesResponse::SupportsMembershipTargets;
     }
     const auto acknowledgedLeaderCommit = request->LeaderCommit;
     const auto requestPrevIndex = request->PrevIndex;
@@ -3179,6 +3182,11 @@ bool TRaft::ValidateAppendConfiguration(TMessageHolder<TAppendEntriesRequest> me
             catch (const std::exception&) { return false; }
             continue;
         }
+        if (entry->Flags == TLogEntry::EMembershipTarget) {
+            try { (void)DecodeMembershipTargetLogEntry(entry); }
+            catch (const std::exception&) { return false; }
+            continue;
+        }
         if (entry->Flags != TLogEntry::ENone && entry->Flags != TLogEntry::EStub &&
             entry->Flags != TLogEntry::EConfiguration)
             return false;
@@ -3867,6 +3875,10 @@ uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
     } else if (entry->Flags == TLogEntry::ECompactionCertificate) {
         // Validated against the term it is about to receive.
         (void)DecodeCompactionCertificateLogEntry(entry);
+    } else if (entry->Flags == TLogEntry::EMembershipTarget) {
+        if (!CanAppendMembershipTargets())
+            throw std::logic_error("Membership targets require support from every member");
+        (void)DecodeMembershipTargetLogEntry(entry);
     } else if (entry->Flags != TLogEntry::ENone) {
         throw TMessageError("Proposed log entry has unsupported flags");
     }
@@ -3941,6 +3953,43 @@ bool TRaft::MembersSupportIdempotentEntries(bool control) const {
             return false;
     }
     return true;
+}
+
+bool TRaft::CanAppendMembershipTargets() const {
+    if (StateName != EState::LEADER) return false;
+    std::vector<uint32_t> members = Voters;
+    members.insert(members.end(), Learners.begin(), Learners.end());
+    for (auto id : members) {
+        if (id == Id) continue;
+        const auto capability = VolatileState->PeerCapabilities.find(id);
+        if (capability == VolatileState->PeerCapabilities.end() ||
+            capability->second.Term != State->CurrentTerm || !capability->second.MembershipTargets)
+            return false;
+    }
+    return true;
+}
+
+uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
+    if (StateName != EState::LEADER) throw std::logic_error("Only a leader can propose a membership target");
+    ValidateMembershipTarget(target);
+    for (auto voter : target.Voters) {
+        const bool listed = std::any_of(target.Endpoints.begin(), target.Endpoints.end(),
+            [&](const TMembershipEndpoint& endpoint) { return endpoint.Id == voter; });
+        if (voter != Id && !Nodes.contains(voter) && !listed)
+            throw std::invalid_argument("Membership target voter " + std::to_string(voter) +
+                " is neither a known peer nor listed with an endpoint");
+    }
+    return Append(EncodeMembershipTargetLogEntry(target, State->CurrentTerm));
+}
+
+std::optional<std::pair<uint64_t, TMembershipTarget>> TRaft::GetCommittedMembershipTarget() const {
+    const auto commit = std::min(VolatileState->CommitIndex, State->LastLogIndex);
+    for (auto index = std::max(MembershipTargetScannedThrough, State->SnapshotIndex) + 1; index <= commit; ++index) {
+        if (State->RetainedLogFlags(int64_t(index)) == TLogEntry::EMembershipTarget)
+            CommittedMembershipTarget = std::make_pair(index, DecodeMembershipTargetLogEntry(State->Get(index)));
+    }
+    MembershipTargetScannedThrough = std::max(MembershipTargetScannedThrough, commit);
+    return CommittedMembershipTarget;
 }
 
 bool TRaft::CanAppendIdempotentLogEntries() const {
@@ -6741,8 +6790,10 @@ void TRequestProcessor::ProcessCommitted() {
             Rsm->LastAppliedIndex = i;
             continue;
         }
-        if (entry->Flags == TLogEntry::EStub || entry->Flags == TLogEntry::ECompactionCertificate) {
-            // Raft metadata: a leader no-op or a compaction certificate.
+        if (entry->Flags == TLogEntry::EStub || entry->Flags == TLogEntry::ECompactionCertificate ||
+            entry->Flags == TLogEntry::EMembershipTarget) {
+            // Raft metadata: a leader no-op, a compaction certificate or a
+            // membership target.
             Rsm->LastAppliedIndex = i;
             continue;
         }

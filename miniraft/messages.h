@@ -68,6 +68,9 @@ struct TLogEntry: public TMessage {
         // Raft metadata recording voters' snapshot-install capabilities; never
         // reaches the application. See compaction_certificate.h.
         ECompactionCertificate = uint64_t(1) << 3,
+        // Raft metadata: a replicated membership target with peer endpoints;
+        // never reaches the application. See membership_target.h.
+        EMembershipTarget = uint64_t(1) << 4,
         // Marks entries consumed by the guarded live membership protocol.
         EConfiguration = uint64_t(1) << 63,
     };
@@ -160,6 +163,10 @@ struct TAppendEntriesResponse: public TMessageEx {
     // configuration is active. Old readers may decode it as a larger limit,
     // still capped by their local snapshot maximum.
     static constexpr uint32_t SupportsJointElectionFence = 1u << 30;
+    // Membership target control entries (membership_target.h). Like the bit
+    // above, it lies above any encoded snapshot size, and older readers decode
+    // it as a larger limit, still capped by their local maximum.
+    static constexpr uint32_t SupportsMembershipTargets = 1u << 29;
     // Application snapshot restore is a separate requirement from the storage
     // backend's ability to adopt the Raft snapshot. This high bit was outside
     // the range emitted by the uint32_t size encoder and is ignored by older
@@ -174,7 +181,7 @@ struct TAppendEntriesResponse: public TMessageEx {
     }
     static constexpr uint64_t DecodeSnapshotMaxBytes(uint32_t padding) {
         return uint64_t((padding & ~(SupportsApplicationSnapshotInstall |
-            SupportsJointElectionFence)) >> SnapshotSizeShift) * SnapshotSizeUnitBytes;
+            SupportsJointElectionFence | SupportsMembershipTargets)) >> SnapshotSizeShift) * SnapshotSizeUnitBytes;
     }
     static constexpr uint64_t DecodeSnapshotMaxBytesOrLegacy(
             uint32_t padding, uint64_t legacyMaxBytes) {

@@ -666,6 +666,13 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
         } catch (const std::exception& ex) {
             std::cerr << "Raft tick: " << ex.what() << "\n";
         }
+        if (MembershipEndpointFactory) {
+            try {
+                co_await FollowMembershipTarget(CurrentTime());
+            } catch (const std::exception& ex) {
+                std::cerr << "Membership target: " << ex.what() << "\n";
+            }
+        }
         // Separate from the Raft work so that a failing tick still flushes what
         // was queued before it failed.
         try {
@@ -680,6 +687,30 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
             std::cerr << "Raft tick: " << ex.what() << "\n";
         }
         co_await Poller.Sleep(sleep);
+    }
+    co_return;
+}
+
+template<typename TSocket>
+NNet::TValueTask<void> TRaftServer<TSocket>::FollowMembershipTarget(ITimeSource::Time now) {
+    const auto target = co_await RunOnRaftWorker([this] { return Raft->GetCommittedMembershipTarget(); });
+    if (!target) co_return;
+    // Endpoints first, on every replica: registration serializes with Raft work
+    // itself. A failure leaves readiness reporting the missing target.
+    for (const auto& endpoint : target->second.Endpoints) {
+        if (endpoint.Id == Raft->GetId() || PeerNodes.contains(endpoint.Id)) continue;
+        try {
+            RegisterPeerTarget(endpoint.Id, MembershipEndpointFactory(endpoint.Id, endpoint.Address));
+        } catch (const std::exception& ex) {
+            std::cerr << "Membership target: cannot register peer " << endpoint.Id << ": " << ex.what() << "\n";
+        }
+    }
+    auto status = co_await RunOnRaftWorker([this, voters = target->second.Voters, now] {
+        return ReconcileMembershipStep(*Raft, voters, now);
+    });
+    if (status != MembershipStatus) {
+        std::cerr << "Membership: " << status << "\n";
+        MembershipStatus = std::move(status);
     }
     co_return;
 }

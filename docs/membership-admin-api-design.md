@@ -151,6 +151,24 @@ leader loss without an operator.
   client instead of the membership file and `SIGUSR1`, and drop `--peer-config`
   rewriting for added nodes.
 
+## Implementation status
+
+Slice 1 (2026-12-02):
+- the `EMembershipTarget` entry (`miniraft/membership_target.h`), accepted by
+  every log validation and recovery path, with capability bit 29
+  (`SupportsMembershipTargets`);
+- `TRaft::ProposeMembershipTarget`, gated on every member's current-term
+  answer, and `GetCommittedMembershipTarget`;
+- `ReconcileMembershipStep` (`miniraft/membership_reconciler.h`), which the KV
+  example now uses;
+- `TRaftServer::SetMembershipEndpointFactory`, which makes the server register
+  a committed target's endpoints and step the reconciler on its timer.
+
+Not yet: the client protocol (`MEMBERSHIP_REQUEST` and `MEMBERSHIP_STATUS`),
+retiring endpoints, carrying the target in snapshots (a node remembers it
+across compaction, but not across a restart from a snapshot that covers it),
+admin authentication, and simulator and KV harness coverage.
+
 ## Decisions (2026-12-02)
 
 - Removed voters stay learners, as today; only the request's explicit

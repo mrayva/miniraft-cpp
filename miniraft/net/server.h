@@ -33,6 +33,7 @@
 #include <miniraft/messages.h>
 #include <miniraft/memory_budget.h>
 #include <miniraft/raft.h>
+#include <miniraft/membership_reconciler.h>
 
 namespace NNet::TDetail {
 // Every registered peer is a replication target, including staged learners
@@ -1135,6 +1136,18 @@ public:
     // communicate with future voters. This does not change quorum membership.
     // Calls must be serialized with the poller loop and Raft work.
     void RegisterPeerTarget(uint32_t id, std::shared_ptr<TNode<TSocket>> node);
+    // Follow replicated membership targets (docs/membership-admin-api-design.md):
+    // on every tick, register the endpoints of the newest committed target
+    // that this replica lacks, building them with the factory, and on the
+    // leader take one reconciliation step towards its voters. Without a
+    // factory, targets are ignored. Set before Serve().
+    using TMembershipEndpointFactory =
+        std::function<std::shared_ptr<TNode<TSocket>>(uint32_t id, const std::string& address)>;
+    void SetMembershipEndpointFactory(TMembershipEndpointFactory factory) {
+        MembershipEndpointFactory = std::move(factory);
+    }
+    // The last reconciliation status, for logs and status requests.
+    std::string GetMembershipStatus() const { return MembershipStatus; }
     // Replace a local transport without changing the peer's Raft role. Active
     // response readers are retired before a reader starts for the new endpoint.
     std::shared_ptr<TNode<TSocket>> ReplacePeerTarget(
@@ -1226,6 +1239,9 @@ private:
         uint64_t bytes);
     NNet::TVoidTask OutboundServe(std::shared_ptr<TNode<TSocket>>);
     NNet::TVoidTask Idle();
+    NNet::TValueTask<void> FollowMembershipTarget(ITimeSource::Time now);
+    TMembershipEndpointFactory MembershipEndpointFactory;
+    std::string MembershipStatus;
     // Group commit: flush staged entries in a worker job queued behind the work
     // already submitted, so that one flush covers all of it.
     void ScheduleFlush() {
