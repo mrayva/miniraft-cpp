@@ -185,11 +185,16 @@ struct TSimulation {
     uint64_t Step = 0;
     std::deque<std::string> Trace;
     bool Verbose = false;
+    // Leader group commit, as TRaftServer enables by default: client entries
+    // are staged in memory and published by a later flush, so a crash can
+    // lose them before they are durable.
+    bool GroupCommit = false;
     std::map<std::string, uint64_t> Stats;
     std::string LastReadiness;
 
     TSimulation(uint64_t seed, const std::filesystem::path& dir)
         : Seed(seed), Rng(seed), Dir(dir), Verbose(EnvNumber("SIM_VERBOSE", 0) != 0)
+        , GroupCommit(EnvNumber("SIM_GROUP_COMMIT", 0) != 0)
     {
         for (uint32_t from = 1; from <= NodeCount; ++from)
             for (uint32_t to = 1; to <= NodeCount; ++to)
@@ -226,8 +231,9 @@ struct TSimulation {
         return peers;
     }
 
-    static TRaft::TLogLimits Limits() {
+    TRaft::TLogLimits Limits() const {
         TRaft::TLogLimits limits;
+        limits.GroupCommit = GroupCommit;
         limits.ElectionTimeout = std::chrono::milliseconds(300);
         limits.HeartbeatInterval = std::chrono::milliseconds(150);
         limits.RpcTimeout = std::chrono::milliseconds(600);
@@ -309,7 +315,21 @@ struct TSimulation {
                 Nodes[id].Raft->ProcessTimeout(Now);
                 Nodes[id].Processor->ProcessCommitted();
             });
+            // TRaftServer flushes staged entries on its timer as well.
+            if (GroupCommit && Nodes[id].Up) Flush(id);
         }
+    }
+
+    // TRaftServer's FlushStagedEntries: publish staged entries, then let the
+    // leader advance its commit index.
+    void Flush(uint32_t id) {
+        auto& node = Nodes[id];
+        if (!node.Raft->HasStagedEntries() && node.Raft->CurrentStateName() != EState::LEADER) return;
+        if (node.Raft->HasStagedEntries()) ++Stats["flushes"];
+        Guard(id, "FlushLog", [&] {
+            node.Raft->FlushLog();
+            node.Processor->ProcessCommitted();
+        });
     }
 
     std::vector<uint32_t> Leaders() {
@@ -550,6 +570,12 @@ struct TSimulation {
     }
 
     void RandomStep() {
+        // Only with group commit, so other schedules stay as they were.
+        if (GroupCommit && Chance(0.15)) {
+            const uint32_t id = Random(NodeCount) + 1;
+            if (Nodes[id].Up) Flush(id);
+            return;
+        }
         const auto roll = Random(1000);
         if (roll < 450) {
             if (!Network.empty()) Deliver(Random(Network.size()));
@@ -574,6 +600,10 @@ struct TSimulation {
             if (up.size() > 3) {
                 const auto id = up[Random(up.size())];
                 Note("crash n" + std::to_string(id));
+                if (Nodes[id].Raft->HasStagedEntries()) {
+                    ++Stats["crashes losing staged entries"];
+                    Stats["staged entries lost"] += Nodes[id].State->LastLogIndex - Nodes[id].State->DurableIndex();
+                }
                 Stop(id);
                 ++Stats["crashes"];
             }
