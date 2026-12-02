@@ -101,8 +101,9 @@ is separate from hosted GitHub Actions results.
   snapshots every 50 entries.
 * The election, replication and joint-consensus rules adopted after the
   simulation fixes are model-checked: a TLA+ model of them satisfies election
-  safety, committed-entry durability and leader completeness over its whole
-  state space for four servers ([formal model](../formal/README.md)).
+  safety, log matching, committed-entry durability and leader completeness
+  over its whole state space for four servers, with and without snapshot
+  installation ([formal model](../formal/README.md)).
 * Parsers of peer-controlled bytes are fuzzed: snapshot images, configuration
   entries, network frames and InstallSnapshot requests into a follower in
   several membership states, with libFuzzer under ASan and UBSan in CI; no

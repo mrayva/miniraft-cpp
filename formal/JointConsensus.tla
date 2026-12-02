@@ -11,7 +11,9 @@
 (*  - a joint entry needs majorities of both voter sets.                   *)
 (* RPCs are atomic steps between two servers, which keeps the state space  *)
 (* small while still interleaving elections, replication and changes.      *)
-(* Snapshots are not modelled.                                             *)
+(* With Snapshots, servers compact their committed prefix and a leader      *)
+(* sends it as a snapshot, accepted by the rules miniraft uses for a        *)
+(* covered pending configuration entry (docs/simulation.md).               *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -21,12 +23,14 @@ CONSTANTS
     Targets,      \* Voter sets a leader may propose.
     MaxTerm,      \* Bounds for model checking.
     MaxLogLen,
+    Snapshots,    \* TRUE to model compaction and InstallSnapshot.
     Nil
 
 VARIABLES currentTerm, votedFor, role, log, commitIndex, votesGranted,
-          committed   \* History: every entry ever committed, by index.
+          committed,  \* History: every entry ever committed, by index.
+          snapIndex   \* Entries 1..snapIndex[i] form server i's snapshot.
 
-vars == <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed>>
+vars == <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, snapIndex>>
 
 \* Entries: [term, kind \in {"data", "joint", "stable"}, old, new].
 DataEntry(t) == [term |-> t, kind |-> "data", old |-> {}, new |-> {}]
@@ -58,6 +62,7 @@ Init ==
     /\ commitIndex = [i \in Server |-> 0]
     /\ votesGranted = [i \in Server |-> {}]
     /\ committed = [n \in 1..MaxLogLen |-> Nil]
+    /\ snapIndex = [i \in Server |-> 0]
 
 \* Only servers in their own latest configuration campaign.
 Timeout(i) ==
@@ -68,7 +73,7 @@ Timeout(i) ==
     /\ votedFor' = [votedFor EXCEPT ![i] = i]
     /\ role' = [role EXCEPT ![i] = "candidate"]
     /\ votesGranted' = [votesGranted EXCEPT ![i] = {i}]
-    /\ UNCHANGED <<log, commitIndex, committed>>
+    /\ UNCHANGED <<log, commitIndex, committed, snapIndex>>
 
 \* Any server answers, adopting a newer term; it grants one vote per term to
 \* an up-to-date log, whatever its own role.
@@ -83,20 +88,20 @@ RequestVote(i, j) ==
           /\ votedFor' = [votedFor EXCEPT ![j] = IF grant THEN i ELSE voted]
           /\ role' = [role EXCEPT ![j] = IF newer THEN "follower" ELSE role[j]]
           /\ votesGranted' = [votesGranted EXCEPT ![i] = IF grant THEN @ \cup {j} ELSE @]
-    /\ UNCHANGED <<log, commitIndex, committed>>
+    /\ UNCHANGED <<log, commitIndex, committed, snapIndex>>
 
 \* A candidate counts votes against its own latest configuration.
 BecomeLeader(i) ==
     /\ role[i] = "candidate"
     /\ Quorum(Config(i), votesGranted[i])
     /\ role' = [role EXCEPT ![i] = "leader"]
-    /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, votesGranted, committed>>
+    /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, votesGranted, committed, snapIndex>>
 
 LeaderAppend(i, e) ==
     /\ role[i] = "leader"
     /\ Len(log[i]) < MaxLogLen
     /\ log' = [log EXCEPT ![i] = Append(@, e)]
-    /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votesGranted, committed>>
+    /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votesGranted, committed, snapIndex>>
 
 ClientRequest(i) == LeaderAppend(i, DataEntry(currentTerm[i]))
 
@@ -122,7 +127,7 @@ AppendEntries(i, j) ==
     /\ role[i] = "leader"
     /\ i # j
     /\ currentTerm[j] <= currentTerm[i]
-    /\ \E prev \in 0..Len(log[i]) :
+    /\ \E prev \in snapIndex[i]..Len(log[i]) :
         /\ prev <= Len(log[j])
         /\ IF prev = 0 THEN TRUE ELSE log[j][prev].term = log[i][prev].term
         /\ \E last \in prev..Len(log[i]) :
@@ -138,7 +143,7 @@ AppendEntries(i, j) ==
     /\ currentTerm' = [currentTerm EXCEPT ![j] = currentTerm[i]]
     /\ role' = [role EXCEPT ![j] = "follower"]
     /\ votedFor' = [votedFor EXCEPT ![j] = IF currentTerm[j] < currentTerm[i] THEN Nil ELSE @]
-    /\ UNCHANGED <<votesGranted, committed>>
+    /\ UNCHANGED <<votesGranted, committed, snapIndex>>
 
 \* The leader commits its own-term entries acknowledged by a quorum of its own
 \* latest configuration.
@@ -150,13 +155,53 @@ AdvanceCommit(i) ==
         /\ commitIndex' = [commitIndex EXCEPT ![i] = n]
         /\ committed' = [k \in 1..MaxLogLen |->
              IF k <= n /\ committed[k] = Nil THEN log[i][k] ELSE committed[k]]
-    /\ UNCHANGED <<currentTerm, votedFor, role, log, votesGranted>>
+    /\ UNCHANGED <<currentTerm, votedFor, role, log, votesGranted, snapIndex>>
+
+\* A server compacts part of its committed prefix into its snapshot.
+Compact(i) ==
+    /\ Snapshots
+    /\ \E k \in (snapIndex[i] + 1)..commitIndex[i] :
+        snapIndex' = [snapIndex EXCEPT ![i] = k]
+    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed>>
+
+\* The receiver's latest configuration entry past its commit index, if any.
+PendingIndex(j) ==
+    LET idx == {n \in (commitIndex[j] + 1)..Len(log[j]) : log[j][n].kind # "data"}
+    IN IF idx = {} THEN 0 ELSE CHOOSE n \in idx : \A m \in idx : m <= n
+
+\* Leader i sends its snapshot (its compacted committed prefix) to j. A
+\* covered pending configuration entry counts as committed when the snapshot
+\* holds that exact entry, and is discarded when the snapshot holds another
+\* entry there and is from a newer term than it; otherwise j rejects it.
+InstallSnapshot(i, j) ==
+    /\ Snapshots
+    /\ role[i] = "leader"
+    /\ i # j
+    /\ currentTerm[j] <= currentTerm[i]
+    /\ snapIndex[i] > commitIndex[j]
+    /\ LET k == snapIndex[i]
+           image == SubSeq(log[i], 1, k)
+           p == PendingIndex(j)
+           \* An IF chain, because TLC splits an action's disjunctions.
+           acceptable == IF p = 0 \/ p > k THEN TRUE
+                         ELSE IF image[p] = log[j][p] THEN TRUE
+                         ELSE image[k].term > log[j][p].term
+           keepSuffix == IF Len(log[j]) >= k THEN log[j][k].term = image[k].term ELSE FALSE
+       IN /\ acceptable
+          /\ log' = [log EXCEPT ![j] =
+               IF keepSuffix THEN image \o SubSeq(log[j], k + 1, Len(log[j])) ELSE image]
+          /\ commitIndex' = [commitIndex EXCEPT ![j] = k]
+          /\ snapIndex' = [snapIndex EXCEPT ![j] = k]
+    /\ currentTerm' = [currentTerm EXCEPT ![j] = currentTerm[i]]
+    /\ role' = [role EXCEPT ![j] = "follower"]
+    /\ votedFor' = [votedFor EXCEPT ![j] = IF currentTerm[j] < currentTerm[i] THEN Nil ELSE @]
+    /\ UNCHANGED <<votesGranted, committed>>
 
 Next ==
     \/ \E i \in Server : Timeout(i) \/ BecomeLeader(i) \/ ClientRequest(i) \/ Finalize(i)
-                         \/ AdvanceCommit(i)
+                         \/ AdvanceCommit(i) \/ Compact(i)
     \/ \E i \in Server, t \in Targets : ProposeJoint(i, t)
-    \/ \E i, j \in Server : RequestVote(i, j) \/ AppendEntries(i, j)
+    \/ \E i, j \in Server : RequestVote(i, j) \/ AppendEntries(i, j) \/ InstallSnapshot(i, j)
 
 Spec == Init /\ [][Next]_vars
 
@@ -177,6 +222,17 @@ LeaderCompleteness ==
         \A n \in 1..MaxLogLen :
             (committed[n] # Nil /\ committed[n].term < currentTerm[i]) =>
                 n <= Len(log[i]) /\ log[i][n] = committed[n]
+
+\* If two logs hold an entry with the same index and term, they agree on
+\* every entry up to it.
+LogMatching ==
+    \A i, j \in Server : \A n \in 1..MaxLogLen :
+        (n <= Len(log[i]) /\ n <= Len(log[j]) /\ log[i][n].term = log[j][n].term) =>
+            SubSeq(log[i], 1, n) = SubSeq(log[j], 1, n)
+
+\* A snapshot is a prefix of committed entries.
+SnapshotsCommitted ==
+    \A i \in Server : \A n \in 1..snapIndex[i] : n <= commitIndex[i] /\ log[i][n] = committed[n]
 
 TypeOK ==
     /\ \A i \in Server : role[i] \in {"follower", "candidate", "leader"}
