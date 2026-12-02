@@ -52,3 +52,35 @@ jobs:
         run: |
           SIM_FIRST_SEED=$(( ${{ github.run_number }} * 1000 + 500 )) SIM_SEEDS=200 \
             build/full/test/test_simulation
+  # libFuzzer targets for code that reads peer-controlled bytes (snapshot
+  # images, configuration entries, network frames, InstallSnapshot requests),
+  # under ASan and UBSan. See docs/fuzzing.md.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y clang liburing-dev libssl-dev libsqlite3-dev
+      - name: Configure instrumented fuzz build
+        run: >-
+          CXX=clang++ cmake -S . -B build/fuzz -DMINIRAFT_BUILD_FUZZERS=ON -DBUILD_TESTING=OFF
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined"
+      - run: cmake --build build/fuzz --target fuzzers --parallel 2
+      - name: Fuzz each target for 60 seconds
+        run: |
+          build/fuzz/fuzz/fuzz_make_seeds build/fuzz/corpus
+          mkdir -p build/fuzz/artifacts
+          for target in snapshot_decode configuration_entry message_reader install_snapshot; do
+            echo "fuzz_$target"
+            build/fuzz/fuzz/fuzz_$target build/fuzz/corpus/$target -max_total_time=60 \
+              -artifact_prefix=build/fuzz/artifacts/$target- -print_final_stats=1
+          done
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: build/fuzz/artifacts
+          if-no-files-found: ignore

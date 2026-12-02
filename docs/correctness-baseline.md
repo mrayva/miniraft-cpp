@@ -99,6 +99,10 @@ is separate from hosted GitHub Actions results.
   deterministic tests ([compaction](compaction.md),
   [configuration entries](configuration-entries.md)); the harness runs with
   snapshots every 50 entries.
+* Parsers of peer-controlled bytes are fuzzed: snapshot images, configuration
+  entries, network frames and InstallSnapshot requests into a follower in
+  several membership states, with libFuzzer under ASan and UBSan in CI; no
+  crash so far ([fuzzing](fuzzing.md)).
 * Membership changes in real processes: the KV fault harness's `--membership`
   and `--membership-long` modes run in CI. The longer one promotes and demotes
   voters, removes a learner while servers lag or restart, and makes two
