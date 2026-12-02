@@ -190,8 +190,10 @@ so the verdict does not change); the same run then checked in under a second.
 `--membership-long` (use `--seconds 70`) runs, under the same faults:
 promote learner 5 (10 s), demote voter 1 to a learner (20 s), demote voter 4
 (30 s), then remove learner 4 once voters 2,3,5 are active, re-promote learner
-1 (40 s), and finally demote voter 3 and, 0.3 s later, re-promote it, so the
-second target arrives while the first transition is in progress.
+1 (40 s), demote whichever server leads at 46 s, so it must transfer
+leadership while clients keep writing, and finally demote voter 3 and, 0.3 s
+later, re-promote it, so the second target arrives while the first transition
+is in progress.
 
 Removing learner 4 means stopping it, rewriting every peer config without it
 and sending `SIGHUP`. Server n1 is kept down from just before the 2,3,5 change
@@ -200,7 +202,9 @@ still has 4 as a voter. A running server in the same position rejects the
 reload ("cannot remove active voter 4"); the harness signals it again every
 2 s until it accepts. The run fails unless voters 1,2,3,5 become active after
 the back-to-back pair, learner 4 was removed, no server's latest reload
-failed, and at least one restart started with a placeholder for 4.
+failed, at least one restart started with a placeholder for 4, and the voter
+set without the 46 s leader became active. The summary lists the transfer
+status lines the servers logged.
 
 The first runs found that such a restart aborted: `TRaft` requires a
 replication target for every voter in the local configuration, and the peer

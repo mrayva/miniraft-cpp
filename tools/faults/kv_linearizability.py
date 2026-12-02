@@ -1094,6 +1094,9 @@ async def run(args):
                     (40, [1, 2, 3, 5]), (52, [1, 2, 5]), (52.3, [1, 2, 3, 5])]
         final_voters = schedule[-1][1]
         learner_removed = False
+        # Between [1, 2, 3, 5] and the back-to-back pair, drop whichever
+        # server leads then, so it must transfer leadership under load.
+        leader_removal = None  # (leader, voters) once set.
 
         reload_retries = 0
 
@@ -1111,9 +1114,19 @@ async def run(args):
                         reload_retries += 1
 
         async def membership():
-            nonlocal learner_removed, final_since
+            nonlocal learner_removed, final_since, leader_removal
             retrier = None
             for step, (delay, voters) in enumerate(schedule):
+                if step == len(schedule) - 2:
+                    await asyncio.sleep(max(0, start + 46 - time.monotonic()))
+                    leader = cluster.leader()
+                    if leader in schedule[3][1]:
+                        without = [v for v in schedule[3][1] if v != leader]
+                        leader_removal = (leader, without)
+                        log(f"membership target {without} (without leader n{leader})")
+                        cluster.set_voters(without)
+                    else:
+                        log(f"membership: no leader among {schedule[3][1]} to remove (found {leader})")
                 await asyncio.sleep(max(0, start + delay - time.monotonic()))
                 if step == len(schedule) - 2:
                     final_since = cluster.log_sizes()  # The back-to-back pair starts here.
@@ -1284,6 +1297,12 @@ async def run(args):
         if args.membership_long:
             log("membership targets reached: " + ", ".join(
                 f"{voters} {'yes' if reached(voters) else 'no'}" for _, voters in schedule[:-2]))
+            transfers = sorted({line for _, line in cluster.membership_lines()
+                                if "transferring leadership" in line or "writes paused" in line})
+            if leader_removal:
+                log(f"leader n{leader_removal[0]} removal: {leader_removal[1]} "
+                    f"{'reached' if reached(leader_removal[1]) else 'NOT reached'}; transfer status lines "
+                    "in the run: " + ("; ".join(line.removeprefix("Membership: ") for line in transfers) or "none"))
             pair = sorted({line for _, line in cluster.membership_lines(final_since)
                            if not line.startswith("Membership: not ready")})
             log("back-to-back [1, 2, 5] then [1, 2, 3, 5]: " + "; ".join(
@@ -1298,6 +1317,10 @@ async def run(args):
                 f"{reloads}; {rejected} reloads rejected while lagging, {reload_retries} retries, "
                 f"still failing on {still_failed}; {placeholders} restarts with an unreachable voter placeholder")
             if not learner_removed or still_failed or not placeholders:
+                membership_done = False
+            # A quick transfer may finish between status lines, so require
+            # the voter set without the old leader, not a transfer line.
+            if not leader_removal or not reached(leader_removal[1]):
                 membership_done = False
     torn_ok = not args.torn_writes or stats.faults.get("torn-write applied", 0) > 0
     link_episodes = stats.faults.get("netem links", 0) + stats.faults.get("netem one-way", 0)
