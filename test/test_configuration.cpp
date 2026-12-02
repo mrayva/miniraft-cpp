@@ -4382,6 +4382,60 @@ void test_snapshot_before_pending_stable_successor_continues_committed_history(v
 #endif
 }
 
+// A follower committed a joint entry and holds its stable successor pending.
+// The term's leader, outside every voter set the follower knows, sends an
+// image past that entry whose history finalizes the joint there; it must be
+// installed (randomized simulation, CI seed 824420).
+void test_outside_leader_snapshot_past_pending_stable_successor_is_installed(void**) {
+#ifdef __linux__
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-outside-past-pending-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    {
+        auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+        state->BindVoters({1, 2, 3});
+        state->CurrentTerm = 2;
+        const TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {2, 3}};
+        auto stable = joint; stable.Phase = EConfigurationPhase::Stable;
+        stable.PreviousIndex = 1; stable.PreviousTerm = 2;
+        state->Append(EncodeConfigurationEntry(joint));
+        state->Append(EncodeConfigurationEntry(stable));
+        state->CommitIndex = 1; state->Commit();
+
+        std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
+        auto outsideLeader = std::make_shared<TEndpoint>();
+        outsideLeader->Route = [&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); };
+        TNodeDict peers{{2, std::make_shared<TEndpoint>()}, {3, std::make_shared<TEndpoint>()}, {5, outsideLeader}};
+        auto raft = std::make_shared<TRaft>(state, 1, peers);
+        auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 1;
+        TRequestProcessor processor(raft, app, peers);
+        assert_false(raft->IsVoter(5));
+
+        TSnapshot image{4, 2, {2, 3}, "4"};
+        image.StableConfiguration = true;
+        image.ConfigurationIndex = 2; image.ConfigurationTerm = 2;
+        image.PreviousVoters = {1, 2, 3};
+        image.PreviousJointIndex = 1; image.PreviousJointTerm = 2;
+        image.ConfigurationTransitions = {{{1, 2, 3}, {2, 3}, 0, 0, 1, 2, 2, 2}};
+        const auto bytes = EncodeSnapshot(image);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 1; request->Src = 5; request->Dst = 1; request->Term = 3;
+        request->SnapshotIndex = image.Index; request->SnapshotTerm = image.Term;
+        request->Offset = 0; request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 5;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+
+        assert_int_equal(replies.size(), 1);
+        assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
+        assert_int_equal(state->SnapshotIndex, 4);
+        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
+    }
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 // A snapshot the committed log already covers, from the term's leader outside
 // this node's voters, must be answered: dropping it left that leader resending
 // it forever without learning where this node is (randomized simulation,
@@ -7784,6 +7838,7 @@ int main() {
         cmocka_unit_test(test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix),
         cmocka_unit_test(test_snapshot_before_pending_stable_successor_continues_committed_history),
         cmocka_unit_test(test_covered_snapshot_from_outside_leader_is_answered),
+        cmocka_unit_test(test_outside_leader_snapshot_past_pending_stable_successor_is_installed),
         cmocka_unit_test(test_newer_snapshot_discards_divergent_pending_configuration),
         cmocka_unit_test(test_snapshot_of_stable_successor_completes_pending_joint_entry),
         cmocka_unit_test(test_pending_joint_successor_replaces_longer_divergent_suffix),

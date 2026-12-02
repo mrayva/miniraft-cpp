@@ -473,7 +473,9 @@ recover, from three older bugs in snapshot acceptance:
 - **Fixed: an image that reaches a pending entry still required the leader
   among the known voters.** As on the other acceptance paths, the leader of
   the request's term is now trusted outside them, in both the probe and the
-  install path (seed 5465 with clients, skewed clocks and group commit;
+  install path (seed 5465 with clients, skewed clocks and group commit, and
+  CI seed 824420 through the path for an image past the pending entry,
+  `test_outside_leader_snapshot_past_pending_stable_successor_is_installed`;
   `test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix`
   now expects a newer term's leader to be accepted).
 
