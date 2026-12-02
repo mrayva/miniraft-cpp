@@ -2493,11 +2493,14 @@ void test_committed_membership_target_is_reconciled(void**) {
         target.Voters = {1, 2, 3};
         for (int i = 0; i < 4; ++i) tick();
         assert_true(leader.CanAppendMembershipTargets());
-        // A member without a support answer in this term blocks the entry,
-        // until its next answer.
-        const_cast<TVolatileState*>(leader.GetVolatileState())->PeerCapabilities.erase(2);
+        // A member that answered this term without support blocks the entry
+        // until it answers with support; one not heard from does not block.
+        auto* volatileState = const_cast<TVolatileState*>(leader.GetVolatileState());
+        volatileState->PeerCapabilities[2].MembershipTargets = false;
         assert_false(leader.CanAppendMembershipTargets());
         Reject([&] { leader.ProposeMembershipTarget(target); });
+        volatileState->PeerCapabilities.erase(2);
+        assert_true(leader.CanAppendMembershipTargets());
         for (int i = 0; i < 4; ++i) tick();
         assert_true(leader.CanAppendMembershipTargets());
 
@@ -2521,6 +2524,116 @@ void test_committed_membership_target_is_reconciled(void**) {
         assert_string_equal(status.c_str(), "voters 1,2,3 active");
         assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
         assert_true(learner.IsVoter(2));
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+#endif
+}
+// Membership admin requests through the request processor: the leader
+// proposes an encoded target and answers with its index once it commits;
+// invalid targets and unknown voters are refused with a reason; a status
+// request is answered by any node.
+void test_membership_requests_through_request_processor(void**) {
+#ifdef __linux__
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-membership-request-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    {
+        std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
+        auto endpoint = [&](uint32_t to) {
+            auto result = std::make_shared<TEndpoint>();
+            result->Route = [&queue, to](auto message) { queue.emplace_back(to, std::move(message)); };
+            return result;
+        };
+        TNodeDict leaderPeers{{2, endpoint(2)}, {3, endpoint(3)}};
+        TNodeDict voterPeers{{1, endpoint(1)}, {2, endpoint(2)}};
+        TNodeDict learnerPeers{{1, endpoint(1)}, {3, endpoint(3)}};
+        auto leader = std::make_shared<TRaft>(std::make_shared<TDurableState>((dir / "raft").string(), 1), 1, leaderPeers,
+            std::vector<uint32_t>{2});
+        auto voter = std::make_shared<TRaft>(std::make_shared<TDurableState>((dir / "raft").string(), 3), 3, voterPeers,
+            std::vector<uint32_t>{2});
+        auto learner = std::make_shared<TRaft>(std::make_shared<TDurableState>((dir / "raft").string(), 2), 2, learnerPeers,
+            std::vector<uint32_t>{2});
+        auto leaderApp = std::make_shared<TSnapshotRsm>();
+        auto voterApp = std::make_shared<TSnapshotRsm>();
+        TRequestProcessor leaderProcessor(leader, leaderApp, leaderPeers);
+        TRequestProcessor voterProcessor(voter, voterApp, voterPeers);
+        for (auto* raft : {leader.get(), voter.get(), learner.get()}) raft->SetLocalApplicationSnapshotInstallSupport(true);
+
+        ITimeSource::Time now{};
+        auto deliverAll = [&] {
+            while (!queue.empty()) {
+                auto [to, message] = std::move(queue.front());
+                queue.pop_front();
+                (to == 1 ? *leader : to == 2 ? *learner : *voter).Process(now, std::move(message));
+            }
+        };
+        auto tick = [&] {
+            now += std::chrono::milliseconds(500);
+            leader->ProcessTimeout(now);
+            deliverAll();
+            leaderProcessor.ProcessCommitted(); leaderProcessor.ProcessWaiting();
+            voterProcessor.ProcessCommitted(); voterProcessor.ProcessWaiting();
+        };
+        now = ITimeSource::Time{} + std::chrono::seconds(20);
+        for (int i = 0; i < 3; ++i) { leader->ProcessTimeout(now); deliverAll(); }
+        assert_true(leader->CurrentStateName() == EState::LEADER);
+        for (int i = 0; i < 4; ++i) tick();
+
+        std::vector<TMessageHolder<TCommandResponse>> replies;
+        auto client = std::make_shared<TEndpoint>();
+        client->Route = [&](auto message) { replies.push_back(message.template Cast<TCommandResponse>()); };
+        auto request = [&](TRequestProcessor& processor, uint32_t flags, const std::string& data, uint32_t cookie) {
+            auto command = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + data.size());
+            command->Flags = flags;
+            command->Cookie = cookie;
+            memcpy(command->Data, data.data(), data.size());
+            processor.OnCommandRequest(std::move(command), client);
+        };
+        auto text = [](const TMessageHolder<TCommandResponse>& reply) {
+            return std::string(reply->Data, reply->Len - sizeof(TCommandResponse));
+        };
+
+        // Refused at once, with a reason: an unknown voter, a corrupt target.
+        request(leaderProcessor, TCommandRequest::EMembership,
+            EncodeMembershipTarget(TMembershipTarget{{1, 2, 9}, {}, {}}), 1);
+        assert_int_equal(replies.size(), 1);
+        assert_int_equal(replies.back()->Cookie, 1);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        assert_true(text(replies.back()).find("9") != std::string::npos);
+        auto corrupt = EncodeMembershipTarget(TMembershipTarget{{1, 2, 3}, {}, {}});
+        corrupt[5] ^= 1;
+        request(leaderProcessor, TCommandRequest::EMembership, corrupt, 2);
+        assert_int_equal(replies.size(), 2);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        Reject([&] { request(leaderProcessor, TCommandRequest::EMembership | TCommandRequest::EWrite, "", 3); });
+
+        // Accepted: answered with the entry's index once it commits.
+        request(leaderProcessor, TCommandRequest::EMembership,
+            EncodeMembershipTarget(TMembershipTarget{{1, 2, 3}, {}, {}}), 4);
+        assert_int_equal(replies.size(), 2);
+        for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
+        assert_int_equal(replies.size(), 3);
+        assert_int_equal(replies.back()->Cookie, 4);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+        // Compacting past the entry before anything read it keeps the target.
+        for (int i = 0; i < 8 && !leader->CheckCompactionMembershipReadiness().Ready(); ++i) tick();
+        assert_true(leader->CheckCompactionMembershipReadiness().Ready());
+        const auto snapshot = leader->CompactShared();
+        assert_true(snapshot->Index >= replies.back()->Index);
+        const auto committed = leader->GetCommittedMembershipTarget();
+        assert_true(committed && committed->first == replies.back()->Index);
+        assert_int_equal(leaderApp->LastAppliedIndex, leader->GetVolatileState()->CommitIndex);
+
+        // Status, on a follower, once it learned the commit.
+        for (int i = 0; i < 8; ++i) tick();
+        request(voterProcessor, TCommandRequest::EMembershipStatus, "", 5);
+        assert_int_equal(replies.size(), 4);
+        assert_int_equal(replies.back()->Cookie, 5);
+        const auto report = text(replies.back());
+        assert_true(report.find("leader 1\n") != std::string::npos);
+        assert_true(report.find("configuration 0 1,3\n") != std::string::npos);
+        assert_true(report.find("target " + std::to_string(committed->first) + " 1,2,3\n") != std::string::npos);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -8215,6 +8328,7 @@ int main() {
         cmocka_unit_test(test_leader_yields_to_higher_priority_voter),
         cmocka_unit_test(test_membership_target_entry_encoding),
         cmocka_unit_test(test_committed_membership_target_is_reconciled),
+        cmocka_unit_test(test_membership_requests_through_request_processor),
         cmocka_unit_test(test_removed_member_rejoins_from_fresh_snapshot_after_compaction),
         cmocka_unit_test(test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin),
         cmocka_unit_test(test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap),

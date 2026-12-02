@@ -3955,6 +3955,11 @@ bool TRaft::MembersSupportIdempotentEntries(bool control) const {
     return true;
 }
 
+// Refuse only when a member answered this term without support. A member not
+// heard from yet, typically a crashed node a target may be removing, must not
+// block the request; should it run an older binary, it rejects the unknown
+// entry flag in AppendEntries validation instead of applying the entry, and
+// only it stops making progress (randomized KV harness, seed 1500004).
 bool TRaft::CanAppendMembershipTargets() const {
     if (StateName != EState::LEADER) return false;
     std::vector<uint32_t> members = Voters;
@@ -3962,8 +3967,8 @@ bool TRaft::CanAppendMembershipTargets() const {
     for (auto id : members) {
         if (id == Id) continue;
         const auto capability = VolatileState->PeerCapabilities.find(id);
-        if (capability == VolatileState->PeerCapabilities.end() ||
-            capability->second.Term != State->CurrentTerm || !capability->second.MembershipTargets)
+        if (capability != VolatileState->PeerCapabilities.end() &&
+            capability->second.Term == State->CurrentTerm && !capability->second.MembershipTargets)
             return false;
     }
     return true;
@@ -4665,6 +4670,11 @@ TSnapshot TRaft::Compact() {
 
 std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     if (!State->SupportsSnapshots()) throw std::logic_error("Storage cannot compact snapshots");
+    // Remember the newest committed membership target before compaction
+    // drops its entry (the scan never looks below the snapshot); a KV leader
+    // compacting between two scans missed one (randomized KV harness, seed
+    // 1500008).
+    (void)GetCommittedMembershipTarget();
     const auto membershipReadiness = CheckCompactionMembershipReadiness();
     if (!membershipReadiness.ActiveVotersWithoutSnapshotInstallSupport.empty())
         throw std::logic_error("Compaction requires every active voter to advertise InstallSnapshot support");
@@ -5962,6 +5972,10 @@ void TRequestProcessor::EraseWriteAnswer(uint64_t index) noexcept {
 
 void TRequestProcessor::DispatchCommandRequest(TMessageHolder<TCommandRequest> message,
         const std::shared_ptr<INode>& replyTo, uint64_t admissionId) {
+    if (message->Flags & TCommandRequest::EMembership)
+        return OnMembershipRequest(std::move(message), replyTo, admissionId);
+    if (message->Flags & TCommandRequest::EMembershipStatus)
+        return OnMembershipStatus(std::move(message), replyTo, admissionId);
     if (!(message->Flags & TCommandRequest::EWrite))
         return OnReadRequest(std::move(message), replyTo, admissionId);
     return OnWriteRequest(std::move(message), replyTo, admissionId);
@@ -6367,6 +6381,62 @@ void TRequestProcessor::CancelForwarded(const std::shared_ptr<INode>& disconnect
     }
 }
 
+void TRequestProcessor::OnMembershipRequest(TMessageHolder<TCommandRequest> command,
+        const std::shared_ptr<INode>& replyTo, uint64_t admissionId) {
+    if (Raft->CurrentStateName() != EState::LEADER)
+        return Forward(std::move(command), replyTo, admissionId);
+    const auto cookie = command->Cookie;
+    auto refuse = [&](uint32_t code, const std::string& reason) {
+        ReleaseAdmission(admissionId);
+        if (!replyTo) return;
+        auto reply = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + reason.size());
+        reply->Cookie = cookie;
+        reply->ErrorCode = code;
+        memcpy(reply->Data, reason.data(), reason.size());
+        replyTo->Send(std::move(reply));
+    };
+    uint64_t index = 0;
+    try {
+        const auto target = DecodeMembershipTarget(std::string_view(command->Data,
+            command->Len - sizeof(TCommandRequest)));
+        index = Raft->ProposeMembershipTarget(target);
+    } catch (const TRaftLogCapacityExceeded& error) {
+        return refuse(TCommandResponse::Overloaded, error.what());
+    } catch (const std::exception& error) {
+        // An invalid target, an unknown voter, or members without support:
+        // definite, the log is unchanged.
+        return refuse(TCommandResponse::Unsupported, error.what());
+    }
+    if (!replyTo) { ReleaseAdmission(admissionId); return; }
+    // Answered by ProcessWaiting once this leader has applied the entry.
+    Waiting.emplace(TWaiting{index, 0, std::move(command), replyTo, Raft->GetState()->CurrentTerm, admissionId});
+}
+
+void TRequestProcessor::OnMembershipStatus(TMessageHolder<TCommandRequest> command,
+        const std::shared_ptr<INode>& replyTo, uint64_t admissionId) {
+    ReleaseAdmission(admissionId);
+    if (!replyTo) return;
+    auto list = [](const std::vector<uint32_t>& ids) {
+        std::string out;
+        for (auto id : ids) out += (out.empty() ? "" : ",") + std::to_string(id);
+        return out;
+    };
+    std::string report = "leader " + std::to_string(Raft->GetLeaderId()) + "\n";
+    const auto configuration = Raft->GetConfigurationState();
+    const auto& committed = configuration.Committed;
+    report += "configuration " + std::to_string(committed.ConfigurationIndex()) + " " +
+        (committed.IsJoint() ? list(committed.OldVoters()) + "->" + list(committed.NewVoters())
+                             : list(committed.OldVoters())) +
+        (configuration.HasUncommittedConfiguration() ? " pending" : "") + "\n";
+    if (const auto target = Raft->GetCommittedMembershipTarget())
+        report += "target " + std::to_string(target->first) + " " + list(target->second.Voters) + "\n";
+    auto reply = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + report.size());
+    reply->Cookie = command->Cookie;
+    reply->Index = Raft->GetVolatileState()->CommitIndex;
+    memcpy(reply->Data, report.data(), report.size());
+    replyTo->Send(std::move(reply));
+}
+
 void TRequestProcessor::OnWriteRequest(TMessageHolder<TCommandRequest> command,
         const std::shared_ptr<INode>& replyTo, uint64_t admissionId) {
     auto stateName = Raft->CurrentStateName();
@@ -6421,7 +6491,17 @@ void TRequestProcessor::OnCommandRequest(TMessageHolder<TCommandRequest> command
         return;
     }
     try {
-        Rsm->Validate(command);
+        constexpr uint32_t membershipFlags = TCommandRequest::EMembership | TCommandRequest::EMembershipStatus;
+        if (command->Flags & membershipFlags) {
+            // Admin requests never reach the application: one kind at a time,
+            // with only the forwarding marker beside it.
+            const auto kind = command->Flags & membershipFlags;
+            if ((kind != TCommandRequest::EMembership && kind != TCommandRequest::EMembershipStatus) ||
+                (command->Flags & ~(membershipFlags | TCommandRequest::EForwarded)))
+                throw TMessageError("Invalid membership request flags");
+        } else {
+            Rsm->Validate(command);
+        }
         if (AdmissionExpired(admissionId, TimeSource->Now())) {
             ReleaseAdmission(admissionId);
             if (replyTo) replyTo->Send(NewHoldedMessage(TCommandResponse{
@@ -6611,7 +6691,8 @@ void TRequestProcessor::OnForwardedCommandRequest(TMessageHolder<TForwardedComma
     if (!peer || message->ForwardCookie <= UINT32_MAX ||
         !(message->Flags & TCommandRequest::EForwarded) ||
         (message->Flags & ~(TCommandRequest::EWrite | TCommandRequest::EStale |
-            TCommandRequest::EConsistent | TCommandRequest::EForwarded)))
+            TCommandRequest::EConsistent | TCommandRequest::EForwarded |
+            TCommandRequest::EMembership | TCommandRequest::EMembershipStatus)))
         throw TMessageError("Invalid extended forwarded command metadata");
     const auto payloadBytes = message->Len - sizeof(TForwardedCommandRequest);
     auto command = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + payloadBytes);
@@ -6631,7 +6712,8 @@ void TRequestProcessor::OnSessionForwardedCommandRequest(
     ValidateMessageTree(message);
     const bool idempotent = message->Flags & TSessionForwardedCommandRequest::EIdempotent;
     constexpr uint32_t commandFlags = TCommandRequest::EWrite | TCommandRequest::EStale |
-        TCommandRequest::EConsistent | TCommandRequest::EForwarded;
+        TCommandRequest::EConsistent | TCommandRequest::EForwarded |
+        TCommandRequest::EMembership | TCommandRequest::EMembershipStatus;
     if (!peer || !message->SessionId || !message->ForwardCookie ||
         !(message->Flags & TCommandRequest::EForwarded) ||
         (message->Flags & ~(commandFlags | TSessionForwardedCommandRequest::EIdempotent)) ||
@@ -6901,7 +6983,11 @@ void TRequestProcessor::ProcessWaiting() {
         auto w = Waiting.front(); Waiting.pop();
         TMessageHolder<TCommandResponse> reply;
         auto cookie = w.Command->Cookie;
-        if (w.Command->Flags & TCommandRequest::EWrite) {
+        if (w.Command->Flags & TCommandRequest::EMembership) {
+            // Still the leader of the term that appended it, so the entry at
+            // its index is that target, and it is committed.
+            reply = NewHoldedMessage(TCommandResponse{.Index = w.Index});
+        } else if (w.Command->Flags & TCommandRequest::EWrite) {
             auto answer = WriteAnswers.find(w.Index);
             if (answer != WriteAnswers.end() && answer->second.Term == w.Term) {
                 reply = answer->second.Reply.Cast<TCommandResponse>();

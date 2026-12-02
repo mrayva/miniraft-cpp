@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct TMembershipEndpoint {
@@ -31,6 +32,9 @@ struct TMembershipTarget {
 
 // Throws std::invalid_argument for a target that breaks the rules above.
 void ValidateMembershipTarget(const TMembershipTarget& target);
+// The checksummed payload alone, as membership admin requests carry it.
+std::string EncodeMembershipTarget(const TMembershipTarget& target);
+TMembershipTarget DecodeMembershipTarget(std::string_view bytes);
 TMessageHolder<TLogEntry> EncodeMembershipTargetLogEntry(const TMembershipTarget& target, uint64_t term);
 // Throws std::invalid_argument for a malformed or corrupted entry.
 TMembershipTarget DecodeMembershipTargetLogEntry(TMessageHolder<TLogEntry> entry);

@@ -64,9 +64,8 @@ void ValidateMembershipTarget(const TMembershipTarget& target) {
             Invalid("A membership target cannot retire one of its voters");
 }
 
-TMessageHolder<TLogEntry> EncodeMembershipTargetLogEntry(const TMembershipTarget& target, uint64_t term) {
+std::string EncodeMembershipTarget(const TMembershipTarget& target) {
     ValidateMembershipTarget(target);
-    if (!term) Invalid("Membership target entry needs a term");
     std::string bytes;
     NSnapshotCodec::Put(bytes, TMembershipTarget::Version, 4);
     PutIds(bytes, target.Voters);
@@ -78,20 +77,11 @@ TMessageHolder<TLogEntry> EncodeMembershipTargetLogEntry(const TMembershipTarget
     }
     PutIds(bytes, target.Retire);
     NSnapshotCodec::Put(bytes, NSnapshotCodec::Checksum(bytes), 4);
-
-    auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + bytes.size());
-    entry->Term = term;
-    entry->Flags = TLogEntry::EMembershipTarget;
-    memcpy(entry->Data, bytes.data(), bytes.size());
-    return entry;
+    return bytes;
 }
 
-TMembershipTarget DecodeMembershipTargetLogEntry(TMessageHolder<TLogEntry> entry) {
-    if (!entry.HasValidExtent() || entry->Type != uint32_t(EMessageType::LOG_ENTRY) ||
-        entry->Len < sizeof(TLogEntry) + 4 + ChecksumBytes || entry.PayloadSize ||
-        !entry->Term || entry->Flags != TLogEntry::EMembershipTarget)
-        Invalid("Invalid membership target log entry");
-    const std::string_view bytes(entry->Data, entry->Len - sizeof(TLogEntry));
+TMembershipTarget DecodeMembershipTarget(std::string_view bytes) {
+    if (bytes.size() < 4 + ChecksumBytes) Invalid("Truncated membership target");
     const auto body = bytes.substr(0, bytes.size() - ChecksumBytes);
     TReader checksum{bytes.substr(body.size())};
     if (NSnapshotCodec::Checksum(body) != checksum.Take(4)) Invalid("Membership target checksum mismatch");
@@ -116,4 +106,22 @@ TMembershipTarget DecodeMembershipTargetLogEntry(TMessageHolder<TLogEntry> entry
     if (!reader.Input.empty()) Invalid("Trailing bytes in membership target");
     ValidateMembershipTarget(target);
     return target;
+}
+
+TMessageHolder<TLogEntry> EncodeMembershipTargetLogEntry(const TMembershipTarget& target, uint64_t term) {
+    if (!term) Invalid("Membership target entry needs a term");
+    const auto bytes = EncodeMembershipTarget(target);
+    auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + bytes.size());
+    entry->Term = term;
+    entry->Flags = TLogEntry::EMembershipTarget;
+    memcpy(entry->Data, bytes.data(), bytes.size());
+    return entry;
+}
+
+TMembershipTarget DecodeMembershipTargetLogEntry(TMessageHolder<TLogEntry> entry) {
+    if (!entry.HasValidExtent() || entry->Type != uint32_t(EMessageType::LOG_ENTRY) ||
+        entry->Len < sizeof(TLogEntry) + 4 + ChecksumBytes || entry.PayloadSize ||
+        !entry->Term || entry->Flags != TLogEntry::EMembershipTarget)
+        Invalid("Invalid membership target log entry");
+    return DecodeMembershipTarget(std::string_view(entry->Data, entry->Len - sizeof(TLogEntry)));
 }

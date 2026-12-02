@@ -112,6 +112,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass, field
 
 NODES = 5
@@ -213,6 +214,11 @@ class Cluster:
         self.unmount_registered = False
         self.membership = membership
         self.membership_file = os.path.join(workdir, "membership")
+        # Membership targets go to the servers as admin requests
+        # (--membership-admin) unless --membership-file-target is given.
+        self.membership_admin = True
+        self.target_generation = 0
+        self.admin_requests = []  # (voters, outcome) per request
         self.idempotent = idempotent
         self.binary = binary
         self.workdir = workdir
@@ -233,7 +239,8 @@ class Cluster:
             via = port if j == i else self.links[(i, j)].port
             nodes += ["--node", f"127.0.0.1:{via}:{j}"]
         if self.membership:
-            nodes = ["--peer-config", self.write_peer_config(i), "--membership-file", self.membership_file]
+            nodes = ["--peer-config", self.write_peer_config(i)] + (
+                ["--membership-admin"] if self.membership_admin else ["--membership-file", self.membership_file])
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
                 # Torn writes target the current log file, which each
                 # compaction replaces; compact less often so it stays current.
@@ -495,7 +502,12 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         return [i for i in self.ports if i not in self.retired]
 
     def set_voters(self, voters):
-        """Publish a target voter set and tell every running server to read it."""
+        """Publish a target voter set: as an admin request to the servers, or
+        in the membership file that every running server rereads."""
+        if self.membership_admin:
+            self.target_generation += 1
+            asyncio.get_running_loop().create_task(self.request_voters(list(voters), self.target_generation))
+            return
         temporary = self.membership_file + ".tmp"
         with open(temporary, "w") as handle:
             handle.write(" ".join(str(v) for v in voters) + "\n")
@@ -503,6 +515,41 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         for i, proc in self.procs.items():
             if proc.poll() is None:
                 os.kill(proc.pid, signal.SIGUSR1)
+
+    async def request_voters(self, voters, generation):
+        """Send a membership target to running servers, any of them (a
+        follower forwards it), until one accepts it or a newer target is set."""
+        frame_data = encode_membership_target(voters)
+        outcome = "superseded"
+        deadline = time.monotonic() + 30
+        while generation == self.target_generation and time.monotonic() < deadline:
+            candidates = [i for i, proc in self.procs.items()
+                          if proc.poll() is None and i not in self.paused and i not in self.retired]
+            random.shuffle(candidates)
+            for i in candidates:
+                if generation != self.target_generation:
+                    break
+                writer = None
+                try:
+                    reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection("127.0.0.1", self.ports[i]), 1)
+                    cookie = 7000 + generation
+                    frame = struct.pack("<IIII", 8, 16 + len(frame_data), 16, cookie) + frame_data
+                    got, error, data = await asyncio.wait_for(exchange(reader, writer, frame), 5)
+                except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+                    continue
+                finally:
+                    if writer:
+                        writer.close()
+                if got == cookie and error == 0:
+                    outcome = f"accepted by n{i}"
+                    self.admin_requests.append((voters, outcome))
+                    return
+                outcome = f"refused by n{i}: error {error} {data.decode(errors='replace')}".strip()
+            await asyncio.sleep(0.5)
+        if generation == self.target_generation:
+            outcome = "not accepted within 30 s; last " + outcome
+        self.admin_requests.append((voters, outcome))
 
     def log_sizes(self):
         return {i: os.path.getsize(os.path.join(self.workdir, f"n{i}", "server.log")) for i in self.ports}
@@ -601,6 +648,16 @@ class Stats:
     retries: int = 0          # Idempotent write attempts after the first.
     retry_reasons: dict = field(default_factory=dict)
     protocol_errors: list = field(default_factory=list)
+
+
+def encode_membership_target(voters, endpoints=(), retire=()):
+    """TMembershipTarget's wire format (miniraft/membership_target.cpp)."""
+    body = struct.pack("<II", 1, len(voters)) + b"".join(struct.pack("<I", v) for v in sorted(voters))
+    body += struct.pack("<I", len(endpoints))
+    for node, address in sorted(endpoints):
+        body += struct.pack("<II", node, len(address)) + address.encode()
+    body += struct.pack("<I", len(retire)) + b"".join(struct.pack("<I", v) for v in sorted(retire))
+    return body + struct.pack("<I", zlib.crc32(body))
 
 
 async def exchange(reader, writer, frame):
@@ -1055,7 +1112,8 @@ async def run(args):
         rates = [0.5, 0.75, 1, 1.5, 2]
         random.Random(args.seed * 7919 + 1).shuffle(rates)
         cluster.clock_rates = dict(zip(sorted(cluster.ports), rates))
-    if args.membership:
+    cluster.membership_admin = not args.membership_file_target
+    if args.membership and not cluster.membership_admin:
         with open(cluster.membership_file, "w") as handle:
             handle.write("1 2 3 4\n")
     await cluster.start_links()
@@ -1119,12 +1177,25 @@ async def run(args):
             for step, (delay, voters) in enumerate(schedule):
                 if step == len(schedule) - 2:
                     await asyncio.sleep(max(0, start + 46 - time.monotonic()))
+                    # Faults may leave no visible leader for a moment.
                     leader = cluster.leader()
+                    for _ in range(8):
+                        if leader in schedule[3][1]:
+                            break
+                        await asyncio.sleep(0.5)
+                        leader = cluster.leader()
                     if leader in schedule[3][1]:
                         without = [v for v in schedule[3][1] if v != leader]
                         leader_removal = (leader, without)
                         log(f"membership target {without} (without leader n{leader})")
                         cluster.set_voters(without)
+                        # Let the removal finish (joint entry, transfer under
+                        # load, finalization) before the next targets replace
+                        # it; faults can slow it down.
+                        wait_until = time.monotonic() + 8
+                        while time.monotonic() < wait_until and not reached(without):
+                            await asyncio.sleep(0.5)
+                        log(f"membership: {without} {'active' if reached(without) else 'NOT active after 8 s'}")
                     else:
                         log(f"membership: no leader among {schedule[3][1]} to remove (found {leader})")
                 await asyncio.sleep(max(0, start + delay - time.monotonic()))
@@ -1294,6 +1365,10 @@ async def run(args):
                 seen.add((i, line))
                 print(f"  n{i} {line}")
         log(f"membership {'reached' if membership_done else 'DID NOT reach'} voters {final_voters}")
+        if cluster.membership_admin:
+            log("admin requests: " + "; ".join(f"{voters} {outcome}" for voters, outcome in cluster.admin_requests))
+            if any(outcome.startswith("not accepted") for _, outcome in cluster.admin_requests):
+                membership_done = False
         if args.membership_long:
             log("membership targets reached: " + ", ".join(
                 f"{voters} {'yes' if reached(voters) else 'no'}" for _, voters in schedule[:-2]))
@@ -1352,6 +1427,9 @@ def main():
     parser.add_argument("--idempotent", action="store_true")
     parser.add_argument("--membership", action="store_true")
     parser.add_argument("--membership-long", action="store_true")
+    parser.add_argument("--membership-file-target", action="store_true",
+                        help="send membership targets through the membership file and SIGUSR1, "
+                             "not as admin requests")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")

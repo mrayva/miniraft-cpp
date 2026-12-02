@@ -837,7 +837,7 @@ public:
         LocalApplicationSnapshotInstallSupport = supported;
     }
     bool CanAppendIdempotentLogEntries() const;
-    // Every current member advertised membership target support in this term.
+    // No current member answered this term without membership target support.
     bool CanAppendMembershipTargets() const;
     // Leader only: append a membership target entry (membership_target.h).
     // Every target voter must be a known peer, this node, or listed in the
@@ -1275,6 +1275,10 @@ private:
                            uint64_t& reservedReplyBytes);
     void OnReadRequest(TMessageHolder<TCommandRequest> message, const std::shared_ptr<INode>& replyTo,
                        uint64_t admissionId);
+    void OnMembershipRequest(TMessageHolder<TCommandRequest> message, const std::shared_ptr<INode>& replyTo,
+        uint64_t admissionId);
+    void OnMembershipStatus(TMessageHolder<TCommandRequest> message, const std::shared_ptr<INode>& replyTo,
+        uint64_t admissionId);
     void OnWriteRequest(TMessageHolder<TCommandRequest> message, const std::shared_ptr<INode>& replyTo,
                         uint64_t admissionId);
     void OnIdempotentCommandRequestInternal(TMessageHolder<TIdempotentCommandRequest> message,

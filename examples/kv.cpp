@@ -500,7 +500,8 @@ void usage(const char* prog) {
         "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
         "[--idempotent [--client-state path]] [--stale] [--consistent] "
-        "[--membership-file path (target voter IDs, reread on SIGUSR1)]\n";
+        "[--membership-file path (target voter IDs, reread on SIGUSR1) | --membership-admin "
+        "(follow replicated membership targets from admin requests)]\n";
     exit(0);
 }
 
@@ -517,6 +518,7 @@ int main(int argc, char** argv) {
     bool idempotent = false;
     std::string peerConfig;
     std::string membershipFile;
+    bool membershipAdmin = false;  // Follow replicated membership targets.
     TRaft::TLogLimits logLimits;
     // Zero keeps the default, or derives it from --election-timeout-ms.
     uint32_t electionMs = 0, heartbeatMs = 0, rpcMs = 0, expirationMs = 0;
@@ -531,6 +533,8 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::cerr << "--node requires address:port:id\n"; return 1; }
             try { hosts.emplace_back(argv[++i]); }
             catch (const std::invalid_argument& error) { std::cerr << error.what() << "\n"; return 1; }
+        } else if (!strcmp(argv[i], "--membership-admin")) {
+            membershipAdmin = true;
         } else if (!strcmp(argv[i], "--membership-file")) {
             if (!membershipFile.empty() || i + 1 >= argc || !argv[i + 1][0]) {
                 std::cerr << "--membership-file requires one path\n"; return 1;
@@ -619,6 +623,9 @@ int main(int argc, char** argv) {
 
     if (!membershipFile.empty() && (!server || !durable)) {
         std::cerr << "--membership-file requires --server --durable\n"; return 1;
+    }
+    if (membershipAdmin && (!server || !durable || !membershipFile.empty())) {
+        std::cerr << "--membership-admin requires --server --durable and replaces --membership-file\n"; return 1;
     }
     if (!peerConfig.empty()) {
         if (!server || !durable || !hosts.empty() || !learners.empty()) {
@@ -771,6 +778,12 @@ int main(int argc, char** argv) {
         socket.Bind();
         socket.Listen();
         TRaftServer server(loop.Poller(), std::move(socket), raft, rsm, nodes, timeSource);
+        if (membershipAdmin) {
+            // Addresses in membership targets are "ip:port".
+            server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {
+                return makeEndpoint(THost(address + ":" + std::to_string(id)));
+            });
+        }
         server.Serve();
         if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot);
 #ifdef __linux__

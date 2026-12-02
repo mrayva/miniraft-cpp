@@ -164,10 +164,27 @@ Slice 1 (2026-12-02):
 - `TRaftServer::SetMembershipEndpointFactory`, which makes the server register
   a committed target's endpoints and step the reconciler on its timer.
 
-Not yet: the client protocol (`MEMBERSHIP_REQUEST` and `MEMBERSHIP_STATUS`),
-retiring endpoints, carrying the target in snapshots (a node remembers it
-across compaction, but not across a restart from a snapshot that covers it),
-admin authentication, and simulator and KV harness coverage.
+Slice 2 (2026-12-02):
+- the client protocol, as `TCommandRequest` flags rather than new message
+  types, so admission, forwarding and reply routing are unchanged:
+  `EMembership` carries an encoded target (`EncodeMembershipTarget`); the
+  leader proposes it and answers with its index once it commits, a follower
+  forwards it like a write, and an invalid target, an unknown voter or a
+  member without support is refused with `Unsupported` and a reason.
+  `EMembershipStatus` is answered by any node with a text report (leader, active
+  configuration, committed target);
+- the support gate refuses only when a member answered this term without
+  support: a crashed member must not block the request that removes it, and
+  an older binary rejects the unknown entry flag rather than applying it;
+- `CompactShared` reads the committed range for targets before discarding it;
+- the KV example's `--membership-admin` follows replicated targets, and the KV
+  harness sends its membership targets as admin requests to any running
+  server (`--membership-file-target` keeps the file and `SIGUSR1`).
+
+Not yet: retiring endpoints, carrying the target in snapshots (a follower
+that installs a snapshot covering it, or a restarted node, does not know it),
+compare-and-set on the configuration index, admin authentication, and
+simulator coverage.
 
 ## Decisions (2026-12-02)
 

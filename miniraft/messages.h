@@ -287,6 +287,13 @@ struct TCommandRequest: public TMessage {
         EStale = 2, // stale read, can read from follower
         EConsistent = 4, // linearizable read: a quorum confirms leadership after the read arrives
         EForwarded = 8, // internal one-hop marker, independent of client cookies
+        // Membership admin requests (membership_target.h), never seen by the
+        // application. EMembership carries an encoded target in Data; the
+        // leader proposes it and answers with its index once it commits.
+        // EMembershipStatus is answered by any node with a text report of
+        // its committed target and active configuration.
+        EMembership = 16,
+        EMembershipStatus = 32,
     };
     uint32_t Flags = ENone;
     uint32_t Cookie = 0;

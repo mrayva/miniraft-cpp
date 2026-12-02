@@ -187,11 +187,19 @@ so the verdict does not change); the same run then checked in under a second.
 
 ### Longer schedule
 
+Servers run with `--membership-admin`, and the harness sends each membership
+target as an admin request (`EMembership`) to a random running server, which
+forwards it to the leader if needed, retrying until one accepts it; the
+summary lists each request's outcome, and a target no server accepted within
+30 s fails the run. `--membership-file-target` instead writes the target to
+the membership file and signals every server with `SIGUSR1`.
+
 `--membership-long` (use `--seconds 70`) runs, under the same faults:
 promote learner 5 (10 s), demote voter 1 to a learner (20 s), demote voter 4
 (30 s), then remove learner 4 once voters 2,3,5 are active, re-promote learner
-1 (40 s), demote whichever server leads at 46 s, so it must transfer
-leadership while clients keep writing, and finally demote voter 3 and, 0.3 s
+1 (40 s), demote whichever server leads at 46 s (waiting up to 4 s for a visible
+leader), so it must transfer leadership while clients keep writing, and give
+that up to 8 s to finish, and finally demote voter 3 and, 0.3 s
 later, re-promote it, so the second target arrives while the first transition
 is in progress.
 
