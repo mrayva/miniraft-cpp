@@ -5,6 +5,7 @@
 #include <miniraft/snapshot_codec.h>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -2049,6 +2050,83 @@ void test_runtime_peer_provisioning_commits_joint_membership_across_replicas(voi
         assert_int_equal(joiningState->CommitIndex, stableIndex);
         for (const auto* raft : {&leader, &follower, &joining})
             assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
+// A leader under steady writes is never ready to add a voter. A leader does
+// not send a new commit index on its own: the next AppendEntries carries it.
+// When that is always the next client entry, every acknowledgement trails the
+// leader's commit index by that entry, while readiness needs the learner to
+// have acknowledged the current one (IsLearnerCommitAcknowledged). One
+// heartbeat without a new entry makes it ready.
+void test_learner_commit_ack_never_ready_under_steady_writes(void**) {
+#ifdef __linux__
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-steady-write-readiness-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(dir));
+    {
+        // Queued delivery, as on a network: nothing is processed inside Send.
+        std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
+        auto endpoint = [&](uint32_t to) {
+            auto result = std::make_shared<TEndpoint>();
+            result->Route = [&queue, to](auto message) { queue.emplace_back(to, std::move(message)); };
+            return result;
+        };
+        auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+        auto followerState = std::make_shared<TDurableState>((dir / "raft").string(), 3);
+        auto joiningState = std::make_shared<TDurableState>((dir / "raft").string(), 2);
+        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2});
+        TRaft follower(followerState, 3, {{1, endpoint(1)}});
+        TRaft joining(joiningState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2});
+        leader.SetLocalApplicationSnapshotInstallSupport(true);
+        follower.SetLocalApplicationSnapshotInstallSupport(true);
+        joining.SetLocalApplicationSnapshotInstallSupport(true);
+        follower.RegisterPeerTarget(2, endpoint(2));
+
+        ITimeSource::Time now{};
+        auto deliverAll = [&] {
+            while (!queue.empty()) {
+                auto [to, message] = std::move(queue.front());
+                queue.pop_front();
+                (to == 1 ? leader : to == 2 ? joining : follower).Process(now, std::move(message));
+            }
+        };
+        auto heartbeat = [&](std::chrono::milliseconds at) {
+            now = ITimeSource::Time{} + at;
+            leader.ProcessTimeout(now);
+            deliverAll();
+        };
+        now = ITimeSource::Time{} + std::chrono::seconds(20);
+        for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
+        assert_true(leader.CurrentStateName() == EState::LEADER);
+        heartbeat(std::chrono::seconds(30));
+        heartbeat(std::chrono::seconds(40));
+        assert_true(leader.CheckJointConfigurationReadiness({1, 2, 3}).Ready());
+
+        // A client entry arrives before every heartbeat, which replicates it
+        // with the previous commit index; the answers commit it.
+        for (int round = 0; round < 20; ++round) {
+            auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + sizeof(uint64_t));
+            const uint64_t operation = round + 1;
+            memcpy(entry->Data, &operation, sizeof(operation));
+            leader.Append(std::move(entry));
+            heartbeat(std::chrono::seconds(50 + round));
+            const auto& volatileState = *leader.GetVolatileState();
+            assert_int_equal(volatileState.CommitIndex, leaderState->LastLogIndex);
+            assert_int_equal(volatileState.MatchIndex.at(2), leaderState->LastLogIndex);
+            assert_int_equal(volatileState.CommitAckIndex.at(2), volatileState.CommitIndex - 1);
+            const auto readiness = leader.CheckJointConfigurationReadiness({1, 2, 3});
+            assert_true(readiness.AddedVotersWithoutCommitAck == (std::vector<uint32_t>{2}));
+            assert_false(readiness.Ready());
+        }
+
+        // A heartbeat without a new entry carries the commit index.
+        heartbeat(std::chrono::seconds(80));
+        assert_true(leader.IsLearnerCommitAcknowledged(2));
+        assert_true(leader.CheckJointConfigurationReadiness({1, 2, 3}).Ready());
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -7567,6 +7645,7 @@ int main() {
         cmocka_unit_test(test_new_side_election_replays_joint_entry_to_old_peer),
         cmocka_unit_test(test_new_stable_leader_replays_transition_to_lagging_joiner),
         cmocka_unit_test(test_runtime_peer_provisioning_commits_joint_membership_across_replicas),
+        cmocka_unit_test(test_learner_commit_ack_never_ready_under_steady_writes),
         cmocka_unit_test(test_removed_member_rejoins_from_fresh_snapshot_after_compaction),
         cmocka_unit_test(test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin),
         cmocka_unit_test(test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap),
