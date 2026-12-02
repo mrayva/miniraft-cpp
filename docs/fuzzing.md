@@ -22,8 +22,12 @@ build/fuzz/fuzz/fuzz_install_snapshot build/fuzz/corpus/install_snapshot -max_to
 The images get a repaired checksum so that mutations reach the parsers rather
 than failing the CRC. `fuzz_make_seeds` writes valid images, entries and frames
 of each kind as starting corpora. The Consensus correctness workflow builds the
-targets with ASan and UBSan and runs each for 60 seconds; a crashing input is
-uploaded as an artifact.
+targets with ASan and UBSan and runs each for 60 seconds on every push. The
+Linearizability workflow's `fuzz-long` job runs each for 15 minutes nightly
+(the `fuzz_seconds` input sets it for a manual run), keeping each target's
+corpus in the Actions cache so coverage accumulates between runs. Crashing
+inputs are uploaded as artifacts, and the run's `report` job lists a failed
+fuzz job with the others.
 
 Results (2026-12-01, 3-4 minutes each): no crash or sanitizer report in about
 5 million `DecodeSnapshot`, 7 million configuration-entry, 2.6 million

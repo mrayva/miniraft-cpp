@@ -13,6 +13,9 @@ on:
       repeats:
         description: Runs of each kv-faults and power-loss configuration, with different seeds (1-3; the nightly schedule runs 3)
         default: "1"
+      fuzz_seconds:
+        description: Seconds of fuzzing per libFuzzer target (fuzz-long job)
+        default: "900"
 permissions:
   contents: read
 jobs:
@@ -226,10 +229,52 @@ jobs:
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs*.log
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs.out
           if-no-files-found: ignore
+  # Longer libFuzzer runs than the per-push job in Consensus correctness. Each
+  # target's corpus is cached between runs, so coverage accumulates. See
+  # docs/fuzzing.md.
+  fuzz-long:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [snapshot_decode, configuration_entry, message_reader, install_snapshot]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y clang liburing-dev libssl-dev libsqlite3-dev
+      - name: Configure instrumented fuzz build
+        run: >-
+          CXX=clang++ cmake -S . -B build/fuzz -DMINIRAFT_BUILD_FUZZERS=ON -DBUILD_TESTING=OFF
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined"
+      - run: cmake --build build/fuzz --target fuzz_${{ matrix.target }} fuzz_make_seeds --parallel 2
+      - name: Restore the corpus
+        uses: actions/cache@v6
+        with:
+          path: build/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz ${{ matrix.target }}
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '900' }}
+        run: |
+          build/fuzz/fuzz/fuzz_make_seeds build/fuzz/corpus
+          mkdir -p build/fuzz/artifacts
+          echo "corpus: $(find build/fuzz/corpus/${{ matrix.target }} -type f | wc -l) inputs"
+          build/fuzz/fuzz/fuzz_${{ matrix.target }} build/fuzz/corpus/${{ matrix.target }} \
+            -max_total_time="$FUZZ_SECONDS" -artifact_prefix=build/fuzz/artifacts/ -print_final_stats=1
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-long-${{ matrix.target }}
+          path: build/fuzz/artifacts
+          if-no-files-found: ignore
   # One table of the jobs that failed and their fault schedule seeds, so a
   # nightly failure shows up in one place on the run's summary page.
   report:
-    needs: [lin-kv, kv-faults, kv-faults-tsan, kv-faults-power-loss]
+    needs: [lin-kv, kv-faults, kv-faults-tsan, kv-faults-power-loss, fuzz-long]
     if: always()
     runs-on: ubuntu-latest
     permissions:
