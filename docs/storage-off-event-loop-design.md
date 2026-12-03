@@ -117,7 +117,8 @@ loses. The existing tools can find exactly that:
    completions deferred, to find missing gating points before any real
    concurrency exists.
 3. The I/O thread for `TDurableState`, completion events, and backpressure.
-4. Measurement with the KV harness and the TLA+ extension.
+4. Measurement with the KV harness and the TLA+ extension (measured
+   2026-12-03; see Measurement).
 
 ## Implementation status
 
@@ -306,6 +307,58 @@ removing the folded records or log count, or turning coalescing off, fails
 them. The nightly Linearizability workflow runs an `async-storage` mode
 (`--async-storage --idempotent`). Asynchronous publication stays off by
 default.
+
+## Measurement (phase 4, 2026-12-03)
+
+`tools/bench/kv_write_bench.py` starts three `kv --server --durable` replicas
+on one machine, waits for a leader, and runs clients against it, each keeping
+a number of 100-byte writes in flight; each configuration starts from empty
+state. Same machine as [the replication measurements](replication-pipeline-design.md)
+(WSL2, ext4, all three replicas on one disk), RelWithDebInfo build at
+`2efaa8a`, 10 s after a 2 s warm-up, two runs each:
+
+| Clients x in flight | Sync writes/s | Async writes/s | Sync p50 / p99 ms | Async p50 / p99 ms |
+| --- | ---: | ---: | --- | --- |
+| 1 x 1 | 36–42 | 43–51 | 23.5–25.6 / 31.8–52.1 | 19.0–19.3 / 26.3–46.6 |
+| 32 x 1 | 560–563 | 816–989 | 55.9–56.2 / 71.8–76.0 | 34.4–38.5 / 42.0–52.7 |
+| 128 x 1 | 2,047–2,202 | 3,635–3,825 | 56.6–61.0 / 72.3–96.6 | 33.4–37.1 / 47.8–47.9 |
+| 1 x 100 | 1,701–1,717 | 2,780–3,060 | 56.8 / 78.0–90.9 | 31.9–37.5 / 46.8–49.4 |
+
+No run had errors. The synchronous figures match the earlier group-commit
+results (34 and 455 writes/s for 1 and 32 clients then), so the setup is
+comparable.
+
+What this shows:
+
+- **Concurrent load gains 1.5–1.8x** and median latency falls by about 40%:
+  the worker keeps accepting and replicating writes while the I/O thread
+  syncs, and each sync covers whatever queued meanwhile.
+- **A lone write gains about 20%.** Its critical path still contains a
+  leader sync and a follower sync; what it saves is the worker's wait on the
+  leader's own sync before replicating.
+- **Tail latency improves too**, not just the mean: p99 is 25–50% lower in
+  every concurrent shape.
+
+### Plan: asynchronous publication by default
+
+The numbers justify it. Before switching `--durable` (and
+`TDurableState`'s default) over:
+
+1. **Simulation on the real store.** The simulator's asynchronous mode still
+   models lag in a wrapper; run it against `TDurableState` with
+   `AsyncPublication` (completions delivered by the simulated clock, the I/O
+   thread replaced by a deterministic executor), so the 5000-seed sweeps cover
+   the real queue, coalescing and snapshot drain.
+2. **Nightly evidence.** The `async-storage` kv-faults mode has to pass on
+   several consecutive nightly runs, and the power-loss job should get an
+   `--async-storage` repeat as well.
+3. **TLA+.** The per-server durable log from the verification plan, so the
+   model covers messages sent only from durable state.
+4. **Switch the default in the KV example first**, keeping a `--sync-storage`
+   opt-out, then the library's `TOptions` default, with a release note: the
+   completion callback means embedders that drive `TRaft` directly (without
+   `TRaftServer`) must call `ReleaseDurableMessages()` on completion, or
+   messages wait for the next tick.
 
 ## Open questions
 
