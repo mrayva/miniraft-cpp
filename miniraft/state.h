@@ -88,6 +88,13 @@ struct IState: TStateFields {
     virtual void AppendDeferred(TMessageHolder<TLogEntry> entry) { Append(std::move(entry)); }
     // Last log index which would survive a crash now.
     virtual uint64_t DurableIndex() const { return LastLogIndex; }
+    // Durability tickets (docs/storage-off-event-loop-design.md): a store
+    // whose publication can lag gives every mutation a newer ticket, and
+    // DurableTicket() is the newest one on disk. Raft sends a message that
+    // depends on durable state only once DurableTicket() reaches the ticket of
+    // the state it reports. Stores that publish synchronously keep both 0.
+    virtual uint64_t MutationTicket() const { return 0; }
+    virtual uint64_t DurableTicket() const { return MutationTicket(); }
     virtual void Flush() {}
     // True only when Commit() durably records CommitIndex and recovery restores
     // it. Membership protocols can require this before trusting recovered history.

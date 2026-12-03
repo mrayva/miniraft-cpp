@@ -2698,6 +2698,133 @@ void test_membership_requests_through_request_processor(void**) {
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
+// A store whose publications lag (docs/storage-off-event-loop-design.md):
+// every mutation gets a newer ticket, and the test decides when they are
+// durable.
+struct TDeferredState : TState {
+    uint64_t Ticket = 0, Durable = 0;
+    void Commit() override { TState::Commit(); ++Ticket; }
+    void RemoveLast() override { TState::RemoveLast(); ++Ticket; }
+    void Append(TMessageHolder<TLogEntry> entry) override { TState::Append(std::move(entry)); ++Ticket; }
+    void AppendBatch(const std::vector<TMessageHolder<TLogEntry>>& entries) override {
+        TState::AppendBatch(entries); ++Ticket;
+    }
+    void ReplaceSuffixAndAppendBatch(uint64_t firstIndex,
+            const std::vector<TMessageHolder<TLogEntry>>& entries, uint64_t commitIndex) override {
+        TState::ReplaceSuffixAndAppendBatch(firstIndex, entries, commitIndex); ++Ticket;
+    }
+    uint64_t MutationTicket() const override { return Ticket; }
+    uint64_t DurableTicket() const override { return Durable; }
+};
+
+// Messages that report durable state wait for it: a vote grant, a candidate's
+// vote requests (its new term and self-vote) and a successful AppendEntries
+// response are held until the store reports their ticket durable; pre-votes
+// and rejections are not.
+void test_durable_messages_wait_for_their_tickets(void**) {
+    std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
+    auto endpoint = [&](uint32_t to) {
+        auto result = std::make_shared<TEndpoint>();
+        result->Route = [&queue, to](auto message) { queue.emplace_back(to, std::move(message)); };
+        return result;
+    };
+    auto deferred = std::make_shared<TDeferredState>();
+    TRaft leader(std::make_shared<TState>(), 1, {{2, endpoint(2)}, {3, endpoint(3)}});
+    TRaft slow(deferred, 2, {{1, endpoint(1)}, {3, endpoint(3)}});
+    TRaft other(std::make_shared<TState>(), 3, {{1, endpoint(1)}, {2, endpoint(2)}});
+    ITimeSource::Time now{};
+    auto node = [&](uint32_t id) -> TRaft& { return id == 1 ? leader : id == 2 ? slow : other; };
+    auto deliverAll = [&] {
+        while (!queue.empty()) {
+            auto [to, message] = std::move(queue.front());
+            queue.pop_front();
+            node(to).Process(now, std::move(message));
+        }
+    };
+    // Whether queue holds a message of this type from node 2.
+    auto fromSlow = [&](EMessageType type) {
+        return std::any_of(queue.begin(), queue.end(), [&](const auto& item) {
+            return item.second->Type == uint32_t(type) &&
+                reinterpret_cast<const TMessageEx*>(item.second.Mes)->Src == 2;
+        });
+    };
+    auto deliverExceptFromSlow = [&](EMessageType held) {
+        std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> kept;
+        while (!queue.empty()) {
+            auto [to, message] = std::move(queue.front());
+            queue.pop_front();
+            if (message->Type == uint32_t(held) && message.template Cast<TMessageEx>()->Src == 2) {
+                kept.emplace_back(to, std::move(message));
+                continue;
+            }
+            node(to).Process(now, std::move(message));
+        }
+        queue = std::move(kept);
+    };
+
+    // 1. A vote grant waits for the durable vote; the election still
+    //    completes on node 3's grant.
+    now += std::chrono::seconds(20);
+    leader.ProcessTimeout(now);      // Pre-vote.
+    deliverAll();
+    leader.ProcessTimeout(now);      // Election: vote requests.
+    queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.first == 3; }),
+        queue.end());                // Node 2 answers first.
+    deliverAll();
+    assert_int_equal(slow.PendingDurableMessages(), 1);
+    assert_false(fromSlow(EMessageType::REQUEST_VOTE_RESPONSE));
+    deferred->Durable = deferred->Ticket;
+    slow.ReleaseDurableMessages();
+    assert_int_equal(slow.PendingDurableMessages(), 0);
+    assert_true(fromSlow(EMessageType::REQUEST_VOTE_RESPONSE));
+    deliverAll();
+    leader.ProcessTimeout(now);
+    deliverAll();
+    assert_true(leader.CurrentStateName() == EState::LEADER);
+
+    // 2. A successful AppendEntries response waits for the appended entry.
+    deferred->Durable = deferred->Ticket;
+    slow.ReleaseDurableMessages();
+    deliverAll();
+    auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 1);
+    (void)leader.Append(std::move(entry));
+    now += std::chrono::seconds(1);
+    leader.ProcessTimeout(now);
+    deliverExceptFromSlow(EMessageType::APPEND_ENTRIES_RESPONSE);
+    assert_true(slow.GetState()->LastLogIndex == leader.GetState()->LastLogIndex);
+    assert_true(slow.PendingDurableMessages() > 0);
+    assert_false(fromSlow(EMessageType::APPEND_ENTRIES_RESPONSE));
+    deferred->Durable = deferred->Ticket;
+    slow.ReleaseDurableMessages();
+    assert_true(fromSlow(EMessageType::APPEND_ENTRIES_RESPONSE));
+    deliverAll();
+
+    // 3. A candidate's vote requests wait for its new term and self-vote;
+    //    its pre-votes do not. Node 2 campaigns with node 3, which has not
+    //    heard from the leader for minutes; node 1 is left out.
+    queue.clear();
+    now += std::chrono::minutes(5);
+    slow.ProcessTimeout(now);        // Pre-vote, sent at once.
+    assert_true(fromSlow(EMessageType::PRE_VOTE_REQUEST));
+    auto betweenSlowAndOther = [&] {
+        while (!queue.empty()) {
+            auto [to, message] = std::move(queue.front());
+            queue.pop_front();
+            if (to == 1) continue;
+            node(to).Process(now, std::move(message));
+        }
+    };
+    betweenSlowAndOther();           // Node 3 grants the pre-vote.
+    const auto termBefore = deferred->CurrentTerm;
+    slow.ProcessTimeout(now);        // Election: new term and self-vote.
+    assert_true(deferred->CurrentTerm > termBefore);
+    assert_false(fromSlow(EMessageType::REQUEST_VOTE_REQUEST));
+    assert_true(slow.PendingDurableMessages() > 0);
+    deferred->Durable = deferred->Ticket;
+    slow.ReleaseDurableMessages();
+    assert_true(fromSlow(EMessageType::REQUEST_VOTE_REQUEST));
+}
+
 void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-rejoin-after-compaction-" +
@@ -8383,6 +8510,7 @@ int main() {
         cmocka_unit_test(test_runtime_peer_provisioning_commits_joint_membership_across_replicas),
         cmocka_unit_test(test_learner_promotion_ready_under_steady_writes),
         cmocka_unit_test(test_transfer_drains_writes_until_target_catches_up),
+        cmocka_unit_test(test_durable_messages_wait_for_their_tickets),
         cmocka_unit_test(test_transfer_between_voters_of_stable_configuration),
         cmocka_unit_test(test_leader_yields_to_higher_priority_voter),
         cmocka_unit_test(test_membership_target_entry_encoding),

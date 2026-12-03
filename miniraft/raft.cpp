@@ -2101,6 +2101,9 @@ void TRaft::OnRequestVote(ITimeSource::Time now, TMessageHolder<TRequestVoteRequ
             VolatileState->ElectionDue = MakeElection(now);
             State->VotedFor = message->CandidateId;
             State->Commit();
+            // A grant promises this vote: only once it survives a crash.
+            SendWhenDurable(reply->Dst, std::move(reply));
+            return;
         }
 
         (void)Nodes[reply->Dst]->TrySend(std::move(reply));
@@ -2350,7 +2353,10 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
     VolatileState->PreVoteTerm = 0;
     VolatileState->Votes.clear();
     Become(EState::FOLLOWER);
-    (void)Nodes[reply->Dst]->TrySend(std::move(reply));
+    // A success counts toward the leader's commit quorum: only once the
+    // entries survive a crash. A failure promises nothing.
+    if (success) SendWhenDurable(reply->Dst, std::move(reply));
+    else (void)Nodes[reply->Dst]->TrySend(std::move(reply));
 }
 
 void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntriesResponse> message) {
@@ -2896,6 +2902,11 @@ TMessageHolder<TMessage> NormalizeSnapshotTransferRange(TMessageHolder<TMessage>
 }
 
 void TRaft::Process(ITimeSource::Time now, TMessageHolder<TMessage> message, const std::shared_ptr<INode>& replyTo) {
+    ProcessImpl(now, std::move(message), replyTo);
+    ReleaseDurableMessages();
+}
+
+void TRaft::ProcessImpl(ITimeSource::Time now, TMessageHolder<TMessage> message, const std::shared_ptr<INode>& replyTo) {
     LastRaftTime = now;
     std::optional<TSnapshotTransferIdentity> snapshotTransfer;
     if (message && message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST)) {
@@ -3323,7 +3334,8 @@ void TRaft::CandidateTimeout(ITimeSource::Time now) {
         if (VolatileState->RpcDue[id] <= now) {
             VolatileState->RpcDue[id] = now + LogLimits.RpcTimeout;
             if (VolatileState->PreVoting) (void)node->TrySend(CreatePreVote(id));
-            else (void)node->TrySend(CreateVote(id));
+            // Asking for votes needs the new term and the self-vote durable.
+            else SendWhenDurable(id, CreateVote(id));
         }
     }
 }
@@ -3654,6 +3666,11 @@ uint64_t TRaft::NextSeqno() {
 }
 
 void TRaft::ProcessTimeout(ITimeSource::Time now) {
+    ProcessTimeoutImpl(now);
+    ReleaseDurableMessages();
+}
+
+void TRaft::ProcessTimeoutImpl(ITimeSource::Time now) {
     LastRaftTime = now;
     // Learners do not campaign, so their election timeout cannot be used to
     // reclaim an interrupted InstallSnapshot transfer. Expire partial images
@@ -4288,6 +4305,25 @@ bool TRaft::CheckTransferTarget(uint32_t target) const {
     const auto commitAck = VolatileState->CommitAckIndex.find(target);
     return match != VolatileState->MatchIndex.end() && match->second >= State->LastLogIndex &&
         commitAck != VolatileState->CommitAckIndex.end() && commitAck->second >= VolatileState->CommitIndex;
+}
+
+void TRaft::SendWhenDurable(uint32_t to, TMessageHolder<TMessage> message) {
+    const auto ticket = State->MutationTicket();
+    if (DurableOutbox.empty() && State->DurableTicket() >= ticket) {
+        if (const auto node = Nodes.find(to); node != Nodes.end()) (void)node->second->TrySend(std::move(message));
+        return;
+    }
+    DurableOutbox.push_back({ticket, to, std::move(message)});
+}
+
+void TRaft::ReleaseDurableMessages() {
+    const auto durable = State->DurableTicket();
+    while (!DurableOutbox.empty() && DurableOutbox.front().Ticket <= durable) {
+        auto message = std::move(DurableOutbox.front());
+        DurableOutbox.pop_front();
+        if (const auto node = Nodes.find(message.To); node != Nodes.end())
+            (void)node->second->TrySend(std::move(message.Message));
+    }
 }
 
 bool TRaft::IsDrainingForTransfer() const {
@@ -5090,10 +5126,13 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
 void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnapshotRequest> request,
         std::optional<TSnapshotTransferIdentity> transfer) {
     auto reply = [&](bool success, bool installed, uint64_t offset) {
-        (void)Nodes.at(request->Src)->TrySend(NewHoldedMessage(
+        auto response = NewHoldedMessage(
             TMessageEx{.Src = Id, .Dst = request->Src, .Term = State->CurrentTerm, .Seqno = request->Seqno},
             TInstallSnapshotResponse{.SnapshotIndex = request->SnapshotIndex, .NextOffset = offset,
-                .Success = uint32_t(success), .Installed = uint32_t(installed)}));
+                .Success = uint32_t(success), .Installed = uint32_t(installed)});
+        // An installed snapshot is acknowledged only once it is durable.
+        if (installed) SendWhenDurable(request->Src, std::move(response));
+        else (void)Nodes.at(request->Src)->TrySend(std::move(response));
     };
     if (request->Term < State->CurrentTerm) { reply(false, false, 0); return; }
     const bool jointElectionFenceLeader = request->Done &

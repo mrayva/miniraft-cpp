@@ -875,6 +875,12 @@ public:
     void TransferLeadership(uint32_t target, ITimeSource::Time now);
     // True while a transfer waits for its target and writes are refused.
     bool IsDrainingForTransfer() const;
+    // Send messages held until the state they report is durable (vote grants
+    // and requests, AppendEntries successes, snapshot acknowledgements).
+    // Process and ProcessTimeout call it; a store that completes publications
+    // asynchronously calls it after DurableTicket() advances.
+    void ReleaseDurableMessages();
+    size_t PendingDurableMessages() const { return DurableOutbox.size(); }
     uint32_t GetLeaderId() const;
     void EnableGroupCommitByDefault() noexcept {
         if (!LogLimits.GroupCommit) LogLimits.GroupCommit = true;
@@ -1025,6 +1031,13 @@ private:
     bool CheckTransferTarget(uint32_t target) const;
     void HandOverLeadership(uint32_t target, ITimeSource::Time now);
     void ProgressDrainingTransfer(ITimeSource::Time now);
+    void ProcessImpl(ITimeSource::Time now, TMessageHolder<TMessage> message, const std::shared_ptr<INode>& replyTo);
+    void ProcessTimeoutImpl(ITimeSource::Time now);
+    // Send at once if the newest mutation is durable, otherwise queue in order
+    // until it is.
+    void SendWhenDurable(uint32_t to, TMessageHolder<TMessage> message);
+    struct TDurableMessage { uint64_t Ticket; uint32_t To; TMessageHolder<TMessage> Message; };
+    std::deque<TDurableMessage> DurableOutbox;
     // Committed entries never change: scan only past what was scanned.
     mutable uint64_t MembershipTargetScannedThrough = 0;
     mutable std::optional<std::pair<uint64_t, TMembershipTarget>> CommittedMembershipTarget;

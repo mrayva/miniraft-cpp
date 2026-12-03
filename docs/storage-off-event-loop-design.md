@@ -1,6 +1,6 @@
 # Durable storage off the Raft worker: design
 
-Status: proposal (2026-12-03), not implemented. NuRaft parity item from the
+Status: accepted design (2026-12-03); phase 1 implemented. NuRaft parity item from the
 [repository review](repository-review-2026-11-17.md): storage off the event
 loop and parallel log appending.
 
@@ -118,6 +118,21 @@ loses. The existing tools can find exactly that:
    concurrency exists.
 3. The I/O thread for `TDurableState`, completion events, and backpressure.
 4. Measurement with the KV harness and the TLA+ extension.
+
+## Implementation status
+
+Phase 1 (2026-12-03): `IState::MutationTicket()` and `DurableTicket()` (both 0 for
+the existing stores, which publish synchronously), and `TRaft::SendWhenDurable`
+with an ordered outbox released by `ReleaseDurableMessages()`, which `Process`
+and `ProcessTimeout` call. Gated: a vote grant, a candidate's vote requests, a
+successful `AppendEntries` response and an installed-snapshot acknowledgement;
+rejections and pre-votes go out at once. With the synchronous stores nothing
+changes. `test_durable_messages_wait_for_their_tickets` uses a store whose
+durability the test advances, and checks that a vote grant, a successful
+`AppendEntries` response and a candidate's vote requests are held until their
+ticket is durable (it fails when every message is sent at once). The snapshot
+acknowledgement is gated but not yet covered; phase 2's simulator mode will
+exercise all four points.
 
 ## Open questions
 
