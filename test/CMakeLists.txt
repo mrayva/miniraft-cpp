@@ -59,6 +59,9 @@ add_test(NAME test_install_package COMMAND ${Python3_EXECUTABLE}
 # It builds and installs the library, then compiles a consumer: about 50 s
 # under the sanitizer job in CI, and growing with the library.
 set_tests_properties(test_install_package PROPERTIES TIMEOUT 180)
+add_test(NAME test_membership_admin_cli COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_membership_admin.py $<TARGET_FILE:kv>)
+set_tests_properties(test_membership_admin_cli PROPERTIES TIMEOUT 60)
 add_test(NAME test_kv_checkpoints_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_checkpoints.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_checkpoints_cli PROPERTIES TIMEOUT 35)

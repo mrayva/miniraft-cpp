@@ -771,6 +771,10 @@ public:
             (PeerFeatures & TPeerCapabilitiesRequest::SnapshotTransferDurableResume);
     }
     bool IsCapabilityNegotiating() const { return CapabilityNegotiating; }
+    // Lets the server judge an inbound connection by its socket (for example
+    // its remote address or TLS certificate).
+    template<typename TPredicate>
+    bool SocketSatisfies(const TPredicate& predicate) const { return predicate(Socket); }
     void ValidateExpectedPeerIdentity(uint32_t peerId,
             const TPeerIdentityResolver& resolver) const {
         if (!Connected) return;
@@ -1148,6 +1152,17 @@ public:
     }
     // The last reconciliation status, for logs and status requests.
     std::string GetMembershipStatus() const { return MembershipStatus; }
+    // Decides, from the inbound connection's socket, whether a client may send
+    // membership requests (TCommandRequest::EMembership). Without one they are
+    // refused. A request forwarded by a follower (EForwarded) was authorized
+    // there and is not checked again; deployments that cannot trust every
+    // inbound connection must authenticate peers too (peer identity resolver
+    // and TLS), as for forwarded writes and Raft messages. Status requests stay
+    // open. Set before Serve().
+    using TMembershipAdminAuthorizer = std::function<bool(const TSocket&)>;
+    void SetMembershipAdminAuthorizer(TMembershipAdminAuthorizer authorizer) {
+        MembershipAdminAuthorizer = std::move(authorizer);
+    }
     // Save the newest committed membership target in this file and reload it
     // on restart: snapshots do not carry targets, and endpoints registered
     // from one are otherwise lost with the process. Set before Serve().
@@ -1247,6 +1262,7 @@ private:
     TMembershipEndpointFactory MembershipEndpointFactory;
     std::string MembershipStatus;
     std::string MembershipTargetFile;
+    TMembershipAdminAuthorizer MembershipAdminAuthorizer;
     bool MembershipTargetFileLoaded = false;
     uint64_t SavedMembershipTargetIndex = 0;
     // Group commit: flush staged entries in a worker job queued behind the work

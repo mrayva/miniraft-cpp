@@ -120,7 +120,20 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                             RequestProcessor->OnIdempotentCommandRequest(
                                 std::move(maybe.Cast()), client);
                         } else if (auto maybe = request.template Maybe<TCommandRequest>()) {
-                            RequestProcessor->OnCommandRequest(std::move(maybe.Cast()), client);
+                            auto command = std::move(maybe.Cast());
+                            const bool admin = (command->Flags & TCommandRequest::EMembership) &&
+                                !(command->Flags & TCommandRequest::EForwarded);
+                            if (admin && !(MembershipAdminAuthorizer &&
+                                    client->SocketSatisfies(MembershipAdminAuthorizer))) {
+                                static constexpr std::string_view reason = "membership requests are not authorized";
+                                auto reply = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + reason.size());
+                                reply->Cookie = command->Cookie;
+                                reply->ErrorCode = TCommandResponse::Unsupported;
+                                memcpy(reply->Data, reason.data(), reason.size());
+                                client->Send(std::move(reply));
+                            } else {
+                                RequestProcessor->OnCommandRequest(std::move(command), client);
+                            }
                         } else if (auto maybe = request.template Maybe<TCommandResponse>()) {
                             RequestProcessor->OnCommandResponse(std::move(maybe.Cast()), client);
                         } else {

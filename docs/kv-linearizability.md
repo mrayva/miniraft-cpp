@@ -187,7 +187,7 @@ so the verdict does not change); the same run then checked in under a second.
 
 ### Longer schedule
 
-Servers run with `--membership-admin`, and the harness sends each membership
+Servers run with `--membership-admin --membership-admin-from 127.0.0.1`, and the harness sends each membership
 target as an admin request (`EMembership`) to a random running server, which
 forwards it to the leader if needed, retrying until one accepts it; the
 summary lists each request's outcome, and a target no server accepted within

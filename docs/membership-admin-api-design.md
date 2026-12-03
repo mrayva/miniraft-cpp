@@ -134,10 +134,9 @@ leader loss without an operator.
 - **Unreachable added nodes:** a target that adds one never becomes ready;
   readiness reports it. The operator supersedes the target, and nothing is
   committed half-way.
-- **Authentication:** an admin request can change the cluster's membership,
-  so it must only be accepted from authenticated callers. The design requires
-  a server option that names the admin principals (the peer identity resolver
-  already authenticates peers); without it, admin requests are refused.
+- **Authorization:** an admin request can change the cluster's membership,
+  so it must only be accepted from authorized callers: a server option judges
+  the inbound connection, and without it admin requests are refused (slice 5).
 
 ## Testing plan
 
@@ -211,9 +210,21 @@ Slice 4 (2026-12-02):
   leader as an admin request, and leaders reconcile towards their committed
   target; CI's combined simulation step enables it.
 
-Not yet: admin authentication, `AddServer`/`RemoveServer` client wrappers, and
-forwarding in the simulation (requests go to leaders there; the KV harness
-covers forwarding).
+Slice 5 (2026-12-02): authorization. `TRaftServer::SetMembershipAdminAuthorizer`
+judges the inbound connection's socket (for example its remote address or a
+TLS certificate) before a membership request reaches the request processor;
+without an authorizer, membership requests are refused with `Unsupported` and
+"membership requests are not authorized". A request forwarded by a follower
+(`EForwarded`) was authorized there and is not checked again, so a deployment
+that cannot trust every inbound connection must also authenticate peers (the
+peer identity resolver with TLS), as it must for forwarded writes and Raft
+messages. Status requests stay open. The KV example's
+`--membership-admin-from <ip>` allows clients from those addresses; the KV
+harness allows 127.0.0.1, and `test_membership_admin_cli` checks refusal
+without an authorizer, refusal from another address and acceptance.
+
+Not yet: `AddServer`/`RemoveServer` client wrappers, and forwarding in the
+simulation (requests go to leaders there; the KV harness covers forwarding).
 
 ## Decisions (2026-12-02)
 

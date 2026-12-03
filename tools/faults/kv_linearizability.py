@@ -240,7 +240,8 @@ class Cluster:
             nodes += ["--node", f"127.0.0.1:{via}:{j}"]
         if self.membership:
             nodes = ["--peer-config", self.write_peer_config(i)] + (
-                ["--membership-admin"] if self.membership_admin else ["--membership-file", self.membership_file])
+                ["--membership-admin", "--membership-admin-from", "127.0.0.1"] if self.membership_admin
+                else ["--membership-file", self.membership_file])
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
                 # Torn writes target the current log file, which each
                 # compaction replaces; compact less often so it stays current.

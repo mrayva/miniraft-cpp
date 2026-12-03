@@ -501,7 +501,8 @@ void usage(const char* prog) {
         "[--leadership-expiration-ms n] "
         "[--idempotent [--client-state path]] [--stale] [--consistent] "
         "[--membership-file path (target voter IDs, reread on SIGUSR1) | --membership-admin "
-        "(follow replicated membership targets from admin requests)]\n";
+        "(follow replicated membership targets from admin requests) "
+        "[--membership-admin-from ip ...] (clients allowed to send them)]\n";
     exit(0);
 }
 
@@ -519,6 +520,8 @@ int main(int argc, char** argv) {
     std::string peerConfig;
     std::string membershipFile;
     bool membershipAdmin = false;  // Follow replicated membership targets.
+    // Client addresses allowed to send membership requests; none: refused.
+    std::vector<std::string> membershipAdminFrom;
     TRaft::TLogLimits logLimits;
     // Zero keeps the default, or derives it from --election-timeout-ms.
     uint32_t electionMs = 0, heartbeatMs = 0, rpcMs = 0, expirationMs = 0;
@@ -535,6 +538,11 @@ int main(int argc, char** argv) {
             catch (const std::invalid_argument& error) { std::cerr << error.what() << "\n"; return 1; }
         } else if (!strcmp(argv[i], "--membership-admin")) {
             membershipAdmin = true;
+        } else if (!strcmp(argv[i], "--membership-admin-from")) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                std::cerr << "--membership-admin-from requires an IP address\n"; return 1;
+            }
+            membershipAdminFrom.push_back(argv[++i]);
         } else if (!strcmp(argv[i], "--membership-file")) {
             if (!membershipFile.empty() || i + 1 >= argc || !argv[i + 1][0]) {
                 std::cerr << "--membership-file requires one path\n"; return 1;
@@ -784,6 +792,20 @@ int main(int argc, char** argv) {
                 return makeEndpoint(THost(address + ":" + std::to_string(id)));
             });
             server.SetMembershipTargetFile("state.membership-target." + std::to_string(myHost.Id));
+            if (!membershipAdminFrom.empty()) {
+                server.SetMembershipAdminAuthorizer([membershipAdminFrom](const auto& socket) {
+                    if constexpr (requires { socket.Addr().ToString(); }) {
+                        // ToString() is "address:port" ("[address]:port" for IPv6).
+                        auto address = socket.Addr().ToString();
+                        address = address.substr(0, address.rfind(':'));
+                        if (address.size() > 2 && address.front() == '[') address = address.substr(1, address.size() - 2);
+                        return std::find(membershipAdminFrom.begin(), membershipAdminFrom.end(), address) !=
+                            membershipAdminFrom.end();
+                    } else {
+                        return false;
+                    }
+                });
+            }
         }
         server.Serve();
         if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot);
