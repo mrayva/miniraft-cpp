@@ -432,7 +432,7 @@ Two options make the runs exercise snapshot transfer:
   in large-image mode: `--large-snapshot-image-bytes` of 1 GiB, a staging
   directory each, compaction every 1000 entries rather than 50, and a 3 s
   election timeout, since a large compaction holds the Raft worker for
-  seconds. Before the workload it writes MIB of 60 KB values to distinct
+  seconds (`--election-timeout-ms` overrides it). Before the workload it writes MIB of 60 KB values to distinct
   `fill` keys, outside the checked history: the first 63 MiB with every
   server up, so the leader learns n3's large limit, and the rest with n3
   down, topping up until the leader's snapshot exceeds 256 MiB (at most 1.5
@@ -457,7 +457,10 @@ scheduled `netem-large-image` entry's seeds 2100001, 2150001, 2200001): all
 three pass after the receive budget was judged by route
 (docs/large-snapshot-design.md). n3 caught up from 310.4, 304.3 and
 302.3 MiB in 9.5, 3.5 and 5.0 s; 3983 to 4822 operations. Before that
-change 2200001 failed: compaction stalled at 124 MiB with n3 down.
+change 2200001 failed: compaction stalled at 124 MiB with n3 down. Once kv exported checkpoints on a
+thread of its own, the same seeds also passed with `--election-timeout-ms
+300`. Seed 2100001 then reached term 16, against 9 without
+`--large-image`: the capture still holds Raft.
 
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks

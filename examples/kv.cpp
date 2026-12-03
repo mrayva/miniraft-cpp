@@ -1,3 +1,4 @@
+#include <future>
 #include <system_error>
 #include <iostream>
 #include <thread>
@@ -266,7 +267,9 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
     while (true) {
         co_await poller.Sleep(std::chrono::seconds(1));
         try {
-            auto snapshot = server.WithSerializedRaft([&](TRaft& raft) -> std::shared_ptr<const TSnapshot> {
+            // Capture on the Raft worker: network I/O and timers continue,
+            // though Raft callbacks wait for it.
+            auto snapshot = co_await server.RunSerializedRaftTask([&](TRaft& raft) -> std::shared_ptr<const TSnapshot> {
                 if (rsm->LastAppliedIndex <= saved || rsm->LastAppliedIndex - saved < interval)
                     return {};
                 const bool ready = raft.CheckCompactionMembershipReadiness().Ready();
@@ -280,7 +283,14 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
                 return raft.CompactShared();
             });
             if (!snapshot) continue;
-            store->Save(*snapshot);
+            // Export on a thread of its own, so neither the event loop nor
+            // Raft waits for a large image to be written and synced. The
+            // snapshot is immutable and its sources are safe to read
+            // concurrently; this loop runs one export at a time.
+            auto exported = std::async(std::launch::async, [store, snapshot] { store->Save(*snapshot); });
+            while (exported.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                co_await poller.Sleep(std::chrono::milliseconds(20));
+            exported.get();
             saved = snapshot->Index;
         } catch (const TCompactionDeferred& error) {
             std::cerr << "Checkpoint deferred: " << error.what() << "\n";

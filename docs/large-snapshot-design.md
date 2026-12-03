@@ -854,8 +854,25 @@ in 3.5–9.5 s. The remaining 128 MiB deferrals are brief, while a route is
 still known only as legacy. The `netem-large-image` entry (offset 2100000)
 is in the scheduled Linearizability workflow.
 
-Open: Compaction also holds the Raft worker, and kv's
-checkpoint export then holds the event loop, for seconds at 300 MiB.
+**kv checkpoint export off the event loop (2026-12-03).** kv's
+`CheckpointLoop` used to compact inside `WithSerializedRaft`, on the event
+loop, and then run `TSnapshotStore::Save` there too. Now:
+- it compacts with `RunSerializedRaftTask`, as sql does, so network I/O and
+  timers continue, though Raft callbacks still wait for the capture;
+- it exports on a thread of its own (`std::async`), polling for completion
+  every 20 ms. The snapshot is immutable, its sources read with `memcpy` or
+  `pread`, and the loop runs one export at a time.
+
+With the servers' default 300 ms election timeout (`--election-timeout-ms
+300`) all three netem seeds pass. n3 caught up from 259.6, 310.7 and
+257.6 MiB in 3.0, 3.5 and 6.0 s, with no failed checkpoints. Elections
+remain more frequent: seed 2100001 reached term 16, against term 9 for the
+same seed without large images. The harness keeps a 3 s timeout by default
+in large-image mode.
+
+Open: capture still holds the Raft worker for seconds at 300 MiB. Making it
+incremental, or taking it off the worker with the application's
+copy-on-write state, would remove those elections.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see

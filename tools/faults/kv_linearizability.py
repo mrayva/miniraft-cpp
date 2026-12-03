@@ -298,6 +298,7 @@ class Cluster:
         self.sync_storage = False  # Servers publish synchronously (--sync-storage).
         self.snapshot_window = None  # --snapshot-transfer-window for every server.
         self.large_image = False  # Large-image mode (--large-image).
+        self.election_timeout_ms = 300
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
         self.faketime_checked = set()
@@ -347,12 +348,7 @@ class Cluster:
                 # compaction replaces; compact less often so it stays current.
                 # A large image is captured in seconds; compact rarely.
                 "--snapshots", "2000" if self.torn_writes else "1000" if self.large_image else "50",
-                # Compaction holds the Raft worker while it captures, and kv
-                # then exports a copy on the event loop: seconds for a 300 MiB
-                # image. At 300 ms every large compaction could cost an
-                # election, and each election ages the compaction certificate
-                # that lets the leader compact while n3 is down.
-                "--election-timeout-ms", "3000" if self.large_image else "300",
+                "--election-timeout-ms", str(self.election_timeout_ms),
                 *(["--idempotent"] if self.idempotent else [])]
 
     def leader_snapshot_bytes(self):
@@ -1287,6 +1283,12 @@ async def run(args):
     cluster.sync_storage = args.sync_storage
     cluster.snapshot_window = args.snapshot_transfer_window
     cluster.large_image = bool(args.large_image)
+    # Compaction holds the Raft worker while it captures: seconds for a
+    # 300 MiB image. At 300 ms every large compaction could cost an election,
+    # and each election ages the compaction certificate that lets the leader
+    # compact while n3 is down. kv exports its checkpoint on a thread of its
+    # own, so only the capture counts.
+    cluster.election_timeout_ms = args.election_timeout_ms or (3000 if args.large_image else 300)
     if args.clock_drift:
         args.clock_skew = True
         cluster.clock_drift = True
@@ -1718,6 +1720,8 @@ def main():
     parser.add_argument("--large-image", type=int, default=0, metavar="MIB",
                         help="large-image mode: preload this many MiB (above 256) with n3 down, "
                              "then require n3 to catch up from that image; not with --idempotent")
+    parser.add_argument("--election-timeout-ms", type=int, default=0, metavar="MS",
+                        help="servers' election timeout (default 300, or 3000 with --large-image)")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")
