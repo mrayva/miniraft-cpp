@@ -352,8 +352,9 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     assert_false(node.IsCapabilityNegotiating());
     assert_false(node.SupportsExtendedForwarding());
     assert_false(node.SupportsSessionizedForwarding());
-    // A legacy connection is known: the leader sends it legacy chunks.
-    assert_false(node.SnapshotTransferCapabilitiesPending());
+    // This peer answered a probe before, so the fallback is reprobed shortly
+    // and the leader waits for it rather than send legacy chunks.
+    assert_true(node.SnapshotTransferCapabilitiesPending());
     assert_int_equal(state->ProbeWrites, 2);
 
     node.Disconnect(generation);
@@ -400,6 +401,58 @@ void test_legacy_fallback_connection_is_reprobed_after_the_timeout(void**) {
     node.Drain(); poller.Tick();
     assert_true(node.IsCapabilityNegotiating());
     assert_int_equal(state->ProbeWrites, 2);
+    node.Disconnect();
+}
+// A peer that answered a probe and then failed one with its connection was
+// most likely down or partitioned (or, behind a proxy, unreachable). Its
+// legacy-fallback connection is reprobed after the short known-peer interval.
+// A probe that times out on a live connection (an old peer ignoring it)
+// restores the full interval.
+void test_known_peer_legacy_fallback_is_short(void**) {
+    using namespace std::chrono_literals;
+    TPoller poller;
+    auto state = std::make_shared<TCapabilitySocketState>();
+    state->Owner = &poller;
+    TNode<TCapabilitySocket> node([&](const auto&) { return TCapabilitySocket{state}; }, "peer",
+        NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
+    auto reconnect = [&] {
+        node.Disconnect(node.GetConnectionGeneration());
+        node.Drain(); poller.Tick();
+    };
+    node.Drain(); poller.Tick();
+    auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
+    response->Features = TPeerCapabilitiesRequest::SnapshotTransferManifest;
+    response->ConnectionId = node.GetConnectionGeneration();
+    assert_true(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
+
+    reconnect();
+    assert_true(node.IsCapabilityNegotiating());
+    node.FailCapabilityNegotiation(node.GetConnectionGeneration()); // Its connection broke.
+    reconnect();
+    assert_false(node.IsCapabilityNegotiating()); // Legacy fallback.
+    // The leader waits for the reprobe instead of sending legacy chunks.
+    assert_true(node.SnapshotTransferCapabilitiesPending());
+    auto now = std::chrono::steady_clock::now();
+    assert_true(node.KnownProbingPeer(now + 59s));
+    assert_false(node.KnownProbingPeer(now + 61s)); // Failing for too long.
+    assert_false(node.ExpireCapabilityNegotiation(now + 400ms, 5s, 500ms));
+    assert_int_equal(state->Shutdowns, 0);
+    assert_false(node.ExpireCapabilityNegotiation(now + 600ms, 5s, 500ms));
+    assert_int_equal(state->Shutdowns, 1);
+
+    // The reprobe times out on a live connection: the peer may be old.
+    reconnect();
+    assert_true(node.IsCapabilityNegotiating());
+    now = std::chrono::steady_clock::now();
+    assert_true(node.ExpireCapabilityNegotiation(now + 6s, 5s, 500ms));
+    reconnect();
+    assert_false(node.IsCapabilityNegotiating()); // Legacy fallback.
+    assert_false(node.SnapshotTransferCapabilitiesPending()); // Legacy chunks.
+    now = std::chrono::steady_clock::now();
+    assert_false(node.ExpireCapabilityNegotiation(now + 1s, 5s, 500ms));
+    assert_int_equal(state->Shutdowns, 1);
+    assert_false(node.ExpireCapabilityNegotiation(now + 6s, 5s, 500ms));
+    assert_int_equal(state->Shutdowns, 2);
     node.Disconnect();
 }
 void test_capability_negotiation_timeout_unblocks_queue_and_accepts_late_response(void**) {
@@ -924,6 +977,7 @@ int main() {
         cmocka_unit_test(test_disconnect_during_pending_connect_does_not_destroy_timer_target),
         cmocka_unit_test(test_peer_capability_probe_and_legacy_fallback),
         cmocka_unit_test(test_legacy_fallback_connection_is_reprobed_after_the_timeout),
+        cmocka_unit_test(test_known_peer_legacy_fallback_is_short),
         cmocka_unit_test(test_capability_negotiation_timeout_unblocks_queue_and_accepts_late_response),
         cmocka_unit_test(test_queued_sessionized_request_is_dropped_on_legacy_fallback),
         cmocka_unit_test(test_old_reader_failure_cannot_disconnect_writer_reconnect),

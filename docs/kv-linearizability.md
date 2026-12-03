@@ -431,9 +431,13 @@ Two options make the runs exercise snapshot transfer:
 
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks
-are transfers that started on a connection in legacy fallback: after a failed
-capability probe (the peer was down, paused or partitioned) the next
-connection skips its probe for up to 5 s.
+are transfers that started on a connection in legacy fallback. After a failed
+capability probe the next connection skips its probe. For a peer that has
+answered probes before, the leader sends no snapshot data over such a
+connection, and it is reprobed after 0.5 s. Behind the harness's proxies a
+probe fails whenever the peer is down: the proxy accepts the connection and
+then closes it. The remaining legacy chunks probably come from probes that
+timed out on live connections (paused servers).
 
 Results (2026-12-03, 60 s, `--value-bytes 60000`), each seed at window 32 and
 at window 1. All passed with no crashes:

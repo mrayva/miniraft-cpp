@@ -730,7 +730,8 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
                 });
             std::vector<std::shared_ptr<INode>> disconnectedPeers;
             for (const auto& [_, node] : PeerNodes) {
-                if (node->ExpireCapabilityNegotiation(now, CapabilityNegotiationTimeout))
+                if (node->ExpireCapabilityNegotiation(now, CapabilityNegotiationTimeout,
+                        KnownPeerLegacyFallback))
                     disconnectedPeers.push_back(node);
             }
             const bool staged = co_await RunOnRaftWorker([this, now, disconnectedPeers = std::move(disconnectedPeers)] {

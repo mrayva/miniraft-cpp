@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <charconv>
+#include <limits>
 #include <optional>
 #include <thread>
 #include <type_traits>
@@ -775,11 +776,25 @@ public:
         return Connected && !CapabilityNegotiating &&
             (PeerFeatures & TPeerCapabilitiesRequest::SnapshotTransferWindow);
     }
-    // A failed or skipped probe leaves the connection known to be legacy, so
-    // only a missing connection or a probe in flight is pending.
+    // Pending: no connection, a probe in flight, or a legacy fallback to a
+    // known peer, which is reprobed shortly. A legacy fallback to any other
+    // peer is known to be legacy, so the leader sends it legacy chunks.
     bool SnapshotTransferCapabilitiesPending() const override {
-        return !Retired && (!Connected || CapabilityNegotiating);
+        return !Retired && (!Connected || CapabilityNegotiating ||
+            (LegacyFallback && KnownProbingPeer(TimeSource->Now())));
     }
+    // The peer answered a probe, no probe has since timed out on a live
+    // connection, and its probes have not been failing for long. A probe that
+    // fails with its connection is no evidence either way (an outage and an
+    // old peer closing it look the same), so this memory is bounded in time.
+    bool KnownProbingPeer(ITimeSource::Time now) const {
+        if (!PeerAnsweredProbe) return false;
+        const auto failing = ProbeFailingSince.load();
+        if (failing == NoProbeFailure) return true;
+        const auto since = ITimeSource::Time(ITimeSource::Time::duration(failing));
+        return now >= since && now - since < KnownPeerProbeMemory;
+    }
+    static constexpr auto KnownPeerProbeMemory = std::chrono::seconds(60);
     bool IsCapabilityNegotiating() const { return CapabilityNegotiating; }
     // Lets the server judge an inbound connection by its socket (for example
     // its remote address or TLS certificate).
@@ -797,12 +812,19 @@ public:
         ExpectedPeerId = peerId;
         OutboundPeerIdentityResolver = std::move(resolver);
     }
+    // knownPeerFallback bounds a legacy-fallback connection to a peer that
+    // has answered a probe: its failed probe was almost surely a fault, and
+    // the connection carries no forwarding or snapshot ranges.
     bool ExpireCapabilityNegotiation(
-            ITimeSource::Time now, ITimeSource::Time::duration timeout) {
-        if (timeout <= ITimeSource::Time::duration::zero())
+            ITimeSource::Time now, ITimeSource::Time::duration timeout,
+            std::optional<ITimeSource::Time::duration> knownPeerFallback = std::nullopt) {
+        if (timeout <= ITimeSource::Time::duration::zero() ||
+                (knownPeerFallback && *knownPeerFallback <= ITimeSource::Time::duration::zero()))
             throw std::invalid_argument("Capability negotiation timeout must be positive");
+        const auto fallback = KnownProbingPeer(now) && knownPeerFallback
+            ? std::min(timeout, *knownPeerFallback) : timeout;
         if (LegacyFallback && Connected && !Retired && now >= LegacyFallbackStarted &&
-                now - LegacyFallbackStarted >= timeout) {
+                now - LegacyFallbackStarted >= fallback) {
             // A failed negotiation made this connection skip its probe. That is
             // usually a fault (the peer was down, paused or partitioned), not an
             // old peer, and the connection would otherwise stay without
@@ -817,6 +839,9 @@ public:
             return false;
 
         TimedOutCapabilityGeneration = ConnectionGeneration;
+        // A live connection whose peer ignores the probe: it may be an old
+        // binary, so its legacy fallback gets the full timeout again.
+        if (Connected) PeerAnsweredProbe = false;
         FailCapabilityNegotiation(ConnectionGeneration);
         // A probe write can also be suspended. Interrupt that writer so the
         // connector can retry without a probe; a completed connection can keep
@@ -842,6 +867,8 @@ public:
             return false;
         PeerFeatures = response->Version == TPeerCapabilitiesRequest::CurrentVersion
             ? response->Features : 0;
+        PeerAnsweredProbe = true;
+        ProbeFailingSince = NoProbeFailure;
         CapabilityNegotiating = false;
         CapabilityNegotiationStarted = {};
         TimedOutCapabilityGeneration = 0;
@@ -851,6 +878,8 @@ public:
     }
     void FailCapabilityNegotiation(uint64_t generation) {
         if (!CapabilityNegotiating || generation != ConnectionGeneration) return;
+        if (PeerAnsweredProbe && ProbeFailingSince == NoProbeFailure)
+            ProbeFailingSince = TimeSource->Now().time_since_epoch().count();
         PeerFeatures = 0;
         CapabilityNegotiating = false;
         CapabilityNegotiationStarted = {};
@@ -934,8 +963,15 @@ private:
     std::atomic<bool> ReplyOverflow = false;
     std::atomic<bool> CapabilityNegotiating = false;
     bool SkipNextCapabilityProbe = false;
+    // See KnownProbingPeer.
+    // Read by the Raft worker (SnapshotTransferCapabilitiesPending).
+    std::atomic<bool> PeerAnsweredProbe = false;
+    // Ticks of ITimeSource::Time since its epoch; NoProbeFailure if none.
+    static constexpr ITimeSource::Time::rep NoProbeFailure =
+        std::numeric_limits<ITimeSource::Time::rep>::min();
+    std::atomic<ITimeSource::Time::rep> ProbeFailingSince = NoProbeFailure;
     // The current connection skipped its probe after a failed negotiation.
-    bool LegacyFallback = false;
+    std::atomic<bool> LegacyFallback = false;
     ITimeSource::Time LegacyFallbackStarted{};
     ITimeSource::Time CapabilityNegotiationStarted{};
     uint64_t TimedOutCapabilityGeneration = 0;
@@ -1233,6 +1269,7 @@ public:
 
 private:
     static constexpr auto CapabilityNegotiationTimeout = std::chrono::seconds(5);
+    static constexpr auto KnownPeerLegacyFallback = std::chrono::milliseconds(500);
     static constexpr auto AcceptPollInterval = std::chrono::milliseconds(100);
     // A connection reads further command requests while earlier ones are still
     // queued, so that one flush can cover them. It may always have one job; the

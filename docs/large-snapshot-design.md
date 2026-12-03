@@ -486,9 +486,41 @@ all passed:
 | power loss 2 | 69% / 68% | 60 / 0 |
 | power loss 3 | 62% / 52% | 11 / 0 |
 
-The remaining legacy chunks are whole transfers that start on a
-legacy-fallback connection. Waiting there too would cut off a peer that
-really is old, since that is the only way such a peer is reached.
+The remaining legacy chunks were whole transfers that started on a
+legacy-fallback connection. Logging every legacy chunk showed all of them on
+such connections, nearly all to peers that had answered probes before. Their
+probes had failed with the connection, and behind the harness's proxies that
+happens whenever the peer is down. On loopback, a 2 MiB legacy transfer
+finishes well within a fallback, so shortening the fallback alone barely
+helped. `TNode` now treats a peer as known (`KnownProbingPeer`) after it
+answers a probe:
+- For a known peer, a legacy fallback is reprobed after 0.5 s
+  (`KnownPeerLegacyFallback`), not 5 s.
+- `SnapshotTransferCapabilitiesPending()` stays true over that fallback, so
+  the leader waits instead of starting a legacy transfer.
+- A failed probe proves nothing, since an outage and an old peer closing the
+  connection look the same. So "known" lapses 60 s after its probes start
+  failing (`KnownPeerProbeMemory`); a downgraded peer then gets the full
+  legacy fallback. A probe that times out on a live connection (a peer
+  ignoring it) clears it at once.
+
+`test_known_peer_legacy_fallback_is_short` covers the short fallback, the
+pending state, the 60 s bound and the reset after a timeout.
+
+| Run | Legacy share of snapshot frames: format kept / short fallback / known peers wait |
+| --- | ---: |
+| netem 1 | 30% / 25% / 0% |
+| netem 2 | 48% / 53% / 0% |
+| netem 3 | 26% / 28% / 21% |
+| power loss 1 | 43% / 49% / 0% |
+| power loss 2 | 68% / 52% / 16% |
+| power loss 3 | 52% / 42% / 17% |
+
+All passed, as did a 60 s ThreadSanitizer run with large values: 626 windowed
+ranges, no legacy chunks and no reports. What remains probably comes from
+probes that time out on live connections (paused servers; not yet confirmed
+by logging). There the peer
+may really be old, so it keeps the legacy fallback.
 
 ## Verification plan
 
