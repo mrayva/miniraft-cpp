@@ -970,6 +970,58 @@ void test_streamed_snapshot_format_above_complete_image_limit_roundtrips(void**)
     assert_int_equal(loaded->ReadDataRange(loaded->DataSize() - 1, byte), 1);
     assert_int_equal(byte[0], 's');
 }
+void test_snapshot_checksum_derives_from_payload_checksum(void**) {
+    // Crc32Combine matches a CRC over the concatenation, at every split.
+    std::string bytes;
+    for (unsigned i = 0; i < 1000; ++i) bytes.push_back(char((i * 131u + 7u) ^ (i >> 3)));
+    for (size_t split : {size_t(0), size_t(1), size_t(7), size_t(500), size_t(999), bytes.size()}) {
+        const auto first = std::string_view(bytes).substr(0, split);
+        const auto second = std::string_view(bytes).substr(split);
+        assert_int_equal(NSnapshotCodec::Crc32Combine(NSnapshotCodec::Checksum(first),
+            NSnapshotCodec::Checksum(second), second.size()), NSnapshotCodec::Checksum(bytes));
+    }
+
+    struct TCountingSource final : TSnapshotDataSource {
+        std::string Bytes;
+        mutable uint64_t Reads = 0;
+        explicit TCountingSource(std::string bytes) : Bytes(std::move(bytes)) { }
+        uint64_t Size() const override { return Bytes.size(); }
+        size_t Read(uint64_t offset, std::span<char> destination) const override {
+            ++Reads;
+            if (offset >= Bytes.size() || destination.empty()) return 0;
+            const auto count = std::min<size_t>(destination.size(), Bytes.size() - size_t(offset));
+            memcpy(destination.data(), Bytes.data() + offset, count);
+            return count;
+        }
+    };
+    TSnapshot snapshot;
+    snapshot.Index = 5;
+    snapshot.Term = 2;
+    snapshot.Voters = {1, 2, 3};
+    std::string payload(200 * 1024, '\0');
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = char(i * 2654435761u >> 13);
+    auto source = std::make_shared<TCountingSource>(payload);
+    snapshot.DataSource = source;
+    const auto payloadChecksum = SnapshotPayloadChecksum(snapshot);
+    assert_int_equal(payloadChecksum, NSnapshotCodec::Checksum(payload));
+    const auto readsAfterPayload = source->Reads;
+    assert_true(readsAfterPayload > 0);
+    for (const auto& [transitions, history] : {std::pair{TSnapshot::MaxConfigurationTransitions, true},
+            std::pair{TSnapshot::MaxLegacyConfigurationTransitions, true},
+            std::pair{size_t(0), true}, std::pair{size_t(0), false}}) {
+        const auto before = source->Reads;
+        const auto derived = PrepareSnapshotEncoding(snapshot, transitions, history, payloadChecksum);
+        assert_int_equal(source->Reads, before);
+        const auto full = PrepareSnapshotEncoding(snapshot, transitions, history);
+        assert_int_equal(PrepareSnapshotTransferManifest(snapshot, *derived).Checksum,
+            PrepareSnapshotTransferManifest(snapshot, *full).Checksum);
+        // The derived image decodes: its checksum covers metadata and payload.
+        std::string image(size_t(SnapshotEncodingSize(*derived)), '\0');
+        CopySnapshotEncodingRange(snapshot, *derived, 0, image.data(), image.size());
+        const auto decoded = DecodeSnapshot(image);
+        assert_true(decoded.Data == payload);
+    }
+}
 void test_streamed_snapshot_hard_limit_includes_metadata_and_checksum(void**) {
     struct TCountingSource final : TSnapshotDataSource {
         uint64_t Bytes;
@@ -1208,6 +1260,7 @@ int main() {
         cmocka_unit_test(test_unbound_durable_configuration_snapshot_recovery_fails_closed),
         cmocka_unit_test(test_joint_snapshot_export_and_durable_roundtrip_but_runtime_rejects),
         cmocka_unit_test(test_streamed_snapshot_format_above_complete_image_limit_roundtrips),
+        cmocka_unit_test(test_snapshot_checksum_derives_from_payload_checksum),
         cmocka_unit_test(test_streamed_snapshot_hard_limit_includes_metadata_and_checksum),
         cmocka_unit_test(test_disk_backends_recover_versioned_large_snapshots),
         cmocka_unit_test(test_snapshot_store_rejects_oversized_files_and_temp_symlinks),

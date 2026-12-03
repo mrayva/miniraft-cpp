@@ -775,7 +775,8 @@ std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
     return PrepareSnapshotEncoding(snapshot, maxConfigurationTransitions, true);
 }
 
-std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
+namespace {
+std::shared_ptr<TSnapshotEncoding> PrepareSnapshotMetadataEncoding(
         const TSnapshot& snapshot, size_t maxConfigurationTransitions, bool includeMembershipHistory) {
     if (maxConfigurationTransitions > TSnapshot::MaxConfigurationTransitions)
         throw std::invalid_argument("Snapshot history encoding limit exceeds the supported maximum");
@@ -786,8 +787,13 @@ std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
     if (dataSize > TSnapshot::MaxStreamedBytes - 4 - encoding->Metadata.size())
         throw std::runtime_error("Snapshot exceeds size limit");
     encoding->TotalBytes = encoding->Metadata.size() + dataSize + 4;
+    return encoding;
+}
+}
+
+uint32_t SnapshotPayloadChecksum(const TSnapshot& snapshot) {
+    const auto dataSize = snapshot.DataSize();
     TChecksum checksum;
-    checksum.Update(encoding->Metadata);
     std::array<char, 64 * 1024> buffer{};
     for (size_t offset = 0; offset < dataSize;) {
         const auto count = std::min(buffer.size(), dataSize - offset);
@@ -802,7 +808,26 @@ std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
         checksum.Update(reinterpret_cast<const uint8_t*>(buffer.data()), count);
         offset += count;
     }
-    encoding->Checksum = checksum.Finish();
+    return checksum.Finish();
+}
+
+std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
+        const TSnapshot& snapshot, size_t maxConfigurationTransitions, bool includeMembershipHistory) {
+    // Reject invalid or oversized images before reading the payload.
+    auto encoding = PrepareSnapshotMetadataEncoding(snapshot, maxConfigurationTransitions,
+        includeMembershipHistory);
+    encoding->Checksum = Crc32Combine(Checksum(encoding->Metadata), SnapshotPayloadChecksum(snapshot),
+        snapshot.DataSize());
+    return encoding;
+}
+
+std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
+        const TSnapshot& snapshot, size_t maxConfigurationTransitions, bool includeMembershipHistory,
+        uint32_t payloadChecksum) {
+    auto encoding = PrepareSnapshotMetadataEncoding(snapshot, maxConfigurationTransitions,
+        includeMembershipHistory);
+    encoding->Checksum = Crc32Combine(Checksum(encoding->Metadata), payloadChecksum,
+        snapshot.DataSize());
     return encoding;
 }
 

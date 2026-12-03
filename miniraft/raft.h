@@ -1187,6 +1187,15 @@ private:
     EIncomingSnapshotRestore RestoreIncomingSnapshot(ITimeSource::Time now,
         const TInstallSnapshotRequest& request, const TSnapshotTransferIdentity& transfer,
         bool jointElectionFenceLeader);
+    // Encodes the local snapshot for a peer format, reading the payload at
+    // most once per snapshot object: every format's checksum derives from
+    // the cached payload CRC.
+    std::shared_ptr<const TSnapshotEncoding> EncodeLocalSnapshot(
+        const std::shared_ptr<const TSnapshot>& snapshot,
+        size_t maxConfigurationTransitions = TSnapshot::MaxConfigurationTransitions,
+        bool includeMembershipHistory = true);
+    std::weak_ptr<const TSnapshot> PayloadChecksumSnapshot;
+    uint32_t PayloadChecksum = 0;
     std::shared_ptr<const TSnapshotEncoding> EncodedSnapshot;
     uint64_t EncodedSnapshotIndex = 0;
     std::shared_ptr<const TSnapshotEncoding> EncodedSnapshotExtendedHistory;

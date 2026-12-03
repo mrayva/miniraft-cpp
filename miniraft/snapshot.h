@@ -281,6 +281,14 @@ std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
 // Omitting membership history emits only the active stable/joint identity.
 std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
     const TSnapshot& snapshot, size_t maxConfigurationTransitions, bool includeMembershipHistory);
+// CRC-32 of the application payload alone. Passing it to
+// PrepareSnapshotEncoding derives the image checksum for any metadata format
+// without reading the payload again; it must have been computed from this
+// snapshot's payload.
+uint32_t SnapshotPayloadChecksum(const TSnapshot& snapshot);
+std::shared_ptr<const TSnapshotEncoding> PrepareSnapshotEncoding(
+    const TSnapshot& snapshot, size_t maxConfigurationTransitions, bool includeMembershipHistory,
+    uint32_t payloadChecksum);
 uint64_t SnapshotEncodingSize(const TSnapshotEncoding& encoding);
 void CopySnapshotEncodingRange(const TSnapshot& snapshot, const TSnapshotEncoding& encoding,
     uint64_t offset, char* destination, size_t length);

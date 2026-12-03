@@ -4839,7 +4839,7 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         // image consumable by legacy voters if this node is later promoted.
         maxSnapshotBytes = TSnapshot::LegacyMaxBytes;
     }
-    const auto encoding = PrepareSnapshotEncoding(*snapshot);
+    const auto encoding = EncodeLocalSnapshot(snapshot);
     if (SnapshotEncodingSize(*encoding) > maxSnapshotBytes)
         throw std::logic_error("Snapshot exceeds the maximum size accepted by an active voter");
     if (snapshot->DataSource) {
@@ -4873,18 +4873,33 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
             : TConfigurationHistory::Stable(snapshot->Voters, 0, 0, snapshot->Index, snapshot->Term);
     RefreshConfiguration(VolatileState->CommitIndex);
     // Outstanding transfers own their immutable encoding metadata; discard any
-    // otherwise-retained metadata for the old local snapshot.
-    EncodedSnapshot.reset();
+    // otherwise-retained metadata for the old local snapshot, and keep the
+    // default encoding just computed so a transfer can start without
+    // reading the image again.
+    EncodedSnapshot = encoding;
     EncodedSnapshotExtendedHistory.reset();
     EncodedSnapshotLegacyHistory.reset();
     EncodedSnapshotLineage.reset();
     EncodedSnapshotBaseFormat.reset();
-    EncodedSnapshotIndex = 0;
+    EncodedSnapshotIndex = snapshot->Index;
     EncodedSnapshotExtendedHistoryIndex = 0;
     EncodedSnapshotLegacyHistoryIndex = 0;
     EncodedSnapshotLineageIndex = 0;
     EncodedSnapshotBaseFormatIndex = 0;
     return snapshot;
+}
+
+std::shared_ptr<const TSnapshotEncoding> TRaft::EncodeLocalSnapshot(
+        const std::shared_ptr<const TSnapshot>& snapshot, size_t maxConfigurationTransitions,
+        bool includeMembershipHistory) {
+    // The weak pointer only matches the live object the CRC was computed
+    // from; a replaced snapshot, even at the same index, is read again.
+    if (PayloadChecksumSnapshot.lock() != snapshot) {
+        PayloadChecksum = SnapshotPayloadChecksum(*snapshot);
+        PayloadChecksumSnapshot = snapshot;
+    }
+    return PrepareSnapshotEncoding(*snapshot, maxConfigurationTransitions,
+        includeMembershipHistory, PayloadChecksum);
 }
 
 TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
@@ -4913,8 +4928,8 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
             // Peers with the 256-history feature receive its newest suffix in
             // the compatible MRFTS008/MRFTS009 format.
             if (EncodedSnapshotExtendedHistoryIndex != snapshot->Index) {
-                EncodedSnapshotExtendedHistory = PrepareSnapshotEncoding(
-                    *snapshot, TSnapshot::MaxExtendedConfigurationTransitions);
+                EncodedSnapshotExtendedHistory = EncodeLocalSnapshot(
+                    snapshot, TSnapshot::MaxExtendedConfigurationTransitions);
                 EncodedSnapshotExtendedHistoryIndex = snapshot->Index;
             }
             encoding = EncodedSnapshotExtendedHistory;
@@ -4924,8 +4939,8 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
             // Peers with only the original history capability get its bounded
             // MRFTS006/MRFTS007 suffix rather than a newer version.
             if (EncodedSnapshotLegacyHistoryIndex != snapshot->Index) {
-                EncodedSnapshotLegacyHistory = PrepareSnapshotEncoding(
-                    *snapshot, TSnapshot::MaxLegacyConfigurationTransitions);
+                EncodedSnapshotLegacyHistory = EncodeLocalSnapshot(
+                    snapshot, TSnapshot::MaxLegacyConfigurationTransitions);
                 EncodedSnapshotLegacyHistoryIndex = snapshot->Index;
             }
             encoding = EncodedSnapshotLegacyHistory;
@@ -4936,7 +4951,7 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
             // the exact joint predecessor for a stable successor, or fresh
             // learner bootstrap; this format cannot bridge unknown transitions.
             if (EncodedSnapshotBaseFormatIndex != snapshot->Index) {
-                EncodedSnapshotBaseFormat = PrepareSnapshotEncoding(*snapshot, 0, false);
+                EncodedSnapshotBaseFormat = EncodeLocalSnapshot(snapshot, 0, false);
                 EncodedSnapshotBaseFormatIndex = snapshot->Index;
             }
             encoding = EncodedSnapshotBaseFormat;
@@ -4944,13 +4959,13 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
             // Pre-history peers receive only immediate predecessor lineage in
             // MRFTS004/MRFTS005.
             if (EncodedSnapshotLineageIndex != snapshot->Index) {
-                EncodedSnapshotLineage = PrepareSnapshotEncoding(*snapshot, 0);
+                EncodedSnapshotLineage = EncodeLocalSnapshot(snapshot, 0);
                 EncodedSnapshotLineageIndex = snapshot->Index;
             }
             encoding = EncodedSnapshotLineage;
         } else {
             if (EncodedSnapshotIndex != snapshot->Index) {
-                EncodedSnapshot = PrepareSnapshotEncoding(*snapshot);
+                EncodedSnapshot = EncodeLocalSnapshot(snapshot);
                 EncodedSnapshotIndex = snapshot->Index;
             }
             encoding = EncodedSnapshot;

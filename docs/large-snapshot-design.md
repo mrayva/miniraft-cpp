@@ -79,7 +79,7 @@ Phase 1 found three more (see "Phase 1 results"): with a staging directory,
 capture copies the application's immutable source into a staging capture
 file; the receiver syncs about six times per 64 KiB range; and the tick that
 starts a transfer computes the image CRC over the whole payload. The first
-is fixed (see "Phase 2 progress").
+and third are fixed (see "Phase 2 progress").
 
 ## Proposal
 
@@ -293,12 +293,27 @@ benchmark with the change:
 | generation | 128 | 1,412 (152) | 207 | 1,676 (480) | 6.0 / 3.1 / 1.1 | 133 / 2 |
 | generation | 255 | 2,632 (288) | 410 | 3,329 (965) | 6.0 / 3.1 / 1.1 | 260 / 2 |
 
+**The payload is checksummed once (2026-12-03).** The image CRC covers
+format-specific metadata followed by the payload, so `TRaft` now keeps a CRC
+of the payload alone (`SnapshotPayloadChecksum`), tied by a weak pointer to
+the snapshot object it was computed from, and derives each peer format's
+image checksum from it with `Crc32Combine` (zlib's `crc32_combine`) without
+reading the payload again (`test_snapshot_checksum_derives_from_payload_checksum`).
+Compaction also keeps the default encoding it computed, so starting a transfer
+no longer reads the image: the leader's longest call fell from 408 ms to
+10-14 ms at 255 MiB, flat across sizes. Compaction itself still reads the
+payload once on the worker.
+
+Installer validation at compaction stays. It has guarded compaction since the
+first `Compact`: a node does not discard its log prefix for an image its own
+application cannot load. Its cost belongs to the application's installer.
+The synthetic RSM copies the whole image in `PrepareSnapshotInstallation`,
+but an installer can validate cheaply and copy in `Install`. Skipping
+validation, or making it optional, is a safety trade-off left to a decision.
+
 Compaction still stalls the worker for time linear in the image. To remove
-that, phase 2 has to do three things:
-- compute the CRC once, off the worker, and keep it with the snapshot (it is
-  also the 408 ms "leader longest call" when a transfer starts);
-- skip installer validation for an image this node just captured from its own
-  application;
+that, phase 2 still has to:
+- move the remaining payload CRC pass off the worker, into the capture task;
 - move the sidecar copy, or the generation digest, to the capture task.
 
 ## Verification plan

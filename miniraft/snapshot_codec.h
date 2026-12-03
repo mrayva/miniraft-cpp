@@ -52,6 +52,35 @@ struct TChecksum {
     }
     uint32_t Finish() const { return ~State; }
 };
+// CRC of A followed by B from CRC(A), CRC(B) and B's length, without the
+// bytes (zlib's crc32_combine, for this reflected 0xedb88320 CRC-32).
+inline uint32_t Crc32Combine(uint32_t first, uint32_t second, uint64_t secondBytes) {
+    if (!secondBytes) return first;
+    auto times = [](const uint32_t* matrix, uint32_t vector) {
+        uint32_t sum = 0;
+        for (; vector; vector >>= 1, ++matrix)
+            if (vector & 1u) sum ^= *matrix;
+        return sum;
+    };
+    auto square = [&](uint32_t* result, const uint32_t* matrix) {
+        for (int n = 0; n < 32; ++n) result[n] = times(matrix, matrix[n]);
+    };
+    uint32_t even[32], odd[32];
+    odd[0] = 0xedb88320u; // the operator for one zero bit
+    for (int n = 1; n < 32; ++n) odd[n] = 1u << (n - 1);
+    square(even, odd); // two zero bits
+    square(odd, even); // four zero bits
+    do {
+        square(even, odd);
+        if (secondBytes & 1u) first = times(even, first);
+        secondBytes >>= 1;
+        if (!secondBytes) break;
+        square(odd, even);
+        if (secondBytes & 1u) first = times(odd, first);
+        secondBytes >>= 1;
+    } while (secondBytes);
+    return first ^ second;
+}
 inline uint32_t Checksum(std::string_view bytes) {
     TChecksum checksum;
     checksum.Update(bytes);
