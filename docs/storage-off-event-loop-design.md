@@ -181,11 +181,77 @@ index and an acknowledgement never helps commit anything new; a follower that
 loses an acknowledged snapshot is found behind and sent it again. It stays as
 cheap defense in depth, which is why removing it is not caught.
 
+## Phase 3 design: the I/O thread
+
+**Splitting a publication.** `TDurableState::Publish()` today validates the
+state, chooses file and generation names, encodes log records, computes
+checksums and the manifest image, then writes, syncs and renames, all inline.
+Phase 3 splits it:
+- *Prepare*, on the Raft worker as part of the mutation: everything that reads
+  or decides from the state (validation, generation choice, encoded records,
+  manifest bytes, the ticket), into an immutable `TPublication` holding the
+  bytes to append, the manifest image and the files to remove afterwards. The
+  in-memory state and `Impl`'s published counters advance as if the write had
+  happened, so the next mutation prepares on top of it.
+- *Execute*, on one I/O thread per store: the file operations, in ticket
+  order, then setting the durable ticket and the durable log index.
+
+**Coalescing.** The I/O thread takes every queued publication at once: it
+appends all their log records and writes only the newest manifest, with one
+`fdatasync` for the log and one sync and rename for the manifest. That is group
+commit across votes, follower appends and client writes. A publication that
+starts a new log generation (a suffix replacement) or a snapshot sidecar ends a
+batch: its files must be complete and synced before any later manifest refers
+to them.
+
+**Snapshots stay synchronous.** Compaction and snapshot installation move large
+images and already run outside the Raft hot path. In phase 3 they first wait
+for the queue to drain, then publish synchronously, as today. Reading a
+snapshot sidecar therefore never races its write.
+
+**Completion.** The store gets a completion callback, called on the I/O thread
+after each batch with the new durable ticket. `TRaftServer` installs one that
+submits a job to the Raft worker: `ReleaseDurableMessages()` (which also lets a
+leader advance its commit), then the usual `ApplyCommitted` and
+`ProcessWaiting`, then draining outbound queues. `TRaft` itself never waits.
+
+**Backpressure.** The queue is bounded by prepared-but-not-durable bytes
+(default 64 MiB) and publications (default 4096). A mutation that would exceed
+either blocks the Raft worker until the I/O thread catches up: under overload
+the store degrades to today's synchronous behaviour instead of growing without
+limit. The leader's existing uncommitted-log budget already turns sustained
+overload into `Overloaded` replies before that point in most cases.
+
+**Failure and shutdown.** A failed write stays fatal, now on the I/O thread
+(`std::terminate`), since the in-memory state no longer matches the disk.
+Destroying the store drains the queue, then joins the thread; recovery and the
+on-disk formats are unchanged, so a crash at any point recovers some prefix of
+the tickets, which phase 2's simulation already models.
+
+**Opt-in.** A constructor option (`TDurableState::TOptions::AsyncPublication`)
+enables the thread, and `PublishesAsynchronously()` reports it. The default
+stays synchronous, so direct `TRaft` users and existing tests see no change.
+`TRaftServer` and the KV example enable it once it has passed the tests below.
+
+**Tests.**
+- Unit tests in `test/test_durable.cpp`:
+  - ordering and coalescing (durable tickets increase, a batch publishes one
+    manifest);
+  - backpressure (a full queue blocks, then resumes);
+  - shutdown drains the queue;
+  - a child process killed with publications queued recovers a prefix of its
+    tickets, using the existing stage hooks.
+- The simulation's asynchronous mode runs against a real asynchronous
+  `TDurableState` in place of the wrapper's lag model.
+- The KV harness runs `--power-loss` and `--torn-writes` with the option
+  enabled. Throughput and tail latency are measured against the synchronous
+  store.
+
 ## Open questions
 
-- Whether the I/O thread should also take snapshot capture and installation,
-  which can be large, or keep them on their existing paths.
-- How many publications to coalesce before syncing, and whether to sync on a
-  short timer under light load.
+- Whether a later phase should move snapshot publication to the I/O thread as
+  well (phase 3 keeps it synchronous after draining the queue).
+- Whether to delay a sync briefly under light load to coalesce more (phase 3
+  syncs as soon as the thread is free, coalescing whatever queued meanwhile).
 - Whether `TRaftServer`'s explicit `FlushStagedEntries` job remains once every
   mutation is asynchronous.
