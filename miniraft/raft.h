@@ -1037,6 +1037,7 @@ private:
     // until it is.
     void SendWhenDurable(uint32_t to, TMessageHolder<TMessage> message);
     struct TDurableMessage { uint64_t Ticket; uint32_t To; TMessageHolder<TMessage> Message; };
+    uint64_t LastReleasedDurableTicket = 0;
     std::deque<TDurableMessage> DurableOutbox;
     // Committed entries never change: scan only past what was scanned.
     mutable uint64_t MembershipTargetScannedThrough = 0;
