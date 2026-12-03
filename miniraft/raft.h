@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1003,6 +1004,17 @@ public:
     // reference. Backends that support shared snapshot installation can keep
     // one application-data image; legacy backends may copy it.
     std::shared_ptr<const TSnapshot> CompactShared();
+    // Where the last successful compaction spent its time, all of it on the
+    // Raft worker: the application's size bound, capturing the image,
+    // encoding (checksumming) it, validating it through the application's
+    // installer, and installing it into storage.
+    struct TCompactionTimings {
+        uint64_t Index = 0;
+        uint64_t ImageBytes = 0;
+        std::chrono::nanoseconds Bound{}, Capture{}, Encode{}, Validate{}, Install{};
+        std::chrono::nanoseconds Total() const { return Bound + Capture + Encode + Validate + Install; }
+    };
+    const TCompactionTimings& LastCompactionTimings() const { return CompactionTimings; }
     uint64_t ApproveRead();
     // Highest barrier confirmed by a fresh majority in this leadership term.
     // Zero means no confirmation (including before a current-term commit).
@@ -1215,6 +1227,7 @@ private:
     std::unique_ptr<TVolatileState> VolatileState;
     uint64_t Seqno = 1; // zero is reserved for an unconfirmed read
     std::weak_ptr<IRsm> SnapshotApplication;
+    TCompactionTimings CompactionTimings;
     // Last negotiated manifest support of this node's route to each peer.
     std::unordered_map<uint32_t, bool> NegotiatedManifestRoutes;
     class TIncomingSnapshotFile;

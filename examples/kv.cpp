@@ -287,11 +287,23 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
             // Raft waits for a large image to be written and synced. The
             // snapshot is immutable and its sources are safe to read
             // concurrently; this loop runs one export at a time.
+            const auto timings = server.WithSerializedRaft([](TRaft& raft) { return raft.LastCompactionTimings(); });
+            const auto exportBegan = std::chrono::steady_clock::now();
             auto exported = std::async(std::launch::async, [store, snapshot] { store->Save(*snapshot); });
             while (exported.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 co_await poller.Sleep(std::chrono::milliseconds(20));
             exported.get();
             saved = snapshot->Index;
+            if (timings.Index == snapshot->Index) {
+                const auto ms = [](auto duration) {
+                    return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+                };
+                std::cerr << "Checkpoint " << snapshot->Index << ": " << timings.ImageBytes / (1024 * 1024)
+                          << " MiB, Raft worker " << ms(timings.Total()) << " ms (bound " << ms(timings.Bound)
+                          << ", capture " << ms(timings.Capture) << ", encode " << ms(timings.Encode)
+                          << ", validate " << ms(timings.Validate) << ", install " << ms(timings.Install)
+                          << "), export " << ms(std::chrono::steady_clock::now() - exportBegan) << " ms\n";
+            }
         } catch (const TCompactionDeferred& error) {
             std::cerr << "Checkpoint deferred: " << error.what() << "\n";
         } catch (const std::exception& error) {

@@ -870,9 +870,59 @@ remain more frequent: seed 2100001 reached term 16, against term 9 for the
 same seed without large images. The harness keeps a 3 s timeout by default
 in large-image mode.
 
-Open: capture still holds the Raft worker for seconds at 300 MiB. Making it
-incremental, or taking it off the worker with the application's
-copy-on-write state, would remove those elections.
+**Where compaction spends the Raft worker (2026-12-03).** `TRaft` now
+records per-phase timings of its last successful compaction
+(`LastCompactionTimings()`), and kv logs them with its export time:
+
+    Checkpoint 5396: 300 MiB, Raft worker 2152 ms (bound 0, capture 109,
+    encode 497, validate 118, install 1426), export 683 ms
+
+From one `--netem --large-image 300` run (seed 2100001; five servers on one
+disk, so syncs contend), 23 checkpoints:
+
+| Image | Raft worker | capture | encode | validate | install | export (own thread) |
+|---|---|---|---|---|---|---|
+| 62 MiB | 545–576 ms | 27 | 103 | 42 | 372–400 | 180–200 |
+| 123 MiB | 1034–1041 ms | 55 | 208–210 | 81 | 687–690 | 301–361 |
+| 190 MiB | 1503–1557 ms | 79–86 | 317–319 | 117 | 988–1035 | 461–562 |
+| 256 MiB | 1905–2037 ms | 96–101 | 431–433 | 108–110 | 1262–1391 | 582–622 |
+| 300 MiB | 2152–2290 ms | 108–112 | 495–497 | 118–190 | 1426–1507 | 662–683 |
+
+Two outliers at 300 MiB: one install of 7356 ms, and one encode of
+1839 ms. Both are probably contended syncs and page-cache reads.
+
+Capture is not the cost: `TKv::WriteSnapshot` sorts and streams 300 MiB in
+about 110 ms, 5% of the time. A copy-on-write view of the application state
+would save only that. Time grows linearly at about 7 ms per MiB, and goes to
+two phases that each re-handle the whole image:
+- **Install, about 65%.** `TDurableState::InstallValidatedSnapshot` copies
+  the encoded image (`CopySnapshotEncodingRange`) from the staging capture
+  file into the store's snapshot sidecar, then syncs it.
+- **Encode, about 23%.** `EncodeLocalSnapshot` reads the image back to
+  checksum it.
+
+kv's standalone checkpoint export is a third copy, now on its own thread.
+
+Design, in order of payoff:
+1. **Adopt the capture file instead of copying it.** The capture already
+   writes a complete payload to a staging file. `TDurableState` could write
+   its header and configuration metadata to a small sidecar and keep the
+   payload where it is, linking it into the state directory (`linkat`, as
+   `durable.cpp` already does for staged installs). Alternatively it could
+   reference it as the generation storage mode does (the bench's `--storage
+   generation`). One sync of the payload during capture would remain. This
+   removes about 1.4 s of 2.2 s.
+2. **Checksum while capturing.** `TCaptureSink` sees every byte, so it can
+   compute the payload CRC as it writes and hand it to the encoding. That
+   removes the 0.5 s read-back.
+3. **Move the remaining sync off the worker.** With async publication the
+   staging file's sync can complete on the I/O thread before the snapshot is
+   installed, as log publication already does.
+4. **Only then a copy-on-write capture**, worth about 0.1 s at 300 MiB.
+
+With 1 and 2 a 300 MiB compaction would hold Raft for about 0.25 s, below
+the 300 ms election timeout. That is what the extra elections at 300 ms
+(term 16 against 9) need.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see

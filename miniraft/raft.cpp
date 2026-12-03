@@ -4933,15 +4933,25 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         return TCompactionDeferred("Snapshot exceeds the maximum size accepted by an active voter: " +
             std::to_string(bytes) + " bytes, limit " + std::to_string(maxSnapshotBytes) + " from " + limitSource);
     };
+    TCompactionTimings timings;
+    auto phase = std::chrono::steady_clock::now();
+    const auto lap = [&](std::chrono::nanoseconds& slot) {
+        const auto now = std::chrono::steady_clock::now();
+        slot = now - phase;
+        phase = now;
+    };
     // The image is at least its payload, so a payload bound above the voters'
     // limit defers before capture rather than after writing the whole image.
     if (const auto bound = application->SnapshotSizeUpperBound(); bound && *bound > maxSnapshotBytes)
         throw tooLarge(*bound);
+    lap(timings.Bound);
     auto captured = CaptureSnapshot(*this, *application, SnapshotInstallBudget,
         LogLimits.SnapshotStagingBudget ? LogLimits.SnapshotStagingBudget : SnapshotInstallBudget,
         LogLimits.SnapshotStagingDirectory, LocalSnapshotImageLimit());
+    lap(timings.Capture);
     auto snapshot = std::make_shared<const TSnapshot>(std::move(captured));
     const auto encoding = EncodeLocalSnapshot(snapshot);
+    lap(timings.Encode);
     // A wait, not an error: voters' limits rise again once they reconnect and
     // renegotiate (a peer briefly without manifest support certifies only
     // MaxBytes), or a voter with a smaller limit leaves the voter set.
@@ -4955,6 +4965,7 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     } else {
         application->ValidateSnapshot(snapshot->Data, snapshot->Index);
     }
+    lap(timings.Validate);
     auto stagedApplicationGeneration = PrepareApplicationSnapshotGeneration(*application, *snapshot);
     std::optional<TApplicationSnapshotGenerationReference> generationReference;
     // PrepareApplicationSnapshotGeneration checked this reference's digest
@@ -4997,6 +5008,10 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     EncodedSnapshotLegacyHistoryIndex = 0;
     EncodedSnapshotLineageIndex = 0;
     EncodedSnapshotBaseFormatIndex = 0;
+    lap(timings.Install);
+    timings.Index = snapshot->Index;
+    timings.ImageBytes = SnapshotEncodingSize(*encoding);
+    CompactionTimings = timings;
     return snapshot;
 }
 
