@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000; repeat N adds (N-1)*50000)
+        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000, async-storage 1700000; repeat N adds (N-1)*50000)
         default: ""
       repeats:
         description: Runs of each kv-faults and power-loss configuration, with different seeds (1-3; the nightly schedule runs 3)
@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [default, idempotent, membership, clock-skew, clock-drift, netem, membership-long]
+        mode: [default, idempotent, membership, clock-skew, clock-drift, netem, membership-long, async-storage]
         # Repeat each mode with a different seed to find rare failures.
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
         # Each entry matches a mode and adds its flags and seed offset to
@@ -88,6 +88,11 @@ jobs:
             flags: --membership-long
             offset: 1500000
             seconds: 70
+          # Servers publish durable state on an I/O thread
+          # (docs/storage-off-event-loop-design.md, phase 3).
+          - mode: async-storage
+            flags: --async-storage --idempotent
+            offset: 1700000
     steps:
       - uses: actions/checkout@v7
         with:

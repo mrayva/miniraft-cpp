@@ -291,6 +291,22 @@ enables it, as does the KV harness's option of the same name; runs with it pass
 the basic schedule (16.7k operations against 17.1k synchronously),
 `--membership-long` and `--power-loss` under LazyFS.
 
+Phase 3, fourth step (2026-12-03): coalescing. When the I/O thread takes a
+publication, it folds in the queued ones that follow it and only append to the
+same log generation: their records join its bytes and the newest manifest
+fields replace its own, giving the same append, sync and manifest one later
+publication would. A crash at any stage therefore leaves the manifest before
+or after the whole batch, and every folded ticket completes together; the
+completion callback reports the newest. A new log generation can start a batch
+but is never folded into one; snapshot images are never queued.
+`PublicationWrites()` counts writes for tests. Tests: nine appends queued behind
+a held write become one write, and a process crash at each of the nine stages
+of a coalesced write recovers either the state before the batch or all of it;
+removing the folded records or log count, or turning coalescing off, fails
+them. The nightly Linearizability workflow runs an `async-storage` mode
+(`--async-storage --idempotent`). Asynchronous publication stays off by
+default.
+
 ## Open questions
 
 - Whether a later phase should move snapshot publication to the I/O thread as

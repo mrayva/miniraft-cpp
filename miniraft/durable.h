@@ -72,14 +72,17 @@ public:
     uint64_t MutationTicket() const override;
     uint64_t DurableTicket() const override;
     bool PublishesAsynchronously() const override;
-    // Called on the I/O thread after each publication, with its ticket, once it
-    // is durable. Set it before mutating the state.
+    // Called on the I/O thread after each write, with the newest ticket it
+    // made durable (one write can cover several coalesced publications).
     void SetCompletionCallback(std::function<void(uint64_t ticket)> callback) override;
     uint64_t PreparedIndex() const override;
     // Blocks until every queued publication is durable.
     void WaitDurable();
     // Publications queued or being written (for tests and diagnostics).
     size_t PendingPublications() const;
+    // Writes the I/O thread has made; consecutive queued publications that
+    // only append to the same log generation share one (for tests).
+    uint64_t PublicationWrites() const;
     ~TDurableState() override;
     TDurableState(const TDurableState&) = delete;
     TDurableState& operator=(const TDurableState&) = delete;

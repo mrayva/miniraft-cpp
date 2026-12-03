@@ -400,7 +400,7 @@ struct TDurableState::TImpl {
     bool Executing = false, Stopping = false;
     std::thread Publisher;
     uint64_t NextTicket = 0;
-    std::atomic<uint64_t> Durable{0}, DurableLastIndex{0};
+    std::atomic<uint64_t> Durable{0}, DurableLastIndex{0}, Writes{0};
     std::function<void(uint64_t)> OnDurable;
 #endif
     void Stage(EStage stage) { if (Hook) Hook(stage); }
@@ -791,6 +791,15 @@ void TDurableState::WaitDurable()
 #endif
 }
 
+uint64_t TDurableState::PublicationWrites() const
+{
+#ifdef __linux__
+    return Impl->Writes.load();
+#else
+    return 0;
+#endif
+}
+
 size_t TDurableState::PendingPublications() const
 {
 #ifdef __linux__
@@ -804,8 +813,38 @@ size_t TDurableState::PendingPublications() const
 #ifdef __linux__
 // The I/O thread: publications in ticket order. A failure is fatal, as for a
 // synchronous publication: the in-memory state no longer matches the disk.
+//
+// Coalescing: the queued publications that follow the one taken, and only
+// append to its log generation, are folded into it: their records are
+// appended to its bytes, and the newest manifest fields replace its own. The
+// result is the same append, sync and manifest a single later publication
+// would make, so a crash at any stage leaves the manifest before or after all
+// of them, and every folded ticket completes together.
 void TDurableState::PublisherLoop()
 {
+    const auto absorb = [](TPublication& into, TPublication&& next) {
+        if (!into.RewriteLog && !into.AppendLog && next.AppendLog)
+            into.LogBytesBefore = next.LogBytesBefore;
+        into.AppendLog = into.AppendLog || (next.AppendLog && !into.RewriteLog);
+        into.LogRecords += next.LogRecords;
+        into.LogBytes = next.LogBytes;
+        into.LogChecksumState = next.LogChecksumState;
+        into.SnapshotFile = std::move(next.SnapshotFile);
+        into.ImageBytes = next.ImageBytes;
+        into.ImageDigest = next.ImageDigest;
+        into.CurrentTerm = next.CurrentTerm;
+        into.VotedFor = next.VotedFor;
+        into.LogCount = next.LogCount;
+        into.CommitIndex = next.CommitIndex;
+        into.SnapshotIndex = next.SnapshotIndex;
+        into.SnapshotTerm = next.SnapshotTerm;
+        into.Voters = std::move(next.Voters);
+        into.GenerationReference = std::move(next.GenerationReference);
+        into.Certificate = std::move(next.Certificate);
+        into.Ticket = next.Ticket;
+        into.DurableLastIndex = next.DurableLastIndex;
+        into.Bytes += next.Bytes;
+    };
     for (;;) {
         TPublication publication;
         std::function<void(uint64_t)> onDurable;
@@ -815,6 +854,14 @@ void TDurableState::PublisherLoop()
             if (Impl->Queue.empty()) return;  // Stopping, and drained.
             publication = std::move(Impl->Queue.front());
             Impl->Queue.pop_front();
+            // Snapshot images are never queued; a new log generation starts a
+            // batch but is never folded into one.
+            while (!Impl->Queue.empty() && !Impl->Queue.front().WriteSnapshot &&
+                   !Impl->Queue.front().RewriteLog &&
+                   Impl->Queue.front().LogGeneration == publication.LogGeneration) {
+                absorb(publication, std::move(Impl->Queue.front()));
+                Impl->Queue.pop_front();
+            }
             Impl->Executing = true;
             onDurable = Impl->OnDurable;
         }
@@ -827,6 +874,7 @@ void TDurableState::PublisherLoop()
         } catch (...) { std::terminate(); }
         Impl->DurableLastIndex = publication.DurableLastIndex;
         Impl->Durable = publication.Ticket;
+        ++Impl->Writes;
         {
             std::lock_guard lock(Impl->QueueMutex);
             Impl->QueuedBytes -= publication.Bytes;

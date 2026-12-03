@@ -1131,6 +1131,107 @@ void test_async_publication_applies_backpressure(void**) {
     assert_int_equal(state.DurableIndex(), 6);
 }
 
+// Holds the I/O thread inside the first append's write, so the appends made
+// meanwhile queue up behind it and are coalesced into the next write.
+struct TAppendGate {
+    std::atomic<bool> Hold{true}, Entered{false};
+    std::atomic<int> Appends{0};
+    std::function<void(TStage, int)> OnStage;
+    TDurableState::THook Hook() {
+        return [this](TStage stage) {
+            if (stage == TStage::LogAppendStarted) ++Appends;
+            if (OnStage) OnStage(stage, Appends.load());
+            if (stage == TStage::LogAppendWritten && Appends.load() == 1) {
+                Entered = true;
+                while (Hold.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+    }
+    // One held append, then count more that queue behind it.
+    void Fill(TDurableState& state, int count) {
+        state.Append(Entry(2, "first"));
+        while (!Entered.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (int i = 0; i < count; ++i) state.Append(Entry(2, "queued " + std::to_string(i)));
+        Hold = false;
+    }
+};
+
+void test_async_publication_coalesces_queued_appends(void**) {
+    TFiles files;
+    TAppendGate gate;
+    std::vector<uint64_t> completed;
+    std::mutex completedMutex;
+    {
+        TDurableState state(files.Name, 1, TDurableState::TOptions{.AsyncPublication = true}, gate.Hook());
+        state.CurrentTerm = 2;
+        state.Commit();
+        state.WaitDurable();
+        state.SetCompletionCallback([&](uint64_t ticket) {
+            std::lock_guard lock(completedMutex);
+            completed.push_back(ticket);
+        });
+        const auto writesBefore = state.PublicationWrites();
+        gate.Fill(state, 9);
+        state.WaitDurable();
+        // The held append, then one write for the nine queued behind it.
+        assert_int_equal(state.PublicationWrites() - writesBefore, 2);
+        assert_int_equal(gate.Appends.load(), 2);
+        assert_int_equal(state.DurableTicket(), state.MutationTicket());
+        assert_int_equal(state.DurableIndex(), 10);
+        // Later appends extend the same generation.
+        state.Append(Entry(2, "after"));
+        state.WaitDurable();
+    }
+    assert_true((completed == std::vector<uint64_t>{2, 11, 12}));
+    TDurableState reopened(files.Name, 1);
+    assert_int_equal(reopened.LastLogIndex, 11);
+    assert_true(Data(reopened, 1) == "first");
+    assert_true(Data(reopened, 2) == "queued 0");
+    assert_true(Data(reopened, 10) == "queued 8");
+    assert_true(Data(reopened, 11) == "after");
+}
+
+// A process crash at each stage of a coalesced write leaves either the state
+// before the batch or all of it, never part.
+void test_async_publication_coalesced_crash_recovers(void**) {
+    const TStage stages[] = {TStage::LogAppendStarted, TStage::LogAppendWritten, TStage::LogAppendFileSynced,
+        TStage::TempCreated, TStage::PayloadStarted, TStage::Written, TStage::FileSynced,
+        TStage::Renamed, TStage::DirectorySynced};
+    for (const auto crashAt : stages) {
+        TFiles files;
+        {
+            TDurableState state(files.Name, 1);
+            state.CurrentTerm = 2;
+            state.Commit();
+        }
+        const auto child = fork();
+        assert_true(child >= 0);
+        if (child == 0) {
+            TAppendGate gate;
+            gate.OnStage = [crashAt](TStage stage, int appends) {
+                if (appends == 2 && stage == crashAt) _exit(0);
+            };
+            TDurableState state(files.Name, 1, TDurableState::TOptions{.AsyncPublication = true}, gate.Hook());
+            gate.Fill(state, 9);
+            state.WaitDurable();
+            _exit(75);  // The crash stage was never reached.
+        }
+        int status = 0;
+        assert_int_equal(waitpid(child, &status, 0), child);
+        assert_true(WIFEXITED(status));
+        assert_int_equal(WEXITSTATUS(status), 0);
+        TDurableState reopened(files.Name, 1);
+        // Once the manifest is renamed, the batch survives a process crash.
+        const bool published = crashAt == TStage::Renamed || crashAt == TStage::DirectorySynced;
+        assert_int_equal(reopened.LastLogIndex, published ? 10 : 1);
+        assert_true(Data(reopened, 1) == "first");
+        if (published) assert_true(Data(reopened, 10) == "queued 8");
+        // The store keeps working after recovery.
+        reopened.Append(Entry(2, "later"));
+        assert_true(Data(reopened, reopened.LastLogIndex) == "later");
+    }
+}
+
 void test_live_publication_failure_is_fatal(void**) {
     TFiles files;
     files.Seed();
@@ -2397,6 +2498,8 @@ int main() {
         cmocka_unit_test(test_async_publication_reports_durability_late),
         cmocka_unit_test(test_async_publication_drains_on_shutdown),
         cmocka_unit_test(test_async_publication_applies_backpressure),
+        cmocka_unit_test(test_async_publication_coalesces_queued_appends),
+        cmocka_unit_test(test_async_publication_coalesced_crash_recovers),
         cmocka_unit_test(test_v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish),
         cmocka_unit_test(test_v4_inline_snapshot_recovers_and_upgrades_to_sidecar),
         cmocka_unit_test(test_v5_sidecar_is_bound_on_next_manifest_publication),
