@@ -2545,6 +2545,79 @@ void test_single_voter_compacts_snapshot_above_legacy_limit(void**) {
     assert_true(snapshot->DataSize() <= TSnapshot::MaxBytes);
     assert_int_equal(state->SnapshotIndex, 1);
 }
+// A large-image mode leader compacts an image above MaxStreamedBytes once
+// every voter advertises room for it. A normal voter, which advertises at
+// most MaxStreamedBytes, blocks that compaction; as a learner it does not.
+void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
+#ifdef __linux__
+    char directoryTemplate[] = "/tmp/miniraft-large-compact-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+    const std::filesystem::path directory = createdDirectory;
+    constexpr uint64_t MiB = 1 << 20, GiB = uint64_t(1) << 30;
+    constexpr uint64_t imageBytes = 300 * MiB;
+
+    // Voters {1, 2} or {1} with 2 as a learner. Node 2's advertised limit is
+    // peerLimit; it is in large-image mode only if that exceeds 256 MiB.
+    auto compact = [&](std::string name, bool peerIsVoter, uint64_t peerLimit) {
+        std::filesystem::create_directories(directory / name / "staging");
+        auto state = std::make_shared<TDurableState>((directory / name / "raft").string(), 1);
+        state->BindVoters(peerIsVoter ? std::vector<uint32_t>{1, 2} : std::vector<uint32_t>{1});
+        state->CurrentTerm = 2;
+        auto entry = NewHoldedMessage<TLogEntry>();
+        entry->Term = 2;
+        state->Append(entry);
+        state->CommitIndex = 1;
+        state->Commit();
+        TRaft::TLogLimits limits;
+        limits.SnapshotInstallBudget = std::make_shared<TSnapshotInstallBudget>(GiB);
+        limits.SnapshotStagingDirectory = (directory / name / "staging").string();
+        limits.SnapshotStagingNamespace = "test-large-compact";
+        limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>(GiB);
+        limits.MaxLargeSnapshotImageBytes = GiB;
+        auto raft = std::make_shared<TRaft>(state, 1,
+            TNodeDict{{2, std::make_shared<TEndpoint>([](auto) { })}},
+            peerIsVoter ? std::vector<uint32_t>{} : std::vector<uint32_t>{2}, limits);
+        auto application = std::make_shared<TLargeSourceSnapshotApplication>();
+        application->Bytes = imageBytes;
+        application->LastAppliedIndex = 1;
+        TRequestProcessor processor(raft, application, {});
+        raft->Become(EState::LEADER);
+        auto* volatileState = const_cast<TVolatileState*>(raft->GetVolatileState());
+        volatileState->CommitIndex = 1;
+        volatileState->PeerCapabilities[2] = {
+            .Term = state->CurrentTerm,
+            .MaxSnapshotBytes = peerLimit,
+            .ConfigurationBarrier = true,
+            .InstallSnapshot = true,
+            .ApplicationSnapshotInstall = true,
+        };
+        std::optional<std::string> failure;
+        try {
+            const auto snapshot = raft->CompactShared();
+            assert_true(snapshot->DataSize() == imageBytes);
+            assert_int_equal(state->SnapshotIndex, 1);
+        } catch (const std::logic_error& error) {
+            failure = error.what();
+            assert_int_equal(state->SnapshotIndex, 0);
+        }
+        return failure;
+    };
+
+    assert_false(compact("large-voter", true, GiB).has_value());
+    const auto blocked = compact("normal-voter", true, TSnapshot::MaxStreamedBytes);
+    assert_true(blocked.has_value());
+    assert_true(blocked->find("maximum size accepted by an active voter") != std::string::npos);
+    assert_false(compact("normal-learner", false, TSnapshot::MaxStreamedBytes).has_value());
+#endif
+}
 void test_learner_without_voter_size_certificate_keeps_legacy_compaction_limit(void**) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
@@ -6893,6 +6966,18 @@ void test_compaction_certificate_idempotent_bits(void**) {
     assert_false(decoded.Voters[0].IdempotentLogEntries || decoded.Voters[0].IdempotencyControlEntries);
 }
 
+// A large-image mode voter advertises more than MaxStreamedBytes, so a
+// certificate carries limits up to TSnapshot::MaxLargeBytes, and no more.
+void test_compaction_certificate_carries_large_voter_limits(void**) {
+    TCompactionCertificate certificate{.ObservedTerm = 3, .Voters = {
+        {1, true, true, uint64_t(1) << 30}, {2, true, true, TSnapshot::MaxLargeBytes}}};
+    assert_true(DecodeCompactionCertificateLogEntry(
+        EncodeCompactionCertificateLogEntry(certificate, 3)) == certificate);
+    auto invalid = certificate;
+    invalid.Voters[1].MaxSnapshotBytes = TSnapshot::MaxLargeBytes + 1;
+    Reject([&] { (void)EncodeCompactionCertificateLogEntry(invalid, 3); });
+}
+
 // 2. A voter that answers again is judged by its answer, not the certificate.
 void test_fresh_reply_overrides_compaction_certificate(void**) {
     {
@@ -7539,6 +7624,7 @@ int main() {
         cmocka_unit_test(test_snapshot_encoder_accepts_image_above_legacy_limit),
         cmocka_unit_test(test_stale_peer_capability_cannot_authorize_snapshot_or_barrier),
         cmocka_unit_test(test_single_voter_compacts_snapshot_above_legacy_limit),
+        cmocka_unit_test(test_large_mode_leader_compacts_above_streamed_maximum),
         cmocka_unit_test(test_learner_without_voter_size_certificate_keeps_legacy_compaction_limit),
         cmocka_unit_test(test_snapshot_history_encoding_is_negotiated_per_peer),
         cmocka_unit_test(test_large_mode_follower_accepts_manifest_above_streamed_maximum),
@@ -7573,6 +7659,7 @@ int main() {
         cmocka_unit_test(test_certificate_before_first_compaction_covers_a_voter_that_is_down),
         cmocka_unit_test(test_certificate_lets_new_leader_append_idempotent_entries_while_a_voter_is_down),
         cmocka_unit_test(test_compaction_certificate_idempotent_bits),
+        cmocka_unit_test(test_compaction_certificate_carries_large_voter_limits),
         cmocka_unit_test(test_voter_shrunk_offline_is_probed_not_sent_a_snapshot),
         cmocka_unit_test(test_fresh_reply_overrides_compaction_certificate),
         cmocka_unit_test(test_compaction_certificate_does_not_cover_a_later_configuration),

@@ -2164,6 +2164,10 @@ void TRaft::OnPreVote(TMessageHolder<TPreVoteResponse> message) {
 }
 
 uint64_t TRaft::LocalSnapshotSizeLimit() const {
+    // In large-image mode images are staged in files, so the manifest
+    // receive limit (bounded by the staging budget) is what this node can
+    // install. Barriers certifying more than MaxStreamedBytes rely on it.
+    if (LogLimits.MaxLargeSnapshotImageBytes) return LocalSnapshotReceiveLimit(true);
     auto heapLimit = SnapshotInstallBudget->LimitBytes();
     if (const auto processBudget = SnapshotInstallBudget->ProcessMemoryBudget())
         heapLimit = std::min(heapLimit,
@@ -4569,7 +4573,7 @@ void TRaft::MaybeDistributeConfigurationBarrier(ITimeSource::Time now) {
         Configuration->HasUncommittedConfiguration()) return;
     const auto index = Configuration->Committed.ConfigurationIndex();
     const auto term = Configuration->Committed.ConfigurationTerm();
-    uint64_t maxSnapshotBytes = LogLimits.MaxSnapshotImageBytes;
+    uint64_t maxSnapshotBytes = LocalSnapshotImageLimit();
     const auto* certificate = UsableCompactionCertificate();
     for (auto voter : Voters) {
         if (voter == Id) continue;
@@ -4578,8 +4582,7 @@ void TRaft::MaybeDistributeConfigurationBarrier(ITimeSource::Time now) {
         // The receive budget is directional. A peer can advertise room for
         // streamed images because this leader can send manifests to it, while
         // this leader may still lack manifest support on the reverse route.
-        // A peer in large-image mode may advertise up to the large maximum;
-        // the barrier still starts from this leader's own image limit.
+        // A peer in large-image mode may advertise up to the large maximum.
         const auto* transferPeer = peer != Nodes.end() && peer->second
             ? dynamic_cast<const ISnapshotTransferResumeNode*>(peer->second.get()) : nullptr;
         const auto formatLimit = peer != Nodes.end() && peer->second &&
@@ -4884,9 +4887,9 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         throw TCompactionDeferred("Compaction deferred while snapshot transfers pin multiple generations");
     auto captured = CaptureSnapshot(*this, *application, SnapshotInstallBudget,
         LogLimits.SnapshotStagingBudget ? LogLimits.SnapshotStagingBudget : SnapshotInstallBudget,
-        LogLimits.SnapshotStagingDirectory, LogLimits.MaxSnapshotImageBytes);
+        LogLimits.SnapshotStagingDirectory, LocalSnapshotImageLimit());
     auto snapshot = std::make_shared<const TSnapshot>(std::move(captured));
-    uint64_t maxSnapshotBytes = LogLimits.MaxSnapshotImageBytes;
+    uint64_t maxSnapshotBytes = LocalSnapshotImageLimit();
     if (membershipReadiness.IsLeader) {
         const auto* certificate = UsableCompactionCertificate();
         for (auto voter : Voters) {

@@ -49,7 +49,7 @@ void Validate(const TCompactionCertificate& certificate, uint64_t term) {
         Invalid("Invalid compaction certificate");
     uint32_t previous = 0;
     for (const auto& voter : certificate.Voters) {
-        if (!voter.Id || voter.Id <= previous || voter.MaxSnapshotBytes > TSnapshot::MaxStreamedBytes ||
+        if (!voter.Id || voter.Id <= previous || voter.MaxSnapshotBytes > TSnapshot::MaxLargeBytes ||
             (voter.IdempotencyControlEntries && !voter.IdempotentLogEntries))
             Invalid("Invalid compaction certificate voter");
         previous = voter.Id;

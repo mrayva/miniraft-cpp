@@ -725,10 +725,35 @@ the recovered 257 MiB image. `test_disk_backends_recover_versioned_large_snapsho
 runs both backends at 128 MiB + 1 and at 257 MiB. Reverting either backend's
 change fails it.
 
-Still open: a leader captures at most `MaxSnapshotImageBytes`, so nothing yet
-produces an image above 256 MiB; and `compaction_certificate.cpp` still
-rejects a voter limit above `MaxStreamedBytes`, which matters once the
-barrier starts from the leader's large limit.
+**Capture and compaction (2026-12-03).** `TRaft::LocalSnapshotImageLimit()`
+is `MaxSnapshotImageBytes`, raised to `MaxLargeSnapshotImageBytes` in large
+mode. It is now the capture limit in `CompactShared`, the starting value of
+the per-voter minimum that compaction checks the image against, and the
+starting value of the configuration barrier's certified limit. Outside large
+mode it equals `MaxSnapshotImageBytes`, so nothing changes there.
+- A normal voter advertises at most `MaxStreamedBytes`, so compacting a
+  larger image fails ("Snapshot exceeds the maximum size accepted by an
+  active voter") until that voter leaves the voter set. This is the check
+  that already guarded the 128 MiB to 256 MiB step. It runs after capture,
+  so a blocked compaction still captures the image once.
+- In large mode `LocalSnapshotSizeLimit()`, which a follower compares a
+  barrier's certified limit against, is the manifest receive limit. Without
+  that, a large-mode follower would reject a barrier above 256 MiB and could
+  not compact at all.
+- `compaction_certificate.cpp` accepts voter limits up to `MaxLargeBytes`.
+  They are stored in 64 bits.
+
+`test_large_mode_leader_compacts_above_streamed_maximum` compacts a 300 MiB
+image on a durable large-mode leader in three setups:
+- the other voter advertises 1 GiB: it succeeds;
+- the other voter advertises 256 MiB: it is refused, and nothing is installed;
+- that node is only a learner: it succeeds.
+
+Reverting the capture limit fails the test.
+`test_compaction_certificate_carries_large_voter_limits` round-trips a
+certificate with 1 GiB and `MaxLargeBytes` voter limits, and rejects
+`MaxLargeBytes + 1`. The barrier change in `LocalSnapshotSizeLimit` has no
+direct test yet.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see

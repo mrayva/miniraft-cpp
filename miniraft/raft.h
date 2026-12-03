@@ -837,10 +837,10 @@ public:
         // backend with ILargeSnapshotState (TDurableState), and an application
         // with range-readable capture (IStreamingSnapshotRsm) and source-backed
         // install (IStreamingSnapshotInstallRsm or snapshot generations).
-        // TRaft and TRequestProcessor reject anything else. Incomplete and not
-        // for production: a follower in this mode receives, installs and
-        // reopens images up to this limit, but a leader still captures at
-        // most MaxSnapshotImageBytes, so nothing yet produces such an image.
+        // TRaft and TRequestProcessor reject anything else. A node in this mode
+        // captures, receives, installs and reopens images up to this limit;
+        // compaction still waits until every voter advertises room for the
+        // image. Not yet run under the fault harness.
         uint64_t MaxLargeSnapshotImageBytes = 0;
         // Optional deterministic crash-test hook for durable manifest cursor
         // publication. Leave empty in normal deployments.
@@ -869,6 +869,11 @@ public:
     bool SupportsLargeSnapshots() const noexcept { return LogLimits.MaxLargeSnapshotImageBytes != 0; }
     // The largest manifest-transferred image this node handles: the
     // large-image limit in large-image mode, otherwise MaxStreamedBytes.
+    // The largest image this node captures: MaxSnapshotImageBytes, raised to
+    // the large-image limit in large-image mode.
+    uint64_t LocalSnapshotImageLimit() const noexcept {
+        return std::max(LogLimits.MaxSnapshotImageBytes, LogLimits.MaxLargeSnapshotImageBytes);
+    }
     uint64_t SnapshotImageCeiling() const noexcept {
         return LogLimits.MaxLargeSnapshotImageBytes
             ? LogLimits.MaxLargeSnapshotImageBytes : uint64_t(TSnapshot::MaxStreamedBytes);
