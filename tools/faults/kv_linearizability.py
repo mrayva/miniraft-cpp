@@ -11,7 +11,7 @@ algorithm Porcupine uses.
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
         [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
-        [--netem] [--workdir DIR] [--keep]
+        [--netem] [--snapshot-transfer-window N] [--value-bytes N] [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
 library documents as possibly stale while two leaders overlap; it is there to
@@ -47,6 +47,11 @@ asymmetric partition). Links are told apart by their proxies' ports, with u32
 filters into a prio qdisc's bands; the run reports how many packets crossed
 the per-link profiles and fails if they saw none. The episodes come from their own
 random stream, so the other faults keep their schedule.
+
+--value-bytes N pads each plain write's value to N bytes (at most 60000), so
+snapshot images grow to megabytes; the history keeps only the value tag.
+--snapshot-transfer-window N passes that option to every server. Each run
+reports the InstallSnapshot traffic the proxies forwarded.
 
 --idempotent runs the servers with --idempotent and writes through the KV
 example's idempotent protocol: each client owns a session (epoch 1), and a
@@ -121,6 +126,18 @@ KEYS_PER_EPOCH = 3
 EPOCH_SECONDS = 5
 OP_TIMEOUT = 2.0
 DEFINITE_WRITE_ERRORS = {3, 5}  # Overloaded, Unsupported: refused before the log.
+# --value-bytes: plain writes pad their value tag to this many bytes, so that
+# snapshot images grow to megabytes. The history keeps only the tag.
+VALUE_BYTES = 0
+
+
+def pad_value(tag):
+    return tag + "." * (VALUE_BYTES - len(tag)) if VALUE_BYTES > len(tag) else tag
+
+
+def unpad_value(stored):
+    # A value of any other length keeps its padding and so matches no write.
+    return stored.rstrip(".") if VALUE_BYTES and len(stored) == VALUE_BYTES else stored
 
 
 def port_is_free(port):
@@ -146,6 +163,54 @@ def server_ports(seed):
 
 
 # ---------------------------------------------------------------- proxies
+INSTALL_SNAPSHOT_REQUEST = 6
+INSTALL_SNAPSHOT_RANGE_REQUEST = 23
+RANGE_FLAGS_OFFSET = 84  # TMessageEx (32) + five uint64 + LeaderId, Phase, ManifestVersion.
+RANGE_WINDOWED = 1 << 1
+# InstallSnapshot traffic the proxies forwarded between servers, so a run
+# shows whether it exercised snapshot transfer at all.
+SNAPSHOT_TRAFFIC = {"chunks": 0, "ranges": 0, "windowed": 0, "bytes": 0}
+
+
+class FrameCounter:
+    """Counts InstallSnapshot frames in one direction of a proxied stream."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.skip = 0
+        self.broken = False
+
+    def feed(self, data):
+        if self.broken:
+            return
+        if self.skip:
+            taken = min(self.skip, len(data))
+            self.skip -= taken
+            data = data[taken:]
+        self.buffer += data
+        while len(self.buffer) >= 8:
+            kind, length = struct.unpack_from("<II", self.buffer)
+            if length < 8:
+                self.broken = True  # Not a frame boundary; stop counting this stream.
+                return
+            if kind == INSTALL_SNAPSHOT_RANGE_REQUEST:
+                if len(self.buffer) < RANGE_FLAGS_OFFSET + 4:
+                    return
+                flags, = struct.unpack_from("<I", self.buffer, RANGE_FLAGS_OFFSET)
+                SNAPSHOT_TRAFFIC["ranges"] += 1
+                SNAPSHOT_TRAFFIC["bytes"] += length
+                SNAPSHOT_TRAFFIC["windowed"] += bool(flags & RANGE_WINDOWED)
+            elif kind == INSTALL_SNAPSHOT_REQUEST:
+                SNAPSHOT_TRAFFIC["chunks"] += 1
+                SNAPSHOT_TRAFFIC["bytes"] += length
+            if length <= len(self.buffer):
+                del self.buffer[:length]
+            else:
+                self.skip = length - len(self.buffer)
+                self.buffer.clear()
+                return
+
+
 class Link:
     """A one-way TCP proxy from one server to a peer's listening port."""
 
@@ -173,11 +238,13 @@ class Link:
         pair = (writer, up_writer)
         self.pairs.add(pair)
 
-        async def pipe(src, dst):
+        async def pipe(src, dst, counter=None):
             try:
                 while data := await src.read(65536):
                     if self.cut:
                         break
+                    if counter:
+                        counter.feed(data)
                     dst.write(data)
                     await dst.drain()
             except (OSError, asyncio.IncompleteReadError):
@@ -186,7 +253,7 @@ class Link:
                 for w in pair:
                     w.close()
 
-        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+        await asyncio.gather(pipe(reader, up_writer, FrameCounter()), pipe(up_reader, writer))
         self.pairs.discard(pair)
 
     def set_cut(self, cut):
@@ -203,6 +270,7 @@ class Cluster:
         self.lazyfs = lazyfs
         self.torn_writes = False
         self.sync_storage = False  # Servers publish synchronously (--sync-storage).
+        self.snapshot_window = None  # --snapshot-transfer-window for every server.
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
         self.faketime_checked = set()
@@ -245,6 +313,7 @@ class Cluster:
                 else ["--membership-file", self.membership_file])
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
                 *(["--sync-storage"] if self.sync_storage else []),
+                *(["--snapshot-transfer-window", str(self.snapshot_window)] if self.snapshot_window else []),
                 # Torn writes target the current log file, which each
                 # compaction replaces; compact less often so it stays current.
                 "--snapshots", "2000" if self.torn_writes else "50", "--election-timeout-ms", "300",
@@ -794,7 +863,7 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags, idemp
         else:
             sequence += 1
             kind, value = "w", f"c{number}-{sequence}"
-            vb = value.encode()
+            vb = pad_value(value).encode()
             frame = (struct.pack("<IIIIHH", 8, 24 + len(kb) + len(vb), 1, cookie, len(kb), len(vb))
                      + kb + vb + bytes(4))
         call = time.monotonic()
@@ -821,7 +890,7 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags, idemp
             await asyncio.sleep(0.05)
             continue
         if kind == "r":
-            value = data.decode() if data else None
+            value = unpad_value(data.decode()) if data else None
         ops.append(Op(key, kind, value, call, ret, "ok"))
         stats.ok += 1
         await asyncio.sleep(rng.uniform(0.01, 0.05))
@@ -1107,6 +1176,7 @@ async def run(args):
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
     cluster.torn_writes = args.torn_writes
     cluster.sync_storage = args.sync_storage
+    cluster.snapshot_window = args.snapshot_transfer_window
     if args.clock_drift:
         args.clock_skew = True
         cluster.clock_drift = True
@@ -1345,6 +1415,8 @@ async def run(args):
         else:
             log(f"checker self-check: a corrupted read in {victim.key} ({len(busiest)} ops) is rejected")
     log(f"ops ok={stats.ok} info={stats.info} fail={stats.fail}; faults {stats.faults}")
+    log("snapshot traffic between servers: {ranges} ranges ({windowed} windowed), {chunks} legacy chunks, "
+        "{mib:.1f} MiB".format(mib=SNAPSHOT_TRAFFIC["bytes"] / 2**20, **SNAPSHOT_TRAFFIC))
     if args.idempotent:
         log(f"idempotent writes: {stats.retries} retries {stats.retry_reasons}, "
             f"{stats.info} unresolved, {len(stats.protocol_errors)} protocol errors")
@@ -1478,6 +1550,12 @@ def main():
                              "(the default is an I/O thread)")
     parser.add_argument("--async-storage", action="store_true",
                         help="the default; accepted for older command lines")
+    parser.add_argument("--snapshot-transfer-window", type=int,
+                        help="snapshot ranges a leader keeps in flight (1 is stop-and-wait; "
+                             "the server default is 32)")
+    parser.add_argument("--value-bytes", type=int, default=0,
+                        help="pad written values to this size (at most 60000), for snapshot "
+                             "images of megabytes; not with --idempotent")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")
@@ -1486,6 +1564,11 @@ def main():
     parser.add_argument("--faketime", default="/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1")
     parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")
     args = parser.parse_args()
+    if args.value_bytes:
+        if args.idempotent or not 0 < args.value_bytes <= 60000:
+            raise SystemExit("--value-bytes takes 1..60000 and cannot be combined with --idempotent")
+        global VALUE_BYTES
+        VALUE_BYTES = args.value_bytes
     if args.netem:
         if args.power_loss:
             raise SystemExit("--netem cannot be combined with --power-loss (FUSE mounts)")

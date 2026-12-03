@@ -415,6 +415,35 @@ The `kv-faults` job's `netem` matrix entry runs this mode nightly. GitHub's
 Ubuntu runners restrict unprivileged user namespaces through AppArmor, so
 that entry lifts the restriction and loads `sch_netem` first.
 
+## Large snapshots and the transfer window
+
+Two options make the runs exercise snapshot transfer:
+- `--value-bytes N` pads every plain write's value to N bytes (at most 60000;
+  not with `--idempotent`). About 36 keys then make images of about 2 MiB,
+  some 32 ranges per transfer. The history keeps only the short value tag. A
+  read is unpadded only when it has exactly N bytes; any other value matches
+  no write and fails the check.
+- `--snapshot-transfer-window N` passes the same option to every server
+  (1 sends ranges one at a time; the servers' default is 32).
+
+Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
+ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks
+go to a peer before its connection has re-advertised manifest support after a
+reconnect.
+
+Results (2026-12-03, 60 s, `--value-bytes 60000`), each seed at window 32 and
+at window 1. All passed with no crashes:
+
+| Mode | Seeds | Snapshot MiB per run | Windowed ranges per run (window 32) |
+| --- | --- | ---: | ---: |
+| `--netem` | 1, 2, 3 | 25-37 | 249-401 |
+| `--power-loss` (LazyFS, async storage) | 1, 2, 3 | 18-26 | 62-224 |
+| `--power-loss --sync-storage`, window 32 only | 4, 5 | 26-37 | 197-375 |
+
+Runs with the same seed must not run concurrently outside `--netem`: the seed
+picks the server ports, and two clusters on one port block reach each other's
+servers.
+
 ## Limits
 
 One machine, so network faults only as netem on one loopback (per link and

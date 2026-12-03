@@ -446,6 +446,14 @@ larger ranges) would raise the WAN figure, bounded by the snapshot-heap
 budget charged for frames in flight. Range requests stayed at the minimum
 (no resends), and peak anonymous memory rose from 2 to 4 MiB.
 
+Fault runs (2026-12-03): the KV harness gained `--value-bytes` (images of
+about 2 MiB) and `--snapshot-transfer-window`, and counts the InstallSnapshot
+traffic its proxies forward. Netem seeds 1-3 and LazyFS power-loss seeds 1-3,
+each at window 32 and at window 1, plus two `--sync-storage` power-loss seeds at
+window 32, all passed. Each run moved 18-37 MiB of snapshot data, and
+at window 32 62-401 windowed ranges. No regression against window 1. See
+`docs/kv-linearizability.md`.
+
 ## Verification plan
 
 - **Simulation:** windowed transfers with dropped, duplicated and reordered

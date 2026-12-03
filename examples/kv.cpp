@@ -500,6 +500,7 @@ void usage(const char* prog) {
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
         "[--persist|--durable [--sync-storage]] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
+        "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--compaction-certificate-max-term-age terms (0 disables)] "
         "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
@@ -734,6 +735,13 @@ int main(int argc, char** argv) {
                 std::cerr << "--snapshot-staging-dir requires one directory\n"; return 1;
             }
             logLimits.SnapshotStagingDirectory = argv[++i];
+        } else if (!strcmp(argv[i], "--snapshot-transfer-window")) {
+            char* end = nullptr;
+            const auto window = i + 1 < argc ? strtoul(argv[i + 1], &end, 10) : 0;
+            if (i + 1 >= argc || end == argv[i + 1] || *end || window < 1 || window > 1024) {
+                std::cerr << "--snapshot-transfer-window requires 1..1024 ranges\n"; return 1;
+            }
+            logLimits.SnapshotTransferWindow = uint32_t(window); ++i;
         } else if (!strcmp(argv[i], "--snapshot-staging-namespace")) {
             if (!logLimits.SnapshotStagingNamespace.empty() || i + 1 >= argc || !argv[i + 1][0]) {
                 std::cerr << "--snapshot-staging-namespace requires one stable group name\n"; return 1;
