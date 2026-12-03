@@ -19,6 +19,7 @@
 #endif
 
 #include <string.h>
+#include <cstring>
 #include <assert.h>
 
 #include "raft.h"
@@ -1517,6 +1518,27 @@ void RemoveIncomingSnapshotStage(const std::string& directory, std::string_view 
 }
 } // namespace
 #endif
+
+std::string TRaft::TLogLimits::SnapshotStagingDirectoryProblem(const std::string& directory) {
+#ifdef __linux__
+    struct stat info;
+    if (stat(directory.c_str(), &info) != 0)
+        return "cannot access " + directory + ": " + std::strerror(errno);
+    if (!S_ISDIR(info.st_mode)) return directory + " is not a directory";
+    const int fd = open(directory.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        const auto code = errno;
+        return "cannot create an unnamed staging file (O_TMPFILE) in " + directory + ": " +
+            std::strerror(code) + (code == EOPNOTSUPP || code == EISDIR
+                ? "; its filesystem does not support O_TMPFILE (use ext4, xfs, btrfs or tmpfs)" : "");
+    }
+    close(fd);
+    return {};
+#else
+    (void)directory;
+    return "snapshot staging requires Linux";
+#endif
+}
 
 class TRaft::TIncomingSnapshotFile final : public TSnapshotDataSource, public ISnapshotDataHeapUsage {
 public:

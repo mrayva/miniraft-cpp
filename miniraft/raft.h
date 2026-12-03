@@ -721,6 +721,12 @@ public:
     // stable successor. Repeated uncommitted terms may consume the finite
     // control reserve and require operator recovery to restore progress.
     struct TLogLimits {
+        // Why a snapshot staging directory cannot be used, or empty if it
+        // can: it must be a directory in which this process can create an
+        // unnamed file (O_TMPFILE), where captures and received images are
+        // staged. FUSE filesystems such as LazyFS, and some network
+        // filesystems, do not support that.
+        static std::string SnapshotStagingDirectoryProblem(const std::string& directory);
         static bool IsValidSnapshotStagingNamespace(std::string_view nameSpace) noexcept {
             if (nameSpace.empty() || nameSpace.size() > 64) return false;
             for (unsigned char c : nameSpace) {

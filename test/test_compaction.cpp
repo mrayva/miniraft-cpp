@@ -5879,6 +5879,22 @@ void test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader(void*
     assert_int_equal(responses.back()->NextOffset, 8);
 }
 
+// A staging directory must exist, be a directory and accept an unnamed
+// file (O_TMPFILE); the problem is reported rather than left to fail every
+// capture. /proc refuses O_TMPFILE.
+void test_snapshot_staging_directory_problem_is_reported(void**) {
+#ifdef __linux__
+    TFiles files;
+    assert_true(TRaft::TLogLimits::SnapshotStagingDirectoryProblem(files.Directory.string()).empty());
+    const auto missing = TRaft::TLogLimits::SnapshotStagingDirectoryProblem((files.Directory / "missing").string());
+    assert_true(missing.find("cannot access") != std::string::npos);
+    { std::ofstream((files.Directory / "file").string()) << "x"; }
+    const auto file = TRaft::TLogLimits::SnapshotStagingDirectoryProblem((files.Directory / "file").string());
+    assert_true(file.find("is not a directory") != std::string::npos);
+    const auto proc = TRaft::TLogLimits::SnapshotStagingDirectoryProblem("/proc");
+    assert_true(proc.find("O_TMPFILE") != std::string::npos);
+#endif
+}
 // A follower whose storage adopts snapshot payloads keeps a received
 // manifest transfer's staged payload as its own payload file: the same inode
 // (linked, not copied), with the staging name removed after installation.
@@ -7947,6 +7963,7 @@ int main() {
         cmocka_unit_test(test_snapshot_staging_namespaces_isolate_groups_sharing_directory),
         cmocka_unit_test(test_manifest_snapshot_transfer_resumes_after_receiver_restart),
         cmocka_unit_test(test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader),
+        cmocka_unit_test(test_snapshot_staging_directory_problem_is_reported),
         cmocka_unit_test(test_follower_adopts_received_snapshot_payload),
         cmocka_unit_test(test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart),
         cmocka_unit_test(test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress),

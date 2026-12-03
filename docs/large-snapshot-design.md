@@ -1207,6 +1207,25 @@ linking.
 The harness also printed a traceback when reporting a failure on a
 pseudo-key such as `<large-image transfer>`, which has no history. It now
 reports it.
+
+**Follow-up (2026-12-03).**
+- **Nightly power-loss entry.** The `kv-faults-power-loss` matrix gains a
+  `large-image` entry (`--large-image 300`, seed offset 45000, once per
+  night). Five 2 GiB LazyFS caches take about 10 GiB of the runner's
+  16 GiB.
+- **Startup check of the staging directory.** kv and sql check
+  `--snapshot-staging-dir` at startup with
+  `TRaft::TLogLimits::SnapshotStagingDirectoryProblem`: it must exist, be a
+  directory, and accept an `O_TMPFILE`. An unsuitable directory now stops
+  the server with one message instead of failing every checkpoint. On a
+  LazyFS mount:
+
+      --snapshot-staging-dir: cannot create an unnamed staging file (O_TMPFILE)
+      in .../mnt: Operation not supported; its filesystem does not support
+      O_TMPFILE (use ext4, xfs, btrfs or tmpfs)
+
+  `test_snapshot_staging_directory_problem_is_reported` covers a missing
+  directory, a regular file, and `/proc`, which refuses `O_TMPFILE`.
 Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
 about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains

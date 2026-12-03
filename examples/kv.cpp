@@ -863,6 +863,11 @@ int main(int argc, char** argv) {
             std::cerr << "--snapshot-staging-dir requires --server --durable, a valid group namespace, and an existing directory\n";
             return 1;
         }
+        // Checked now: otherwise every checkpoint and received snapshot fails.
+        if (const auto problem = TRaft::TLogLimits::SnapshotStagingDirectoryProblem(logLimits.SnapshotStagingDirectory); !problem.empty()) {
+            std::cerr << "--snapshot-staging-dir: " << problem << "\n";
+            return 1;
+        }
 #else
         std::cerr << "--snapshot-staging-dir requires Linux\n"; return 1;
 #endif

@@ -199,8 +199,11 @@ jobs:
         # (--sync-storage) runs once per night, with its own seed offset.
         # large-snapshot (once per night) skips torn writes, which compact
         # only every 2000 entries, and pads values to 60 KB so that power
-        # losses hit snapshot transfers of about 2 MiB.
-        storage: [async, sync, large-snapshot]
+        # losses hit snapshot transfers of about 2 MiB. large-image (once per
+        # night) runs large-image mode with a 300 MiB snapshot: restarts
+        # recover MRFTD010 stores from adopted payload files. LazyFS gets a
+        # 2 GiB cache per server, about 10 GiB of the runner's 16 GiB.
+        storage: [async, sync, large-snapshot, large-image]
         exclude:
           - storage: sync
             repeat: 2
@@ -209,6 +212,10 @@ jobs:
           - storage: large-snapshot
             repeat: 2
           - storage: large-snapshot
+            repeat: 3
+          - storage: large-image
+            repeat: 2
+          - storage: large-image
             repeat: 3
         include:
           - storage: async
@@ -220,6 +227,9 @@ jobs:
           - storage: large-snapshot
             flags: --value-bytes 60000
             offset: 35000
+          - storage: large-image
+            flags: --large-image 300
+            offset: 45000
     env:
       LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
     steps:
