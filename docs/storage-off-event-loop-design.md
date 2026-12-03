@@ -247,6 +247,16 @@ stays synchronous, so direct `TRaft` users and existing tests see no change.
   enabled. Throughput and tail latency are measured against the synchronous
   store.
 
+Phase 3, first step (2026-12-03): `TDurableState::Publish()` is now
+`PreparePublication()` (validation, file and generation names, encoded log
+records with their checksum and length, and the manifest's fields, into a
+`TPublication`), `ExecutePublication()` (only the file operations, with the stage
+hooks in their previous order) and `ApplyPublication()` (the published counters
+and removing replaced files), still run back to back on the calling thread.
+The snapshot image's digest is computed while it is written, so the manifest
+is serialized in Execute, from the prepared fields only. All durable tests
+pass unchanged.
+
 ## Open questions
 
 - Whether a later phase should move snapshot publication to the I/O thread as

@@ -670,11 +670,45 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
 
 TDurableState::~TDurableState() = default;
 
+#ifdef __linux__
+struct TDurableState::TPublication {
+    // Snapshot image: written only when its file changes.
+    std::shared_ptr<const TSnapshot> Snapshot;  // What to persist (possibly metadata only).
+    std::string PreviousSnapshotFile, SnapshotFile;
+    bool WriteSnapshot = false;
+    uint64_t ImageBytes = 0;
+    TSnapshotDigest ImageDigest{};
+    // Log: a new generation (header and every record) or an append.
+    std::string PreviousLogFile;
+    bool RewriteLog = false, AppendLog = false;
+    uint64_t LogGeneration = 0;
+    uint64_t LogBytesBefore = 0;  // The file length an append expects.
+    std::string LogRecords;       // Bytes to write (with the header for a new generation).
+    uint64_t LogBytes = 0;
+    uint32_t LogChecksumState = 0;
+    // Manifest fields.
+    uint64_t CurrentTerm = 0, LogCount = 0, CommitIndex = 0, SnapshotIndex = 0, SnapshotTerm = 0;
+    uint32_t VotedFor = 0;
+    std::vector<uint32_t> Voters;
+    std::optional<TApplicationSnapshotGenerationReference> GenerationReference;
+    std::string Certificate;
+};
+#endif
+
 void TDurableState::Publish()
 {
 #ifndef __linux__
     throw std::runtime_error("TDurableState currently requires Linux");
 #else
+    auto publication = PreparePublication();
+    ExecutePublication(publication);
+    ApplyPublication(publication);
+#endif
+}
+
+#ifdef __linux__
+TDurableState::TPublication TDurableState::PreparePublication() const
+{
     if (!CurrentTerm || LastLogTerm > CurrentTerm || LastLogIndex > uint64_t(INT64_MAX) ||
         LastLogIndex != SnapshotIndex + Impl->Log.size() ||
         CommitIndex < SnapshotIndex || CommitIndex > LastLogIndex ||
@@ -695,26 +729,25 @@ void TDurableState::Publish()
     // shortens it. Get() returns a clone, so callers cannot mutate stored entries.
     // Rechecking the whole suffix here would make each normal append linear in
     // the log length.
-    const auto previousSnapshotFile = Impl->PublishedSnapshotFile;
-    std::string snapshotFile;
+    TPublication publication;
+    publication.PreviousSnapshotFile = Impl->PublishedSnapshotFile;
     if (Impl->Snapshot) {
         const auto primary = SnapshotImageName(Impl->File, SnapshotIndex, SnapshotTerm);
         const auto alternate = primary + std::string(AlternateSuffix);
-        snapshotFile = primary;
+        publication.SnapshotFile = primary;
         // An unchanged boundary keeps its image unless the content changed.
-        if (previousSnapshotFile == primary || previousSnapshotFile == alternate) {
-            snapshotFile = previousSnapshotFile;
+        const auto& previous = publication.PreviousSnapshotFile;
+        if (previous == primary || previous == alternate) {
+            publication.SnapshotFile = previous;
             if (Impl->ReplaceSnapshotImage)
-                snapshotFile = previousSnapshotFile == primary ? alternate : primary;
+                publication.SnapshotFile = previous == primary ? alternate : primary;
         }
     }
-    uint64_t imageBytes = Impl->PublishedSnapshotBytes;
-    auto imageDigest = Impl->PublishedSnapshotDigest;
-    bool snapshotDirectoryChanged = false;
-    bool logDirectoryChanged = false;
-    if (Impl->Snapshot && snapshotFile != previousSnapshotFile) {
-        std::optional<TSnapshot> metadataOnlySnapshot;
-        const TSnapshot* snapshotToPersist = Impl->Snapshot.get();
+    publication.ImageBytes = Impl->PublishedSnapshotBytes;
+    publication.ImageDigest = Impl->PublishedSnapshotDigest;
+    if (Impl->Snapshot && publication.SnapshotFile != publication.PreviousSnapshotFile) {
+        publication.WriteSnapshot = true;
+        publication.Snapshot = Impl->Snapshot;
         if (Impl->SnapshotGenerationResolver && Impl->SnapshotGenerationReference &&
             Impl->SnapshotGenerationReference->DataBytes > 0) {
             const auto& reference = *Impl->SnapshotGenerationReference;
@@ -724,12 +757,80 @@ void TDurableState::Publish()
             auto resolvedSnapshot = SnapshotMetadataOnly(*Impl->Snapshot);
             resolvedSnapshot.DataSource = std::move(source);
             ValidateApplicationSnapshotGenerationReference(reference, resolvedSnapshot);
-            metadataOnlySnapshot.emplace(SnapshotMetadataOnly(*Impl->Snapshot));
-            snapshotToPersist = &*metadataOnlySnapshot;
+            publication.Snapshot = std::make_shared<const TSnapshot>(SnapshotMetadataOnly(*Impl->Snapshot));
         }
-        const auto snapshotEncoding = PrepareSnapshotEncoding(*snapshotToPersist);
-        imageBytes = SnapshotEncodingSize(*snapshotEncoding);
-        const auto snapshotTemp = snapshotFile + ".tmp";
+    }
+
+    const auto previousLogGeneration = Impl->LogGeneration;
+    publication.PreviousLogFile = previousLogGeneration
+        ? LogImageName(Impl->File, previousLogGeneration) : std::string{};
+    publication.LogGeneration = Impl->LogGeneration;
+    publication.LogBytes = Impl->LogBytes;
+    publication.LogChecksumState = Impl->LogChecksumState;
+    publication.RewriteLog = Impl->ForceLogGeneration || !publication.LogGeneration;
+    if (publication.RewriteLog) {
+        if (publication.LogGeneration == UINT64_MAX)
+            throw std::overflow_error("Durable log generation exhausted");
+        ++publication.LogGeneration;
+        const auto logHeader = MakeDurableLogHeader(publication.LogGeneration);
+        publication.LogRecords.assign(reinterpret_cast<const char*>(logHeader.data()), logHeader.size());
+        uint64_t logBytes = logHeader.size();
+        NSnapshotCodec::TChecksum logChecksum;
+        for (const auto& entry : Impl->Log) {
+            auto record = EncodeDurableLogRecord(*entry.Mes);
+            if (record.size() > UINT64_MAX - logBytes)
+                throw std::length_error("Durable log generation exceeds format size limit");
+            publication.LogRecords += record;
+            logChecksum.Update(reinterpret_cast<const uint8_t*>(record.data()), record.size());
+            logBytes += record.size();
+            if (logBytes > uint64_t(INT64_MAX))
+                throw std::length_error("Durable log generation exceeds platform offset limit");
+        }
+        publication.LogBytes = logBytes;
+        publication.LogChecksumState = logChecksum.State;
+    } else if (Impl->Log.size() > Impl->PublishedLogCount) {
+        publication.AppendLog = true;
+        publication.LogBytesBefore = publication.LogBytes;
+        auto logBytes = publication.LogBytes;
+        auto logChecksumState = publication.LogChecksumState;
+        for (size_t i = Impl->PublishedLogCount; i < Impl->Log.size(); ++i) {
+            auto record = EncodeDurableLogRecord(*Impl->Log[i].Mes);
+            if (record.size() > UINT64_MAX - logBytes || logBytes + record.size() > uint64_t(INT64_MAX))
+                throw std::length_error("Durable log exceeds platform offset limit");
+            publication.LogRecords += record;
+            NSnapshotCodec::TChecksum update;
+            update.State = logChecksumState;
+            update.Update(reinterpret_cast<const uint8_t*>(record.data()), record.size());
+            logChecksumState = update.State;
+            logBytes += record.size();
+        }
+        publication.LogBytes = logBytes;
+        publication.LogChecksumState = logChecksumState;
+    } else if (Impl->Log.size() != Impl->PublishedLogCount) {
+        throw std::logic_error("Durable log changed without a replacement generation");
+    }
+
+    publication.CurrentTerm = CurrentTerm;
+    publication.VotedFor = VotedFor;
+    publication.LogCount = Impl->Log.size();
+    publication.CommitIndex = CommitIndex;
+    publication.Voters = Impl->Voters;
+    publication.SnapshotIndex = SnapshotIndex;
+    publication.SnapshotTerm = SnapshotTerm;
+    publication.GenerationReference = Impl->SnapshotGenerationReference;
+    AppendSnapshotCompactionCertificate(publication.Certificate, Impl->SnapshotCertificate);
+    return publication;
+}
+
+void TDurableState::ExecutePublication(TPublication& publication) const
+{
+    bool snapshotDirectoryChanged = false;
+    bool logDirectoryChanged = false;
+    if (publication.WriteSnapshot) {
+        const auto& snapshotToPersist = *publication.Snapshot;
+        const auto snapshotEncoding = PrepareSnapshotEncoding(snapshotToPersist);
+        publication.ImageBytes = SnapshotEncodingSize(*snapshotEncoding);
+        const auto snapshotTemp = publication.SnapshotFile + ".tmp";
         TFd snapshot(openat(Impl->Directory.Value, snapshotTemp.c_str(),
             O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
         Require(snapshot.Value >= 0, "create durable snapshot image");
@@ -739,9 +840,9 @@ void TDurableState::Publish()
         Impl->Stage(EStage::SnapshotTempCreated);
         std::array<char, 64 * 1024> chunk{};
         TSha256DigestBuilder snapshotDigest;
-        for (uint64_t offset = 0; offset < imageBytes;) {
-            const auto count = size_t(std::min<uint64_t>(chunk.size(), imageBytes - offset));
-            CopySnapshotEncodingRange(*snapshotToPersist, *snapshotEncoding, offset, chunk.data(), count);
+        for (uint64_t offset = 0; offset < publication.ImageBytes;) {
+            const auto count = size_t(std::min<uint64_t>(chunk.size(), publication.ImageBytes - offset));
+            CopySnapshotEncodingRange(snapshotToPersist, *snapshotEncoding, offset, chunk.data(), count);
             snapshotDigest.Update(std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t*>(chunk.data()), count));
             WriteAll(snapshot.Value, chunk.data(), count);
@@ -749,31 +850,21 @@ void TDurableState::Publish()
         }
         Require(fstat(snapshot.Value, &snapshotInfo) == 0, "stat completed durable snapshot image");
         if (!S_ISREG(snapshotInfo.st_mode) || snapshotInfo.st_size < 0 ||
-            uint64_t(snapshotInfo.st_size) != imageBytes)
+            uint64_t(snapshotInfo.st_size) != publication.ImageBytes)
             throw std::runtime_error("Unexpected durable snapshot length after write");
         Impl->Stage(EStage::SnapshotWritten);
-        imageDigest = snapshotDigest.Finish();
+        publication.ImageDigest = snapshotDigest.Finish();
         Sync(snapshot.Value);
         Impl->Stage(EStage::SnapshotFileSynced);
         Require(renameat(Impl->Directory.Value, snapshotTemp.c_str(),
-            Impl->Directory.Value, snapshotFile.c_str()) == 0, "publish durable snapshot image");
+            Impl->Directory.Value, publication.SnapshotFile.c_str()) == 0, "publish durable snapshot image");
         Impl->Stage(EStage::SnapshotRenamed);
         snapshotDirectoryChanged = true;
     }
 
-    const auto previousLogGeneration = Impl->LogGeneration;
-    const auto previousLogFile = previousLogGeneration
-        ? LogImageName(Impl->File, previousLogGeneration) : std::string{};
-    auto logGeneration = Impl->LogGeneration;
-    auto logBytes = Impl->LogBytes;
-    auto logChecksumState = Impl->LogChecksumState;
-    const bool rewriteLog = Impl->ForceLogGeneration || !logGeneration;
-    if (rewriteLog) {
-        if (logGeneration == UINT64_MAX)
-            throw std::overflow_error("Durable log generation exhausted");
-        ++logGeneration;
-        const auto logTemp = LogTempName(Impl->File, logGeneration);
-        const auto logFile = LogImageName(Impl->File, logGeneration);
+    if (publication.RewriteLog) {
+        const auto logTemp = LogTempName(Impl->File, publication.LogGeneration);
+        const auto logFile = LogImageName(Impl->File, publication.LogGeneration);
         TFd log(openat(Impl->Directory.Value, logTemp.c_str(),
             O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
         Require(log.Value >= 0, "create durable log generation");
@@ -781,55 +872,30 @@ void TDurableState::Publish()
         Require(fstat(log.Value, &logInfo) == 0, "stat durable log generation");
         if (!S_ISREG(logInfo.st_mode)) throw std::runtime_error("Invalid durable log generation type");
         Impl->Stage(EStage::LogTempCreated);
-        const auto logHeader = MakeDurableLogHeader(logGeneration);
-        WriteAll(log.Value, logHeader.data(), logHeader.size());
-        logBytes = logHeader.size();
-        NSnapshotCodec::TChecksum logChecksum;
-        for (const auto& entry : Impl->Log) {
-            auto record = EncodeDurableLogRecord(*entry.Mes);
-            if (record.size() > UINT64_MAX - logBytes)
-                throw std::length_error("Durable log generation exceeds format size limit");
-            WriteAll(log.Value, record.data(), record.size());
-            logChecksum.Update(reinterpret_cast<const uint8_t*>(record.data()), record.size());
-            logBytes += record.size();
-            if (logBytes > uint64_t(INT64_MAX))
-                throw std::length_error("Durable log generation exceeds platform offset limit");
-        }
+        WriteAll(log.Value, publication.LogRecords.data(), publication.LogRecords.size());
         Impl->Stage(EStage::LogWritten);
-        logChecksumState = logChecksum.State;
         Sync(log.Value);
         Impl->Stage(EStage::LogFileSynced);
         Require(renameat(Impl->Directory.Value, logTemp.c_str(),
             Impl->Directory.Value, logFile.c_str()) == 0, "publish durable log generation");
         Impl->Stage(EStage::LogRenamed);
         logDirectoryChanged = true;
-    } else if (Impl->Log.size() > Impl->PublishedLogCount) {
-        const auto logFile = LogImageName(Impl->File, logGeneration);
+    } else if (publication.AppendLog) {
+        const auto logFile = LogImageName(Impl->File, publication.LogGeneration);
         TFd log(openat(Impl->Directory.Value, logFile.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW));
         Require(log.Value >= 0, "open durable log for append");
         struct stat logInfo;
         Require(fstat(log.Value, &logInfo) == 0, "stat durable log for append");
-        if (!S_ISREG(logInfo.st_mode) || logInfo.st_size < 0 || uint64_t(logInfo.st_size) != logBytes)
+        if (!S_ISREG(logInfo.st_mode) || logInfo.st_size < 0 ||
+            uint64_t(logInfo.st_size) != publication.LogBytesBefore)
             throw std::runtime_error("Durable log length changed before append");
         Impl->Stage(EStage::LogAppendStarted);
-        for (size_t i = Impl->PublishedLogCount; i < Impl->Log.size(); ++i) {
-            auto record = EncodeDurableLogRecord(*Impl->Log[i].Mes);
-            if (record.size() > UINT64_MAX - logBytes || logBytes + record.size() > uint64_t(INT64_MAX))
-                throw std::length_error("Durable log exceeds platform offset limit");
-            WriteAll(log.Value, record.data(), record.size());
-            NSnapshotCodec::TChecksum update;
-            update.State = logChecksumState;
-            update.Update(reinterpret_cast<const uint8_t*>(record.data()), record.size());
-            logChecksumState = update.State;
-            logBytes += record.size();
-        }
+        WriteAll(log.Value, publication.LogRecords.data(), publication.LogRecords.size());
         Impl->Stage(EStage::LogAppendWritten);
         // The generation already exists and only its appended bytes and length
         // changed. Keep full fsync for newly-created files and namespace changes.
         SyncFileData(log.Value);
         Impl->Stage(EStage::LogAppendFileSynced);
-    } else if (Impl->Log.size() != Impl->PublishedLogCount) {
-        throw std::logic_error("Durable log changed without a replacement generation");
     }
     // Persist all renamed sidecars together, before the manifest can refer to
     // them. This needs one directory sync even when both were replaced.
@@ -838,7 +904,7 @@ void TDurableState::Publish()
         if (snapshotDirectoryChanged) Impl->Stage(EStage::SnapshotDirectorySynced);
         if (logDirectoryChanged) Impl->Stage(EStage::LogDirectorySynced);
     }
-    const auto logChecksumValue = ~logChecksumState;
+    const auto logChecksumValue = ~publication.LogChecksumState;
 
     TFd temp(openat(Impl->Directory.Value, Impl->Temp.c_str(),
                     O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
@@ -873,33 +939,29 @@ void TDurableState::Publish()
         writePayload(encoded, width);
     };
 
-    writeInteger(CurrentTerm, 8);
-    writeInteger(VotedFor, 4);
-    writeInteger(Impl->Log.size(), 8);
-    writeInteger(CommitIndex, 8);
-    writeInteger(Impl->Voters.size(), 4);
-    for (auto id : Impl->Voters) writeInteger(id, 4);
-    writeInteger(SnapshotIndex, 8);
-    writeInteger(SnapshotTerm, 8);
-    writeInteger(imageBytes, 8);
-    writePayload(imageDigest.data(), imageDigest.size());
-    writeInteger(logGeneration, 8);
-    writeInteger(logBytes, 8);
+    writeInteger(publication.CurrentTerm, 8);
+    writeInteger(publication.VotedFor, 4);
+    writeInteger(publication.LogCount, 8);
+    writeInteger(publication.CommitIndex, 8);
+    writeInteger(publication.Voters.size(), 4);
+    for (auto id : publication.Voters) writeInteger(id, 4);
+    writeInteger(publication.SnapshotIndex, 8);
+    writeInteger(publication.SnapshotTerm, 8);
+    writeInteger(publication.ImageBytes, 8);
+    writePayload(publication.ImageDigest.data(), publication.ImageDigest.size());
+    writeInteger(publication.LogGeneration, 8);
+    writeInteger(publication.LogBytes, 8);
     writeInteger(logChecksumValue, 4);
-    writeInteger(Impl->SnapshotGenerationReference.has_value(), 4);
-    if (Impl->SnapshotGenerationReference) {
-        const auto& reference = *Impl->SnapshotGenerationReference;
+    writeInteger(publication.GenerationReference.has_value(), 4);
+    if (publication.GenerationReference) {
+        const auto& reference = *publication.GenerationReference;
         writeInteger(reference.SnapshotIndex, 8);
         writeInteger(reference.DataBytes, 8);
         writePayload(reference.DataSha256.data(), reference.DataSha256.size());
         writeInteger(reference.Id.size(), 4);
         writePayload(reference.Id.data(), reference.Id.size());
     }
-    {
-        std::string certificate;
-        AppendSnapshotCompactionCertificate(certificate, Impl->SnapshotCertificate);
-        writePayload(certificate.data(), certificate.size());
-    }
+    writePayload(publication.Certificate.data(), publication.Certificate.size());
 
     std::array<uint8_t, 12> encodedHeader{};
     for (unsigned i = 0; i < 8; ++i) encodedHeader[i] = uint8_t(payloadLength >> (8 * i));
@@ -914,24 +976,30 @@ void TDurableState::Publish()
     Impl->Stage(EStage::Renamed);
     Sync(Impl->Directory.Value);
     Impl->Stage(EStage::DirectorySynced);
-    Impl->PublishedSnapshotFile = snapshotFile;
+}
+
+void TDurableState::ApplyPublication(const TPublication& publication)
+{
+    Impl->PublishedSnapshotFile = publication.SnapshotFile;
     Impl->ReplaceSnapshotImage = false;
-    Impl->PublishedSnapshotBytes = imageBytes;
-    Impl->PublishedSnapshotDigest = imageDigest;
-    Impl->LogGeneration = logGeneration;
-    Impl->LogBytes = logBytes;
-    Impl->LogChecksum = logChecksumValue;
-    Impl->LogChecksumState = logChecksumState;
-    Impl->PublishedLogCount = Impl->Log.size();
+    Impl->PublishedSnapshotBytes = publication.ImageBytes;
+    Impl->PublishedSnapshotDigest = publication.ImageDigest;
+    Impl->LogGeneration = publication.LogGeneration;
+    Impl->LogBytes = publication.LogBytes;
+    Impl->LogChecksum = ~publication.LogChecksumState;
+    Impl->LogChecksumState = publication.LogChecksumState;
+    Impl->PublishedLogCount = publication.LogCount;
     Impl->ForceLogGeneration = false;
-    if (!previousSnapshotFile.empty() && previousSnapshotFile != snapshotFile &&
+    const auto& previousSnapshotFile = publication.PreviousSnapshotFile;
+    if (!previousSnapshotFile.empty() && previousSnapshotFile != publication.SnapshotFile &&
         unlinkat(Impl->Directory.Value, previousSnapshotFile.c_str(), 0) == 0)
         Sync(Impl->Directory.Value);
-    if (!previousLogFile.empty() && previousLogFile != LogImageName(Impl->File, logGeneration) &&
+    const auto& previousLogFile = publication.PreviousLogFile;
+    if (!previousLogFile.empty() && previousLogFile != LogImageName(Impl->File, publication.LogGeneration) &&
         unlinkat(Impl->Directory.Value, previousLogFile.c_str(), 0) == 0)
         Sync(Impl->Directory.Value);
-#endif
 }
+#endif
 
 void TDurableState::Commit()
 {

@@ -141,5 +141,13 @@ private:
     struct TImpl;
     std::unique_ptr<TImpl> Impl;
     void Publish();
+    // Publish() in three steps (docs/storage-off-event-loop-design.md, phase
+    // 3): Prepare reads and validates the state and decides every byte and
+    // name; Execute only performs the file operations, with the stage hooks
+    // in their usual order; Apply records what was published.
+    struct TPublication;
+    TPublication PreparePublication() const;
+    void ExecutePublication(TPublication& publication) const;
+    void ApplyPublication(const TPublication& publication);
     void Stage(TMessageHolder<TLogEntry> entry);
 };
