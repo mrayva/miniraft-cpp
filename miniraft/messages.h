@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include <concepts>
 #include <memory>
@@ -173,21 +174,44 @@ struct TAppendEntriesResponse: public TMessageEx {
     // peers, which may decode it as a larger maximum that is still capped by
     // their own TSnapshot::MaxBytes.
     static constexpr uint32_t SupportsApplicationSnapshotInstall = 1u << 31;
+    // The size field (bits 10-27) counts 1 MiB units instead of 64 KiB. Set
+    // only for limits of 16 GiB and more, which 64 KiB units cannot express;
+    // earlier encoders never reached this bit (they sent at most 4096 units).
+    // An older decoder reads it as part of the size, so it sees at least
+    // 16 GiB, still capped by its own maximum: never more than this node
+    // accepts.
+    static constexpr uint32_t SupportsLargeSnapshotUnits = 1u << 28;
     static constexpr uint32_t SnapshotSizeUnitBytes = 64u * 1024;
+    static constexpr uint32_t LargeSnapshotSizeUnitBytes = 1024u * 1024;
     static constexpr uint32_t SnapshotSizeShift = 10;
-    static constexpr uint32_t EncodeSnapshotMaxBytes(uint32_t bytes) {
-        return SupportsSnapshotSizeNegotiation |
-            ((bytes / SnapshotSizeUnitBytes) << SnapshotSizeShift);
+    static constexpr uint32_t SnapshotSizeUnits = (SupportsLargeSnapshotUnits >> SnapshotSizeShift) - 1;
+    // Largest encodable limit: just under 256 GiB. Larger limits saturate,
+    // and every limit rounds down to its unit, so a sender never overestimates.
+    static constexpr uint64_t MaxEncodedSnapshotBytes =
+        uint64_t(SnapshotSizeUnits) * LargeSnapshotSizeUnitBytes;
+    static constexpr uint32_t EncodeSnapshotMaxBytes(uint64_t bytes) {
+        const auto units = bytes / SnapshotSizeUnitBytes;
+        if (units <= SnapshotSizeUnits)
+            return SupportsSnapshotSizeNegotiation | (uint32_t(units) << SnapshotSizeShift);
+        const auto largeUnits = std::min<uint64_t>(bytes / LargeSnapshotSizeUnitBytes, SnapshotSizeUnits);
+        return SupportsSnapshotSizeNegotiation | SupportsLargeSnapshotUnits |
+            (uint32_t(largeUnits) << SnapshotSizeShift);
     }
     static constexpr uint64_t DecodeSnapshotMaxBytes(uint32_t padding) {
-        return uint64_t((padding & ~(SupportsApplicationSnapshotInstall |
-            SupportsJointElectionFence | SupportsMembershipTargets)) >> SnapshotSizeShift) * SnapshotSizeUnitBytes;
+        const uint64_t units = (padding & ~(SupportsApplicationSnapshotInstall |
+            SupportsJointElectionFence | SupportsMembershipTargets | SupportsLargeSnapshotUnits)) >>
+            SnapshotSizeShift;
+        return units * ((padding & SupportsLargeSnapshotUnits)
+            ? LargeSnapshotSizeUnitBytes : SnapshotSizeUnitBytes);
     }
     static constexpr uint64_t DecodeSnapshotMaxBytesOrLegacy(
             uint32_t padding, uint64_t legacyMaxBytes) {
         const auto decoded = DecodeSnapshotMaxBytes(padding);
         return (padding & SupportsSnapshotSizeNegotiation) ? decoded : legacyMaxBytes;
     }
+    // The configuration barrier carries its limit in 64 KiB units below bit 31.
+    static constexpr uint64_t MaxBarrierSnapshotBytes =
+        uint64_t(SupportsApplicationSnapshotInstall - 1) * SnapshotSizeUnitBytes;
     static constexpr uint32_t EncodeConfigurationBarrierSnapshotLimit(
             uint64_t maxBytes, uint64_t legacyMaxBytes,
             bool certifiesApplicationSnapshotInstall = false) {

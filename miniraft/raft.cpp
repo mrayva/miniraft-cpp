@@ -26,11 +26,16 @@
 #include "timesource.h"
 #include "configuration.h"
 
+static_assert(TSnapshot::MaxLargeBytes <= TAppendEntriesResponse::MaxEncodedSnapshotBytes,
+    "A receiver must be able to advertise the large-image ceiling");
+static_assert(TSnapshot::MaxLargeBytes <= TAppendEntriesResponse::MaxBarrierSnapshotBytes,
+    "A configuration barrier must be able to certify the large-image ceiling");
+
 namespace {
 
 uint32_t LocalAppendCapabilityBits(const IState& state, bool idempotentLogSupport,
         bool applicationSnapshotInstallSupport, uint64_t maxSnapshotBytes) {
-    return TAppendEntriesResponse::EncodeSnapshotMaxBytes(uint32_t(maxSnapshotBytes)) |
+    return TAppendEntriesResponse::EncodeSnapshotMaxBytes(maxSnapshotBytes) |
         TAppendEntriesResponse::SupportsConfigurationBarrier |
         TAppendEntriesResponse::SupportsSnapshotHistory256 |
         TAppendEntriesResponse::SupportsSnapshotHistory1024 |

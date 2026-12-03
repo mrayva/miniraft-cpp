@@ -2205,13 +2205,57 @@ void test_restarted_follower_reacquires_compaction_certificate_without_new_term(
     assert_true(readiness.HasLeaderAcknowledgementBarrier);
     assert_true(readiness.Ready());
 }
+// Limits of 16 GiB and more switch the padding's size field to 1 MiB units
+// (SupportsLargeSnapshotUnits, bit 28). Below that the encoding is unchanged,
+// and an older decoder, which reads bit 28 as part of the size, still never
+// sees more than the receiver accepts once it caps by its own maximum.
+void test_snapshot_size_negotiation_large_units(void**) {
+    using T = TAppendEntriesResponse;
+    constexpr uint64_t KiB = 1024, MiB = 1024 * KiB, GiB = 1024 * MiB;
+    // The decoder before SupportsLargeSnapshotUnits.
+    auto olderDecode = [](uint32_t padding) {
+        return uint64_t((padding & ~(T::SupportsApplicationSnapshotInstall |
+            T::SupportsJointElectionFence | T::SupportsMembershipTargets)) >> T::SnapshotSizeShift) *
+            T::SnapshotSizeUnitBytes;
+    };
+    for (const uint64_t limit : {uint64_t(0), 64 * KiB, 100 * KiB, uint64_t(TSnapshot::MaxBytes),
+            uint64_t(TSnapshot::MaxStreamedBytes), 4 * GiB, 16 * GiB - 64 * KiB, 16 * GiB,
+            16 * GiB + 100 * KiB, 64 * GiB, T::MaxEncodedSnapshotBytes, TSnapshot::MaxLargeBytes,
+            UINT64_MAX}) {
+        const auto padding = T::EncodeSnapshotMaxBytes(limit);
+        const auto decoded = T::DecodeSnapshotMaxBytes(padding);
+        assert_true(padding & T::SupportsSnapshotSizeNegotiation);
+        // Other capability bits never change the size.
+        assert_int_equal(T::DecodeSnapshotMaxBytes(padding | T::SupportsApplicationSnapshotInstall |
+            T::SupportsJointElectionFence | T::SupportsMembershipTargets), decoded);
+        // Never above the limit; below it only by rounding, or by saturation.
+        assert_true(decoded <= limit);
+        const bool large = limit >= 16 * GiB;
+        assert_int_equal(bool(padding & T::SupportsLargeSnapshotUnits), large);
+        if (limit <= T::MaxEncodedSnapshotBytes)
+            assert_true(limit - decoded < (large ? T::LargeSnapshotSizeUnitBytes : T::SnapshotSizeUnitBytes));
+        else
+            assert_int_equal(decoded, T::MaxEncodedSnapshotBytes);
+        if (!large) {
+            assert_int_equal(olderDecode(padding), decoded); // Unchanged encoding.
+        } else {
+            // An older node caps the decoded limit by its own maximum, at most
+            // MaxStreamedBytes, which this receiver accepts.
+            assert_true(olderDecode(padding) >= 16 * GiB);
+            assert_true(std::min<uint64_t>(olderDecode(padding), TSnapshot::MaxStreamedBytes) <= limit);
+        }
+    }
+    // A 4 GiB limit used to be truncated to 32 bits: it advertised zero.
+    assert_int_equal(T::DecodeSnapshotMaxBytes(T::EncodeSnapshotMaxBytes(4 * GiB)), 4 * GiB);
+    assert_true(T::MaxEncodedSnapshotBytes >= 64 * GiB);
+}
 void test_snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_limit(void**) {
     constexpr auto legacyLimit = uint64_t(TSnapshot::LegacyMaxBytes);
     constexpr auto currentLimit = uint64_t(TSnapshot::MaxBytes);
     const auto legacyPadding = uint32_t(0);
     const auto emptyNegotiatedPadding = TAppendEntriesResponse::SupportsSnapshotSizeNegotiation;
     const auto currentPadding = TAppendEntriesResponse::EncodeSnapshotMaxBytes(
-        uint32_t(TSnapshot::MaxBytes));
+        TSnapshot::MaxBytes);
     assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(legacyPadding, legacyLimit),
         legacyLimit);
     assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
@@ -7297,6 +7341,7 @@ int main() {
         cmocka_unit_test(test_shared_compaction_reuses_storage_snapshot_image),
         cmocka_unit_test(test_zero_index_follower_compaction_waits_for_capability_barrier),
         cmocka_unit_test(test_restarted_follower_reacquires_compaction_certificate_without_new_term),
+        cmocka_unit_test(test_snapshot_size_negotiation_large_units),
         cmocka_unit_test(test_snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_limit),
         cmocka_unit_test(test_snapshot_size_capability_respects_receiver_budgets),
         cmocka_unit_test(test_snapshot_encoder_accepts_image_above_legacy_limit),

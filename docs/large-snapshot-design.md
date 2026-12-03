@@ -625,7 +625,8 @@ so those two are fine.
   batch as the receiver stages.
 
 **Proposal.**
-1. `TSnapshot::MaxLargeBytes`, a hard ceiling (for example 1 TiB), replaces
+1. `TSnapshot::MaxLargeBytes`, a hard ceiling (255 GiB, within what item 4
+   can advertise), replaces
    `MaxStreamedBytes` in the format, wire and storage checks above.
    `MaxStreamedBytes` stays the ceiling for nodes not in large mode.
 2. `TLogLimits::MaxLargeSnapshotImageBytes`, 0 by default (off). Setting it
@@ -642,6 +643,15 @@ so those two are fine.
    bit 28 as a larger limit, still capped by its own maximum, which is the
    rule bits 29-31 already rely on. `LocalAppendCapabilityBits` takes the
    limit as `uint64_t` and saturates instead of wrapping.
+
+   Done (2026-12-03): `SupportsLargeSnapshotUnits`, a 64-bit
+   `EncodeSnapshotMaxBytes` that rounds down and saturates at
+   `MaxEncodedSnapshotBytes` (256 GiB - 1 MiB), `TSnapshot::MaxLargeBytes`
+   (255 GiB, not yet enforced), and static asserts that both the padding and
+   the configuration barrier can carry it.
+   `test_snapshot_size_negotiation_large_units` checks every limit class
+   against today's decoder and an older one. Below 16 GiB the encoding is
+   unchanged, and nothing yet advertises more than 256 MiB.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see
