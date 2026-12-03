@@ -38,6 +38,15 @@ struct ISnapshotDataHeapUsage {
     virtual uint64_t HeapBytes() const = 0;
 };
 
+// Optional contract for a source that knows the CRC-32 of its whole payload,
+// as SnapshotPayloadChecksum would compute it, typically because it was
+// computed while the source was written. Encoding then need not read the
+// payload back.
+struct ISnapshotDataChecksum {
+    virtual ~ISnapshotDataChecksum() = default;
+    virtual uint32_t PayloadChecksum() const = 0;
+};
+
 // Application-owned immutable snapshot object. The ID is opaque to Raft and
 // must remain resolvable until Raft retires the referencing snapshot. Its
 // index, size and digest bind the object to one exact application checkpoint.

@@ -499,7 +499,8 @@ private:
     uint64_t SizeBytes = 0;
 };
 
-class TSnapshotCaptureFile final : public TSnapshotDataSource, public ISnapshotDataHeapUsage {
+class TSnapshotCaptureFile final : public TSnapshotDataSource, public ISnapshotDataHeapUsage,
+        public ISnapshotDataChecksum {
 public:
     explicit TSnapshotCaptureFile(const std::string& directory)
 #ifdef __linux__
@@ -519,6 +520,9 @@ public:
 
     uint64_t Size() const override { return WrittenBytes; }
     uint64_t HeapBytes() const override { return 0; }
+    // Computed as the capture appends, so compaction, durable publication
+    // and checkpoint export need not read a large image back to checksum it.
+    uint32_t PayloadChecksum() const override { return Crc.Finish(); }
 
     size_t Read(uint64_t offset, std::span<char> destination) const override {
         if (offset >= WrittenBytes || destination.empty()) return 0;
@@ -565,6 +569,7 @@ public:
             if (!count) throw std::runtime_error("Cannot write snapshot capture staging file");
             written += size_t(count);
         }
+        Crc.Update(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
         WrittenBytes = nextBytes;
 #else
         (void)bytes;
@@ -577,6 +582,7 @@ private:
     TFd File;
 #endif
     uint64_t WrittenBytes = 0;
+    TChecksum Crc;
     std::shared_ptr<TSnapshotInstallBudget::TReservation> Lease;
 };
 }
@@ -793,6 +799,8 @@ std::shared_ptr<TSnapshotEncoding> PrepareSnapshotMetadataEncoding(
 
 uint32_t SnapshotPayloadChecksum(const TSnapshot& snapshot) {
     const auto dataSize = snapshot.DataSize();
+    if (const auto* known = dynamic_cast<const ISnapshotDataChecksum*>(snapshot.DataSource.get()))
+        return known->PayloadChecksum();
     TChecksum checksum;
     std::array<char, 64 * 1024> buffer{};
     for (size_t offset = 0; offset < dataSize;) {

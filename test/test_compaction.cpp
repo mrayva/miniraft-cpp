@@ -735,6 +735,15 @@ void test_incremental_snapshot_capture_uses_disk_staging_quota(void**) {
             offset += count;
         }
         assert_true(DecodeSnapshot(EncodeSnapshot(*snapshot)) == *snapshot);
+        // The capture file checksums what it writes, so encoding need not
+        // read it back; the value matches a checksum of the payload itself.
+        const auto* known = dynamic_cast<const ISnapshotDataChecksum*>(snapshot->DataSource.get());
+        assert_non_null(known);
+        TSnapshot copy = *snapshot;
+        copy.DataSource.reset();
+        copy.Data = app->Payload;
+        assert_int_equal(known->PayloadChecksum(), SnapshotPayloadChecksum(copy));
+        assert_int_equal(SnapshotPayloadChecksum(*snapshot), SnapshotPayloadChecksum(copy));
         assert_int_equal(heapBudget->UsedBytes(), 0);
         assert_int_equal(stagingBudget->UsedBytes(), app->Payload.size());
     }

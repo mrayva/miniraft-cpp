@@ -923,6 +923,35 @@ Design, in order of payoff:
 With 1 and 2 a 300 MiB compaction would hold Raft for about 0.25 s, below
 the 300 ms election timeout. That is what the extra elections at 300 ms
 (term 16 against 9) need.
+
+**Checksum while capturing: done (2026-12-03).** A source can implement
+`ISnapshotDataChecksum` (`miniraft/snapshot.h`) to report the CRC-32 of its
+whole payload, and `SnapshotPayloadChecksum` then uses it instead of reading
+the payload. `TSnapshotCaptureFile` updates a running CRC as it appends.
+That covers every reader of a staged capture, not only compaction: durable
+publication (`TDurableState::ExecutePublication`) and kv's checkpoint
+export also called `PrepareSnapshotEncoding` and read the image back.
+`test_incremental_snapshot_capture_uses_disk_staging_quota` checks the
+value against a checksum of the payload; a wrong value fails it with
+"Snapshot checksum mismatch".
+
+Same run and seed as above, around 300 MiB (ms):
+
+| Phase | Before | After |
+|---|---|---|
+| capture | 108–112 | 580–581 |
+| encode | 495–497 | 0 |
+| validate | 118–190 | 119–174 |
+| install | 1426–1507 | 915–1084 |
+| Raft worker | 2152–2290 | 1671–1785 |
+| export (own thread) | 662–683 | 160–261 |
+
+The CRC is now computed once instead of three times. Its cost moved from
+encode into capture, since `TChecksum` is a byte-at-a-time table loop at
+roughly 650 MB/s. Install still copies and syncs the image. Next, in order:
+- adopt the capture file in `TDurableState` (item 1 above, about 0.9 s);
+- a faster CRC-32 (slicing-by-8, or the carry-less multiply instructions),
+  which would take most of the remaining 0.47 s out of capture.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see
