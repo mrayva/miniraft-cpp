@@ -1552,7 +1552,7 @@ def main():
                         help="the default; accepted for older command lines")
     parser.add_argument("--snapshot-transfer-window", type=int,
                         help="snapshot ranges a leader keeps in flight (1 is stop-and-wait; "
-                             "the server default is 32)")
+                             "the server default is 128)")
     parser.add_argument("--value-bytes", type=int, default=0,
                         help="pad written values to this size (at most 60000), for snapshot "
                              "images of megabytes; not with --idempotent")

@@ -532,6 +532,60 @@ power-loss seeds 2 and 3, found:
   just failed with the connection. They were queued before the break, and
   the proxies never forwarded them.
 
+**Window size (2026-12-03).** Phase 4 is meant to start from a 1 GiB image,
+but `TSnapshot::MaxStreamedBytes` (256 MiB) still refuses it: the benchmark
+reports "Application snapshot size bound exceeds the Raft snapshot limit".
+Lifting that limit is phase 4's own work. So the window was sized at 255 MiB,
+in the benchmark's model and on real TCP.
+
+The model (`large_snapshot_bench --window W`, MB/s at RTT 0 / 10 / 50 / 100 ms):
+
+| Window | sidecar | generation | Peak anonymous MiB |
+| ---: | ---: | ---: | ---: |
+| 1 | 91 / 6.1 / 1.3 / 0.7 | 76 / 6.0 / 1.3 / 0.6 | 2 |
+| 32 | 93 / 93 / 42 / 21 | 56 / 55 / 42 / 21 (install noise) | 4 |
+| 64 | 96 / 95 / 83 / 41 | 76 / 76 / 75 / 41 | 6 |
+| 128 | 96 / 96 / 94 / 81 | 77 / 76 / 75 / 74 | 10 |
+| 256 | 96 / 96 / 94 / 93 | 75 / 74 / 74 / 73 | 18 |
+
+A transfer runs at the receiver's processing rate (about 95 MB/s) once
+W x 64 KiB per round trip covers it: W >= 72 at 50 ms, W >= 145 at 100 ms.
+In a 1 GiB transfer the processing share grows in proportion and the window
+term stays the same, so the window needed does not change.
+
+On real TCP, `tools/bench/snapshot_catchup.py` runs three kv servers in a
+network namespace with netem delay on loopback. It times how long a restarted
+follower takes to serve the last of 1,000 x 60 KB values (60 MB) after
+catching up by snapshot. Times include about 2.7 s of startup and leader
+contact (the 0 ms rows):
+
+| RTT | Window 1 | Window 32 | Window 128 | Window 256 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 ms | | 2.5, 2.9 s | 2.8, 2.8 s | 2.9, 2.4 s |
+| 50 ms | 47.9 s | 4.7, 4.1, 4.4 s | 3.3, 3.3, 3.6 s | 3.3, 3.6 s |
+
+Net of startup, window 32 moves the 60 MB in about 1.4-2 s (30-43 MB/s) and
+window 128 in about 0.6 s, as fast as with no delay. Window 256 adds nothing
+at 50 ms. Temporary counters showed no gap replies or timeout resends in these
+transfers.
+
+These runs need the loopback MTU set to 1500 (`LO_MTU=1500`). At loopback's
+64 KiB MTU, the receiver's default 128 KiB buffer holds about one segment.
+TCP receive autotuning grows that buffer from what the application read in
+the last round trip, so it stayed near one segment per round trip
+(`ss -tinm` showed `rb152283` on the receiving socket). Every window then ran
+at about 2 MB/s at 50 ms, and window 128 measured slower than 32. Plain TCP
+with 1 MB reads reached 57 MB/s on the same link, so real links with
+Ethernet MTUs should not see this.
+
+Decision: the default `TLogLimits::SnapshotTransferWindow` is now 128 (8 MiB
+per transfer, charged to the snapshot heap budget). The node transport's
+per-peer queue of windowed ranges (`MaxQueuedWindowMessages`) grew from 64 to
+256: a leader sends its whole window at once, and with the old cap half of a
+128-range burst would have been refused and resent. The kv example accepts
+`--snapshot-transfer-window` up to 256. KV fault runs (netem and power-loss
+seeds 1-3, `--value-bytes 60000`) at the new default all passed.
+
 ## Verification plan
 
 - **Simulation:** windowed transfers with dropped, duplicated and reordered

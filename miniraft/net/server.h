@@ -676,7 +676,9 @@ public:
     // Four pending control messages; queued retries are coalesced by traffic
     // class. AppendEntries and snapshot chunks share the replication class.
     static constexpr size_t MaxQueuedRaftMessages = 4;
-    static constexpr size_t MaxQueuedWindowMessages = 64;
+    // At least TLogLimits::SnapshotTransferWindow (128 by default): a leader
+    // sends its whole window at once.
+    static constexpr size_t MaxQueuedWindowMessages = 256;
     static constexpr uint64_t MaxQueuedRaftBytes = 64 * 1024 * 1024 + 4096;
 
     TNode(const std::function<TSocket(const NNet::TAddress&)> factory, const std::string& name, NNet::TAddress address, const std::shared_ptr<ITimeSource>& ts)

@@ -17,7 +17,7 @@
 //
 // Transfer time at an RTT is modelled from the measured processing time P and
 // the N range requests. With --window 1 (stop-and-wait) it is P + N * RTT,
-// exact for that sender. With a window of W ranges (the default, 32) ranges are
+// exact for that sender. With a window of W ranges (the default, 128) ranges are
 // pipelined, so it is max(P, N * RTT / W) + RTT: a round trip carries W ranges
 // and processing overlaps the network. The run itself has no network delay. Images are written just before the run
 // and so are read from the page cache.

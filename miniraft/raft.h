@@ -815,7 +815,11 @@ public:
         uint64_t SnapshotStagingSyncBytes = 4 << 20;
         // Manifest ranges (64 KiB each) a leader keeps in flight to a peer that
         // advertises SnapshotTransferWindow; 1 sends one range per round trip.
-        uint32_t SnapshotTransferWindow = 32;
+        // 128 (8 MiB, charged to the snapshot heap budget) keeps a 50 ms link
+        // at the receiver's processing rate. TNode queues up to
+        // MaxQueuedWindowMessages (256) ranges per peer; a larger window
+        // loses the excess of each burst and recovers it by resending.
+        uint32_t SnapshotTransferWindow = 128;
         // Optional process root for accounted transport buffers and snapshot
         // heap. Without one, Raft reuses the snapshot budget's root or the
         // process default. Pass this same root to TRaftServer when overriding

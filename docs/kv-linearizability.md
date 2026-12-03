@@ -427,7 +427,7 @@ Two options make the runs exercise snapshot transfer:
   read is unpadded only when it has exactly N bytes; any other value matches
   no write and fails the check.
 - `--snapshot-transfer-window N` passes the same option to every server
-  (1 sends ranges one at a time; the servers' default is 32).
+  (1 sends ranges one at a time; the servers' default is 128).
 
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks

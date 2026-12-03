@@ -191,7 +191,7 @@ receiver; peers without manifest-transfer support cannot receive images above
 Leaders send chunks when NextIndex is at or below their compacted boundary:
 one at a time, or, to a peer that advertises the `SnapshotTransferWindow`
 capability on the manifest transfer, up to `SnapshotTransferWindow` ranges in
-flight (32 by default). A windowed receiver answers a range beyond its
+flight (128 by default). A windowed receiver answers a range beyond its
 received offset with that offset, and the leader resends from there; with no
 acknowledgement for an RPC timeout it resends from the acknowledged offset. Offset and RPC context survive retries within the leadership term;
 delayed/duplicate responses cannot confirm another image. Followers hold one

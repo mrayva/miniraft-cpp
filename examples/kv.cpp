@@ -738,8 +738,9 @@ int main(int argc, char** argv) {
         } else if (!strcmp(argv[i], "--snapshot-transfer-window")) {
             char* end = nullptr;
             const auto window = i + 1 < argc ? strtoul(argv[i + 1], &end, 10) : 0;
-            if (i + 1 >= argc || end == argv[i + 1] || *end || window < 1 || window > 1024) {
-                std::cerr << "--snapshot-transfer-window requires 1..1024 ranges\n"; return 1;
+            // At most the node transport's per-peer queue of windowed ranges.
+            if (i + 1 >= argc || end == argv[i + 1] || *end || window < 1 || window > 256) {
+                std::cerr << "--snapshot-transfer-window requires 1..256 ranges\n"; return 1;
             }
             logLimits.SnapshotTransferWindow = uint32_t(window); ++i;
         } else if (!strcmp(argv[i], "--snapshot-staging-namespace")) {
