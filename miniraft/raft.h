@@ -817,6 +817,13 @@ public:
         // Share this separately from SnapshotInstallBudget to limit staged
         // file bytes. Defaults to a separate 256 MiB process-wide budget.
         std::shared_ptr<TSnapshotInstallBudget> SnapshotStagingBudget;
+        // Compaction normally decodes the image the local application just
+        // wrote, through its range-based installer, before publishing it:
+        // that catches an encoder bug before a follower or a restart meets
+        // the image. Applications that trust their own encoder may skip it
+        // (about 120 ms per 300 MiB for the example KV). Followers and
+        // restarts still validate whatever they install.
+        bool TrustLocalSnapshotImages = false;
         // Resumable manifest receives sync the staged payload and cursor once
         // per this many payload bytes, and at the end of the payload, instead
         // of after every range. Ranges are acknowledged as received, so after

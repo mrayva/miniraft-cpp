@@ -260,7 +260,8 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
 
 template<typename TPoller, typename TSocket>
 NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
-    std::shared_ptr<IRsm> rsm, std::shared_ptr<TSnapshotStore> store, uint64_t interval, uint64_t saved) {
+    std::shared_ptr<IRsm> rsm, std::shared_ptr<TSnapshotStore> store, uint64_t interval, uint64_t saved,
+    bool trustLocalImages) {
     // Compaction waits while voters have not all acknowledged the committed
     // configuration and snapshot support; log only when that starts and ends.
     bool deferred = false;
@@ -301,7 +302,9 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
                 std::cerr << "Checkpoint " << snapshot->Index << ": " << timings.ImageBytes / (1024 * 1024)
                           << " MiB, Raft worker " << ms(timings.Total()) << " ms (bound " << ms(timings.Bound)
                           << ", capture " << ms(timings.Capture) << ", encode " << ms(timings.Encode)
-                          << ", validate " << ms(timings.Validate) << ", install " << ms(timings.Install)
+                          << ", validate " << (trustLocalImages ? std::string("skipped")
+                                 : std::to_string(ms(timings.Validate)))
+                          << ", install " << ms(timings.Install)
                           << "), export " << ms(std::chrono::steady_clock::now() - exportBegan) << " ms\n";
             }
         } catch (const TCompactionDeferred& error) {
@@ -524,6 +527,7 @@ void usage(const char* prog) {
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
+        "[--validate-local-snapshots (decode each checkpoint's own image before publishing it)] "
         "[--compaction-certificate-max-term-age terms (0 disables)] "
         "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
@@ -700,6 +704,9 @@ int main(int argc, char** argv) {
     // Client addresses allowed to send membership requests; none: refused.
     std::vector<std::string> membershipAdminFrom;
     TRaft::TLogLimits logLimits;
+    // This KV's encoder writes the images it captures; followers and restarts
+    // still validate what they install.
+    logLimits.TrustLocalSnapshotImages = true;
     // Zero keeps the default, or derives it from --election-timeout-ms.
     uint32_t electionMs = 0, heartbeatMs = 0, rpcMs = 0, expirationMs = 0;
     std::string clientStatePath;
@@ -758,6 +765,8 @@ int main(int argc, char** argv) {
                 std::cerr << "--snapshot-staging-dir requires one directory\n"; return 1;
             }
             logLimits.SnapshotStagingDirectory = argv[++i];
+        } else if (!strcmp(argv[i], "--validate-local-snapshots")) {
+            logLimits.TrustLocalSnapshotImages = false;
         } else if (!strcmp(argv[i], "--large-snapshot-image-bytes")) {
             char* end = nullptr;
             const auto bytes = i + 1 < argc ? strtoull(argv[i + 1], &end, 10) : 0;
@@ -1033,7 +1042,8 @@ int main(int argc, char** argv) {
             }
         }
         server.Serve();
-        if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot);
+        if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
+            logLimits.TrustLocalSnapshotImages);
 #ifdef __linux__
         if (!membershipFile.empty()) {
             struct sigaction action{};

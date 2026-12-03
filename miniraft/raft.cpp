@@ -5012,7 +5012,9 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     // MaxBytes), or a voter with a smaller limit leaves the voter set.
     if (SnapshotEncodingSize(*encoding) > maxSnapshotBytes)
         throw tooLarge(SnapshotEncodingSize(*encoding));
-    if (snapshot->DataSource) {
+    if (snapshot->DataSource && LogLimits.TrustLocalSnapshotImages) {
+        // The application's own image, trusted by configuration.
+    } else if (snapshot->DataSource) {
         // Validate through the range-based installer when available. Legacy
         // application validators still receive a materialized payload.
         auto validation = PrepareApplicationSnapshotInstallation(*application, *snapshot);

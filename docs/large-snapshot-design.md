@@ -1226,6 +1226,33 @@ reports it.
 
   `test_snapshot_staging_directory_problem_is_reported` covers a missing
   directory, a regular file, and `/proc`, which refuses `O_TMPFILE`.
+
+**Skipping validation of the node's own image (2026-12-03).** Before
+publishing, compaction decoded the image the local application had just
+written, through `PrepareApplicationSnapshotInstallation`, and threw the
+result away. That took about 120 ms per 300 MiB on the Raft worker. It
+only catches a bug in the application's own encoder: followers and restarts
+validate every image they install anyway. The new
+`TLogLimits::TrustLocalSnapshotImages` flag skips that decode. It is off
+in the library by default. kv turns it on, and `--validate-local-snapshots`
+turns validation back on; the checkpoint log then prints `validate
+skipped`.
+
+`--netem --large-image 300`, seeds 2100001 and 2150001, both pass. Raft
+worker time per checkpoint:
+
+| Image | Before (validate on) | Now (validate skipped) |
+|---|---|---|
+| about 300 MiB, typical | 405–516 ms | 307–413 ms |
+| about 300 MiB, fsync outlier | 1–4.8 s | 1.2 s |
+| about 120–250 MiB | | 214–353 ms |
+
+What's left is capture (about 200 ms per 300 MiB, the application writing
+its image) and install (about 100–200 ms, mostly the payload fsync).
+`test_trusted_local_snapshot_image_skips_compaction_validation` checks that
+the flag skips only the installer call, and that compaction still
+publishes the same image with the same checksum. Ignoring the flag fails
+it.
 Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
 about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains

@@ -5879,6 +5879,38 @@ void test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader(void*
     assert_int_equal(responses.back()->NextOffset, 8);
 }
 
+#ifdef __linux__
+// TrustLocalSnapshotImages skips only the decode of the image the local
+// application just wrote: compaction still publishes the same image.
+// Followers and restarts validate what they install regardless of the flag.
+void test_trusted_local_snapshot_image_skips_compaction_validation(void**) {
+    TFiles files;
+    for (const bool trust : {false, true}) {
+        auto state = std::make_shared<TState>();
+        auto entry = NewHoldedMessage<TLogEntry>();
+        entry->Term = 1;
+        state->Append(entry);
+        state->CommitIndex = 1;
+        TRaft::TLogLimits limits;
+        limits.SnapshotStagingDirectory = files.Directory.string();
+        limits.SnapshotStagingNamespace = "trust-test";
+        limits.TrustLocalSnapshotImages = trust;
+        auto app = std::make_shared<TStreamingWriterInstallApplication>();
+        app->LastAppliedIndex = 1;
+        auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{}, std::vector<uint32_t>{}, limits);
+        TRequestProcessor processor(raft, app, {});
+        auto snapshot = raft->CompactShared();
+        assert_int_equal(app->RangePreparations, trust ? 0 : 1);
+        assert_int_equal(app->WriteCalls, 1);
+        assert_int_equal(state->SnapshotIndex, 1);
+        assert_int_equal(snapshot->DataSize(), app->Payload.size());
+        std::string payload(app->Payload.size(), '\0');
+        assert_int_equal(snapshot->ReadDataRange(0, std::span<char>(payload.data(), payload.size())), payload.size());
+        assert_true(payload == app->Payload);
+        assert_int_equal(SnapshotPayloadChecksum(*snapshot), NSnapshotCodec::Checksum(app->Payload));
+    }
+}
+#endif
 // A staging directory must exist, be a directory and accept an unnamed
 // file (O_TMPFILE); the problem is reported rather than left to fail every
 // capture. /proc refuses O_TMPFILE.
@@ -7963,6 +7995,7 @@ int main() {
         cmocka_unit_test(test_snapshot_staging_namespaces_isolate_groups_sharing_directory),
         cmocka_unit_test(test_manifest_snapshot_transfer_resumes_after_receiver_restart),
         cmocka_unit_test(test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader),
+        cmocka_unit_test(test_trusted_local_snapshot_image_skips_compaction_validation),
         cmocka_unit_test(test_snapshot_staging_directory_problem_is_reported),
         cmocka_unit_test(test_follower_adopts_received_snapshot_payload),
         cmocka_unit_test(test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart),
