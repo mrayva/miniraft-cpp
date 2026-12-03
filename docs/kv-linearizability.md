@@ -191,8 +191,10 @@ Servers run with `--membership-admin --membership-admin-from 127.0.0.1`, and the
 target as an admin request (`EMembership`) to a random running server, which
 forwards it to the leader if needed, retrying until one accepts it; the
 summary lists each request's outcome, and a target no server accepted within
-30 s fails the run. In `--membership` the final target also retires node 1, and
-the run requires every other server to log "retired peer 1". `--membership-file-target` instead writes the target to
+30 s fails the run. In `--membership` the first change is made by two `kv --admin` clients racing
+through two servers (`add 5` and `remove 4`); both must succeed and voters
+1,2,3,5 must become active. The final target also retires node 1, and the run
+requires every other server to log "retired peer 1". `--membership-file-target` instead writes the target to
 the membership file and signals every server with `SIGUSR1`.
 
 `--membership-long` (use `--seconds 70`) runs, under the same faults:

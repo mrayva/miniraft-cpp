@@ -516,11 +516,13 @@ void usage(const char* prog) {
 #include <sys/socket.h>
 #include <unistd.h>
 
-// kv --admin ip:port status | add <id> <ip:port> | remove <id>
+// kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]
 // Membership admin client: reads the status from any server, builds the new
 // voter set from the committed configuration and sends it as a membership
 // target with that configuration's index as a compare-and-set, retrying when
-// another change got there first or a change is still in progress.
+// another change got there first or a change is still in progress. --force
+// sends it without the compare-and-set, replacing a change in flight (for
+// example one that adds an unreachable node).
 namespace NAdmin {
 
 struct TReply { uint64_t Index = 0; uint32_t Error = 0; std::string Text; };
@@ -592,7 +594,7 @@ TStatus ParseStatus(const std::string& report) {
 
 int Run(int argc, char** argv) {
     if (argc < 4) {
-        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> | remove <id>\n";
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]\n";
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
@@ -602,15 +604,17 @@ int Run(int argc, char** argv) {
         std::cout << reply.Text;
         return reply.Error ? 1 : 0;
     }
-    if ((command != "add" || argc != 6) && (command != "remove" || argc != 5)) {
-        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> | remove <id>\n";
+    const bool force = argc >= 5 && !strcmp(argv[argc - 1], "--force");
+    const int arguments = argc - (force ? 1 : 0);
+    if ((command != "add" || arguments != 6) && (command != "remove" || arguments != 5)) {
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]\n";
         return 2;
     }
     const auto id = uint32_t(std::stoul(argv[4]));
-    for (int attempt = 0; attempt < 30; ++attempt) {
+    for (int attempt = 0; attempt < 60; ++attempt) {
         if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const auto status = ParseStatus(Exchange(server, TCommandRequest::EMembershipStatus, "", ++cookie).Text);
-        if (!status.Settled) continue;  // A change is in progress.
+        if (!status.Settled && !force) continue;  // A change is in progress.
         TMembershipTarget target;
         target.Voters = status.Voters;
         if (command == "add") {
@@ -621,7 +625,7 @@ int Run(int argc, char** argv) {
         } else {
             target.Voters.erase(std::remove(target.Voters.begin(), target.Voters.end(), id), target.Voters.end());
         }
-        target.ExpectedConfigurationIndex = status.Index;
+        if (!force) target.ExpectedConfigurationIndex = status.Index;
         const auto reply = Exchange(server, TCommandRequest::EMembership, EncodeMembershipTarget(target), ++cookie);
         if (!reply.Error) {
             std::cout << "accepted target";
@@ -629,14 +633,17 @@ int Run(int argc, char** argv) {
             std::cout << " at index " << reply.Index << "\n";
             return 0;
         }
-        // Another change committed first: read the status again.
-        if (reply.Text.find("not the expected") != std::string::npos) continue;
+        // Another change committed first, or is still in flight: read the
+        // status again.
+        if (reply.Text.find("not the expected") != std::string::npos ||
+            reply.Text.find("in progress") != std::string::npos)
+            continue;
         if (reply.Error != TCommandResponse::Failed && reply.Error != TCommandResponse::Overloaded) {
             std::cerr << "refused: " << reply.Text << "\n";
             return 1;
         }
     }
-    std::cerr << "gave up after 30 attempts\n";
+    std::cerr << "gave up after 60 attempts\n";
     return 1;
 }
 

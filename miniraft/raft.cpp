@@ -3990,6 +3990,27 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         throw std::invalid_argument("Committed configuration entry is at index " +
             std::to_string(Configuration ? Configuration->Committed.ConfigurationIndex() : 0) +
             ", not the expected " + std::to_string(*target.ExpectedConfigurationIndex));
+    if (target.ExpectedConfigurationIndex) {
+        // An accepted target changes the configuration only once its joint
+        // entry commits, so two requests built from the same configuration
+        // would both pass the index check and the second would silently
+        // replace the first. Refuse while a change is in flight: an
+        // uncommitted configuration entry, or a target in this log that the
+        // committed configuration has not reached.
+        const auto& committed = Configuration->Committed;
+        bool inFlight = Configuration->HasUncommittedConfiguration() || committed.IsJoint();
+        std::optional<TMembershipTarget> newest;
+        for (auto index = State->LastLogIndex; !inFlight && index > State->SnapshotIndex; --index) {
+            if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
+            newest = DecodeMembershipTargetLogEntry(State->Get(index));
+            break;
+        }
+        if (!newest) {
+            if (const auto known = GetCommittedMembershipTarget()) newest = known->second;
+        }
+        if (newest && newest->Voters != committed.OldVoters()) inFlight = true;
+        if (inFlight) throw std::invalid_argument("A membership change is in progress");
+    }
     // The expectation belongs to the request; the log keeps the target.
     auto logged = target;
     logged.ExpectedConfigurationIndex.reset();

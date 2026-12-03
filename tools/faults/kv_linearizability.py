@@ -1236,9 +1236,30 @@ async def run(args):
         # other replica drops its endpoint once voters 2,3,4,5 commit.
         retire_final = [1] if cluster.membership_admin else []
 
+        concurrent_admin = []  # (command, returncode, output) of the racing admin clients
+
+        async def admin_client(server, *command):
+            process = await asyncio.create_subprocess_exec(
+                cluster.binary, "--admin", f"127.0.0.1:{cluster.ports[server]}", *command,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            output, _ = await process.communicate()
+            concurrent_admin.append((f"n{server} {' '.join(command)}", process.returncode,
+                                     output.decode(errors="replace").strip()))
+
         async def membership():
             for delay, voters in ((12, [1, 2, 3, 4, 5]), (32, final_voters)):
                 await asyncio.sleep(max(0, start + delay - time.monotonic()))
+                if cluster.membership_admin and voters != final_voters:
+                    # Two admin clients built from the same configuration race:
+                    # one is accepted, the other is refused as in progress, waits
+                    # and rebuilds, so the voters end up as 1,2,3,5.
+                    servers = random.sample([i for i in cluster.active() if i != 1], 2)
+                    log(f"membership: concurrent kv --admin add 5 (via n{servers[0]}) "
+                        f"and remove 4 (via n{servers[1]})")
+                    await asyncio.gather(
+                        admin_client(servers[0], "add", "5", f"127.0.0.1:{cluster.ports[5]}"),
+                        admin_client(servers[1], "remove", "4"))
+                    continue
                 retire = retire_final if voters == final_voters else []
                 log(f"membership target {voters}" + (f", retiring {retire}" if retire else ""))
                 cluster.set_voters(voters, retire)
@@ -1377,6 +1398,12 @@ async def run(args):
             if any(outcome.startswith("not accepted") for _, outcome in cluster.admin_requests):
                 membership_done = False
         if args.membership and not args.membership_long and cluster.membership_admin:
+            log("concurrent admin clients: " + "; ".join(
+                f"{command} -> {code}: {output}" for command, code, output in concurrent_admin))
+            both = len(concurrent_admin) == 2 and all(code == 0 for _, code, _ in concurrent_admin)
+            log(f"voters 1,2,3,5 {'reached' if reached([1, 2, 3, 5]) else 'NOT reached'} after them")
+            if not both or not reached([1, 2, 3, 5]):
+                membership_done = False
             retired_on = sorted(i for i in cluster.ports if i != 1 and "Membership: retired peer 1" in open(
                 os.path.join(workdir, f"n{i}", "server.log"), errors="replace").read())
             log(f"peer 1 retired on {retired_on}")

@@ -230,9 +230,22 @@ while a change is in progress), and send the target with that configuration's
 index as the compare-and-set, reading the status again after a conflict;
 `test_membership_admin_cli` covers status, add, remove and usage errors.
 
+Slice 7 (2026-12-02): concurrent admins. The compare-and-set alone did not
+serialize them: an accepted target changes the configuration only once its
+joint entry commits, so two requests built from the same configuration both
+passed the index check and the second silently replaced the first. A
+compare-and-set request is now also refused while a change is in flight (an
+uncommitted configuration entry, or a target in the leader's log that the
+committed configuration has not reached), and the admin client retries until
+the change completes, then rebuilds. `--force` sends a target without the
+compare-and-set, replacing a change in flight such as one adding an
+unreachable node. The KV harness's `--membership` run races `kv --admin add 5`
+and `kv --admin remove 4` through two servers and requires both to succeed and
+voters 1,2,3,5 to become active; without the in-flight check both are accepted
+and the second drops the first's change.
+
 Not yet: forwarding in the simulation (requests go to leaders there; the KV
-harness covers forwarding), and a test of the compare-and-set retry against a
-concurrent change.
+harness covers forwarding).
 
 ## Decisions (2026-12-02)
 

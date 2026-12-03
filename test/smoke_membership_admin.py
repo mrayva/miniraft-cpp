@@ -114,7 +114,9 @@ def main():
                 assert added.returncode == 0 and "accepted target 1 2 at index" in added.stdout, added
                 _, error, report = request(sock, EMEMBERSHIP_STATUS, b"", 6)
                 assert error == 0 and " 1,2\n" in report, (error, report)
-                removed = admin("remove", "2")
+                # Node 2 does not exist, so that change stays in flight; only
+                # --force replaces it.
+                removed = admin("remove", "2", "--force")
                 assert removed.returncode == 0 and "accepted target 1 at index" in removed.stdout, removed
                 _, error, report = request(sock, EMEMBERSHIP_STATUS, b"", 7)
                 assert error == 0 and report.rstrip().endswith(" 1"), (error, report)

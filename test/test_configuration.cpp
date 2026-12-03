@@ -2643,6 +2643,17 @@ void test_membership_requests_through_request_processor(void**) {
         assert_int_equal(replies.size(), 3);
         assert_int_equal(replies.back()->Cookie, 4);
         assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+
+        // That target is not reached yet (the configuration is still 1,3):
+        // another request built from the same configuration would replace it
+        // unseen, so it is refused until the change completes.
+        auto concurrent = TMembershipTarget{{1, 3}, {}, {}};
+        concurrent.ExpectedConfigurationIndex = 0;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(concurrent), 8);
+        assert_int_equal(replies.size(), 4);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        assert_true(text(replies.back()).find("in progress") != std::string::npos);
+        replies.pop_back();
         // Compacting past the entry before anything read it keeps the target.
         for (int i = 0; i < 8 && !leader->CheckCompactionMembershipReadiness().Ready(); ++i) tick();
         assert_true(leader->CheckCompactionMembershipReadiness().Ready());
