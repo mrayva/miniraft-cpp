@@ -374,6 +374,9 @@ class Cluster:
         return newest[max(newest)] if newest else 0
 
     def staging_dir(self, i):
+        # Not on the LazyFS mount with --power-loss: capture stages into an
+        # O_TMPFILE, which FUSE does not support. Storage then copies an
+        # adopted payload onto the mount instead of linking it.
         directory = os.path.join(self.workdir, f"n{i}", "staging")
         os.makedirs(directory, exist_ok=True)
         return directory
@@ -400,7 +403,7 @@ fifo_path="{fifo}"
 [cache]
 apply_eviction=false
 [cache.simple]
-custom_size="512mb"
+custom_size="{"2048mb" if self.large_image else "512mb"}"
 blocks_per_page=1
 [filesystem]
 log_all_operations=false
@@ -1623,7 +1626,8 @@ async def run(args):
     if bad:
         log(f"NOT linearizable: {bad}")
         for key in bad[:3]:
-            for op in sorted(by_key[key], key=lambda o: o.call):
+            # Pseudo-keys such as <checker> and <large-image transfer> have no history.
+            for op in sorted(by_key.get(key, []), key=lambda o: o.call):
                 print(f"  {key} {op.kind} {op.value!r} {op.call - start:.3f}..{op.ret - start:.3f} {op.status}")
     if final_voters:
         seen = set()

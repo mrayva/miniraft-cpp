@@ -1177,6 +1177,36 @@ file and a 60-byte sidecar, n3 included. The kv smoke helpers
 `test/smoke_idempotent_kv_client.py`) now read MRFTD010. A follower that
 adopts its first received image made `test_learner_cli` wait forever on a
 manifest version they did not know.
+
+**Power loss with large images (2026-12-03).** `--power-loss --large-image
+300` (LazyFS), 60 s, seeds 2100001, 2150001 and 2200001 all pass. Each node
+held a 2 GiB LazyFS cache, up from 512 MB, in this mode.
+
+| Seed | Power losses | n3 catch-up | Transfers above 256 MiB | Operations |
+|---|---|---|---|---|
+| 2100001 | 3 (two servers each) | 295.4 MiB in 3.5 s | 3 | 9047 |
+| 2150001 | 4 | 274.4 MiB in 2.5 s | 8 | 10555 |
+| 2200001 | 3 (two servers each) | 293.9 MiB in 7.0 s | 3 | 7610 |
+
+At the end every node's manifest was MRFTD010, with a payload file of about
+300 MiB and a 60-byte sidecar. No server logged a payload error or exited
+unexpectedly, so every restart after a power loss recovered from an adopted
+payload. One node held a leftover `.payload.<index>.<term>.tmp`, an
+interrupted copy, which its next open removes.
+
+These runs use the copy fallback, not linking. LazyFS is a FUSE filesystem
+without `O_TMPFILE`, and capture stages into one, so the staging directory
+stays off the LazyFS mount. Storage on the mount then gets `EXDEV` from
+`linkat` and copies, checking the CRC. A first attempt with staging on the
+mount failed every capture ("Operation not supported"). The link path's
+crash boundaries are covered by `test_adopted_payload_crash_at_every_publication_boundary`
+instead. Deployments need a staging directory that supports `O_TMPFILE`
+(ext4, xfs, btrfs, tmpfs), on the state directory's filesystem for
+linking.
+
+The harness also printed a traceback when reporting a failure on a
+pseudo-key such as `<large-image transfer>`, which has no history. It now
+reports it.
 Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
 about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains
