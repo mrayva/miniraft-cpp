@@ -173,9 +173,14 @@ remain unchanged across restarts, and be unique for each Raft group sharing the
 directory. Durable KV and SQL servers expose these options as
 `--snapshot-staging-dir PATH --snapshot-staging-namespace GROUP`. Legacy
 whole-image receives and capture may use anonymous temporary files (`O_TMPFILE`);
-negotiated manifest transfers use namespaced payload and cursor files. Each
-accepted range is synced before the cursor record is published and synced, so
-the receiver never acknowledges a prefix that is ahead of durable data. Use a
+negotiated manifest transfers use namespaced payload and cursor files. The
+payload is synced before the cursor record is published and synced, so the
+cursor never runs ahead of durable data. Metadata ranges and the end of the
+payload are published at once; within the payload the receiver publishes once
+per `SnapshotStagingSyncBytes` (4 MiB by default, 0 for every range) and
+acknowledges ranges as received. The acknowledgement is flow control only:
+after a receiver restart the leader starts the transfer again and the receiver
+resumes from its durable cursor, redoing at most one batch. Use a
 disk-backed directory to avoid placing the receive buffer in the process heap
 or on a RAM-backed filesystem. Raft reads staged bytes through a read-only
 mapping for duplicate, metadata and checksum checks. Staged files reserve their

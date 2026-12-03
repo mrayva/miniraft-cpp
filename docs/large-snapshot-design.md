@@ -1,6 +1,6 @@
 # Snapshots beyond 256 MiB: design
 
-Status: proposed (2026-12-03); phase 1 measured (see "Phase 1 results"); phase 2 started (see "Phase 2 progress"). Closes the remaining NuRaft parity gap for large
+Status: proposed (2026-12-03); phase 1 measured (see "Phase 1 results"); phase 2 started (see "Phase 2 progress"); phase 3 started (see "Phase 3 progress"). Closes the remaining NuRaft parity gap for large
 application state listed in the [capability matrix](capability-matrix.md):
 "end-to-end streaming or logical-object snapshots for large application
 state".
@@ -125,8 +125,8 @@ The range request keeps its 64-bit offsets. A negotiated
 `SnapshotTransferWindow` lets the sender keep up to W chunks in flight
 (default 16) of up to 1 MiB each, so throughput approaches W MiB per round
 trip. The receiver writes each range at its offset into the staging file,
-acknowledges the highest contiguous durable offset (the cursor rule is
-unchanged: never acknowledge ahead of synced data), and ignores duplicates of
+acknowledges the highest contiguous received offset (syncs are batched; see
+"Phase 3 progress"), and ignores duplicates of
 ranges it already holds. Out-of-window or conflicting ranges are rejected as
 today. Outgoing frames stay charged to the snapshot heap category, so W times
 the chunk size is bounded by the existing budget.
@@ -155,8 +155,9 @@ Raft-level semantics do not change: a snapshot remains one immutable image
 with a boundary, membership metadata, length and digest; the receiver
 publishes the application generation durably before Raft's manifest, and
 acknowledges only after installation, as the existing lifecycle requires.
-Windowed transfer changes only how the staging file fills: the acknowledged
-cursor still never runs ahead of durable data. The new risks are resource and
+Windowed transfer changes only how the staging file fills: the durable cursor
+still never runs ahead of synced data, and range acknowledgements are flow
+control, not durability. The new risks are resource and
 liveness ones (disk exhaustion, long tasks racing leader changes), which the
 phases below test explicitly.
 
@@ -173,10 +174,10 @@ phases below test explicitly.
    larger stalls: CRC at compaction, validation through the application's
    installer, and the sidecar copy or generation hash. Exit:
    worker stalls independent of image size in the phase 1 benchmark.
-3. **Windowed transfer (C).** Capability bit, receiver out-of-order staging,
-   cursor rule unchanged, and syncs batched per window (or per few MiB)
-   instead of per 64 KiB range: phase 1 shows the per-range syncs, not the
-   network, limit a LAN transfer. Exit: 0 ms RTT throughput near the disk's
+3. **Windowed transfer (C).** Syncs batched per few MiB instead of per
+   64 KiB range (done, see "Phase 3 progress"), then a capability bit and
+   receiver out-of-order staging for several ranges in flight. Exit: 0 ms RTT
+   throughput near the disk's
    sequential write rate, and 50 ms RTT within a factor of two of the link
    bandwidth.
 4. **Large-image mode (A).** Audit every `MaxStreamedBytes` check, the
@@ -368,6 +369,37 @@ that, phase 2 still has to:
 - move the remaining payload CRC pass off the worker, into the capture task;
 - move the sidecar copy, the generation digest and the resolver's check to the
   capture task.
+
+## Phase 3 progress
+
+**Staging syncs are batched (2026-12-03).** The receiver used to sync the
+payload, write and sync a new cursor file, and sync the staging directory
+after every 64 KiB range, about 10 ms per range here. It now publishes the
+cursor once per `SnapshotStagingSyncBytes` (4 MiB by default; 0 restores
+per-range publication), at the end of the payload, for every metadata range,
+and before a pre-vote drops the in-memory transfer. Ranges in between are
+acknowledged as received. This relaxes the old rule that the receiver never
+acknowledges a range before it is durable; that rule protected nothing Raft
+relies on, because after a receiver restart the leader starts again at offset
+zero and the receiver answers with its durable cursor
+(`test_manifest_snapshot_receive_syncs_once_per_batch`). The durable cursor
+itself still never runs ahead of synced payload, and the per-publication
+crash and I/O-failure tests run with per-range publication. A node also no
+longer syncs its staging directory when a cleanup removed nothing: the leader
+did so on every tick, about two syncs per range it sent.
+
+| Storage | Image MiB | Receiver s (was) | MB/s at 0 / 10 / 50 ms RTT (was) |
+| --- | ---: | ---: | ---: |
+| sidecar | 32 | 0.38 (5.2) | 80 / 6.0 / 1.3 (6.4 / 3.2 / 1.1) |
+| sidecar | 128 | 1.37 (21.7) | 94 / 6.1 / 1.3 (6.1 / 3.1 / 1.1) |
+| sidecar | 255 | 2.76 (42.8) | 94 / 6.1 / 1.3 (6.1 / 3.2 / 1.1) |
+| generation | 128 | 1.76 (21.8) | 74 / 6.0 / 1.3 (6.0 / 3.1 / 1.1) |
+| generation | 255 | 3.44 (43.9) | 76 / 6.0 / 1.3 (6.0 / 3.1 / 1.1) |
+
+A LAN transfer is now about 15 times faster, and the receiver spends about
+11 ms per MiB. With any real RTT the stop-and-wait sender is the limit: 64 KiB
+per round trip is 6.5 MB/s at 10 ms and 1.3 MB/s at 50 ms. That is what the
+windowed sender must remove.
 
 ## Verification plan
 

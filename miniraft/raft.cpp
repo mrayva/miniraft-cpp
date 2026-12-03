@@ -1493,8 +1493,14 @@ bool IncomingSnapshotPayloadHasSize(const std::string& directory, std::string_vi
 
 void RemoveIncomingSnapshotStage(const std::string& directory, std::string_view nameSpace,
         uint32_t id) noexcept {
+    bool removed = false;
     for (const auto suffix : {".state.tmp", ".state", ".payload"})
-        (void)unlink(IncomingSnapshotStagePath(directory, nameSpace, id, suffix).c_str());
+        removed |= unlink(IncomingSnapshotStagePath(directory, nameSpace, id, suffix).c_str()) == 0;
+    // Nothing removed, nothing to publish: callers probe on every tick (a
+    // leader has no stage at all), and a directory sync each time cost two
+    // fsyncs per transferred range. A stage that reappears after a crash is
+    // still checked against the transfer identity before it is reused.
+    if (!removed) return;
     const auto fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
         (void)SyncStage(fd);
@@ -2677,13 +2683,21 @@ void TRaft::AccountDormantSnapshotStage(ITimeSource::Time now) noexcept {
 #endif
 }
 
-bool TRaft::PersistIncomingSnapshot() noexcept {
+bool TRaft::PersistIncomingSnapshot(bool force) noexcept {
     if (!IncomingSnapshot || !IncomingSnapshot->DurableStaging || !IncomingSnapshot->Transfer)
         return true;
 #ifdef __linux__
     try {
         const auto& incoming = *IncomingSnapshot;
         const auto& transfer = *incoming.Transfer;
+        // Inside the payload, sync once per batch: a per-range payload sync,
+        // cursor file sync and directory sync limited LAN transfers to about
+        // 6 MB/s. Metadata ranges and the end of the payload always sync.
+        const auto payloadEnd = transfer.MetadataBytes + transfer.PayloadBytes;
+        if (!force && LogLimits.SnapshotStagingSyncBytes &&
+            incoming.ReceivedBytes > transfer.MetadataBytes && incoming.ReceivedBytes < payloadEnd &&
+            incoming.ReceivedBytes - incoming.DurableReceivedBytes < LogLimits.SnapshotStagingSyncBytes)
+            return true;
         if (incoming.File) {
             if (FailSnapshotTransferIo(LogLimits.SnapshotTransferIoFailureHook,
                     ESnapshotTransferIoOperation::PayloadSync) || !incoming.File->Sync()) return false;
@@ -2714,6 +2728,7 @@ bool TRaft::PersistIncomingSnapshot() noexcept {
                 LogLimits.SnapshotTransferStageHook,
                 LogLimits.SnapshotTransferIoFailureHook)) return false;
         DurableStageLastProgress = incoming.LastProgress;
+        IncomingSnapshot->DurableReceivedBytes = incoming.ReceivedBytes;
         return true;
     } catch (...) {
         return false;
@@ -2794,6 +2809,7 @@ TRaft::EIncomingSnapshotRestore TRaft::RestoreIncomingSnapshot(ITimeSource::Time
     incoming.PayloadReservation = std::move(payloadReservation);
     incoming.JointElectionFenceLeader = record->JointElectionFenceLeader;
     incoming.DurableStaging = true;
+    incoming.DurableReceivedBytes = record->ReceivedBytes;
     IncomingSnapshot = std::move(incoming);
     DurableStageLastProgress = now;
     DormantSnapshotStageReservation.reset();
@@ -3350,6 +3366,8 @@ void TRaft::CandidateTimeout(ITimeSource::Time now) {
 void TRaft::StartPreVote(ITimeSource::Time now) {
     if (State->CurrentTerm == UINT64_MAX) throw std::overflow_error("Raft term exhausted");
     if (IncomingSnapshot && IncomingSnapshot->DurableStaging && DurableStageLastProgress) {
+        // Publish any unsynced batch so the retained cursor is current.
+        (void)PersistIncomingSnapshot(true);
         DormantSnapshotStageReservation = std::move(IncomingSnapshot->PayloadReservation);
         DormantSnapshotStageReservationBytes = IncomingSnapshot->Transfer
             ? IncomingSnapshot->Transfer->PayloadBytes : 0;

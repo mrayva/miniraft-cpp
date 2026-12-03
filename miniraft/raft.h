@@ -791,6 +791,12 @@ public:
         // Share this separately from SnapshotInstallBudget to limit staged
         // file bytes. Defaults to a separate 256 MiB process-wide budget.
         std::shared_ptr<TSnapshotInstallBudget> SnapshotStagingBudget;
+        // Resumable manifest receives sync the staged payload and cursor once
+        // per this many payload bytes, and at the end of the payload, instead
+        // of after every range. Ranges are acknowledged as received, so after
+        // a crash the transfer resumes from the last synced batch. 0 syncs
+        // every range.
+        uint64_t SnapshotStagingSyncBytes = 4 << 20;
         // Optional process root for accounted transport buffers and snapshot
         // heap. Without one, Raft reuses the snapshot budget's root or the
         // process default. Pass this same root to TRaftServer when overriding
@@ -1175,6 +1181,8 @@ private:
         std::string Payload;
         std::shared_ptr<TSnapshotInstallBudget::TReservation> HeapReceiveReservation;
         bool DurableStaging = false;
+        // Received bytes covered by the last synced cursor record.
+        uint64_t DurableReceivedBytes = 0;
     };
     std::optional<TIncomingSnapshot> IncomingSnapshot;
     std::optional<ITimeSource::Time> DurableStageLastProgress;
@@ -1183,7 +1191,7 @@ private:
     enum class EIncomingSnapshotRestore { Missing, Invalid, OverBudget, Restored };
     void DiscardIncomingSnapshot() noexcept;
     void AccountDormantSnapshotStage(ITimeSource::Time now) noexcept;
-    bool PersistIncomingSnapshot() noexcept;
+    bool PersistIncomingSnapshot(bool force = false) noexcept;
     EIncomingSnapshotRestore RestoreIncomingSnapshot(ITimeSource::Time now,
         const TInstallSnapshotRequest& request, const TSnapshotTransferIdentity& transfer,
         bool jointElectionFenceLeader);

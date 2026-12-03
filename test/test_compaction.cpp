@@ -5475,7 +5475,8 @@ void test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress(
         auto heapBudget = std::make_shared<TSnapshotInstallBudget>();
         TRaft::TLogLimits limits{.SnapshotInstallBudget = heapBudget,
             .SnapshotStagingDirectory = files.Directory.string(), .SnapshotStagingNamespace = "crash-test",
-            .SnapshotStagingBudget = diskBudget};
+            // Publish every range so each publication boundary is exercised.
+            .SnapshotStagingBudget = diskBudget, .SnapshotStagingSyncBytes = 0};
         const auto metadataChunk = RangeChunk(snapshot, manifest,
             TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata, 1);
         const auto payloadChunk = RangeChunk(snapshot, manifest,
@@ -5552,6 +5553,90 @@ void test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress(
     }
 }
 
+void test_manifest_snapshot_receive_syncs_once_per_batch(void**) {
+    TFiles files;
+    TKv source;
+    source.Write(source.Prepare(Command("batch", std::string(60000, 'b'))), 1);
+    source.Write(source.Prepare(Command("second", std::string(60000, 'c'))), 2);
+    const TSnapshot snapshot{2, 1, {1, 2}, source.SaveSnapshot()};
+    const auto manifest = PrepareSnapshotTransferManifest(snapshot);
+    constexpr size_t ChunkBytes = 64;
+    auto diskBudget = std::make_shared<TSnapshotInstallBudget>(2 * manifest.PayloadBytes);
+    TRaft::TLogLimits limits{.SnapshotInstallBudget = std::make_shared<TSnapshotInstallBudget>(),
+        .SnapshotStagingDirectory = files.Directory.string(), .SnapshotStagingNamespace = "batch-test",
+        .SnapshotStagingBudget = diskBudget, .SnapshotStagingSyncBytes = 2 * ChunkBytes};
+    uint64_t sequence = 1;
+    auto chunk = [&](TInstallSnapshotRangeRequest::EPhase phase, uint64_t offset, std::string_view bytes) {
+        return RangeChunk(snapshot, manifest, phase, offset, bytes, sequence++);
+    };
+    const auto metadataChunk = chunk(TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata);
+    auto payload = [&](uint64_t offset, size_t bytes) {
+        return chunk(TInstallSnapshotRangeRequest::EPhase::Payload, offset,
+            std::string_view(snapshot.Data).substr(size_t(offset), bytes));
+    };
+    auto state = std::make_shared<TState>();
+    state->CurrentTerm = 3;
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> responses;
+    auto peer = std::make_shared<TEndpoint>([&](auto message) {
+        if (auto response = message.template Maybe<TInstallSnapshotResponse>())
+            responses.push_back(response.Cast());
+    });
+    TNodeDict peers{{1, peer}};
+    // A fresh receiver reopens the durable cursor on a metadata chunk at
+    // offset zero and reports where the transfer resumes.
+    auto resumeOffset = [&] {
+        responses.clear();
+        auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
+        auto app = std::make_shared<TApplication>();
+        TRequestProcessor processor(raft, app, peers);
+        raft->Process({}, metadataChunk);
+        assert_int_equal(responses.size(), 1);
+        assert_true(responses.back()->Success);
+        return responses.back()->NextOffset;
+    };
+    const auto metadataBytes = uint64_t(manifest.Metadata.size());
+    {
+        auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
+        auto app = std::make_shared<TApplication>();
+        TRequestProcessor processor(raft, app, peers);
+        raft->Process({}, metadataChunk);
+        // The first range is acknowledged as received but not yet synced.
+        raft->Process({}, payload(0, ChunkBytes));
+        assert_true(responses.back()->Success);
+        assert_int_equal(responses.back()->NextOffset, metadataBytes + ChunkBytes);
+    }
+    assert_int_equal(resumeOffset(), metadataBytes);
+    {
+        auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
+        auto app = std::make_shared<TApplication>();
+        TRequestProcessor processor(raft, app, peers);
+        raft->Process({}, metadataChunk);
+        raft->Process({}, payload(0, ChunkBytes));
+        // The second range completes a batch: payload and cursor are synced.
+        raft->Process({}, payload(ChunkBytes, ChunkBytes));
+        assert_true(responses.back()->Success);
+        assert_int_equal(responses.back()->NextOffset, metadataBytes + 2 * ChunkBytes);
+    }
+    assert_int_equal(resumeOffset(), metadataBytes + 2 * ChunkBytes);
+    {
+        // The end of the payload is synced whatever the batch size.
+        auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
+        auto app = std::make_shared<TApplication>();
+        TRequestProcessor processor(raft, app, peers);
+        raft->Process({}, metadataChunk);
+        assert_int_equal(responses.back()->NextOffset, metadataBytes + 2 * ChunkBytes);
+        uint64_t offset = 2 * ChunkBytes;
+        while (offset < manifest.PayloadBytes) {
+            const auto bytes = size_t(std::min<uint64_t>(TInstallSnapshotRangeRequest::MaxChunkBytes,
+                manifest.PayloadBytes - offset));
+            raft->Process({}, payload(offset, bytes));
+            assert_true(responses.back()->Success);
+            offset += bytes;
+        }
+        assert_int_equal(responses.back()->NextOffset, metadataBytes + manifest.PayloadBytes);
+    }
+    assert_int_equal(resumeOffset(), metadataBytes + manifest.PayloadBytes);
+}
 void test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor(void**) {
     using TIo = TRaft::TLogLimits::ESnapshotTransferIoOperation;
     const std::array operations{TIo::PayloadWrite, TIo::PayloadSync, TIo::CursorTempCreate,
@@ -5568,7 +5653,8 @@ void test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor(void**) {
         auto heapBudget = std::make_shared<TSnapshotInstallBudget>();
         TRaft::TLogLimits limits{.SnapshotInstallBudget = heapBudget,
             .SnapshotStagingDirectory = files.Directory.string(), .SnapshotStagingNamespace = "io-failure-test",
-            .SnapshotStagingBudget = diskBudget};
+            // Publish every range so each publication boundary is exercised.
+            .SnapshotStagingBudget = diskBudget, .SnapshotStagingSyncBytes = 0};
         const auto metadataChunk = RangeChunk(snapshot, manifest,
             TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata, 1);
         constexpr size_t PayloadChunkBytes = 64;
@@ -7133,6 +7219,7 @@ int main() {
         cmocka_unit_test(test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader),
         cmocka_unit_test(test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart),
         cmocka_unit_test(test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress),
+        cmocka_unit_test(test_manifest_snapshot_receive_syncs_once_per_batch),
         cmocka_unit_test(test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor),
         cmocka_unit_test(test_incremental_snapshot_capture_uses_disk_staging_quota),
         cmocka_unit_test(test_disk_staged_capture_becomes_durable_snapshot_across_restart),
