@@ -168,10 +168,19 @@ public:
     }
 
     // Install: copy and check the received payload into a new image, then
-    // switch to it once Raft has published the snapshot.
+    // switch to it once Raft has published the snapshot. Compaction validates
+    // the image this node just captured, which is its own current image: a
+    // real application would check its header and trailer rather than copy
+    // it, so this checks the size and the first and last blocks and installs
+    // nothing new.
     std::unique_ptr<IStagedSnapshotInstallation> PrepareSnapshotInstallation(
             const TSnapshotDataSource& source, uint64_t index) override {
         TTimer timer(AppNanoseconds);
+        if (index == LastAppliedIndex && !ActiveImage.empty() && source.Size() == ActiveBytes) {
+            CheckBlock(source, 0);
+            if (ActiveBytes > BlockBytes) CheckBlock(source, ActiveBytes - BlockBytes);
+            return std::make_unique<TInstallation>(*this, ActiveImage, ActiveBytes, index);
+        }
         auto path = Directory / ("installed-" + std::to_string(++NextImage));
         CopyAndCheck(source, path, nullptr);
         return std::make_unique<TInstallation>(*this, std::move(path), source.Size(), index);
@@ -278,6 +287,17 @@ protected:
 
     // Copy source to path in 1 MiB blocks, checking every byte against the
     // expected image, then sync the file and directory.
+    void CheckBlock(const TSnapshotDataSource& source, uint64_t offset) const {
+        const auto want = size_t(std::min<uint64_t>(BlockBytes, source.Size() - offset));
+        std::vector<char> block(want), expected(want);
+        for (size_t got = 0; got < want;) {
+            const auto read = source.Read(offset + got, std::span(block.data() + got, want - got));
+            if (!read || read > want - got) throw std::runtime_error("truncated snapshot payload");
+            got += read;
+        }
+        Fill(Seed, offset, std::span(expected.data(), want));
+        if (block != expected) throw std::runtime_error("snapshot payload does not match the image");
+    }
     void CopyAndCheck(const TSnapshotDataSource& source, const std::filesystem::path& path,
             TSha256DigestBuilder* digest) const {
         TFile file(path, O_WRONLY | O_CREAT | O_EXCL);

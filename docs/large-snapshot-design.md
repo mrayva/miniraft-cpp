@@ -311,10 +311,42 @@ The synthetic RSM copies the whole image in `PrepareSnapshotInstallation`,
 but an installer can validate cheaply and copy in `Install`. Skipping
 validation, or making it optional, is a safety trade-off left to a decision.
 
+**Raft's own compaction cost (2026-12-03).** The synthetic RSM now
+validates the image it just captured the way a real application would: it
+recognises its own current image (same index and size), checks the first and
+last 1 MiB blocks and installs nothing new. Received images are still copied
+and fully checked at preparation; moving that copy into `Install()` was
+rejected because the receiver's `Install()` runs after Raft has published the
+snapshot, where a failure terminates the process. Application time during
+compaction fell to 2-11 ms, so what remains is Raft's:
+
+| Storage | Image MiB | Compaction ms (app) | Leader longest call ms | Install call ms (app) |
+| --- | ---: | ---: | ---: | ---: |
+| sidecar | 32 | 218 (3) | 9 | 270 (45) |
+| sidecar | 64 | 417 (3) | 9 | 497 (84) |
+| sidecar | 128 | 810 (2) | 9 | 973 (166) |
+| sidecar | 255 | 1,596 (3) | 15 | 1,910 (330) |
+| generation | 32 | 326 (6) | 9 | 426 (114) |
+| generation | 64 | 617 (6) | 9 | 855 (252) |
+| generation | 128 | 1,220 (11) | 10 | 1,691 (495) |
+| generation | 255 | 2,413 (6) | 15 | 3,309 (959) |
+
+The steps at 128 MiB (ms, sidecar / generation): capture 8 / 8, payload CRC
+206 / 206, validation 3 / 3, generation preparation 0 / 322 (Raft's SHA-256
+of the reference; the application only hard-links), durable publication
+593 / 668 (the sidecar copy and syncs, or the SHA-256 again in
+`TDurableState::InstallRaftSnapshot` and the resolver's check). Raft therefore
+reads a sidecar image twice and copies it once (6.3 ms/MiB), and reads a
+generation image three or more times (9.5 ms/MiB). Extrapolated to 64 GiB,
+that is about 7 and 10 minutes of worker stall. Transfer throughput is
+unchanged.
+
 Compaction still stalls the worker for time linear in the image. To remove
 that, phase 2 still has to:
 - move the remaining payload CRC pass off the worker, into the capture task;
-- move the sidecar copy, or the generation digest, to the capture task.
+- move the sidecar copy, or the generation digest, to the capture task, and
+  hash a generation once: trust the digest computed at preparation instead
+  of recomputing it at durable publication.
 
 ## Verification plan
 
