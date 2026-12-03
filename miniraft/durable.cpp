@@ -452,7 +452,18 @@ struct TDurableState::TImpl {
     std::atomic<uint64_t> Durable{0}, DurableLastIndex{0}, Writes{0};
     std::function<void(uint64_t)> OnDurable;
 #endif
-    void Stage(EStage stage) { if (Hook) Hook(stage); }
+    // Set while a snapshot publication runs, on the thread running it.
+    bool TimeStages = false;
+    std::chrono::steady_clock::time_point StageMark;
+    TSnapshotPublicationTimings Timings;
+    void Stage(EStage stage) {
+        if (TimeStages) {
+            const auto now = std::chrono::steady_clock::now();
+            Timings.Stages[size_t(stage)] += now - StageMark;
+            StageMark = now;
+        }
+        if (Hook) Hook(stage);
+    }
 };
 
 TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
@@ -1009,8 +1020,11 @@ void TDurableState::Publish()
     publication.DurableLastIndex = publication.SnapshotIndex + publication.LogCount;
     if (publication.WriteSnapshot) {
         // Snapshot images stay synchronous: drain the queue, then write.
+        const auto drainBegan = std::chrono::steady_clock::now();
         WaitDurable();
+        const auto drained = std::chrono::steady_clock::now() - drainBegan;
         ExecutePublication(publication);
+        Impl->Timings.QueueDrain = drained;
         ApplyPublication(publication);
         Impl->DurableLastIndex = publication.DurableLastIndex;
         Impl->Durable = publication.Ticket;
@@ -1243,6 +1257,14 @@ void TDurableState::ExecutePublication(TPublication& publication) const
 {
     bool snapshotDirectoryChanged = false;
     bool logDirectoryChanged = false;
+    // Snapshot publications run after the queue drains, on the caller's
+    // thread, so nothing else stages meanwhile.
+    Impl->TimeStages = publication.WriteSnapshot;
+    if (publication.WriteSnapshot) {
+        Impl->Timings = {};
+        Impl->Timings.Index = publication.SnapshotIndex;
+        Impl->StageMark = std::chrono::steady_clock::now();
+    }
     if (publication.WriteSnapshot) {
         if (publication.PayloadSource) WriteSnapshotPayload(publication);
         const auto& snapshotToPersist = *publication.Snapshot;
@@ -1400,13 +1422,17 @@ void TDurableState::ExecutePublication(TPublication& publication) const
     Impl->Stage(EStage::Renamed);
     Sync(Impl->Directory.Value);
     Impl->Stage(EStage::DirectorySynced);
+    Impl->TimeStages = false;
 }
 
 void TDurableState::ApplyPublication(const TPublication& publication)
 {
     ApplyCounters(publication);
+    const auto began = std::chrono::steady_clock::now();
     RemoveReplacedFiles(publication);
+    if (publication.WriteSnapshot) Impl->Timings.RemoveReplaced = std::chrono::steady_clock::now() - began;
 }
+
 
 void TDurableState::ApplyCounters(const TPublication& publication)
 {
@@ -1441,6 +1467,10 @@ void TDurableState::RemoveReplacedFiles(const TPublication& publication) const
         Sync(Impl->Directory.Value);
 }
 #endif
+const TDurableState::TSnapshotPublicationTimings& TDurableState::LastSnapshotPublicationTimings() const
+{
+    return Impl->Timings;
+}
 
 void TDurableState::Commit()
 {

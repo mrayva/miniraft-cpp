@@ -579,6 +579,14 @@ public:
         }
         Crc.Update(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
         WrittenBytes = nextBytes;
+        // Start writing completed ranges back without waiting, so storage's
+        // fsync when it adopts the payload waits only for the tail. Advisory:
+        // that fsync reports any error.
+        if (WrittenBytes - WritebackStarted >= WritebackBatchBytes) {
+            (void)sync_file_range(File.Value, off_t(WritebackStarted), off_t(WrittenBytes - WritebackStarted),
+                SYNC_FILE_RANGE_WRITE);
+            WritebackStarted = WrittenBytes;
+        }
 #else
         (void)bytes;
         throw std::runtime_error("Snapshot capture staging requires Linux");
@@ -590,6 +598,8 @@ private:
     TFd File;
 #endif
     uint64_t WrittenBytes = 0;
+    static constexpr uint64_t WritebackBatchBytes = 8 << 20;
+    uint64_t WritebackStarted = 0;
     TChecksum Crc;
     std::shared_ptr<TSnapshotInstallBudget::TReservation> Lease;
 };

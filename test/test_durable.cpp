@@ -897,6 +897,38 @@ void test_durable_adopts_staged_snapshot_payload(void**) {
     }
 }
 
+// Each snapshot publication records where it spent its time: the adopted
+// payload's sync and link, the sidecar, the manifest and the removal of the
+// replaced files, in both publication modes. Log-only publications leave
+// the record alone.
+void test_durable_snapshot_publication_timings(void**) {
+    for (const bool async : {false, true}) {
+        TFiles files;
+        files.Seed();
+        auto options = AdoptingOptions();
+        options.AsyncPublication = async;
+        TDurableState state(files.Name, 1, options);
+        state.InstallSnapshot(StagedSnapshot(files.Directory, 2, 2, PayloadPattern(40000, 1)));
+        using EStage = TDurableState::EStage;
+        const auto first = state.LastSnapshotPublicationTimings();
+        assert_int_equal(first.Index, 2);
+        for (const auto stage : {EStage::PayloadFileSynced, EStage::PayloadRenamed, EStage::SnapshotFileSynced,
+                EStage::FileSynced, EStage::DirectorySynced})
+            assert_true(first.Stages[size_t(stage)].count() > 0);
+        assert_true(first.RemoveReplaced.count() > 0);
+        assert_true(first.Total() >= first.Stages[size_t(EStage::PayloadFileSynced)]);
+        state.Append(Entry(2, "third"));
+        state.CommitIndex = 3;
+        state.Commit();
+        state.WaitDurable();
+        const auto after = state.LastSnapshotPublicationTimings();
+        assert_int_equal(after.Index, 2);
+        assert_true(after.Total() == first.Total());
+        state.InstallSnapshot(StagedSnapshot(files.Directory, 3, 2, PayloadPattern(40000, 2)));
+        assert_int_equal(state.LastSnapshotPublicationTimings().Index, 3);
+    }
+}
+
 // A later snapshot replaces the payload file and removes the previous one;
 // a snapshot that is not adoptable (a materialized payload) goes back into
 // the sidecar, removes the payload file and the manifest returns to MRFTD009.
@@ -2781,6 +2813,7 @@ int main() {
         cmocka_unit_test(test_crash_at_every_publication_boundary),
         cmocka_unit_test(test_snapshot_install_crash_at_every_publication_boundary),
         cmocka_unit_test(test_durable_adopts_staged_snapshot_payload),
+        cmocka_unit_test(test_durable_snapshot_publication_timings),
         cmocka_unit_test(test_durable_adopted_payload_follows_snapshot_replacement),
         cmocka_unit_test(test_durable_rejects_damaged_adopted_payload),
         cmocka_unit_test(test_adopted_payload_crash_at_every_publication_boundary),

@@ -261,7 +261,7 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
 template<typename TPoller, typename TSocket>
 NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
     std::shared_ptr<IRsm> rsm, std::shared_ptr<TSnapshotStore> store, uint64_t interval, uint64_t saved,
-    bool trustLocalImages) {
+    bool trustLocalImages, std::shared_ptr<TDurableState> durable) {
     // Compaction waits while voters have not all acknowledged the committed
     // configuration and snapshot support; log only when that starts and ends.
     bool deferred = false;
@@ -288,7 +288,10 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
             // Raft waits for a large image to be written and synced. The
             // snapshot is immutable and its sources are safe to read
             // concurrently; this loop runs one export at a time.
-            const auto timings = server.WithSerializedRaft([](TRaft& raft) { return raft.LastCompactionTimings(); });
+            const auto [timings, storage] = server.WithSerializedRaft([&](TRaft& raft) {
+                return std::make_pair(raft.LastCompactionTimings(), durable
+                    ? durable->LastSnapshotPublicationTimings() : TDurableState::TSnapshotPublicationTimings{});
+            });
             const auto exportBegan = std::chrono::steady_clock::now();
             auto exported = std::async(std::launch::async, [store, snapshot] { store->Save(*snapshot); });
             while (exported.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -306,6 +309,35 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
                                  : std::to_string(ms(timings.Validate)))
                           << ", install " << ms(timings.Install)
                           << "), export " << ms(std::chrono::steady_clock::now() - exportBegan) << " ms\n";
+                if (storage.Index == snapshot->Index) {
+                    // Where install went: durable storage's stages, in order.
+                    static constexpr std::pair<TDurableState::EStage, const char*> stages[] = {
+                        {TDurableState::EStage::PayloadFileSynced, "payload sync+link"},
+                        {TDurableState::EStage::PayloadRenamed, "payload rename"},
+                        {TDurableState::EStage::SnapshotTempCreated, "sidecar create"},
+                        {TDurableState::EStage::SnapshotWritten, "sidecar write"},
+                        {TDurableState::EStage::SnapshotFileSynced, "sidecar sync"},
+                        {TDurableState::EStage::SnapshotRenamed, "sidecar rename"},
+                        {TDurableState::EStage::LogTempCreated, "log create"},
+                        {TDurableState::EStage::LogWritten, "log write"},
+                        {TDurableState::EStage::LogFileSynced, "log sync"},
+                        {TDurableState::EStage::LogRenamed, "log rename"},
+                        {TDurableState::EStage::SnapshotDirectorySynced, "dir sync"},
+                        {TDurableState::EStage::LogDirectorySynced, "dir sync"},
+                        {TDurableState::EStage::TempCreated, "manifest create"},
+                        {TDurableState::EStage::PayloadStarted, "manifest write"},
+                        {TDurableState::EStage::Written, "manifest write"},
+                        {TDurableState::EStage::FileSynced, "manifest sync"},
+                        {TDurableState::EStage::Renamed, "manifest rename"},
+                        {TDurableState::EStage::DirectorySynced, "manifest dir sync"},
+                    };
+                    std::cerr << "Checkpoint " << snapshot->Index << " storage " << ms(storage.Total())
+                              << " ms: queue drain " << ms(storage.QueueDrain);
+                    for (const auto& [stage, name] : stages)
+                        if (const auto spent = ms(storage.Stages[size_t(stage)]))
+                            std::cerr << " " << name << " " << spent;
+                    std::cerr << ", remove replaced " << ms(storage.RemoveReplaced) << "\n";
+                }
             }
         } catch (const TCompactionDeferred& error) {
             std::cerr << "Checkpoint deferred: " << error.what() << "\n";
@@ -1043,7 +1075,7 @@ int main(int argc, char** argv) {
         }
         server.Serve();
         if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
-            logLimits.TrustLocalSnapshotImages);
+            logLimits.TrustLocalSnapshotImages, std::dynamic_pointer_cast<TDurableState>(state));
 #ifdef __linux__
         if (!membershipFile.empty()) {
             struct sigaction action{};

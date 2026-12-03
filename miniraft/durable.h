@@ -1,5 +1,7 @@
 #pragma once
 #include "state.h"
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -53,6 +55,25 @@ public:
         // metadata sidecar, which records no payload.
         PayloadFileSynced, PayloadRenamed
     };
+    // Diagnostics: where the last snapshot publication spent its time. Each
+    // stage's entry is the time since the stage before it (the first, since
+    // the publication began), so PayloadFileSynced is the payload's fsync
+    // and link, SnapshotDirectorySynced the directory sync after the
+    // sidecar and log renames, and DirectorySynced the manifest's. Read it
+    // on the thread that installs snapshots.
+    struct TSnapshotPublicationTimings {
+        uint64_t Index = 0;
+        std::array<std::chrono::nanoseconds, size_t(EStage::PayloadRenamed) + 1> Stages{};
+        // Waiting for queued publications to finish first (asynchronous
+        // publication only), and removing the files it replaced, after it.
+        std::chrono::nanoseconds QueueDrain{}, RemoveReplaced{};
+        std::chrono::nanoseconds Total() const {
+            auto total = QueueDrain + RemoveReplaced;
+            for (auto stage : Stages) total += stage;
+            return total;
+        }
+    };
+    const TSnapshotPublicationTimings& LastSnapshotPublicationTimings() const;
     // Diagnostics/fault injection. Throwing from this hook during a live
     // operation is fatal, just like an I/O failure.
     using THook = std::function<void(EStage)>;

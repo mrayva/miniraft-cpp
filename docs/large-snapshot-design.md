@@ -1253,6 +1253,50 @@ its image) and install (about 100–200 ms, mostly the payload fsync).
 the flag skips only the installer call, and that compaction still
 publishes the same image with the same checksum. Ignoring the flag fails
 it.
+
+**Where install time goes (2026-12-03).**
+`TDurableState::LastSnapshotPublicationTimings()` records how long each
+snapshot publication spends between its stages. It also records the queue
+drain before the publication (asynchronous mode) and the removal of
+replaced files after it. kv prints these on a second checkpoint log line.
+`--netem --large-image 300`, seeds 2100001 and 2150001, about 300 MiB:
+
+| Step | Before | With early writeback |
+|---|---|---|
+| payload fsync and link | 60–240 ms | 4–10 ms |
+| five other fsyncs (sidecar, log, directory, manifest, manifest directory) | about 5 ms each | about 5 ms each |
+| removing the replaced payload (unlink of about 300 MiB) | 25–60 ms | 25–70 ms |
+| install, typical | 105–319 ms | 48–86 ms |
+| capture, typical | 200–214 ms | 200–330 ms |
+| Raft worker, typical | 307–532 ms | 245–403 ms |
+
+**Early writeback.** The payload fsync was most of install: capture
+filled the page cache in about 200 ms, and the fsync then waited for the
+whole 300 MiB to reach the disk. `TSnapshotCaptureFile` now calls
+`sync_file_range(SYNC_FILE_RANGE_WRITE)` on each completed 8 MiB of the
+capture. That starts writeback without waiting, so the fsync at adoption
+waits only for the tail. Capture slows by up to about 100 ms, because its
+writes now compete with writeback. The net gain on the Raft worker is
+about 60–130 ms per checkpoint. The call is advisory and the fsync still
+reports any error, so durability is unchanged.
+
+**Outliers are disk contention.** Five nodes on one disk checkpoint and
+export 300 MiB at once. The 1–6 s checkpoints come from:
+- **Queue drain (0.6–1.7 s):** waiting for queued log appends to sync
+  before the synchronous snapshot publication.
+- **A payload or other fsync (1–2 s).**
+- **Unlinking the replaced payload:** 842 ms once.
+
+The fsync can't move off the Raft worker entirely: the manifest may name
+the payload only once the payload is durable, and snapshot publication is
+synchronous. Moving it would make snapshot publication asynchronous like
+log publication, which is a larger change. Removing the replaced payload
+needs no such ordering. It could go to the publisher thread or a
+background thread.
+
+`test_durable_snapshot_publication_timings` checks that the record is
+filled in both publication modes and that log-only publications leave it
+alone. Leaving stage timing on after a snapshot publication fails it.
 Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
 about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains
