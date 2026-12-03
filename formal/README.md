@@ -46,6 +46,58 @@ violation in 16 steps, and with an installed snapshot keeping a conflicting
 suffix, a `LogMatching` violation. Three servers are too few for the latter:
 that configuration passed with the broken install.
 
+## Durability
+
+With `Durability = TRUE` each server also has durable state (term, vote and
+log) that lags its in-memory state, as with `TDurableState`'s asynchronous
+publication ([design](../docs/storage-off-event-loop-design.md)). `Persist`
+writes all of a server's in-memory state at once, like one coalesced
+publication, and `Crash` reverts the server to its durable state as a
+follower that knows of no commits. `Gates` lists the rules that hold back what
+reports durable state:
+
+- `vote`: a candidate asks for votes only once its term and self-vote are
+  durable;
+- `grant`: a vote counts only once the voter has made it durable;
+- `append`: a commit counts each server's durable log, the leader's own
+  included (a follower's AppendEntries success waits for durability);
+- `win`: a candidate becomes leader only once its term and self-vote are
+  durable.
+
+```sh
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 8 \
+  -metadir ~/.cache/miniraft-tlc/sole \
+  -config formal/JointConsensusSoleVoter.cfg formal/JointConsensus.tla
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 12 \
+  -metadir ~/.cache/miniraft-tlc/durable \
+  -config formal/JointConsensusDurable.cfg formal/JointConsensus.tla
+```
+
+| Configuration | Servers, changes | Bounds | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `JointConsensusSoleVoter.cfg` | 2; sole voter {1}, learner 2, to {1,2} | 3 terms, 3 entries | 15,673 | 26 | 1 s (8 workers) |
+| `JointConsensusDurable.cfg` | 3; {1,2,3} to {1,2} | 3 terms, 3 entries | 9,255,711 | 37 | 1 min 54 s (12 workers) |
+
+Both pass with every gate. Each gate is needed, by TLC's counterexamples:
+
+| Gates removed | Configuration | Violation |
+| --- | --- | --- |
+| `win` | sole voter | `LogMatching`, 13 steps: the sole voter leads term 2 before it is durable and sends two entries to the learner, crashes back to term 1, leads term 2 again and writes a different entry at index 2 (the simulation's seed 1071) |
+| `grant` | three voters | `ElectionSafety`, 10 steps: a vote for s1 is lost in a crash and the voter votes for s2 in the same term |
+| `append` | three voters | `LeaderCompleteness`, 13 steps: the leader commits counting a copy that is not durable, and the server crashes and loses it |
+| `vote` and `win` | three voters | `LogMatching`, 16 steps: s1 leads term 2 before its self-vote is durable, crashes, then votes for s2 in term 2: two leaders of term 2 write different entries |
+| `vote` only | three voters | none (19,213,736 states): `win` still keeps a candidate from leading before its term is durable |
+| `win` only | three voters | none (the same 9,255,711 states): with other voters, `vote` already makes the term durable before any vote arrives |
+
+So with several voters either of `vote` and `win` suffices, and a sole voter,
+which asks for no votes, needs `win`; miniraft enforces both.
+With `Durability = FALSE` the durable variables stay constant, so the
+configurations above keep their state spaces: on reduced bounds (3 terms, 2
+entries) the model before and after this extension both have 1,615,454
+distinct states at depth 22. The nightly Linearizability workflow's
+`tlc-durability` job runs both durability configurations and requires the
+`win` mutant's violation.
+
 Large runs keep their state queue on disk; point `-metadir` at a disk with tens
 of gigabytes free (the snapshot run used about 15 GB), not a memory-backed
 `/tmp`.

@@ -14,6 +14,14 @@
 (* With Snapshots, servers compact their committed prefix and a leader      *)
 (* sends it as a snapshot, accepted by the rules miniraft uses for a        *)
 (* covered pending configuration entry (docs/simulation.md).               *)
+(* With Durability, each server also has durable state (term, vote, log)   *)
+(* that lags its in-memory state: Persist writes all of it at once (one     *)
+(* coalesced publication), Crash reverts to it, and the gates in Gates      *)
+(* hold back what reports durable state (docs/storage-off-event-loop-       *)
+(* design.md): "vote" (a candidate asks for votes only with its term and    *)
+(* self-vote durable), "grant" (a vote counts only once durable), "append"  *)
+(* (commits count durable copies only, the leader's own included) and "win" *)
+(* (a candidate wins only with its term and self-vote durable).            *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -24,13 +32,20 @@ CONSTANTS
     MaxTerm,      \* Bounds for model checking.
     MaxLogLen,
     Snapshots,    \* TRUE to model compaction and InstallSnapshot.
+    Durability,   \* TRUE to model durable state lagging memory, and crashes.
+    Gates,        \* With Durability: the durability gates that are enforced.
     Nil
+
+ASSUME Durability => ~Snapshots
+ASSUME Gates \subseteq {"vote", "grant", "append", "win"}
 
 VARIABLES currentTerm, votedFor, role, log, commitIndex, votesGranted,
           committed,  \* History: every entry ever committed, by index.
-          snapIndex   \* Entries 1..snapIndex[i] form server i's snapshot.
+          snapIndex,  \* Entries 1..snapIndex[i] form server i's snapshot.
+          dTerm, dVote, dLog  \* With Durability: what survives a crash.
 
-vars == <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, snapIndex>>
+durable == <<dTerm, dVote, dLog>>
+vars == <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, snapIndex, durable>>
 
 \* Entries: [term, kind \in {"data", "joint", "stable"}, old, new].
 DataEntry(t) == [term |-> t, kind |-> "data", old |-> {}, new |-> {}]
@@ -63,6 +78,15 @@ Init ==
     /\ votesGranted = [i \in Server |-> {}]
     /\ committed = [n \in 1..MaxLogLen |-> Nil]
     /\ snapIndex = [i \in Server |-> 0]
+    /\ dTerm = [i \in Server |-> 1]
+    /\ dVote = [i \in Server |-> Nil]
+    /\ dLog = [i \in Server |-> <<>>]
+
+Gated(g) == Durability /\ g \in Gates
+\* The server's term and vote are on disk.
+ElectionDurable(i) == dTerm[i] = currentTerm[i] /\ dVote[i] = votedFor[i]
+\* The log a commit may count for server j: its durable one when gated.
+CountedLog(j) == IF Gated("append") THEN dLog[j] ELSE log[j]
 
 \* Only servers in their own latest configuration campaign.
 Timeout(i) ==
@@ -73,13 +97,14 @@ Timeout(i) ==
     /\ votedFor' = [votedFor EXCEPT ![i] = i]
     /\ role' = [role EXCEPT ![i] = "candidate"]
     /\ votesGranted' = [votesGranted EXCEPT ![i] = {i}]
-    /\ UNCHANGED <<log, commitIndex, committed, snapIndex>>
+    /\ UNCHANGED <<log, commitIndex, committed, snapIndex, durable>>
 
 \* Any server answers, adopting a newer term; it grants one vote per term to
 \* an up-to-date log, whatever its own role.
 RequestVote(i, j) ==
     /\ role[i] = "candidate"
     /\ i # j
+    /\ Gated("vote") => ElectionDurable(i)
     /\ currentTerm[j] <= currentTerm[i]
     /\ LET newer == currentTerm[j] < currentTerm[i]
            voted == IF newer THEN Nil ELSE votedFor[j]
@@ -88,20 +113,28 @@ RequestVote(i, j) ==
           /\ votedFor' = [votedFor EXCEPT ![j] = IF grant THEN i ELSE voted]
           /\ role' = [role EXCEPT ![j] = IF newer THEN "follower" ELSE role[j]]
           /\ votesGranted' = [votesGranted EXCEPT ![i] = IF grant THEN @ \cup {j} ELSE @]
+          \* A gated grant reaches the candidate only once durable: the
+          \* voter publishes, then replies. A crash before that loses both.
+          /\ IF grant /\ Gated("grant")
+             THEN /\ dTerm' = [dTerm EXCEPT ![j] = currentTerm[i]]
+                  /\ dVote' = [dVote EXCEPT ![j] = i]
+                  /\ dLog' = [dLog EXCEPT ![j] = log[j]]
+             ELSE UNCHANGED durable
     /\ UNCHANGED <<log, commitIndex, committed, snapIndex>>
 
 \* A candidate counts votes against its own latest configuration.
 BecomeLeader(i) ==
     /\ role[i] = "candidate"
     /\ Quorum(Config(i), votesGranted[i])
+    /\ Gated("win") => ElectionDurable(i)
     /\ role' = [role EXCEPT ![i] = "leader"]
-    /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, votesGranted, committed, snapIndex>>
+    /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, votesGranted, committed, snapIndex, durable>>
 
 LeaderAppend(i, e) ==
     /\ role[i] = "leader"
     /\ Len(log[i]) < MaxLogLen
     /\ log' = [log EXCEPT ![i] = Append(@, e)]
-    /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votesGranted, committed, snapIndex>>
+    /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votesGranted, committed, snapIndex, durable>>
 
 ClientRequest(i) == LeaderAppend(i, DataEntry(currentTerm[i]))
 
@@ -143,7 +176,7 @@ AppendEntries(i, j) ==
     /\ currentTerm' = [currentTerm EXCEPT ![j] = currentTerm[i]]
     /\ role' = [role EXCEPT ![j] = "follower"]
     /\ votedFor' = [votedFor EXCEPT ![j] = IF currentTerm[j] < currentTerm[i] THEN Nil ELSE @]
-    /\ UNCHANGED <<votesGranted, committed, snapIndex>>
+    /\ UNCHANGED <<votesGranted, committed, snapIndex, durable>>
 
 \* The leader commits its own-term entries acknowledged by a quorum of its own
 \* latest configuration.
@@ -151,18 +184,18 @@ AdvanceCommit(i) ==
     /\ role[i] = "leader"
     /\ \E n \in (commitIndex[i] + 1)..Len(log[i]) :
         /\ log[i][n].term = currentTerm[i]
-        /\ Quorum(Config(i), {j \in Server : Len(log[j]) >= n /\ log[j][n] = log[i][n]})
+        /\ Quorum(Config(i), {j \in Server : Len(CountedLog(j)) >= n /\ CountedLog(j)[n] = log[i][n]})
         /\ commitIndex' = [commitIndex EXCEPT ![i] = n]
         /\ committed' = [k \in 1..MaxLogLen |->
              IF k <= n /\ committed[k] = Nil THEN log[i][k] ELSE committed[k]]
-    /\ UNCHANGED <<currentTerm, votedFor, role, log, votesGranted, snapIndex>>
+    /\ UNCHANGED <<currentTerm, votedFor, role, log, votesGranted, snapIndex, durable>>
 
 \* A server compacts part of its committed prefix into its snapshot.
 Compact(i) ==
     /\ Snapshots
     /\ \E k \in (snapIndex[i] + 1)..commitIndex[i] :
         snapIndex' = [snapIndex EXCEPT ![i] = k]
-    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed>>
+    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, durable>>
 
 \* The receiver's latest configuration entry past its commit index, if any.
 PendingIndex(j) ==
@@ -195,11 +228,34 @@ InstallSnapshot(i, j) ==
     /\ currentTerm' = [currentTerm EXCEPT ![j] = currentTerm[i]]
     /\ role' = [role EXCEPT ![j] = "follower"]
     /\ votedFor' = [votedFor EXCEPT ![j] = IF currentTerm[j] < currentTerm[i] THEN Nil ELSE @]
-    /\ UNCHANGED <<votesGranted, committed>>
+    /\ UNCHANGED <<votesGranted, committed, durable>>
+
+\* Everything server i has changed in memory reaches disk at once, as one
+\* coalesced publication does.
+Persist(i) ==
+    /\ Durability
+    /\ ~(ElectionDurable(i) /\ dLog[i] = log[i])
+    /\ dTerm' = [dTerm EXCEPT ![i] = currentTerm[i]]
+    /\ dVote' = [dVote EXCEPT ![i] = votedFor[i]]
+    /\ dLog' = [dLog EXCEPT ![i] = log[i]]
+    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, snapIndex>>
+
+\* Server i crashes with publications outstanding and restarts from disk as
+\* a follower that knows of no commits.
+Crash(i) ==
+    /\ Durability
+    /\ ~(ElectionDurable(i) /\ dLog[i] = log[i])
+    /\ currentTerm' = [currentTerm EXCEPT ![i] = dTerm[i]]
+    /\ votedFor' = [votedFor EXCEPT ![i] = dVote[i]]
+    /\ log' = [log EXCEPT ![i] = dLog[i]]
+    /\ role' = [role EXCEPT ![i] = "follower"]
+    /\ commitIndex' = [commitIndex EXCEPT ![i] = 0]
+    /\ votesGranted' = [votesGranted EXCEPT ![i] = {}]
+    /\ UNCHANGED <<committed, snapIndex, durable>>
 
 Next ==
     \/ \E i \in Server : Timeout(i) \/ BecomeLeader(i) \/ ClientRequest(i) \/ Finalize(i)
-                         \/ AdvanceCommit(i) \/ Compact(i)
+                         \/ AdvanceCommit(i) \/ Compact(i) \/ Persist(i) \/ Crash(i)
     \/ \E i \in Server, t \in Targets : ProposeJoint(i, t)
     \/ \E i, j \in Server : RequestVote(i, j) \/ AppendEntries(i, j) \/ InstallSnapshot(i, j)
 

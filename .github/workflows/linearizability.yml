@@ -249,6 +249,35 @@ jobs:
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs*.log
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs.out
           if-no-files-found: ignore
+  # The TLA+ model's durability configurations (formal/README.md): every gate
+  # enforced passes, and without the sole voter's win gate TLC must find the
+  # LogMatching violation.
+  tlc-durability:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch TLC 1.8.0
+        run: curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: Durability configurations
+        run: |
+          for cfg in JointConsensusSoleVoter JointConsensusDurable; do
+            java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers auto \
+              -metadir "$RUNNER_TEMP/tlc-$cfg" -config "formal/$cfg.cfg" formal/JointConsensus.tla
+          done
+      - name: Without the win gate a sole voter breaks LogMatching
+        run: |
+          sed 's/Gates = {"vote", "grant", "append", "win"}/Gates = {"vote", "grant", "append"}/' \
+            formal/JointConsensusSoleVoter.cfg > formal/SoleVoterWithoutWinGate.cfg
+          if java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers auto \
+              -metadir "$RUNNER_TEMP/tlc-mutant" -config formal/SoleVoterWithoutWinGate.cfg \
+              formal/JointConsensus.tla > "$RUNNER_TEMP/mutant.log" 2>&1; then
+            cat "$RUNNER_TEMP/mutant.log"; echo "TLC found no violation without the win gate"; exit 1
+          fi
+          grep "Invariant LogMatching is violated" "$RUNNER_TEMP/mutant.log"
   # Longer libFuzzer runs than the per-push job in Consensus correctness. Each
   # target's corpus is cached between runs, so coverage accumulates. See
   # docs/fuzzing.md.
@@ -294,7 +323,7 @@ jobs:
   # One table of the jobs that failed and their fault schedule seeds, so a
   # nightly failure shows up in one place on the run's summary page.
   report:
-    needs: [lin-kv, kv-faults, kv-faults-tsan, kv-faults-power-loss, fuzz-long]
+    needs: [lin-kv, kv-faults, kv-faults-tsan, kv-faults-power-loss, tlc-durability, fuzz-long]
     if: always()
     runs-on: ubuntu-latest
     permissions:

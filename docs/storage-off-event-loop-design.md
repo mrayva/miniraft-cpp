@@ -348,8 +348,8 @@ The numbers justify it. Before switching `--durable` (and
 2. **Nightly evidence.** The `async-storage` kv-faults mode has to pass on
    several consecutive nightly runs. The power-loss job runs once a night with
    `--async-storage` too (since 2026-12-03, seed offset 25000).
-3. **TLA+.** The per-server durable log from the verification plan, so the
-   model covers messages sent only from durable state.
+3. **TLA+.** Done (2026-12-03): `formal/JointConsensus.tla`'s `Durability`
+   mode, see [formal/README.md](../formal/README.md#durability).
 4. **Switch the default in the KV example first**, keeping a `--sync-storage`
    opt-out, then the library's `TOptions` default, with a release note: the
    completion callback means embedders that drive `TRaft` directly (without
@@ -401,6 +401,21 @@ acknowledged write:
 
 Throughput after the change matches the earlier measurement (128 x 1:
 3,818–3,891 writes/s; 1 x 100: 2,740–3,010).
+
+### Step 3 done: the TLA+ durable state (2026-12-03)
+
+`formal/JointConsensus.tla` gains a `Durability` mode: per-server durable term,
+vote and log, `Persist` (everything in memory reaches disk at once, as one
+coalesced publication) and `Crash` (revert to the durable state as a follower),
+and four named gates (`vote`, `grant`, `append`, `win`) that a configuration
+can drop. With every gate, a sole voter with a learner and three voters with
+a membership change both pass over their complete state spaces (15,673 and
+9,255,711 distinct states). Dropping `win` from the sole-voter configuration
+reproduces the bug the simulation found (seed 1071) in 13 steps; dropping
+`grant` or `append`, or `vote` and `win` together, breaks the three-voter
+configuration; with several voters either of `vote` and `win` alone suffices. The existing configurations' state spaces are unchanged. The
+nightly Linearizability workflow checks both configurations and the `win`
+mutant (`tlc-durability`).
 
 ## Open questions
 
