@@ -406,6 +406,13 @@ struct TDurableState::TPublication {
     // written, and its size for backpressure.
     uint64_t Ticket = 0, DurableLastIndex = 0;
     size_t Bytes = 0;
+    // Asynchronous mode: only remove the files a snapshot publication
+    // replaced, off the caller's thread. Writes nothing, has no ticket, and
+    // never folds with other publications. The next snapshot publication
+    // drains the queue first, so a removal runs before any later
+    // publication could reuse a name it removes; recovery removes whatever
+    // a crash leaves behind.
+    bool RemovalOnly = false;
 };
 #endif
 
@@ -963,7 +970,8 @@ bool TDurableState::RunQueuedPublication(bool wait)
         Impl->Queue.pop_front();
         // Snapshot images are never queued; a new log generation starts a
         // batch but is never folded into one.
-        while (!Impl->Queue.empty() && !Impl->Queue.front().WriteSnapshot &&
+        while (!publication.RemovalOnly && !Impl->Queue.empty() && !Impl->Queue.front().RemovalOnly &&
+               !Impl->Queue.front().WriteSnapshot &&
                !Impl->Queue.front().RewriteLog &&
                Impl->Queue.front().LogGeneration == publication.LogGeneration) {
             absorb(publication, std::move(Impl->Queue.front()));
@@ -973,12 +981,20 @@ bool TDurableState::RunQueuedPublication(bool wait)
         onDurable = Impl->OnDurable;
     }
     try {
-        ExecutePublication(publication);
+        if (!publication.RemovalOnly) ExecutePublication(publication);
         RemoveReplacedFiles(publication);
     } catch (const std::exception& error) {
         std::cerr << "Fatal durable storage error: " << error.what() << '\n';
         std::terminate();
     } catch (...) { std::terminate(); }
+    if (publication.RemovalOnly) {
+        {
+            std::lock_guard lock(Impl->QueueMutex);
+            Impl->Executing = false;
+        }
+        Impl->QueueChanged.notify_all();
+        return true;
+    }
     Impl->DurableLastIndex = publication.DurableLastIndex;
     Impl->Durable = publication.Ticket;
     ++Impl->Writes;
@@ -1025,7 +1041,24 @@ void TDurableState::Publish()
         const auto drained = std::chrono::steady_clock::now() - drainBegan;
         ExecutePublication(publication);
         Impl->Timings.QueueDrain = drained;
-        ApplyPublication(publication);
+        ApplyCounters(publication);
+        // The replaced files go on the publisher thread; unlinking a large
+        // payload can take a while under disk contention.
+        const auto began = std::chrono::steady_clock::now();
+        TPublication removal;
+        removal.RemovalOnly = true;
+        removal.PreviousSnapshotFile = publication.PreviousSnapshotFile;
+        removal.SnapshotFile = publication.SnapshotFile;
+        removal.PreviousPayloadFile = publication.PreviousPayloadFile;
+        removal.PayloadFile = publication.PayloadFile;
+        removal.PreviousLogFile = publication.PreviousLogFile;
+        removal.LogGeneration = publication.LogGeneration;
+        {
+            std::lock_guard lock(Impl->QueueMutex);
+            Impl->Queue.push_back(std::move(removal));
+        }
+        Impl->QueueChanged.notify_all();
+        Impl->Timings.RemoveReplaced = std::chrono::steady_clock::now() - began;
         Impl->DurableLastIndex = publication.DurableLastIndex;
         Impl->Durable = publication.Ticket;
         std::function<void(uint64_t)> onDurable;

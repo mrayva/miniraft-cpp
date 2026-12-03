@@ -929,6 +929,67 @@ void test_durable_snapshot_publication_timings(void**) {
     }
 }
 
+// With asynchronous publication, the files a snapshot replaced (payload,
+// sidecar, log generation) are removed on the publisher thread: still there
+// when the install returns, gone once the queued removal runs. The removal
+// is not a write and completes no ticket. Reopening after a crash in
+// between removes them as orphans.
+void test_durable_async_removes_replaced_snapshot_files_on_publisher(void**) {
+    for (const bool crash : {false, true}) {
+        TFiles files;
+        files.Seed();
+        const auto base = files.Image().string();
+        auto options = AdoptingOptions();
+        options.AsyncPublication = true;
+        options.ManualExecution = true;
+        {
+            TDurableState state(files.Name, 1, options);
+            state.InstallSnapshot(StagedSnapshot(files.Directory, 2, 2, PayloadPattern(40000, 1)));
+            while (state.ExecuteQueuedPublication()) { }
+            assert_true(fs::exists(base + ".payload.2.2"));
+            state.Append(Entry(2, "third"));
+            state.CommitIndex = 3;
+            state.Commit();
+            while (state.ExecuteQueuedPublication()) { }
+            std::vector<std::string> logs;
+            for (const auto& entry : fs::directory_iterator(files.Directory))
+                if (entry.path().string().find(".log.") != std::string::npos) logs.push_back(entry.path().string());
+            assert_int_equal(logs.size(), 1);
+            const auto ticket = state.DurableTicket();
+            state.InstallSnapshot(StagedSnapshot(files.Directory, 3, 2, PayloadPattern(40000, 2)));
+            assert_true(state.LastSnapshotPublicationTimings().RemoveReplaced < std::chrono::milliseconds(50));
+            assert_true(fs::exists(base + ".payload.2.2"));
+            assert_true(fs::exists(base + ".snapshot.2.2"));
+            assert_true(fs::exists(logs.front()));
+            assert_true(fs::exists(base + ".payload.3.2"));
+            if (crash) {
+                // Abandon the queued removal, as a crash would.
+                const auto copy = files.Directory.string() + ".crash";
+                fs::copy(files.Directory, copy, fs::copy_options::recursive);
+                while (state.ExecuteQueuedPublication()) { }
+                fs::remove_all(files.Directory);
+                fs::rename(copy, files.Directory);
+            } else {
+                const auto beforeWrites = state.PublicationWrites();
+                assert_true(state.ExecuteQueuedPublication());
+                assert_false(state.ExecuteQueuedPublication());
+                assert_int_equal(state.PublicationWrites(), beforeWrites);
+                assert_int_equal(state.DurableTicket(), ticket + 1);
+            }
+            if (!crash) {
+                assert_false(fs::exists(base + ".payload.2.2"));
+                assert_false(fs::exists(base + ".snapshot.2.2"));
+                assert_false(fs::exists(logs.front()));
+            }
+        }
+        TDurableState recovered(files.Name, 1);
+        assert_int_equal(recovered.SnapshotIndex, 3);
+        assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+        assert_false(fs::exists(base + ".payload.2.2"));
+        assert_false(fs::exists(base + ".snapshot.2.2"));
+    }
+}
+
 // A later snapshot replaces the payload file and removes the previous one;
 // a snapshot that is not adoptable (a materialized payload) goes back into
 // the sidecar, removes the payload file and the manifest returns to MRFTD009.
@@ -2814,6 +2875,7 @@ int main() {
         cmocka_unit_test(test_snapshot_install_crash_at_every_publication_boundary),
         cmocka_unit_test(test_durable_adopts_staged_snapshot_payload),
         cmocka_unit_test(test_durable_snapshot_publication_timings),
+        cmocka_unit_test(test_durable_async_removes_replaced_snapshot_files_on_publisher),
         cmocka_unit_test(test_durable_adopted_payload_follows_snapshot_replacement),
         cmocka_unit_test(test_durable_rejects_damaged_adopted_payload),
         cmocka_unit_test(test_adopted_payload_crash_at_every_publication_boundary),

@@ -1297,6 +1297,44 @@ background thread.
 `test_durable_snapshot_publication_timings` checks that the record is
 filled in both publication modes and that log-only publications leave it
 alone. Leaving stage timing on after a snapshot publication fails it.
+
+**Replaced files are removed on the publisher thread (2026-12-03).** In
+asynchronous mode, a snapshot publication no longer unlinks the payload,
+sidecar and log generation it replaced on the caller's thread. It queues a
+removal-only item for the publisher thread instead. The item writes
+nothing, completes no ticket, does not count as a write, and never folds
+with log publications.
+
+Two things keep this safe:
+- **No deleting a reused name.** A rewrite at the same boundary alternates
+  between the primary name and `.alt`, so a name can come back. Every
+  snapshot publication drains the queue first, so a queued removal runs
+  before a later publication can reuse a name it removes.
+- **Crashes.** A crash before the removal runs leaves orphans, which the
+  next open removes.
+
+Synchronous mode is unchanged.
+
+`--netem --large-image 300`, seeds 2100001 and 2150001, both pass:
+- `remove replaced` is 0 ms on every checkpoint, down from 25–70 ms (once
+  842 ms).
+- Typical install is 26–88 ms.
+- Every node ended with exactly one log, payload and sidecar.
+
+`--power-loss --large-image 300`, seed 2100001, passes with three
+power losses of two servers each. The only extra file was n1's
+`.payload.<index>.<term>.tmp`, an interrupted copy that the next open
+removes.
+
+`test_durable_async_removes_replaced_snapshot_files_on_publisher` (manual
+execution) checks that:
+- the replaced files are still there when the install returns;
+- they are gone once the queued item runs;
+- the item is not a write and does not advance the ticket;
+- after a crash in between, reopening removes them.
+
+Removing synchronously again fails it, and so does a queued item that
+removes nothing.
 Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
 about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains
