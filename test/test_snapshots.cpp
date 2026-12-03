@@ -1119,34 +1119,38 @@ void test_disk_backends_recover_versioned_large_snapshots(void**) {
     snapshot.Index = 1;
     snapshot.Term = 1;
     snapshot.Voters = {1};
-    snapshot.DataSource = std::make_shared<TConstantSource>(TSnapshot::MaxBytes + 1);
     std::array<char, 1> byte{};
-
-    {
-        TFiles files;
+    // Above MaxStreamedBytes only a large-image mode follower installs such
+    // an image, but either backend must reopen it after a restart.
+    for (const uint64_t payloadBytes : {uint64_t(TSnapshot::MaxBytes) + 1,
+            uint64_t(TSnapshot::MaxStreamedBytes) + (1 << 20)}) {
+        snapshot.DataSource = std::make_shared<TConstantSource>(payloadBytes);
         {
-            TDurableState state(files.Name, 1);
-            state.InstallSnapshot(snapshot);
+            TFiles files;
+            {
+                TDurableState state(files.Name, 1);
+                state.InstallSnapshot(snapshot);
+            }
+            TDurableState recovered(files.Name, 1);
+            const auto loaded = recovered.GetSnapshot();
+            assert_true(bool(loaded && loaded->DataSource));
+            assert_true(loaded->DataSize() == snapshot.DataSize());
+            assert_int_equal(loaded->ReadDataRange(loaded->DataSize() - 1, byte), 1);
+            assert_int_equal(byte[0], 'd');
         }
-        TDurableState recovered(files.Name, 1);
-        const auto loaded = recovered.GetSnapshot();
-        assert_true(bool(loaded && loaded->DataSource));
-        assert_true(loaded->DataSize() == snapshot.DataSize());
-        assert_int_equal(loaded->ReadDataRange(loaded->DataSize() - 1, byte), 1);
-        assert_int_equal(byte[0], 'd');
-    }
-    {
-        TFiles files;
         {
-            TDiskState state(files.Name, 1);
-            state.InstallSnapshot(snapshot);
+            TFiles files;
+            {
+                TDiskState state(files.Name, 1);
+                state.InstallSnapshot(snapshot);
+            }
+            TDiskState recovered(files.Name, 1);
+            const auto loaded = recovered.GetSnapshot();
+            assert_true(bool(loaded && loaded->DataSource));
+            assert_true(loaded->DataSize() == snapshot.DataSize());
+            assert_int_equal(loaded->ReadDataRange(loaded->DataSize() - 1, byte), 1);
+            assert_int_equal(byte[0], 'd');
         }
-        TDiskState recovered(files.Name, 1);
-        const auto loaded = recovered.GetSnapshot();
-        assert_true(bool(loaded && loaded->DataSource));
-        assert_true(loaded->DataSize() == snapshot.DataSize());
-        assert_int_equal(loaded->ReadDataRange(loaded->DataSize() - 1, byte), 1);
-        assert_int_equal(byte[0], 'd');
     }
 }
 void test_snapshot_store_rejects_oversized_files_and_temp_symlinks(void**) {

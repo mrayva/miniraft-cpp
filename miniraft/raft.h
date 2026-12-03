@@ -838,10 +838,9 @@ public:
         // with range-readable capture (IStreamingSnapshotRsm) and source-backed
         // install (IStreamingSnapshotInstallRsm or snapshot generations).
         // TRaft and TRequestProcessor reject anything else. Incomplete and not
-        // for production: a follower in this mode receives and installs
-        // manifest transfers up to this limit, but TDurableState cannot yet
-        // reopen an image above MaxStreamedBytes, and capture is still bounded
-        // by MaxSnapshotImageBytes.
+        // for production: a follower in this mode receives, installs and
+        // reopens images up to this limit, but a leader still captures at
+        // most MaxSnapshotImageBytes, so nothing yet produces such an image.
         uint64_t MaxLargeSnapshotImageBytes = 0;
         // Optional deterministic crash-test hook for durable manifest cursor
         // publication. Leave empty in normal deployments.

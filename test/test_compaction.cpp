@@ -3794,6 +3794,20 @@ void test_large_mode_follower_accepts_manifest_above_streamed_maximum(void**) {
     assert_true(installed && (*installed)->Success && (*installed)->Installed);
     assert_int_equal(large->Application->LastAppliedIndex, snapshot.Index);
     assert_true(large->State->GetSnapshot()->DataSize() == payload->Size());
+
+    // The installed image survives a restart, backed by its file.
+    const auto installedTerm = large->State->SnapshotTerm;
+    large.reset();
+    TDurableState reopened((directory / "large" / "raft").string(), 2);
+    assert_int_equal(reopened.SnapshotIndex, snapshot.Index);
+    assert_int_equal(reopened.SnapshotTerm, installedTerm);
+    const auto recovered = reopened.GetSnapshot();
+    assert_non_null(recovered.get());
+    assert_true(recovered->DataSize() == payload->Size());
+    assert_true(bool(recovered->DataSource));
+    std::array<char, 1> last{};
+    assert_int_equal(recovered->ReadDataRange(payload->Size() - 1, last), 1);
+    assert_int_equal(last[0], 's');
 #endif
 }
 void test_idle_snapshot_transfer_discards_partial_image_and_restarts(void**) {

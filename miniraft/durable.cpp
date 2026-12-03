@@ -288,11 +288,14 @@ void RemoveOrphanedLogFiles(int directory, const std::string& stateFile,
 }
 class TReadOnlyMap final : public TSnapshotDataSource, public ISnapshotDataHeapUsage {
 public:
-    explicit TReadOnlyMap(int fd) {
+    // Mapped, not read: maxBytes bounds address space, not heap. Snapshot
+    // images pass the format ceiling (TSnapshot::MaxLargeBytes); the state
+    // file and log sidecars keep MaxStreamedBytes.
+    explicit TReadOnlyMap(int fd, uint64_t maxBytes = TSnapshot::MaxStreamedBytes) {
         struct stat info;
         Require(fstat(fd, &info) == 0, "stat durable state");
         if (!S_ISREG(info.st_mode) || info.st_size < 20 ||
-            uint64_t(info.st_size) > TSnapshot::MaxStreamedBytes || uint64_t(info.st_size) > SIZE_MAX)
+            uint64_t(info.st_size) > maxBytes || uint64_t(info.st_size) > SIZE_MAX)
             throw std::runtime_error("Invalid durable state file size/type");
         SizeBytes = size_t(info.st_size);
         Address = mmap(nullptr, SizeBytes, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -327,7 +330,7 @@ bool HasImage(int directory, const std::string& name, uint64_t bytes, const TSna
         Require(errno == ENOENT, "open external durable snapshot");
         return false;
     }
-    TReadOnlyMap map(file.Value);
+    TReadOnlyMap map(file.Value, TSnapshot::MaxLargeBytes);
     const auto image = map.Bytes();
     return image.size() == bytes && ComputeIdempotentPayloadDigest(std::string_view(
         reinterpret_cast<const char*>(image.data()), image.size())) == digest;
@@ -498,7 +501,7 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
             expectedBytes = Take(bytes, position, 8);
             for (auto& byte : expectedDigest) byte = Take(bytes, position, 1);
             if ((!SnapshotIndex && (expectedBytes || expectedDigest != TSnapshotDigest{})) ||
-                (SnapshotIndex && (!expectedBytes || expectedBytes > TSnapshot::MaxStreamedBytes)))
+                (SnapshotIndex && (!expectedBytes || expectedBytes > TSnapshot::MaxLargeBytes)))
                 throw std::runtime_error("Invalid durable snapshot identity");
         }
         if (externalLog) {
@@ -549,9 +552,9 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
                 snapshotFileName = alternateName;
             TFd snapshotFile(openat(Impl->Directory.Value, snapshotFileName.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
             Require(snapshotFile.Value >= 0, "open external durable snapshot");
-            auto snapshotMap = std::make_shared<TReadOnlyMap>(snapshotFile.Value);
+            auto snapshotMap = std::make_shared<TReadOnlyMap>(snapshotFile.Value, TSnapshot::MaxLargeBytes);
             const auto snapshotBytes = snapshotMap->Bytes();
-            if (snapshotBytes.size() > TSnapshot::MaxStreamedBytes)
+            if (snapshotBytes.size() > TSnapshot::MaxLargeBytes)
                 throw std::runtime_error("External durable snapshot exceeds size limit");
             const std::string_view image(reinterpret_cast<const char*>(snapshotBytes.data()), snapshotBytes.size());
             if (boundSnapshot && image.size() != expectedBytes)
@@ -1946,7 +1949,8 @@ TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(const std::string& legacyBa
             Require(stagedSnapshot.Value >= 0, "open staged migration snapshot");
             TFd existingSnapshot(openat(directory.Value, snapshotFile.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
             Require(existingSnapshot.Value >= 0, "open existing migration snapshot");
-            TReadOnlyMap stagedMap(stagedSnapshot.Value), existingMap(existingSnapshot.Value);
+            TReadOnlyMap stagedMap(stagedSnapshot.Value, TSnapshot::MaxLargeBytes),
+                existingMap(existingSnapshot.Value, TSnapshot::MaxLargeBytes);
             const auto stagedBytes = stagedMap.Bytes();
             const auto existingBytes = existingMap.Bytes();
             if (stagedBytes.size() != existingBytes.size() ||

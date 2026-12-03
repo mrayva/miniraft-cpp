@@ -402,8 +402,11 @@ public:
         if (file < 0) throw std::runtime_error("Cannot open Raft snapshot: " + path);
         try {
             struct stat info{};
+            // Mapped, not read, so the format ceiling applies. The non-Linux
+            // fallback below reads the file into memory and keeps
+            // MaxStreamedBytes.
             if (fstat(file, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 44 ||
-                uint64_t(info.st_size) > TSnapshot::MaxStreamedBytes || uint64_t(info.st_size) > SIZE_MAX)
+                uint64_t(info.st_size) > TSnapshot::MaxLargeBytes || uint64_t(info.st_size) > SIZE_MAX)
                 throw std::runtime_error("Invalid Raft snapshot file type or size: " + path);
             const auto size = size_t(info.st_size);
             void* mapping = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, file, 0);

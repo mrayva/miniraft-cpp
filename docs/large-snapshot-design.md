@@ -709,11 +709,26 @@ the large limit. The normal one refuses the first range; the large one
 receives and installs the image. Reverting either the range validation or
 the receive limit makes it fail.
 
-Open: `TDurableState` refuses to reopen the installed image ("Invalid
-durable snapshot identity") because `durable.cpp` still checks
-`MaxStreamedBytes`. Until that is fixed, a large-mode follower that installs
-an image above 256 MiB cannot restart, which is why the option is marked
-incomplete in `raft.h`.
+**Restart (2026-12-03).** `TDurableState` at first refused to reopen the
+installed image ("Invalid durable snapshot identity"). Both disk backends now
+accept snapshot images up to `TSnapshot::MaxLargeBytes`, since they map image
+files rather than read them:
+- in `durable.cpp`, the manifest's recorded size, the external image check,
+  and `TReadOnlyMap` for snapshot images (load, `HasImage`, migration). It
+  takes the bound as a parameter, so the state file and log sidecars keep
+  `MaxStreamedBytes`;
+- in `persist.cpp`, `TSnapshotGenerationMap`. Its non-Linux fallback reads
+  the image into memory and keeps `MaxStreamedBytes`.
+
+The receive test now reopens the follower's state and reads the last byte of
+the recovered 257 MiB image. `test_disk_backends_recover_versioned_large_snapshots`
+runs both backends at 128 MiB + 1 and at 257 MiB. Reverting either backend's
+change fails it.
+
+Still open: a leader captures at most `MaxSnapshotImageBytes`, so nothing yet
+produces an image above 256 MiB; and `compaction_certificate.cpp` still
+rejects a voter limit above `MaxStreamedBytes`, which matters once the
+barrier starts from the leader's large limit.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see
