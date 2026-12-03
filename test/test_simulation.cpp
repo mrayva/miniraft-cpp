@@ -281,6 +281,8 @@ struct TSimulation {
     // With SIM_ASYNC_STORAGE=1 publications complete at random later steps
     // and a crash loses those that have not.
     bool AsyncStorage = false;
+    // Nodes whose publications do not complete (targeted scenarios).
+    std::set<uint32_t> FrozenStorage;
     // Chance that a step completes some publication (SIM_ASYNC_COMPLETION_PERCENT).
     double AsyncCompletionChance = 0.05;
     // With SIM_PRIORITY=1 every node has an election priority from 1 to 3.
@@ -420,7 +422,7 @@ struct TSimulation {
     // "disk" and survives a crash.
     void Complete(uint32_t id) {
         auto& node = Nodes[id];
-        if (!node.Up || node.Completions.empty()) return;
+        if (!node.Up || node.Completions.empty() || FrozenStorage.contains(id)) return;
         const auto [ticket, index] = node.Completions.front();
         node.Completions.pop_front();
         node.Async->Durable = ticket;
@@ -437,7 +439,7 @@ struct TSimulation {
         if (!AsyncStorage) return;
         ScheduleCompletions();
         for (uint32_t id = 1; id <= NodeCount; ++id)
-            while (Nodes[id].Up && !Nodes[id].Completions.empty()) Complete(id);
+            while (Nodes[id].Up && !Nodes[id].Completions.empty() && !FrozenStorage.contains(id)) Complete(id);
     }
 
     void Start(uint32_t id) {
@@ -1288,6 +1290,86 @@ struct TSimulation {
         return true;
     }
 
+    // A candidate must not ask for votes before its new term and self-vote
+    // are durable. Voters 1,2,3: the leader hands leadership to voter A while
+    // A's storage is frozen and the third voter C is cut off; A starts an
+    // election in a new term; A then crashes and loses whatever was not
+    // durable, and C campaigns. Had A asked for votes early, it could have won
+    // that term, and after the crash vote for C in the same term: two leaders
+    // in one term. Returns whether A had started the election when it crashed.
+    bool CandidateCrashBeforeDurableVote() {
+        for (int i = 0; i < 400 && Checker.Failure.empty(); ++i) {
+            ++Step;
+            HealthyTick();
+            const auto leaders = Leaders();
+            if (leaders.size() == 1) {
+                const auto& state = *Nodes[leaders[0]].State;
+                if (state.LogTerm(Nodes[leaders[0]].Raft->GetVolatileState()->CommitIndex) == state.CurrentTerm &&
+                    Nodes[leaders[0]].Raft->GetVoterIds() == std::vector<uint32_t>{1, 2, 3})
+                    break;
+            }
+        }
+        const auto leaders = Leaders();
+        if (leaders.size() != 1 || Nodes[leaders[0]].Raft->GetVoterIds() != std::vector<uint32_t>{1, 2, 3})
+            return false;
+        const auto x = leaders[0];
+        std::vector<uint32_t> others;
+        for (uint32_t id : {1u, 2u, 3u}) if (id != x) others.push_back(id);
+        const auto a = others[Random(2)], c = a == others[0] ? others[1] : others[0];
+        const auto term = Nodes[x].State->CurrentTerm;
+        FrozenStorage.insert(a);
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (id != c) { Cut.insert({c, id}); Cut.insert({id, c}); }
+        Note("freeze n" + std::to_string(a) + "'s storage, cut off n" + std::to_string(c) +
+            ", n" + std::to_string(x) + " transfers leadership to n" + std::to_string(a));
+        try {
+            Nodes[x].Raft->TransferLeadership(a, Clock(x));
+        } catch (const std::exception&) {
+            FrozenStorage.erase(a);
+            return false;
+        }
+        // Wait for A's election, then give its vote requests time to be
+        // answered: with the gate they are held, so A cannot win.
+        bool started = false;
+        int since = 0;
+        for (int i = 0; i < 200 && Checker.Failure.empty(); ++i) {
+            ++Step;
+            HealthyTick();
+            started = started || (Nodes[a].State->CurrentTerm > term && Nodes[a].Async->Durable < Nodes[a].Async->Ticket);
+            if (started && (++since >= 20 || Nodes[a].Raft->CurrentStateName() == EState::LEADER)) break;
+        }
+        if (!started || Nodes[a].Async->Durable >= Nodes[a].Async->Ticket) { FrozenStorage.erase(a); return false; }
+        if (Nodes[a].Raft->CurrentStateName() == EState::LEADER) ++Stats["candidates that won before a durable vote"];
+        Note("crash n" + std::to_string(a) + " before its term " +
+            std::to_string(Nodes[a].State->CurrentTerm) + " is durable");
+        Stop(a);
+        RestoreDurableImage(a);
+        FrozenStorage.erase(a);
+        Restart(a);
+        // C campaigns with only A to answer: X stays cut off, and only C's
+        // timer runs, so A cannot campaign first. C needs A's vote in A's
+        // forgotten term.
+        Cut.clear();
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            if (id != x) { Cut.insert({x, id}); Cut.insert({id, x}); }
+        Note("n" + std::to_string(c) + " campaigns, n" + std::to_string(x) + " cut off");
+        for (int i = 0; i < 100 && Checker.Failure.empty() &&
+                Nodes[c].Raft->CurrentStateName() != EState::LEADER; ++i) {
+            ++Step;
+            Now += Tick;
+            CompleteAll();
+            Guard(c, "ProcessTimeout", [&] {
+                Nodes[c].Raft->ProcessTimeout(Clock(c));
+                Settle(Nodes[c]);
+            });
+            for (size_t j = 0; j < 4096 && !Network.empty(); ++j) Deliver(Random(Network.size()));
+            CheckInvariants();
+        }
+        Cut.clear();
+        for (int i = 0; i < 200 && Checker.Failure.empty(); ++i) { ++Step; HealthyTick(); }
+        return true;
+    }
+
     bool Run(uint64_t steps) {
         for (Step = 1; Step <= steps && Checker.Failure.empty(); ++Step) {
             RandomStep();
@@ -1398,6 +1480,40 @@ void test_deposed_leader_consistent_read(void**) {
 #endif
 }
 
+// A candidate crashing before its new term and self-vote are durable
+// (TSimulation::CandidateCrashBeforeDurableVote), with asynchronous storage.
+void test_candidate_crash_before_durable_vote(void**) {
+#ifdef __linux__
+    const auto seeds = EnvNumber("SIM_SCENARIO_SEEDS", 20);
+    const auto root = std::filesystem::temp_directory_path() / ("miniraft-candidate-crash-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const char* previous = std::getenv("SIM_ASYNC_STORAGE");
+    const std::string saved = previous ? previous : "";
+    setenv("SIM_ASYNC_STORAGE", "1", 1);
+    uint64_t reached = 0, failures = 0;
+    for (uint64_t seed = 1; seed <= seeds; ++seed) {
+        const auto dir = root / std::to_string(seed);
+        std::filesystem::create_directories(dir);
+        TSimulation simulation(seed, dir);
+        simulation.Clients = false;
+        simulation.Admin = false;
+        if (simulation.Checker.Failure.empty() && simulation.CandidateCrashBeforeDurableVote()) ++reached;
+        if (!simulation.Checker.Failure.empty() && !simulation.Checker.LivenessOnly) {
+            ++failures;
+            std::cerr << "CANDIDATE CRASH FAILURE " << simulation.Report();
+        }
+    }
+    if (previous) setenv("SIM_ASYNC_STORAGE", saved.c_str(), 1);
+    else unsetenv("SIM_ASYNC_STORAGE");
+    std::cerr << "candidate crashes before a durable vote: reached in " << reached << " of " << seeds <<
+        " seeds, " << failures << " failures\n";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    assert_int_equal(failures, 0);
+    assert_true(reached * 4 >= seeds);  // The scenario must stay reachable.
+#endif
+}
+
 // Leadership transfer with the old leader isolated in the middle of it
 // (TSimulation::IsolatedTransfer). SIM_SCENARIO_SEEDS and SIM_STEPS as above.
 void test_isolated_leadership_transfer(void**) {
@@ -1442,6 +1558,7 @@ int main() {
         cmocka_unit_test(test_randomized_cluster_simulation),
         cmocka_unit_test(test_deposed_leader_consistent_read),
         cmocka_unit_test(test_isolated_leadership_transfer),
+        cmocka_unit_test(test_candidate_crash_before_durable_vote),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

@@ -165,6 +165,22 @@ needs targeted scenarios. At 30% completions no gate removal was caught, so
 the default is 5%. CI runs 500 seeds of the mode with group commit and
 clients.
 
+Targeted scenario for the vote-request gate
+(`test_candidate_crash_before_durable_vote`): with voters 1,2,3, the leader
+hands leadership to voter A while A's storage is frozen and the third voter C
+is cut off; A starts an election; after its vote requests have had time to be
+answered, A crashes and loses its unsynced term and self-vote; then, with the
+old leader cut off, only C's timer runs. With the gate, A cannot win before
+its vote is durable. Without it, A wins the term, forgets voting in it, and
+votes for C in the same term: "two leaders in term 4", from the second seed
+on. The real code passes 200 of 200 seeds, every one reaching the crash.
+
+The snapshot-acknowledgement gate turns out not to protect safety: a snapshot
+holds only committed entries, so its index is at or below the leader's commit
+index and an acknowledgement never helps commit anything new; a follower that
+loses an acknowledged snapshot is found behind and sent it again. It stays as
+cheap defense in depth, which is why removing it is not caught.
+
 ## Open questions
 
 - Whether the I/O thread should also take snapshot capture and installation,
