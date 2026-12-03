@@ -5879,6 +5879,77 @@ void test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader(void*
     assert_int_equal(responses.back()->NextOffset, 8);
 }
 
+// A follower whose storage adopts snapshot payloads keeps a received
+// manifest transfer's staged payload as its own payload file: the same inode
+// (linked, not copied), with the staging name removed after installation.
+// The payload CRC, derived from the verified image checksum, matches the
+// payload, and the store recovers the snapshot from it.
+void test_follower_adopts_received_snapshot_payload(void**) {
+    TFiles files;
+    TKv source;
+    source.Write(source.Prepare(Command("adopt", std::string(60000, 'a'))), 1);
+    source.Write(source.Prepare(Command("second", std::string(60000, 'b'))), 2);
+    const TSnapshot snapshot{2, 1, {1, 2}, source.SaveSnapshot()};
+    const auto manifest = PrepareSnapshotTransferManifest(snapshot);
+    const auto staging = files.Directory / "staging";
+    std::filesystem::create_directory(staging);
+    TRaft::TLogLimits limits{.SnapshotStagingDirectory = staging.string(),
+        .SnapshotStagingNamespace = "adopt-test"};
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> responses;
+    auto peer = std::make_shared<TEndpoint>([&](auto message) {
+        if (auto response = message.template Maybe<TInstallSnapshotResponse>())
+            responses.push_back(response.Cast());
+    });
+    {
+        TDurableState::TOptions options;
+        options.AdoptSnapshotPayload = true;
+        auto state = std::make_shared<TDurableState>(files.Name, 2, options);
+        state->CurrentTerm = 3;
+        state->Commit();
+        TNodeDict peers{{1, peer}};
+        auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
+        auto app = std::make_shared<TApplication>();
+        TRequestProcessor processor(raft, app, peers);
+        uint64_t sequence = 1;
+        auto transfer = [&](TInstallSnapshotRangeRequest::EPhase phase, std::string_view bytes) {
+            for (uint64_t offset = 0; offset < bytes.size();) {
+                const auto count = size_t(std::min<uint64_t>(TInstallSnapshotRangeRequest::MaxChunkBytes,
+                    bytes.size() - offset));
+                raft->Process({}, RangeChunk(snapshot, manifest, phase, offset,
+                    bytes.substr(size_t(offset), count), sequence++));
+                assert_true(responses.back()->Success);
+                offset += count;
+            }
+        };
+        transfer(TInstallSnapshotRangeRequest::EPhase::Metadata, manifest.Metadata);
+        transfer(TInstallSnapshotRangeRequest::EPhase::Payload, snapshot.Data);
+        const auto staged = staging / "miniraft-incoming-v2-adopt-test-2.payload";
+        struct stat stagedInfo;
+        assert_int_equal(stat(staged.c_str(), &stagedInfo), 0);
+        std::string checksum(4, '\0');
+        for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
+        transfer(TInstallSnapshotRangeRequest::EPhase::Checksum, checksum);
+        assert_true(responses.back()->Installed);
+        assert_int_equal(app->Loads, 1);
+
+        const auto payloadFile = files.Name + ".durable.2.payload.2.1";
+        struct stat adoptedInfo;
+        assert_int_equal(stat(payloadFile.c_str(), &adoptedInfo), 0);
+        assert_true(adoptedInfo.st_ino == stagedInfo.st_ino);
+        assert_int_equal(adoptedInfo.st_size, snapshot.Data.size());
+        assert_false(std::filesystem::exists(staged));
+        assert_true(std::filesystem::file_size(files.Name + ".durable.2.snapshot.2.1") < 4096);
+        const auto installed = state->GetSnapshot();
+        assert_int_equal(SnapshotPayloadChecksum(*installed), NSnapshotCodec::Checksum(snapshot.Data));
+
+    }
+    TDurableState recovered(files.Name, 2);
+    assert_int_equal(recovered.SnapshotIndex, 2);
+    std::string payload(recovered.GetSnapshot()->DataSize(), '\0');
+    assert_int_equal(recovered.GetSnapshot()->ReadDataRange(0, std::span<char>(payload.data(), payload.size())),
+        payload.size());
+    assert_true(payload == snapshot.Data);
+}
 void test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart(void**) {
     TFiles files;
     TKv source;
@@ -7876,6 +7947,7 @@ int main() {
         cmocka_unit_test(test_snapshot_staging_namespaces_isolate_groups_sharing_directory),
         cmocka_unit_test(test_manifest_snapshot_transfer_resumes_after_receiver_restart),
         cmocka_unit_test(test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader),
+        cmocka_unit_test(test_follower_adopts_received_snapshot_payload),
         cmocka_unit_test(test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart),
         cmocka_unit_test(test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress),
         cmocka_unit_test(test_snapshot_waits_for_pending_transport_capabilities),

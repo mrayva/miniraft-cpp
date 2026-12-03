@@ -1147,10 +1147,36 @@ once. At 300 ms, seed 2100001 reached term 10, against 16 before adoption
 and 9 without `--large-image`. Startup verification is a CRC pass (about
 80 ms per 300 MiB) instead of SHA-256.
 
-Not yet adopted: images a follower receives by transfer. They are staged
-in `TIncomingSnapshotFile` (`raft.cpp`), which does not implement
-`ISnapshotDataFile`, so they are still copied into a sidecar with SHA-256.
-In the first run, n2, which received its snapshot, held a 460 MiB sidecar.
+**Received images are adopted too (2026-12-03).** After
+`DecodeSnapshotTransferManifest` verifies a manifest transfer's
+CRC(metadata, payload) against the manifest, the receiver wraps its staged
+file in `TVerifiedIncomingPayload` (`raft.cpp`). That source reports the
+file's descriptor and the payload CRC. CRC-32 is linear, so that CRC is
+`checksum ^ Crc32Combine(crc(metadata), 0, payload length)`, with no pass
+over the payload. A resumable transfer stages its payload under a name,
+and Linux cannot link a file whose last name is gone. So the early
+`DiscardIncomingSnapshot(true)` now keeps the staged payload's name until
+installation ends; the stage record is still removed. After a crash in
+between, the dormant-stage check removes the payload as one without a
+stage record.
+
+`test_follower_adopts_received_snapshot_payload` covers this. A durable
+follower receives a manifest transfer, and the test checks that:
+- its payload file is the staged file's inode;
+- the staging name is gone;
+- the sidecar is under 4 KiB;
+- the reported CRC matches the payload;
+- the store recovers the snapshot.
+
+Discarding the staged name early fails it on the inode check, because
+storage falls back to copying. A wrong derived CRC aborts an earlier
+large-mode test with "Snapshot checksum mismatch". In a `--netem
+--large-image 300` run (seed 2100001, pass), all five nodes held a payload
+file and a 60-byte sidecar, n3 included. The kv smoke helpers
+(`snapshot_boundary` in `test/smoke_kv_checkpoints.py` and
+`test/smoke_idempotent_kv_client.py`) now read MRFTD010. A follower that
+adopts its first received image made `test_learner_cli` wait forever on a
+manifest version they did not know.
 Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
 about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains

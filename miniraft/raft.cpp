@@ -25,6 +25,7 @@
 #include "messages.h"
 #include "timesource.h"
 #include "configuration.h"
+#include "snapshot_codec.h"
 
 static_assert(TSnapshot::MaxLargeBytes <= TAppendEntriesResponse::MaxEncodedSnapshotBytes,
     "A receiver must be able to advertise the large-image ceiling");
@@ -1497,10 +1498,12 @@ bool IncomingSnapshotPayloadHasSize(const std::string& directory, std::string_vi
 }
 
 void RemoveIncomingSnapshotStage(const std::string& directory, std::string_view nameSpace,
-        uint32_t id) noexcept {
+        uint32_t id, bool keepPayload = false) noexcept {
     bool removed = false;
-    for (const auto suffix : {".state.tmp", ".state", ".payload"})
+    for (const auto suffix : {".state.tmp", ".state", ".payload"}) {
+        if (keepPayload && std::string_view(suffix) == ".payload") continue;
         removed |= unlink(IncomingSnapshotStagePath(directory, nameSpace, id, suffix).c_str()) == 0;
+    }
     // Nothing removed, nothing to publish: callers probe on every tick (a
     // leader has no stage at all), and a directory sync each time cost two
     // fsyncs per transferred range. A stage that reappears after a crash is
@@ -1586,6 +1589,9 @@ public:
     }
 
     const char* Data() const { return Mapping; }
+#ifdef __linux__
+    int FileDescriptor() const { return Fd; }
+#endif
 
     void RetainStagingReservation(std::shared_ptr<void> reservation) noexcept {
         StagingReservation = std::move(reservation);
@@ -1627,6 +1633,33 @@ private:
 #ifdef __linux__
     int Fd = -1;
 #endif
+};
+
+// A received manifest-transfer payload after its image checksum verified:
+// the staged file is the whole payload, never written again, and its CRC is
+// known (ISnapshotDataChecksum, ISnapshotDataFile), so storage can link it
+// rather than copy and hash it, and encoding need not read it back.
+class TRaft::TVerifiedIncomingPayload final : public TSnapshotDataSource, public ISnapshotDataHeapUsage,
+        public ISnapshotDataChecksum, public ISnapshotDataFile {
+public:
+    TVerifiedIncomingPayload(std::shared_ptr<const TIncomingSnapshotFile> file, uint32_t checksum)
+        : File(std::move(file)), Crc(checksum) { }
+    uint64_t Size() const override { return File->Size(); }
+    uint64_t HeapBytes() const override { return File->HeapBytes(); }
+    size_t Read(uint64_t offset, std::span<char> destination) const override {
+        return File->Read(offset, destination);
+    }
+    uint32_t PayloadChecksum() const override { return Crc; }
+    int FileDescriptor() const override {
+#ifdef __linux__
+        return File->FileDescriptor();
+#else
+        return -1;
+#endif
+    }
+private:
+    std::shared_ptr<const TIncomingSnapshotFile> File;
+    uint32_t Crc;
 };
 
 class TRaft::TIncomingSnapshotMemoryPayload final : public TSnapshotDataSource, public ISnapshotDataHeapUsage {
@@ -2676,11 +2709,11 @@ bool TRaft::SupportsDurableSnapshotTransferResume() const noexcept {
 #endif
 }
 
-void TRaft::DiscardIncomingSnapshot() noexcept {
+void TRaft::DiscardIncomingSnapshot(bool keepStagedPayload) noexcept {
 #ifdef __linux__
     if (!LogLimits.SnapshotStagingDirectory.empty())
         RemoveIncomingSnapshotStage(LogLimits.SnapshotStagingDirectory,
-            LogLimits.SnapshotStagingNamespace, Id);
+            LogLimits.SnapshotStagingNamespace, Id, keepStagedPayload);
 #endif
     IncomingSnapshot.reset();
     DurableStageLastProgress.reset();
@@ -5841,6 +5874,14 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
             if (!incoming.File && manifest.PayloadBytes)
                 payload = std::make_shared<TIncomingSnapshotMemoryPayload>(std::move(incoming.Payload));
             snapshot = DecodeSnapshotTransferManifest(manifest, std::move(payload));
+            if (incoming.File && snapshot.DataSource == incoming.File) {
+                // Decoding verified CRC(metadata, payload) against the
+                // manifest. CRC-32 is linear, so the payload's own CRC is
+                // that checksum less the metadata's CRC shifted past it.
+                const auto payloadChecksum = manifest.Checksum ^ NSnapshotCodec::Crc32Combine(
+                    NSnapshotCodec::Checksum(manifest.Metadata), 0, manifest.PayloadBytes);
+                snapshot.DataSource = std::make_shared<TVerifiedIncomingPayload>(incoming.File, payloadChecksum);
+            }
             if (incoming.File)
                 incoming.File->RetainStagingReservation(std::move(incoming.PayloadReservation));
             else if (!SnapshotInstallBudget->TryResize(
@@ -5855,7 +5896,11 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
             if (sourceBackedInstall)
                 incoming.File->RetainStagingReservation(std::move(incoming.ReceiveReservation));
         }
-        DiscardIncomingSnapshot();
+        // The staged payload keeps its name until installation is over (the
+        // final DiscardIncomingSnapshot below, or the failure path): storage
+        // may link it. After a crash, the dormant-stage check removes it as a
+        // payload without a stage record.
+        DiscardIncomingSnapshot(true);
         auto inheritTrustedLineage = [&](const TConfigurationHistory& history) {
             if (snapshot.HasConfigurationMetadata() && history.IsJoint() &&
                 !history.PreviousVoters().empty() &&

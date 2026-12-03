@@ -1232,6 +1232,7 @@ private:
     std::unordered_map<uint32_t, bool> NegotiatedManifestRoutes;
     class TIncomingSnapshotFile;
     class TIncomingSnapshotMemoryPayload;
+    class TVerifiedIncomingPayload;
     struct TIncomingSnapshot {
         struct TMetadataContext {
             bool AllowFreshLearnerBootstrap;
@@ -1265,7 +1266,10 @@ private:
     std::shared_ptr<void> DormantSnapshotStageReservation;
     uint64_t DormantSnapshotStageReservationBytes = 0;
     enum class EIncomingSnapshotRestore { Missing, Invalid, OverBudget, Restored };
-    void DiscardIncomingSnapshot() noexcept;
+    // keepStagedPayload leaves a persistent staged payload's name in place
+    // (the stage record is still removed) until a later call: storage may
+    // link that file while installing it, which needs a name.
+    void DiscardIncomingSnapshot(bool keepStagedPayload = false) noexcept;
     void AccountDormantSnapshotStage(ITimeSource::Time now) noexcept;
     bool PersistIncomingSnapshot(bool force = false) noexcept;
     EIncomingSnapshotRestore RestoreIncomingSnapshot(ITimeSource::Time now,
