@@ -257,6 +257,26 @@ The snapshot image's digest is computed while it is written, so the manifest
 is serialized in Execute, from the prepared fields only. All durable tests
 pass unchanged.
 
+Phase 3, second step (2026-12-03): `TDurableState::TOptions::AsyncPublication`
+(off by default). A delegating constructor runs recovery synchronously, then
+starts one I/O thread. `Publish()` prepares the publication and advances the
+published counters at once (`ApplyCounters`), so the next mutation prepares on
+top of it, then queues it; the thread runs `ExecutePublication` and
+`RemoveReplacedFiles` in ticket order, then publishes the durable ticket and log
+index and calls the completion callback (`SetCompletionCallback`). Snapshot
+images and new log generations (suffix replacements) first drain the queue;
+the former are then written synchronously, the latter lower the durable index
+to the snapshot until written, since the entries it replaces may have been
+reported durable. The queue blocks mutations beyond `MaxQueuedBytes` (64 MiB)
+or `MaxQueuedPublications` (4096). The destructor drains the queue, then joins.
+`Flush()` now publishes only entries not yet prepared, so a caller waiting for
+durability does not queue empty publications. `MutationTicket()`,
+`DurableTicket()`, `PublishesAsynchronously()` and `DurableIndex()` report it.
+Not yet: coalescing (one publication at a time for now), `TRaftServer`
+integration, and the simulation's asynchronous mode on the real store.
+Tests: ticket order and reopening, durability reported only once written,
+draining at shutdown, and backpressure, also under ThreadSanitizer.
+
 ## Open questions
 
 - Whether a later phase should move snapshot publication to the I/O thread as

@@ -1,3 +1,8 @@
+#include <deque>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include "durable.h"
 #include "persist.h"
 #include "configuration.h"
@@ -330,6 +335,35 @@ bool HasImage(int directory, const std::string& name, uint64_t bytes, const TSna
 #endif
 }
 
+#ifdef __linux__
+struct TDurableState::TPublication {
+    // Snapshot image: written only when its file changes.
+    std::shared_ptr<const TSnapshot> Snapshot;  // What to persist (possibly metadata only).
+    std::string PreviousSnapshotFile, SnapshotFile;
+    bool WriteSnapshot = false;
+    uint64_t ImageBytes = 0;
+    TSnapshotDigest ImageDigest{};
+    // Log: a new generation (header and every record) or an append.
+    std::string PreviousLogFile;
+    bool RewriteLog = false, AppendLog = false;
+    uint64_t LogGeneration = 0;
+    uint64_t LogBytesBefore = 0;  // The file length an append expects.
+    std::string LogRecords;       // Bytes to write (with the header for a new generation).
+    uint64_t LogBytes = 0;
+    uint32_t LogChecksumState = 0;
+    // Manifest fields.
+    uint64_t CurrentTerm = 0, LogCount = 0, CommitIndex = 0, SnapshotIndex = 0, SnapshotTerm = 0;
+    uint32_t VotedFor = 0;
+    std::vector<uint32_t> Voters;
+    std::optional<TApplicationSnapshotGenerationReference> GenerationReference;
+    std::string Certificate;
+    // Asynchronous mode: the ticket, the log index durable once it is
+    // written, and its size for backpressure.
+    uint64_t Ticket = 0, DurableLastIndex = 0;
+    size_t Bytes = 0;
+};
+#endif
+
 struct TDurableState::TImpl {
     std::vector<TMessageHolder<TLogEntry>> Log;
     uint64_t LogGeneration = 0;
@@ -356,6 +390,18 @@ struct TDurableState::TImpl {
     std::string File, Temp;
 #ifdef __linux__
     TFd Directory, Lock;
+    // Asynchronous publication (TOptions::AsyncPublication).
+    bool Async = false;
+    size_t MaxQueuedBytes = 0, MaxQueuedPublications = 0;
+    mutable std::mutex QueueMutex;
+    std::condition_variable QueueChanged;
+    std::deque<TPublication> Queue;
+    size_t QueuedBytes = 0;
+    bool Executing = false, Stopping = false;
+    std::thread Publisher;
+    uint64_t NextTicket = 0;
+    std::atomic<uint64_t> Durable{0}, DurableLastIndex{0};
+    std::function<void(uint64_t)> OnDurable;
 #endif
     void Stage(EStage stage) { if (Hook) Hook(stage); }
 };
@@ -668,32 +714,130 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
 #endif
 }
 
-TDurableState::~TDurableState() = default;
+TDurableState::TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook,
+        TApplicationSnapshotGenerationResolver generationResolver)
+    : TDurableState(name, id, std::move(hook), std::move(generationResolver))
+{
+#ifdef __linux__
+    if (!options.AsyncPublication) return;
+    if (!options.MaxQueuedBytes || !options.MaxQueuedPublications)
+        throw std::invalid_argument("Durable publication queue limits must be positive");
+    // Recovery above ran synchronously: everything so far is on disk.
+    Impl->DurableLastIndex = LastLogIndex;
+    Impl->MaxQueuedBytes = options.MaxQueuedBytes;
+    Impl->MaxQueuedPublications = options.MaxQueuedPublications;
+    Impl->Async = true;
+    Impl->Publisher = std::thread([this] { PublisherLoop(); });
+#endif
+}
+
+TDurableState::~TDurableState()
+{
+#ifdef __linux__
+    if (Impl && Impl->Publisher.joinable()) {
+        {
+            std::lock_guard lock(Impl->QueueMutex);
+            Impl->Stopping = true;
+        }
+        Impl->QueueChanged.notify_all();
+        Impl->Publisher.join();  // It drains the queue first.
+    }
+#endif
+}
+
+uint64_t TDurableState::MutationTicket() const
+{
+#ifdef __linux__
+    return Impl->Async ? Impl->NextTicket : 0;
+#else
+    return 0;
+#endif
+}
+
+uint64_t TDurableState::DurableTicket() const
+{
+#ifdef __linux__
+    return Impl->Async ? Impl->Durable.load() : 0;
+#else
+    return 0;
+#endif
+}
+
+bool TDurableState::PublishesAsynchronously() const
+{
+#ifdef __linux__
+    return Impl->Async;
+#else
+    return false;
+#endif
+}
+
+void TDurableState::SetCompletionCallback(std::function<void(uint64_t)> callback)
+{
+#ifdef __linux__
+    std::lock_guard lock(Impl->QueueMutex);
+    Impl->OnDurable = std::move(callback);
+#else
+    (void)callback;
+#endif
+}
+
+void TDurableState::WaitDurable()
+{
+#ifdef __linux__
+    if (!Impl->Async) return;
+    std::unique_lock lock(Impl->QueueMutex);
+    Impl->QueueChanged.wait(lock, [&] { return Impl->Queue.empty() && !Impl->Executing; });
+#endif
+}
+
+size_t TDurableState::PendingPublications() const
+{
+#ifdef __linux__
+    std::lock_guard lock(Impl->QueueMutex);
+    return Impl->Queue.size() + (Impl->Executing ? 1 : 0);
+#else
+    return 0;
+#endif
+}
 
 #ifdef __linux__
-struct TDurableState::TPublication {
-    // Snapshot image: written only when its file changes.
-    std::shared_ptr<const TSnapshot> Snapshot;  // What to persist (possibly metadata only).
-    std::string PreviousSnapshotFile, SnapshotFile;
-    bool WriteSnapshot = false;
-    uint64_t ImageBytes = 0;
-    TSnapshotDigest ImageDigest{};
-    // Log: a new generation (header and every record) or an append.
-    std::string PreviousLogFile;
-    bool RewriteLog = false, AppendLog = false;
-    uint64_t LogGeneration = 0;
-    uint64_t LogBytesBefore = 0;  // The file length an append expects.
-    std::string LogRecords;       // Bytes to write (with the header for a new generation).
-    uint64_t LogBytes = 0;
-    uint32_t LogChecksumState = 0;
-    // Manifest fields.
-    uint64_t CurrentTerm = 0, LogCount = 0, CommitIndex = 0, SnapshotIndex = 0, SnapshotTerm = 0;
-    uint32_t VotedFor = 0;
-    std::vector<uint32_t> Voters;
-    std::optional<TApplicationSnapshotGenerationReference> GenerationReference;
-    std::string Certificate;
-};
+// The I/O thread: publications in ticket order. A failure is fatal, as for a
+// synchronous publication: the in-memory state no longer matches the disk.
+void TDurableState::PublisherLoop()
+{
+    for (;;) {
+        TPublication publication;
+        std::function<void(uint64_t)> onDurable;
+        {
+            std::unique_lock lock(Impl->QueueMutex);
+            Impl->QueueChanged.wait(lock, [&] { return Impl->Stopping || !Impl->Queue.empty(); });
+            if (Impl->Queue.empty()) return;  // Stopping, and drained.
+            publication = std::move(Impl->Queue.front());
+            Impl->Queue.pop_front();
+            Impl->Executing = true;
+            onDurable = Impl->OnDurable;
+        }
+        try {
+            ExecutePublication(publication);
+            RemoveReplacedFiles(publication);
+        } catch (const std::exception& error) {
+            std::cerr << "Fatal durable storage error: " << error.what() << '\n';
+            std::terminate();
+        } catch (...) { std::terminate(); }
+        Impl->DurableLastIndex = publication.DurableLastIndex;
+        Impl->Durable = publication.Ticket;
+        {
+            std::lock_guard lock(Impl->QueueMutex);
+            Impl->QueuedBytes -= publication.Bytes;
+            Impl->Executing = false;
+        }
+        Impl->QueueChanged.notify_all();
+        if (onDurable) onDurable(publication.Ticket);
+    }
+}
 #endif
+
 
 void TDurableState::Publish()
 {
@@ -701,8 +845,52 @@ void TDurableState::Publish()
     throw std::runtime_error("TDurableState currently requires Linux");
 #else
     auto publication = PreparePublication();
-    ExecutePublication(publication);
-    ApplyPublication(publication);
+    if (!Impl->Async) {
+        ExecutePublication(publication);
+        ApplyPublication(publication);
+        return;
+    }
+    publication.Ticket = ++Impl->NextTicket;
+    publication.DurableLastIndex = publication.SnapshotIndex + publication.LogCount;
+    if (publication.WriteSnapshot) {
+        // Snapshot images stay synchronous: drain the queue, then write.
+        WaitDurable();
+        ExecutePublication(publication);
+        ApplyPublication(publication);
+        Impl->DurableLastIndex = publication.DurableLastIndex;
+        Impl->Durable = publication.Ticket;
+        std::function<void(uint64_t)> onDurable;
+        {
+            std::lock_guard lock(Impl->QueueMutex);
+            onDurable = Impl->OnDurable;
+        }
+        if (onDurable) onDurable(publication.Ticket);
+        return;
+    }
+    if (publication.RewriteLog) {
+        // A new log generation (a suffix replacement): entries reported
+        // durable may be among those replaced. Drain the queue, so no earlier
+        // publication can raise the durable index again, then count nothing
+        // past the snapshot as durable until this one is written.
+        WaitDurable();
+        Impl->DurableLastIndex = std::min<uint64_t>(Impl->DurableLastIndex.load(), publication.SnapshotIndex);
+    }
+    // The next mutation prepares on top of this one.
+    ApplyCounters(publication);
+    publication.Bytes = publication.LogRecords.size() + publication.Certificate.size() + 4096;
+    {
+        std::unique_lock lock(Impl->QueueMutex);
+        // Backpressure: wait while the queue is full, unless it is empty (a
+        // single oversized publication still goes through).
+        Impl->QueueChanged.wait(lock, [&] {
+            return (Impl->Queue.empty() && !Impl->Executing) ||
+                (Impl->Queue.size() < Impl->MaxQueuedPublications &&
+                 Impl->QueuedBytes + publication.Bytes <= Impl->MaxQueuedBytes);
+        });
+        Impl->QueuedBytes += publication.Bytes;
+        Impl->Queue.push_back(std::move(publication));
+    }
+    Impl->QueueChanged.notify_all();
 #endif
 }
 
@@ -980,6 +1168,12 @@ void TDurableState::ExecutePublication(TPublication& publication) const
 
 void TDurableState::ApplyPublication(const TPublication& publication)
 {
+    ApplyCounters(publication);
+    RemoveReplacedFiles(publication);
+}
+
+void TDurableState::ApplyCounters(const TPublication& publication)
+{
     Impl->PublishedSnapshotFile = publication.SnapshotFile;
     Impl->ReplaceSnapshotImage = false;
     Impl->PublishedSnapshotBytes = publication.ImageBytes;
@@ -990,6 +1184,10 @@ void TDurableState::ApplyPublication(const TPublication& publication)
     Impl->LogChecksumState = publication.LogChecksumState;
     Impl->PublishedLogCount = publication.LogCount;
     Impl->ForceLogGeneration = false;
+}
+
+void TDurableState::RemoveReplacedFiles(const TPublication& publication) const
+{
     const auto& previousSnapshotFile = publication.PreviousSnapshotFile;
     if (!previousSnapshotFile.empty() && previousSnapshotFile != publication.SnapshotFile &&
         unlinkat(Impl->Directory.Value, previousSnapshotFile.c_str(), 0) == 0)
@@ -1024,12 +1222,17 @@ void TDurableState::AppendDeferred(TMessageHolder<TLogEntry> entry)
 
 uint64_t TDurableState::DurableIndex() const
 {
+#ifdef __linux__
+    if (Impl->Async) return std::min<uint64_t>(Impl->DurableLastIndex.load(), LastLogIndex);
+#endif
     return std::min<uint64_t>(SnapshotIndex + Impl->PublishedLogCount, LastLogIndex);
 }
 
 void TDurableState::Flush()
 {
-    if (DurableIndex() < LastLogIndex) Commit();
+    // Asynchronously, prepared entries are on their way: publish only what is
+    // not prepared yet, or a caller waiting for durability would spin.
+    if (SnapshotIndex + Impl->PublishedLogCount < LastLogIndex) Commit();
 }
 
 void TDurableState::Stage(TMessageHolder<TLogEntry> entry)

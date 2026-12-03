@@ -5,6 +5,9 @@
 #include <miniraft/snapshot_codec.h>
 #include "../examples/idempotent_kv_rsm.h"
 #include "../examples/kv_messages.h"
+#include <thread>
+#include <mutex>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
@@ -1032,6 +1035,100 @@ void test_publication_order(void**) {
     const std::vector<TStage> expected{TStage::TempCreated, TStage::PayloadStarted, TStage::Written,
                                       TStage::FileSynced, TStage::Renamed, TStage::DirectorySynced};
     assert_true(stages == expected);
+}
+
+// Asynchronous publication (TDurableState::TOptions::AsyncPublication):
+// tickets in order, completions in ticket order, everything durable once
+// waited for, and on disk after a reopen.
+void test_async_publication_completes_in_ticket_order(void**) {
+    TFiles files;
+    std::vector<uint64_t> completed;
+    std::mutex completedMutex;
+    {
+        TDurableState state(files.Name, 1, TDurableState::TOptions{.AsyncPublication = true});
+        assert_true(state.PublishesAsynchronously());
+        state.SetCompletionCallback([&](uint64_t ticket) {
+            std::lock_guard lock(completedMutex);
+            completed.push_back(ticket);
+        });
+        state.CurrentTerm = 2;
+        state.Commit();
+        for (int i = 0; i < 50; ++i) state.Append(Entry(2, "entry " + std::to_string(i)));
+        state.WaitDurable();
+        assert_int_equal(state.DurableTicket(), state.MutationTicket());
+        assert_int_equal(state.DurableIndex(), 50);
+        assert_int_equal(state.PendingPublications(), 0);
+    }
+    assert_true(std::is_sorted(completed.begin(), completed.end()));
+    assert_true(std::adjacent_find(completed.begin(), completed.end()) == completed.end());
+    assert_int_equal(completed.back(), 51);  // One commit, then 50 appends.
+    TDurableState reopened(files.Name, 1);
+    assert_int_equal(reopened.LastLogIndex, 50);
+    assert_true(Data(reopened, 1) == "entry 0");
+    assert_true(Data(reopened, 50) == "entry 49");
+}
+
+// Until the I/O thread has written a publication, its ticket and log index
+// are not reported durable.
+void test_async_publication_reports_durability_late(void**) {
+    TFiles files;
+    std::atomic<bool> hold{false};
+    TDurableState state(files.Name, 1, TDurableState::TOptions{.AsyncPublication = true}, [&](auto stage) {
+        if (stage == TStage::Written)
+            while (hold.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    });
+    state.CurrentTerm = 2;
+    state.Commit();
+    state.WaitDurable();
+    hold = true;
+    state.Append(Entry(2, "held"));
+    assert_int_equal(state.LastLogIndex, 1);
+    assert_true(state.DurableTicket() < state.MutationTicket());
+    assert_int_equal(state.DurableIndex(), 0);
+    hold = false;
+    state.WaitDurable();
+    assert_int_equal(state.DurableTicket(), state.MutationTicket());
+    assert_int_equal(state.DurableIndex(), 1);
+}
+
+// Destroying the store drains the queue: every prepared entry is on disk.
+void test_async_publication_drains_on_shutdown(void**) {
+    TFiles files;
+    {
+        TDurableState state(files.Name, 1, TDurableState::TOptions{.AsyncPublication = true});
+        state.CurrentTerm = 3;
+        state.Commit();
+        for (int i = 0; i < 200; ++i) state.Append(Entry(3, std::to_string(i)));
+    }
+    TDurableState reopened(files.Name, 1);
+    assert_int_equal(reopened.LastLogIndex, 200);
+    assert_true(Data(reopened, 200) == "199");
+}
+
+// A full queue blocks mutations: with room for one publication and a slow
+// disk, at most two are pending (one queued, one being written).
+void test_async_publication_applies_backpressure(void**) {
+    TFiles files;
+    TDurableState::TOptions options{.AsyncPublication = true, .MaxQueuedPublications = 1};
+    TDurableState state(files.Name, 1, options, [](auto stage) {
+        if (stage == TStage::Written) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    });
+    state.CurrentTerm = 2;
+    state.Commit();
+    state.WaitDurable();
+    const auto started = std::chrono::steady_clock::now();
+    size_t maxPending = 0;
+    for (int i = 0; i < 6; ++i) {
+        state.Append(Entry(2, std::to_string(i)));
+        maxPending = std::max(maxPending, state.PendingPublications());
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    assert_true(maxPending <= 2);
+    // Six publications of at least 20 ms each, at most two in flight when
+    // the loop ends: the appends waited for at least four.
+    assert_true(elapsed >= std::chrono::milliseconds(80));
+    state.WaitDurable();
+    assert_int_equal(state.DurableIndex(), 6);
 }
 
 void test_live_publication_failure_is_fatal(void**) {
@@ -2296,6 +2393,10 @@ int main() {
         cmocka_unit_test(test_in_memory_state_rejects_invalid_terms_before_mutation),
         cmocka_unit_test(test_follower_replaces_durable_suffix_in_one_publish),
         cmocka_unit_test(test_publication_order),
+        cmocka_unit_test(test_async_publication_completes_in_ticket_order),
+        cmocka_unit_test(test_async_publication_reports_durability_late),
+        cmocka_unit_test(test_async_publication_drains_on_shutdown),
+        cmocka_unit_test(test_async_publication_applies_backpressure),
         cmocka_unit_test(test_v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish),
         cmocka_unit_test(test_v4_inline_snapshot_recovers_and_upgrades_to_sidecar),
         cmocka_unit_test(test_v5_sidecar_is_bound_on_next_manifest_publication),

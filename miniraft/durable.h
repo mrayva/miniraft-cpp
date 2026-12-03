@@ -56,6 +56,29 @@ public:
     // immutable range-readable source matching the reference.
     TDurableState(const std::string& name, uint32_t id, THook hook = {},
         TApplicationSnapshotGenerationResolver generationResolver = {});
+    struct TOptions {
+        // Publish on a dedicated I/O thread (docs/storage-off-event-loop-design.md,
+        // phase 3): a mutation returns once its publication is prepared, and
+        // DurableTicket(), DurableIndex() and the completion callback report
+        // when it is on disk. Snapshot images are still written synchronously,
+        // after the queue drains. Recovery always runs synchronously.
+        bool AsyncPublication = false;
+        // A mutation blocks while the queue holds this much (backpressure).
+        size_t MaxQueuedBytes = size_t(64) << 20;
+        size_t MaxQueuedPublications = 4096;
+    };
+    TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook = {},
+        TApplicationSnapshotGenerationResolver generationResolver = {});
+    uint64_t MutationTicket() const override;
+    uint64_t DurableTicket() const override;
+    bool PublishesAsynchronously() const override;
+    // Called on the I/O thread after each publication, with its ticket, once it
+    // is durable. Set it before mutating the state.
+    void SetCompletionCallback(std::function<void(uint64_t ticket)> callback);
+    // Blocks until every queued publication is durable.
+    void WaitDurable();
+    // Publications queued or being written (for tests and diagnostics).
+    size_t PendingPublications() const;
     ~TDurableState() override;
     TDurableState(const TDurableState&) = delete;
     TDurableState& operator=(const TDurableState&) = delete;
@@ -149,5 +172,11 @@ private:
     TPublication PreparePublication() const;
     void ExecutePublication(TPublication& publication) const;
     void ApplyPublication(const TPublication& publication);
+    // ApplyPublication's two halves: the published counters, which advance as
+    // soon as a publication is prepared in asynchronous mode, and removing the
+    // files it replaced, once it is on disk.
+    void ApplyCounters(const TPublication& publication);
+    void RemoveReplacedFiles(const TPublication& publication) const;
+    void PublisherLoop();
     void Stage(TMessageHolder<TLogEntry> entry);
 };
