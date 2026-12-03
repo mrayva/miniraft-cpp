@@ -57,7 +57,10 @@ reports the InstallSnapshot traffic the proxies forwarded.
 --large-image MIB runs the servers in large-image mode (1 GiB limit, a staging
 directory each, compaction every 1000 entries) and, before the workload,
 writes MIB of 60 KB filler values to distinct keys outside the checked
-history, while n3 is down. n3 then restarts and must catch up from a snapshot
+history; n3 is down for all but the first 63 MiB, which let the leader mint
+a compaction certificate holding n3's large limit. Servers use a 3 s election
+timeout in this mode, since a large compaction blocks the Raft worker for
+seconds. n3 then restarts and must catch up from a snapshot
 image of about MIB over the proxies; the run fails if no complete transfer
 of an image above 256 MiB is seen within 300 s. MIB must exceed 256.
 
@@ -179,6 +182,8 @@ RANGE_WINDOWED = 1 << 1
 # shows whether it exercised snapshot transfer at all.
 SNAPSHOT_TRAFFIC = {"chunks": 0, "ranges": 0, "windowed": 0, "bytes": 0,
                     "largest_image": 0, "large_completed": 0}
+# Checksum ranges of images above 256 MiB, by the receiving server's port.
+LARGE_COMPLETED_TO = {}
 RANGE_SIZES_OFFSET = 48  # MetadataBytes, PayloadBytes (uint64 each).
 RANGE_PHASE_OFFSET = 76
 RANGE_PHASE_CHECKSUM = 3
@@ -188,7 +193,8 @@ STREAMED_MAX_BYTES = 256 * 2**20  # TSnapshot::MaxStreamedBytes.
 class FrameCounter:
     """Counts InstallSnapshot frames in one direction of a proxied stream."""
 
-    def __init__(self):
+    def __init__(self, target_port=None):
+        self.target_port = target_port
         self.buffer = bytearray()
         self.skip = 0
         self.broken = False
@@ -216,6 +222,7 @@ class FrameCounter:
                 SNAPSHOT_TRAFFIC["largest_image"] = max(SNAPSHOT_TRAFFIC["largest_image"], image)
                 if phase == RANGE_PHASE_CHECKSUM and image > STREAMED_MAX_BYTES:
                     SNAPSHOT_TRAFFIC["large_completed"] += 1
+                    LARGE_COMPLETED_TO[self.target_port] = LARGE_COMPLETED_TO.get(self.target_port, 0) + 1
                 SNAPSHOT_TRAFFIC["ranges"] += 1
                 SNAPSHOT_TRAFFIC["bytes"] += length
                 SNAPSHOT_TRAFFIC["windowed"] += bool(flags & RANGE_WINDOWED)
@@ -272,7 +279,7 @@ class Link:
                 for w in pair:
                     w.close()
 
-        await asyncio.gather(pipe(reader, up_writer, FrameCounter()), pipe(up_reader, writer))
+        await asyncio.gather(pipe(reader, up_writer, FrameCounter(self.target_port)), pipe(up_reader, writer))
         self.pairs.discard(pair)
 
     def set_cut(self, cut):
@@ -340,8 +347,32 @@ class Cluster:
                 # compaction replaces; compact less often so it stays current.
                 # A large image is captured in seconds; compact rarely.
                 "--snapshots", "2000" if self.torn_writes else "1000" if self.large_image else "50",
-                "--election-timeout-ms", "300",
+                # Compaction holds the Raft worker while it captures, and kv
+                # then exports a copy on the event loop: seconds for a 300 MiB
+                # image. At 300 ms every large compaction could cost an
+                # election, and each election ages the compaction certificate
+                # that lets the leader compact while n3 is down.
+                "--election-timeout-ms", "3000" if self.large_image else "300",
                 *(["--idempotent"] if self.idempotent else [])]
+
+    def leader_snapshot_bytes(self):
+        """Size of the current leader's newest durable snapshot image, or 0."""
+        leader = self.leader()
+        if leader is None:
+            return 0
+        directory = self.data_dir(leader)
+        best = 0
+        for name in os.listdir(directory):
+            parts = name.split(".snapshot.")
+            if len(parts) == 2 and parts[0].startswith("state.durable.") and \
+                    parts[1].replace(".", "").isdigit():
+                try:
+                    index = int(parts[1].split(".")[0])
+                    if index > best:
+                        best, size = index, os.path.getsize(os.path.join(directory, name))
+                except (OSError, ValueError):
+                    pass
+        return size if best else 0
 
     def staging_dir(self, i):
         directory = os.path.join(self.workdir, f"n{i}", "staging")
@@ -850,12 +881,13 @@ class Session:
         return None, float("inf"), None
 
 
-async def preload(cluster, total_bytes, log, workers=8):
-    """Writes about total_bytes of 60 KB values to distinct keys, outside the
-    checked history, through any running server."""
+async def preload(cluster, total_bytes, log, workers=8, first_key=0):
+    """Writes about total_bytes of 60 KB values to distinct keys from
+    fill{first_key}, outside the checked history, through any running server."""
     value = ("f" * 60000).encode()
     count = (total_bytes + len(value) - 1) // len(value)
-    next_key = 0
+    next_key = first_key
+    count += first_key
     written = 0
 
     async def worker(number):
@@ -887,8 +919,8 @@ async def preload(cluster, total_bytes, log, workers=8):
                     continue
                 if not error:
                     written += 1
-                    if written % 1000 == 0:
-                        log(f"preload: {written}/{count} values")
+                    if (first_key + written) % 1000 == 0:
+                        log(f"preload: {first_key + written}/{count} values")
                     break
                 await asyncio.sleep(0.05)  # No leader yet, or overloaded.
         if connection:
@@ -1279,19 +1311,44 @@ async def run(args):
         cluster.check_faketime()
     large_transfer_seconds = None
     if args.large_image:
-        # n3 misses the preload; the leader compacts past it meanwhile, so it
-        # must catch up from the large image.
+        # n3 misses most of the preload; the leader compacts past it
+        # meanwhile, so it must catch up from the large image. While n3 is
+        # down the leader compacts on a compaction certificate, which holds
+        # each voter's limit when it was minted: the first one, minted at
+        # startup, can hold n3's 128 MiB limit from before its connection
+        # negotiated manifests. So first write 1100 values with every server
+        # up: the leader compacts at 1000 and mints a certificate with n3's
+        # large-image limit.
+        began = time.monotonic()
+        warmup = 1100 * 60000
+        await preload(cluster, warmup, log)
+        await asyncio.sleep(3)  # The new certificate commits.
         cluster.kill(3)
+        loaded = warmup + await preload(cluster, args.large_image * 2**20 - warmup, log, first_key=1100)
+        # n3 receives the leader's newest snapshot, whose size depends on
+        # when the 1000-entry compactions ran. Keep writing until the
+        # leader's own snapshot exceeds 256 MiB.
+        next_key = (loaded + 59999) // 60000
+        # At most 1.5 times the target: a leader whose compactions stay
+        # deferred would otherwise be pushed past the 1 GiB image limit.
+        while (snapshot := cluster.leader_snapshot_bytes()) <= STREAMED_MAX_BYTES and \
+                time.monotonic() - began < 240 and loaded < args.large_image * 2**20 * 3 // 2:
+            loaded += await preload(cluster, 200 * 60000, log, first_key=next_key)
+            next_key += 200
+            await asyncio.sleep(1.5)  # kv checks for compaction every second.
+        log(f"preload: {loaded / 2**20:.0f} MiB in {time.monotonic() - began:.1f} s, "
+            f"n3 down after the first {warmup / 2**20:.0f} MiB; "
+            f"leader snapshot {snapshot / 2**20:.1f} MiB")
         began = time.monotonic()
-        loaded = await preload(cluster, args.large_image * 2**20, log)
-        log(f"preload: {loaded / 2**20:.0f} MiB in {time.monotonic() - began:.1f} s with n3 down")
-        began = time.monotonic()
+        # Other followers may have received large images during the preload;
+        # count only transfers to n3 from here on.
+        before = LARGE_COMPLETED_TO.get(cluster.ports[3], 0)
         cluster.start(3)
-        while not SNAPSHOT_TRAFFIC["large_completed"] and time.monotonic() - began < 300:
+        while LARGE_COMPLETED_TO.get(cluster.ports[3], 0) == before and time.monotonic() - began < 300:
             await asyncio.sleep(0.5)
-        if SNAPSHOT_TRAFFIC["large_completed"]:
+        if LARGE_COMPLETED_TO.get(cluster.ports[3], 0) > before:
             large_transfer_seconds = time.monotonic() - began
-            log(f"large image: n3 received {SNAPSHOT_TRAFFIC['largest_image'] / 2**20:.1f} MiB "
+            log(f"large image: n3 received an image of about {snapshot / 2**20:.1f} MiB "
                 f"in {large_transfer_seconds:.1f} s after restarting")
         else:
             log(f"large image: no complete transfer above 256 MiB within 300 s "

@@ -775,6 +775,53 @@ capture and streamed install by `MaxLargeBytes`, while `SaveSnapshot` and
 `kv_linearizability.py --large-image 300` replicates a 300 MiB image to a
 restarted node over real TCP in 2-5.5 s, and stays linearizable under faults
 (`docs/kv-linearizability.md`).
+
+`CompactShared` computes the voters' minimum limit before capturing. When the
+application's `SnapshotSizeUpperBound()` already exceeds it, compaction
+defers without capturing; otherwise the exact check on the encoded image
+still runs after capture. An application with no bound still captures once
+per refused attempt. `test_large_mode_leader_compacts_above_streamed_maximum`
+counts capture calls: none when a bounded application is refused, at least
+one when an unbounded one is.
+
+**Under netem (2026-12-03).** `--netem --large-image 300`, 60 s, seeds
+2100001, 2150001 and 2200001 (what a `netem-large-image` CI entry at offset
+2100000 would run):
+- 2100001 and 2150001 pass. n3 caught up from about 310 MiB in 3.5 s and
+  6.5 s.
+- 2200001 fails the catch-up check. n3 died advertising 128 MiB, so the
+  certificate that lets a new leader compact while n3 is down holds 128 MiB
+  for it. The barrier, meanwhile, caps the disconnected n3 at `MaxBytes`.
+  Compaction stalled at 124 MiB.
+
+The cause is the directional receive budget. A follower advertises its
+manifest receive limit only while its own connection to the leader has
+negotiated manifests (`OnAppendEntries`). A large compaction holds the Raft
+worker for seconds, connections drop and renegotiate, and whatever the
+follower last advertised is what the certificate keeps. Likewise the barrier
+caps any voter without a negotiated connection, including one that is down,
+at `MaxBytes`. Both are safe, since the log is kept and n3 replays it, but
+they keep a large-mode cluster from compacting while any voter is away.
+The CI entry is left out until this is resolved.
+
+Found on the way and fixed:
+- `TDurableState` could not reopen a log sidecar above 256 MiB, although
+  `Publish()` writes one up to `INT64_MAX`. A log grows that large whenever
+  compaction is deferred, in normal mode too, and every restart then
+  aborted. `TReadOnlyMap` now defaults to the writer's bound;
+  `test_tdurablestate_reopens_log_above_streamed_maximum`.
+- The deferral message names the image size, the limit, and where the limit
+  came from (a voter this term, its certificate entry, the barrier, or this
+  node's own limit).
+- The harness warms up 63 MiB with every server up before stopping n3, uses
+  a 3 s election timeout in this mode, restarts n3 only once the leader's
+  snapshot exceeds 256 MiB, counts only transfers to n3, and caps its
+  top-up at 1.5 times the target.
+
+Open: a leader's own certificate entry is
+`min(LocalSnapshotReceiveLimit(false), LocalSnapshotReceiveLimit(true))`,
+never above `MaxBytes`. Compaction also holds the Raft worker, and kv's
+checkpoint export then holds the event loop, for seconds at 300 MiB.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see

@@ -4885,32 +4885,48 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         if (rpc.Snapshot) pinnedGenerations.insert(rpc.Snapshot->Index);
     if (pinnedGenerations.size() >= TVolatileState::MaxPinnedSnapshotGenerations)
         throw TCompactionDeferred("Compaction deferred while snapshot transfers pin multiple generations");
-    auto captured = CaptureSnapshot(*this, *application, SnapshotInstallBudget,
-        LogLimits.SnapshotStagingBudget ? LogLimits.SnapshotStagingBudget : SnapshotInstallBudget,
-        LogLimits.SnapshotStagingDirectory, LocalSnapshotImageLimit());
-    auto snapshot = std::make_shared<const TSnapshot>(std::move(captured));
     uint64_t maxSnapshotBytes = LocalSnapshotImageLimit();
+    // Which limit applies, for the deferral message.
+    std::string limitSource = "this node's image limit";
     if (membershipReadiness.IsLeader) {
         const auto* certificate = UsableCompactionCertificate();
         for (auto voter : Voters) {
             if (voter == Id) continue;
             const auto facts = VoterCompactionFacts(voter, certificate);
-            maxSnapshotBytes = std::min(maxSnapshotBytes,
-                facts.Known ? facts.MaxSnapshotBytes : uint64_t(TSnapshot::LegacyMaxBytes));
+            const auto limit = facts.Known ? facts.MaxSnapshotBytes : uint64_t(TSnapshot::LegacyMaxBytes);
+            if (limit < maxSnapshotBytes) {
+                maxSnapshotBytes = limit;
+                limitSource = "voter " + std::to_string(voter) + (!facts.Known ? " (unknown, legacy limit)"
+                    : facts.Fresh ? " (this term)" : " (compaction certificate)");
+            }
         }
     } else if (membershipReadiness.RequiresLeaderAcknowledgementBarrier) {
         maxSnapshotBytes = VolatileState->CompactionSafeMaxSnapshotBytes;
+        limitSource = "the leader's configuration barrier";
     } else if (!membershipReadiness.IsActiveVoter) {
         // Learners have no all-voter certificate. Keep their locally compacted
         // image consumable by legacy voters if this node is later promoted.
         maxSnapshotBytes = TSnapshot::LegacyMaxBytes;
+        limitSource = "the learner legacy limit";
     }
+    const auto tooLarge = [&](uint64_t bytes) {
+        return TCompactionDeferred("Snapshot exceeds the maximum size accepted by an active voter: " +
+            std::to_string(bytes) + " bytes, limit " + std::to_string(maxSnapshotBytes) + " from " + limitSource);
+    };
+    // The image is at least its payload, so a payload bound above the voters'
+    // limit defers before capture rather than after writing the whole image.
+    if (const auto bound = application->SnapshotSizeUpperBound(); bound && *bound > maxSnapshotBytes)
+        throw tooLarge(*bound);
+    auto captured = CaptureSnapshot(*this, *application, SnapshotInstallBudget,
+        LogLimits.SnapshotStagingBudget ? LogLimits.SnapshotStagingBudget : SnapshotInstallBudget,
+        LogLimits.SnapshotStagingDirectory, LocalSnapshotImageLimit());
+    auto snapshot = std::make_shared<const TSnapshot>(std::move(captured));
     const auto encoding = EncodeLocalSnapshot(snapshot);
     // A wait, not an error: voters' limits rise again once they reconnect and
     // renegotiate (a peer briefly without manifest support certifies only
     // MaxBytes), or a voter with a smaller limit leaves the voter set.
     if (SnapshotEncodingSize(*encoding) > maxSnapshotBytes)
-        throw TCompactionDeferred("Snapshot exceeds the maximum size accepted by an active voter");
+        throw tooLarge(SnapshotEncodingSize(*encoding));
     if (snapshot->DataSource) {
         // Validate through the range-based installer when available. Legacy
         // application validators still receive a materialized payload.

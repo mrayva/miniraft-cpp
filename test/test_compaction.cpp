@@ -2564,9 +2564,21 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
     constexpr uint64_t MiB = 1 << 20, GiB = uint64_t(1) << 30;
     constexpr uint64_t imageBytes = 300 * MiB;
 
+    struct TCountingApplication final : TLargeSourceSnapshotApplication {
+        bool Bounded = true;
+        mutable int Captures = 0;
+        std::optional<uint64_t> SnapshotSizeUpperBound() const override {
+            return Bounded ? std::optional<uint64_t>(Bytes) : std::nullopt;
+        }
+        std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t index) const override {
+            ++Captures;
+            return TLargeSourceSnapshotApplication::OpenSnapshotSource(index);
+        }
+    };
+    int captures = 0;
     // Voters {1, 2} or {1} with 2 as a learner. Node 2's advertised limit is
     // peerLimit; it is in large-image mode only if that exceeds 256 MiB.
-    auto compact = [&](std::string name, bool peerIsVoter, uint64_t peerLimit) {
+    auto compact = [&](std::string name, bool peerIsVoter, uint64_t peerLimit, bool bounded = true) {
         std::filesystem::create_directories(directory / name / "staging");
         auto state = std::make_shared<TDurableState>((directory / name / "raft").string(), 1);
         state->BindVoters(peerIsVoter ? std::vector<uint32_t>{1, 2} : std::vector<uint32_t>{1});
@@ -2585,8 +2597,9 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
         auto raft = std::make_shared<TRaft>(state, 1,
             TNodeDict{{2, std::make_shared<TEndpoint>([](auto) { })}},
             peerIsVoter ? std::vector<uint32_t>{} : std::vector<uint32_t>{2}, limits);
-        auto application = std::make_shared<TLargeSourceSnapshotApplication>();
+        auto application = std::make_shared<TCountingApplication>();
         application->Bytes = imageBytes;
+        application->Bounded = bounded;
         application->LastAppliedIndex = 1;
         TRequestProcessor processor(raft, application, {});
         raft->Become(EState::LEADER);
@@ -2608,13 +2621,21 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
             failure = error.what();
             assert_int_equal(state->SnapshotIndex, 0);
         }
+        captures = application->Captures;
         return failure;
     };
 
     assert_false(compact("large-voter", true, GiB).has_value());
+    assert_true(captures > 0);
+    // The application's size bound defers before capture.
     const auto blocked = compact("normal-voter", true, TSnapshot::MaxStreamedBytes);
     assert_true(blocked.has_value());
     assert_true(blocked->find("maximum size accepted by an active voter") != std::string::npos);
+    assert_int_equal(captures, 0);
+    // Without a bound only the captured image shows it is too large.
+    const auto unbounded = compact("normal-voter-unbounded", true, TSnapshot::MaxStreamedBytes, false);
+    assert_true(unbounded.has_value());
+    assert_true(captures > 0);
     assert_false(compact("normal-learner", false, TSnapshot::MaxStreamedBytes).has_value());
 #endif
 }

@@ -673,6 +673,36 @@ void Wait(pid_t child, int expected) {
     assert_int_equal(WEXITSTATUS(status), expected);
 }
 
+// A log keeps growing while compaction is deferred (a voter is down, or its
+// size limit is too small). Publish() lets the log sidecar grow to the
+// platform offset limit, so reopening must accept a log above the 256 MiB
+// that once bounded every mapped file; a restarted node otherwise aborts.
+void test_tdurablestate_reopens_log_above_streamed_maximum(void**) {
+    TFiles files;
+    constexpr size_t entryBytes = 60000;
+    constexpr uint64_t entries = (uint64_t(TSnapshot::MaxStreamedBytes) + (16 << 20)) / entryBytes;
+    {
+        TDurableState state(files.Name, 1);
+        state.CurrentTerm = 1;
+        for (uint64_t i = 0; i < entries; ++i) {
+            auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + entryBytes);
+            entry->Term = 1;
+            memset(entry->Data, 'l', entryBytes);
+            state.Append(entry);
+        }
+        state.CommitIndex = entries;
+        state.Commit();
+    }
+    uint64_t logBytes = 0;
+    for (const auto& file : fs::directory_iterator(files.Directory))
+        if (file.path().filename().string().find(".log.") != std::string::npos)
+            logBytes = std::max<uint64_t>(logBytes, file.file_size());
+    assert_true(logBytes > TSnapshot::MaxStreamedBytes);
+    TDurableState reopened(files.Name, 1);
+    assert_int_equal(reopened.LastLogIndex, entries);
+    assert_int_equal(reopened.CommitIndex, entries);
+    assert_int_equal(reopened.LogTerm(entries), 1);
+}
 void test_crash_at_every_publication_boundary(void**) {
     for (auto operation : {EOperation::Append, EOperation::Truncate, EOperation::Vote, EOperation::Replace, EOperation::CommitIndex}) {
         for (auto stage : {TStage::TempCreated, TStage::PayloadStarted, TStage::Written, TStage::FileSynced,
@@ -2513,6 +2543,7 @@ int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_tdurablestate_staged_entries_publish_together),
         cmocka_unit_test(test_tdurablestate_crash_during_flush_keeps_complete_log),
+        cmocka_unit_test(test_tdurablestate_reopens_log_above_streamed_maximum),
         cmocka_unit_test(test_crash_at_every_publication_boundary),
         cmocka_unit_test(test_snapshot_install_crash_at_every_publication_boundary),
         cmocka_unit_test(test_crash_before_manifest_publication_discards_unpublished_log_changes),

@@ -289,9 +289,11 @@ void RemoveOrphanedLogFiles(int directory, const std::string& stateFile,
 class TReadOnlyMap final : public TSnapshotDataSource, public ISnapshotDataHeapUsage {
 public:
     // Mapped, not read: maxBytes bounds address space, not heap. Snapshot
-    // images pass the format ceiling (TSnapshot::MaxLargeBytes); the state
-    // file and log sidecars keep MaxStreamedBytes.
-    explicit TReadOnlyMap(int fd, uint64_t maxBytes = TSnapshot::MaxStreamedBytes) {
+    // images pass the format ceiling (TSnapshot::MaxLargeBytes). The state
+    // file and log sidecars default to the platform offset limit, which is
+    // what Publish() lets them grow to: a log that grows while compaction is
+    // deferred must still reopen after a restart.
+    explicit TReadOnlyMap(int fd, uint64_t maxBytes = uint64_t(INT64_MAX)) {
         struct stat info;
         Require(fstat(fd, &info) == 0, "stat durable state");
         if (!S_ISREG(info.st_mode) || info.st_size < 20 ||
