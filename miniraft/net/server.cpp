@@ -229,8 +229,14 @@ NNet::TVoidTask TRaftServer<TSocket>::FollowDurability() {
         if (Stopping) break;
         seen = DurableCompletions->load(std::memory_order_acquire);
         try {
-            const bool staged = co_await RunOnRaftWorker([this] {
-                Raft->ReleaseDurableMessages();
+            const auto now = CurrentTime();
+            const bool staged = co_await RunOnRaftWorker([this, now] {
+                // A candidate whose election term just became durable can win
+                // now (a sole voter has no votes to wait for), so it gets a
+                // tick rather than waiting for the timer. Others only release:
+                // a tick per completion slows a busy leader.
+                if (Raft->CurrentStateName() == EState::CANDIDATE) Raft->ProcessTimeout(now);
+                else Raft->ReleaseDurableMessages();
                 RequestProcessor->CheckStateChange();
                 ApplyCommitted();
                 RequestProcessor->ProcessWaiting();

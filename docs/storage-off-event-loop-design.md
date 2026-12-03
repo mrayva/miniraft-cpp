@@ -346,8 +346,8 @@ The numbers justify it. Before switching `--durable` (and
 
 1. **Simulation on the real store.** Done (2026-12-03), see below.
 2. **Nightly evidence.** The `async-storage` kv-faults mode has to pass on
-   several consecutive nightly runs, and the power-loss job should get an
-   `--async-storage` repeat as well.
+   several consecutive nightly runs. The power-loss job runs once a night with
+   `--async-storage` too (since 2026-12-03, seed offset 25000).
 3. **TLA+.** The per-server durable log from the verification plan, so the
    model covers messages sent only from durable state.
 4. **Switch the default in the KV example first**, keeping a `--sync-storage`
@@ -381,6 +381,26 @@ learner that already held the first ones then applied. A candidate now wins
 only once the store reports its election ticket durable
 (`TVolatileState::ElectionTicket`), and
 `test_sole_voter_leads_only_once_its_term_is_durable` checks it directly.
+
+### A sole voter's first write (2026-12-03)
+
+Since a candidate waits for its election term to be durable, an
+asynchronous sole voter became leader only at the timer tick after the
+completion. `FollowDurability` now gives a candidate a tick
+(`ProcessTimeout`) as soon as a completion arrives; other roles only release
+messages, because a tick on every completion cost a busy leader about 15% at
+128 clients (3,038–3,239 against 3,635–3,825 writes/s, p99 66 against 48 ms).
+`tools/bench/kv_write_bench.py --first-write 40` starts a single-node cluster
+(300 ms election timeout, so a 75 ms tick) 40 times per mode and times its first
+acknowledged write:
+
+| Storage | Before: mean / median ms | After: mean / median ms |
+| --- | ---: | ---: |
+| sync | 57 / 56 | 57 / 56 |
+| async | 113 / 113 | 52 / 51 |
+
+Throughput after the change matches the earlier measurement (128 x 1:
+3,818–3,891 writes/s; 1 x 100: 2,740–3,010).
 
 ## Open questions
 

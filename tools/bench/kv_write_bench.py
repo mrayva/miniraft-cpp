@@ -13,6 +13,11 @@ tmpfs).
 
 A shape is CLIENTSxIN_FLIGHT. --modes picks the storage: sync is --durable,
 async adds --async-storage (an I/O thread publishes durable state).
+
+--first-write N instead starts a single-node cluster N times per mode, with a
+300 ms election timeout, and reports how long the first write takes to be
+acknowledged after the server starts: mostly the election timeout, plus the
+time the sole voter needs to become leader and commit.
 """
 import argparse
 import asyncio
@@ -43,8 +48,8 @@ def free_ports(count):
 
 
 class Servers:
-    def __init__(self, binary, workdir, extra):
-        self.ports = dict(zip(range(1, NODES + 1), free_ports(NODES)))
+    def __init__(self, binary, workdir, extra, nodes=NODES):
+        self.ports = dict(zip(range(1, nodes + 1), free_ports(nodes)))
         self.workdir = workdir
         self.procs = {}
         nodes = []
@@ -161,6 +166,56 @@ def run(binary, workdir, mode, clients, in_flight, warmup, seconds):
     return len(latencies) / seconds, percentile(latencies, 0.5), percentile(latencies, 0.99), len(errors)
 
 
+def write_frame(cookie):
+    key = b"first"
+    return (struct.pack("<IIIIHH", 8, 24 + len(key) + len(VALUE), 1, cookie, len(key), len(VALUE))
+            + key + VALUE + bytes(4))
+
+
+async def first_write(port, started, deadline):
+    """Seconds from started until a write is acknowledged."""
+    cookie = 0
+    while time.monotonic() < deadline:
+        cookie += 1
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 1)
+        except (OSError, asyncio.TimeoutError):
+            await asyncio.sleep(0.002)
+            continue
+        try:
+            writer.write(write_frame(cookie))
+            await writer.drain()
+            _, length = struct.unpack("<II", await asyncio.wait_for(reader.readexactly(8), 5))
+            body = await reader.readexactly(length - 8)
+            _, got, error = struct.unpack("<QII", body[:16])
+            if got == cookie and not error:
+                return time.monotonic() - started
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+        await asyncio.sleep(0.002)
+    raise RuntimeError("no write acknowledged within the deadline")
+
+
+def run_first_write(binary, workdir, mode, repeats):
+    times = []
+    for repeat in range(repeats):
+        directory = os.path.join(workdir, f"first-{mode}-{repeat}")
+        shutil.rmtree(directory, ignore_errors=True)
+        os.makedirs(directory)
+        extra = ["--election-timeout-ms", "300", *(["--async-storage"] if mode == "async" else [])]
+        started = time.monotonic()
+        servers = Servers(binary, directory, extra, nodes=1)
+        try:
+            times.append(asyncio.run(first_write(servers.ports[1], started, started + 20)))
+        finally:
+            servers.stop()
+        shutil.rmtree(directory, ignore_errors=True)
+    times.sort()
+    return times
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", default=os.path.join(os.path.dirname(__file__), "../../build/examples/kv"))
@@ -170,8 +225,19 @@ def main():
     parser.add_argument("--warmup", type=float, default=2)
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--first-write", type=int, metavar="N",
+                        help="measure a single node's first acknowledged write N times per mode")
     args = parser.parse_args()
     binary = os.path.abspath(args.binary)
+    if args.first_write:
+        print("| Storage | Runs | Mean ms | Median ms | Min ms | Max ms |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: |")
+        for mode in args.modes.split(","):
+            times = run_first_write(binary, args.workdir, mode, args.first_write)
+            print(f"| {mode} | {len(times)} | {1000 * sum(times) / len(times):.0f} | "
+                  f"{1000 * times[len(times) // 2]:.0f} | {1000 * times[0]:.0f} | {1000 * times[-1]:.0f} |",
+                  flush=True)
+        return 0
     print("| Storage | Clients x in flight | Writes/s | p50 ms | p99 ms | Errors |")
     print("| --- | --- | ---: | ---: | ---: | ---: |")
     for shape in args.shapes.split(","):

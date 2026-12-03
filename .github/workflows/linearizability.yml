@@ -183,6 +183,21 @@ jobs:
       fail-fast: false
       matrix:
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
+        # Asynchronous publication (--async-storage) runs once per night,
+        # with its own seed offset.
+        storage: [sync, async]
+        exclude:
+          - storage: async
+            repeat: 2
+          - storage: async
+            repeat: 3
+        include:
+          - storage: sync
+            flags: ""
+            offset: 0
+          - storage: async
+            flags: --async-storage
+            offset: 25000
     env:
       LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
     steps:
@@ -204,31 +219,31 @@ jobs:
           cmake --build lazyfs/build --parallel 2
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - run: cmake --build build --target kv --parallel 2
-      - name: Power losses and torn writes of five durable KV servers on LazyFS (repeat ${{ matrix.repeat }})
+      - name: Power losses and torn writes of five durable KV servers on LazyFS (${{ matrix.storage }} storage, repeat ${{ matrix.repeat }})
         id: faults
         env:
           BASE_SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
           SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
         run: |
-          SEED=$((BASE_SEED + (${{ matrix.repeat }} - 1) * 50000))
+          SEED=$((BASE_SEED + ${{ matrix.offset }} + (${{ matrix.repeat }} - 1) * 50000))
           echo "SEED=$SEED" >> "$GITHUB_ENV"
           echo "SECONDS_LIMIT=$SECONDS_LIMIT" >> "$GITHUB_ENV"
-          echo "fault schedule seed: $SEED (power loss, torn writes, repeat ${{ matrix.repeat }})"
-          python3 tools/faults/kv_linearizability.py --binary build/examples/kv --power-loss --torn-writes \
+          echo "fault schedule seed: $SEED (power loss, torn writes, ${{ matrix.storage }} storage, repeat ${{ matrix.repeat }})"
+          python3 tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss --torn-writes \
             --lazyfs "$RUNNER_TEMP/lazyfs/lazyfs/build/lazyfs" \
             --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-power-loss"
       - name: Record the seed and result in the job summary
         if: always() && env.SEED != ''
         run: |
-          echo "kv-faults-power-loss repeat ${{ matrix.repeat }}: seed $SEED, ${{ steps.faults.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "kv-faults-power-loss ${{ matrix.storage }} repeat ${{ matrix.repeat }}: seed $SEED, ${{ steps.faults.outcome }}" >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.faults.outcome }}" = failure ]; then
-            echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv --power-loss --torn-writes --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss --torn-writes --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload server and LazyFS logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: kv-faults-power-loss-${{ matrix.repeat }}
+          name: kv-faults-power-loss-${{ matrix.storage }}-${{ matrix.repeat }}
           path: |
             ${{ runner.temp }}/kv-faults-power-loss/*/server.log
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs*.log
