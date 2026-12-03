@@ -501,6 +501,7 @@ void usage(const char* prog) {
         "[--persist|--durable [--sync-storage]] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
+        "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
         "[--compaction-certificate-max-term-age terms (0 disables)] "
         "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
@@ -735,6 +736,16 @@ int main(int argc, char** argv) {
                 std::cerr << "--snapshot-staging-dir requires one directory\n"; return 1;
             }
             logLimits.SnapshotStagingDirectory = argv[++i];
+        } else if (!strcmp(argv[i], "--large-snapshot-image-bytes")) {
+            char* end = nullptr;
+            const auto bytes = i + 1 < argc ? strtoull(argv[i + 1], &end, 10) : 0;
+            if (i + 1 >= argc || end == argv[i + 1] || *end ||
+                bytes <= TSnapshot::MaxStreamedBytes || bytes > TSnapshot::MaxLargeBytes) {
+                std::cerr << "--large-snapshot-image-bytes requires a size above "
+                    << TSnapshot::MaxStreamedBytes << " and at most " << TSnapshot::MaxLargeBytes << "\n";
+                return 1;
+            }
+            logLimits.MaxLargeSnapshotImageBytes = bytes; ++i;
         } else if (!strcmp(argv[i], "--snapshot-transfer-window")) {
             char* end = nullptr;
             const auto window = i + 1 < argc ? strtoul(argv[i + 1], &end, 10) : 0;
@@ -835,6 +846,17 @@ int main(int argc, char** argv) {
 #endif
     } else if (!logLimits.SnapshotStagingNamespace.empty()) {
         std::cerr << "--snapshot-staging-namespace requires --snapshot-staging-dir\n"; return 1;
+    }
+    if (logLimits.MaxLargeSnapshotImageBytes) {
+        // The idempotent RSM installs only from a materialized image.
+        if (logLimits.SnapshotStagingDirectory.empty() || idempotent) {
+            std::cerr << "--large-snapshot-image-bytes requires --snapshot-staging-dir and not --idempotent\n";
+            return 1;
+        }
+        // Room for one capture and one incoming transfer at the full limit;
+        // the default staging budget is MaxStreamedBytes.
+        logLimits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>(
+            2 * logLimits.MaxLargeSnapshotImageBytes);
     }
     if (certificateMaxTermAge) {
         if (!server) { std::cerr << "--compaction-certificate-max-term-age requires --server\n"; return 1; }

@@ -11,7 +11,8 @@ algorithm Porcupine uses.
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
         [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
-        [--netem] [--snapshot-transfer-window N] [--value-bytes N] [--workdir DIR] [--keep]
+        [--netem] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
+        [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
 library documents as possibly stale while two leaders overlap; it is there to
@@ -52,6 +53,13 @@ random stream, so the other faults keep their schedule.
 snapshot images grow to megabytes; the history keeps only the value tag.
 --snapshot-transfer-window N passes that option to every server. Each run
 reports the InstallSnapshot traffic the proxies forwarded.
+
+--large-image MIB runs the servers in large-image mode (1 GiB limit, a staging
+directory each, compaction every 1000 entries) and, before the workload,
+writes MIB of 60 KB filler values to distinct keys outside the checked
+history, while n3 is down. n3 then restarts and must catch up from a snapshot
+image of about MIB over the proxies; the run fails if no complete transfer
+of an image above 256 MiB is seen within 300 s. MIB must exceed 256.
 
 --idempotent runs the servers with --idempotent and writes through the KV
 example's idempotent protocol: each client owns a session (epoch 1), and a
@@ -169,7 +177,12 @@ RANGE_FLAGS_OFFSET = 84  # TMessageEx (32) + five uint64 + LeaderId, Phase, Mani
 RANGE_WINDOWED = 1 << 1
 # InstallSnapshot traffic the proxies forwarded between servers, so a run
 # shows whether it exercised snapshot transfer at all.
-SNAPSHOT_TRAFFIC = {"chunks": 0, "ranges": 0, "windowed": 0, "bytes": 0}
+SNAPSHOT_TRAFFIC = {"chunks": 0, "ranges": 0, "windowed": 0, "bytes": 0,
+                    "largest_image": 0, "large_completed": 0}
+RANGE_SIZES_OFFSET = 48  # MetadataBytes, PayloadBytes (uint64 each).
+RANGE_PHASE_OFFSET = 76
+RANGE_PHASE_CHECKSUM = 3
+STREAMED_MAX_BYTES = 256 * 2**20  # TSnapshot::MaxStreamedBytes.
 
 
 class FrameCounter:
@@ -197,6 +210,12 @@ class FrameCounter:
                 if len(self.buffer) < RANGE_FLAGS_OFFSET + 4:
                     return
                 flags, = struct.unpack_from("<I", self.buffer, RANGE_FLAGS_OFFSET)
+                metadata, payload = struct.unpack_from("<QQ", self.buffer, RANGE_SIZES_OFFSET)
+                phase, = struct.unpack_from("<I", self.buffer, RANGE_PHASE_OFFSET)
+                image = metadata + payload + 4
+                SNAPSHOT_TRAFFIC["largest_image"] = max(SNAPSHOT_TRAFFIC["largest_image"], image)
+                if phase == RANGE_PHASE_CHECKSUM and image > STREAMED_MAX_BYTES:
+                    SNAPSHOT_TRAFFIC["large_completed"] += 1
                 SNAPSHOT_TRAFFIC["ranges"] += 1
                 SNAPSHOT_TRAFFIC["bytes"] += length
                 SNAPSHOT_TRAFFIC["windowed"] += bool(flags & RANGE_WINDOWED)
@@ -271,6 +290,7 @@ class Cluster:
         self.torn_writes = False
         self.sync_storage = False  # Servers publish synchronously (--sync-storage).
         self.snapshot_window = None  # --snapshot-transfer-window for every server.
+        self.large_image = False  # Large-image mode (--large-image).
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
         self.faketime_checked = set()
@@ -314,10 +334,19 @@ class Cluster:
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
                 *(["--sync-storage"] if self.sync_storage else []),
                 *(["--snapshot-transfer-window", str(self.snapshot_window)] if self.snapshot_window else []),
+                *(["--snapshot-staging-dir", self.staging_dir(i), "--snapshot-staging-namespace", "kv",
+                   "--large-snapshot-image-bytes", str(2**30)] if self.large_image else []),
                 # Torn writes target the current log file, which each
                 # compaction replaces; compact less often so it stays current.
-                "--snapshots", "2000" if self.torn_writes else "50", "--election-timeout-ms", "300",
+                # A large image is captured in seconds; compact rarely.
+                "--snapshots", "2000" if self.torn_writes else "1000" if self.large_image else "50",
+                "--election-timeout-ms", "300",
                 *(["--idempotent"] if self.idempotent else [])]
+
+    def staging_dir(self, i):
+        directory = os.path.join(self.workdir, f"n{i}", "staging")
+        os.makedirs(directory, exist_ok=True)
+        return directory
 
     async def start_links(self):
         for link in self.links.values():
@@ -821,6 +850,54 @@ class Session:
         return None, float("inf"), None
 
 
+async def preload(cluster, total_bytes, log, workers=8):
+    """Writes about total_bytes of 60 KB values to distinct keys, outside the
+    checked history, through any running server."""
+    value = ("f" * 60000).encode()
+    count = (total_bytes + len(value) - 1) // len(value)
+    next_key = 0
+    written = 0
+
+    async def worker(number):
+        nonlocal next_key, written
+        rng = random.Random(number)
+        connection = None
+        while True:
+            if next_key >= count:
+                break
+            key = f"fill{next_key}".encode()
+            next_key += 1
+            while True:
+                if connection is None:
+                    node = rng.choice([i for i in cluster.active() if i not in cluster.expected_down])
+                    try:
+                        connection = await asyncio.wait_for(
+                            asyncio.open_connection("127.0.0.1", cluster.ports[node]), 1)
+                    except (OSError, asyncio.TimeoutError):
+                        await asyncio.sleep(0.1)
+                        continue
+                frame = (struct.pack("<IIIIHH", 8, 24 + len(key) + len(value), 1, 1, len(key), len(value))
+                         + key + value + bytes(4))
+                try:
+                    _, error, _ = await asyncio.wait_for(exchange(*connection, frame), 10)
+                except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+                    connection[1].close()
+                    connection = None
+                    await asyncio.sleep(0.1)
+                    continue
+                if not error:
+                    written += 1
+                    if written % 1000 == 0:
+                        log(f"preload: {written}/{count} values")
+                    break
+                await asyncio.sleep(0.05)  # No leader yet, or overloaded.
+        if connection:
+            connection[1].close()
+
+    await asyncio.gather(*(worker(n) for n in range(workers)))
+    return written * len(value)
+
+
 async def client(number, cluster, ops, stats, deadline, start, read_flags, idempotent=False):
     session = Session(random.Random(number * 104729 + 1)) if idempotent else None
     rng = random.Random(number * 7919)
@@ -1177,6 +1254,7 @@ async def run(args):
     cluster.torn_writes = args.torn_writes
     cluster.sync_storage = args.sync_storage
     cluster.snapshot_window = args.snapshot_transfer_window
+    cluster.large_image = bool(args.large_image)
     if args.clock_drift:
         args.clock_skew = True
         cluster.clock_drift = True
@@ -1199,6 +1277,25 @@ async def run(args):
     if cluster.clock_rates:
         log("clock rates: " + ", ".join(f"n{i} x{rate}" for i, rate in sorted(cluster.clock_rates.items())))
         cluster.check_faketime()
+    large_transfer_seconds = None
+    if args.large_image:
+        # n3 misses the preload; the leader compacts past it meanwhile, so it
+        # must catch up from the large image.
+        cluster.kill(3)
+        began = time.monotonic()
+        loaded = await preload(cluster, args.large_image * 2**20, log)
+        log(f"preload: {loaded / 2**20:.0f} MiB in {time.monotonic() - began:.1f} s with n3 down")
+        began = time.monotonic()
+        cluster.start(3)
+        while not SNAPSHOT_TRAFFIC["large_completed"] and time.monotonic() - began < 300:
+            await asyncio.sleep(0.5)
+        if SNAPSHOT_TRAFFIC["large_completed"]:
+            large_transfer_seconds = time.monotonic() - began
+            log(f"large image: n3 received {SNAPSHOT_TRAFFIC['largest_image'] / 2**20:.1f} MiB "
+                f"in {large_transfer_seconds:.1f} s after restarting")
+        else:
+            log(f"large image: no complete transfer above 256 MiB within 300 s "
+                f"(largest image seen {SNAPSHOT_TRAFFIC['largest_image'] / 2**20:.1f} MiB)")
 
     ops, stats = [], Stats()
     start = time.monotonic()
@@ -1417,6 +1514,11 @@ async def run(args):
     log(f"ops ok={stats.ok} info={stats.info} fail={stats.fail}; faults {stats.faults}")
     log("snapshot traffic between servers: {ranges} ranges ({windowed} windowed), {chunks} legacy chunks, "
         "{mib:.1f} MiB".format(mib=SNAPSHOT_TRAFFIC["bytes"] / 2**20, **SNAPSHOT_TRAFFIC))
+    if args.large_image:
+        log("large images: {large_completed} complete transfers above 256 MiB, largest image "
+            "{mib:.1f} MiB".format(mib=SNAPSHOT_TRAFFIC["largest_image"] / 2**20, **SNAPSHOT_TRAFFIC))
+        if large_transfer_seconds is None:
+            bad.append("<large-image transfer>")
     if args.idempotent:
         log(f"idempotent writes: {stats.retries} retries {stats.retry_reasons}, "
             f"{stats.info} unresolved, {len(stats.protocol_errors)} protocol errors")
@@ -1556,6 +1658,9 @@ def main():
     parser.add_argument("--value-bytes", type=int, default=0,
                         help="pad written values to this size (at most 60000), for snapshot "
                              "images of megabytes; not with --idempotent")
+    parser.add_argument("--large-image", type=int, default=0, metavar="MIB",
+                        help="large-image mode: preload this many MiB (above 256) with n3 down, "
+                             "then require n3 to catch up from that image; not with --idempotent")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")
@@ -1569,6 +1674,9 @@ def main():
             raise SystemExit("--value-bytes takes 1..60000 and cannot be combined with --idempotent")
         global VALUE_BYTES
         VALUE_BYTES = args.value_bytes
+    if args.large_image and (args.idempotent or args.large_image <= 256 or args.large_image > 900):
+        raise SystemExit("--large-image takes 257..900 MiB (the servers' limit is 1 GiB) "
+                         "and cannot be combined with --idempotent")
     if args.netem:
         if args.power_loss:
             raise SystemExit("--netem cannot be combined with --power-loss (FUSE mounts)")

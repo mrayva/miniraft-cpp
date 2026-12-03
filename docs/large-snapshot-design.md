@@ -752,8 +752,29 @@ image on a durable large-mode leader in three setups:
 Reverting the capture limit fails the test.
 `test_compaction_certificate_carries_large_voter_limits` round-trips a
 certificate with 1 GiB and `MaxLargeBytes` voter limits, and rejects
-`MaxLargeBytes + 1`. The barrier change in `LocalSnapshotSizeLimit` has no
-direct test yet.
+`MaxLargeBytes + 1`.
+`test_large_mode_follower_accepts_large_configuration_barrier` checks the
+barrier side: a large-mode follower accepts a barrier certifying 1 GiB, and a
+normal follower, or one whose large limit is smaller, rejects it. Reverting
+the `LocalSnapshotSizeLimit` change fails it.
+
+**End to end (2026-12-03).** The kv example takes
+`--large-snapshot-image-bytes N`, which needs the staging options and not
+`--idempotent`, and sets a staging budget of 2N. Two library changes came
+out of running it:
+- Large mode also accepts `IStreamingSnapshotWriterRsm` as capture. Large
+  mode requires a staging directory, so the writer's output goes to a
+  staging file, as a range source's would. `TStreamingKv` qualifies.
+- A compaction refused because a voter's limit is too small now throws
+  `TCompactionDeferred` instead of `std::logic_error`. A voter renegotiating
+  its connection briefly certifies only 128 MiB, so the refusal is a wait.
+
+The kv RSM itself had capped snapshots at 128 MiB. It now bounds writer
+capture and streamed install by `MaxLargeBytes`, while `SaveSnapshot` and
+`LoadSnapshot`, which materialize the image, keep `MaxBytes`.
+`kv_linearizability.py --large-image 300` replicates a 300 MiB image to a
+restarted node over real TCP in 2-5.5 s, and stays linearizable under faults
+(`docs/kv-linearizability.md`).
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see

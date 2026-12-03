@@ -2604,7 +2604,7 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
             const auto snapshot = raft->CompactShared();
             assert_true(snapshot->DataSize() == imageBytes);
             assert_int_equal(state->SnapshotIndex, 1);
-        } catch (const std::logic_error& error) {
+        } catch (const TCompactionDeferred& error) {
             failure = error.what();
             assert_int_equal(state->SnapshotIndex, 0);
         }
@@ -2616,6 +2616,69 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
     assert_true(blocked.has_value());
     assert_true(blocked->find("maximum size accepted by an active voter") != std::string::npos);
     assert_false(compact("normal-learner", false, TSnapshot::MaxStreamedBytes).has_value());
+#endif
+}
+// A leader's configuration barrier may certify more than MaxStreamedBytes once
+// every voter advertises it. A large-image mode follower accepts such a
+// barrier, and may then compact up to it; a normal follower rejects it.
+void test_large_mode_follower_accepts_large_configuration_barrier(void**) {
+#ifdef __linux__
+    char directoryTemplate[] = "/tmp/miniraft-large-barrier-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+    const std::filesystem::path directory = createdDirectory;
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+
+    // Returns whether node 2 accepted a barrier from leader 1 certifying limit.
+    auto barrier = [&](std::string name, uint64_t largeBytes, uint64_t limit) {
+        std::filesystem::create_directories(directory / name / "staging");
+        auto state = std::make_shared<TDurableState>((directory / name / "raft").string(), 2);
+        state->BindVoters({1, 2});
+        state->CurrentTerm = 3;
+        state->Commit();
+        TRaft::TLogLimits limits;
+        limits.SnapshotStagingDirectory = (directory / name / "staging").string();
+        limits.SnapshotStagingNamespace = "test-large-barrier";
+        limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>(2 * GiB);
+        limits.MaxLargeSnapshotImageBytes = largeBytes;
+        std::vector<TMessageHolder<TConfigurationBarrierResponse>> responses;
+        auto leader = std::make_shared<TEndpoint>([&](auto message) {
+            if (message->Type == uint32_t(EMessageType::CONFIGURATION_BARRIER_RESPONSE))
+                responses.push_back(message.template Cast<TConfigurationBarrierResponse>());
+        }, true);
+        auto raft = std::make_shared<TRaft>(state, 2, TNodeDict{{1, leader}}, std::vector<uint32_t>{}, limits);
+        auto application = std::make_shared<TLargeSourceSnapshotApplication>();
+        TRequestProcessor processor(raft, application, {});
+        const_cast<TVolatileState*>(raft->GetVolatileState())->LeaderId = 1;
+        auto request = NewHoldedMessage(
+            TMessageEx{.Src = 1, .Dst = 2, .Term = 3, .Seqno = 1},
+            TConfigurationBarrierRequest{
+                .LeaderId = 1,
+                .Padding = TAppendEntriesResponse::EncodeConfigurationBarrierSnapshotLimit(
+                    limit, TSnapshot::LegacyMaxBytes, true),
+                .ConfigurationIndex = 0,
+                .ConfigurationTerm = 0,
+            });
+        raft->Process({}, request);
+        const bool accepted = !responses.empty() && responses.back()->Accepted;
+        const auto readiness = raft->CheckCompactionMembershipReadiness();
+        assert_int_equal(readiness.HasLeaderAcknowledgementBarrier, accepted);
+        if (accepted)
+            assert_int_equal(raft->GetVolatileState()->CompactionSafeMaxSnapshotBytes, limit);
+        return accepted;
+    };
+
+    assert_true(barrier("large", 2 * GiB, GiB));
+    assert_false(barrier("large-too-small", 512 << 20, GiB));
+    assert_false(barrier("normal", 0, GiB));
+    assert_true(barrier("normal-default", 0, TSnapshot::MaxBytes)); // MaxSnapshotImageBytes default
 #endif
 }
 void test_learner_without_voter_size_certificate_keeps_legacy_compaction_limit(void**) {
@@ -6613,8 +6676,19 @@ void test_large_snapshot_mode_requires_file_backed_setup(void**) {
     // TRequestProcessor: range capture and source-backed install.
     rejects([&] {
         TRequestProcessor processor(newRaft(durableState(), largeLimits(64 * GiB)),
+            std::make_shared<TDummyRsm>(), {});
+    }, "file-backed application capture");
+    // TKv captures through a writer, which large mode stages to a file, but
+    // installs only from a materialized image.
+    rejects([&] {
+        TRequestProcessor processor(newRaft(durableState(), largeLimits(64 * GiB)),
             std::make_shared<TKv>(), {});
-    }, "range-readable application capture");
+    }, "source-backed application install");
+    // The kv example's streaming RSM: writer capture, streamed install.
+    {
+        TRequestProcessor processor(newRaft(durableState(), largeLimits(64 * GiB)),
+            std::make_shared<TStreamingKv>(), {});
+    }
     struct TCaptureOnlyRsm : TKv, IStreamingSnapshotRsm {
         std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t) const override { return {}; }
     };
@@ -7625,6 +7699,7 @@ int main() {
         cmocka_unit_test(test_stale_peer_capability_cannot_authorize_snapshot_or_barrier),
         cmocka_unit_test(test_single_voter_compacts_snapshot_above_legacy_limit),
         cmocka_unit_test(test_large_mode_leader_compacts_above_streamed_maximum),
+        cmocka_unit_test(test_large_mode_follower_accepts_large_configuration_barrier),
         cmocka_unit_test(test_learner_without_voter_size_certificate_keeps_legacy_compaction_limit),
         cmocka_unit_test(test_snapshot_history_encoding_is_negotiated_per_peer),
         cmocka_unit_test(test_large_mode_follower_accepts_manifest_above_streamed_maximum),

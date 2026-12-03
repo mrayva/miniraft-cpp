@@ -428,6 +428,25 @@ Two options make the runs exercise snapshot transfer:
   no write and fails the check.
 - `--snapshot-transfer-window N` passes the same option to every server
   (1 sends ranges one at a time; the servers' default is 128).
+- `--large-image MIB` (257 to 900; not with `--idempotent`) runs the servers
+  in large-image mode: `--large-snapshot-image-bytes` of 1 GiB, a staging
+  directory each, and compaction every 1000 entries rather than 50. Before
+  the workload, with n3 down, it writes MIB of 60 KB values to distinct
+  `fill` keys, outside the checked history. n3 then restarts behind the
+  leader's snapshot and must catch up from that image. The run fails unless
+  the proxies forward the checksum range of an image above 256 MiB within
+  300 s, and it reports how long that took.
+
+Results (2026-12-03, `--large-image 300 --seconds 30`, no netem): seeds 8
+and 9 pass, with 5375 and 5264 operations. The preload took 7-10 s. n3
+caught up from a 300.1 MiB image 2.0 s (seed 9) and 5.5 s (seed 8) after
+restarting. Later faults caused 8 and 9 complete transfers above 256 MiB
+(815 and 633 MiB of ranges, one legacy chunk in all). The first attempt
+found two problems, both fixed:
+- the kv example capped its own snapshots at 128 MiB;
+- a compaction refused for size was logged as a failed checkpoint. A voter
+  renegotiating its connection briefly certifies only 128 MiB, so the refusal
+  is now `TCompactionDeferred`. The two runs logged 24 such deferrals.
 
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks

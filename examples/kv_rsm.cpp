@@ -54,7 +54,7 @@ private:
 std::unordered_map<std::string, std::string> DecodeKvSnapshotSource(
         const TSnapshotDataSource& source, uint64_t index, uint64_t currentIndex) {
     if (!index || index > uint64_t(INT64_MAX) || index < currentIndex ||
-        source.Size() > TSnapshot::MaxBytes || source.Size() < 16)
+        source.Size() > TSnapshot::MaxLargeBytes || source.Size() < 16)
         throw std::runtime_error("Invalid KV snapshot progress/size");
 
     TSnapshotSourceReader reader(source);
@@ -152,10 +152,12 @@ TMessageHolder<TLogEntry> TKv::Prepare(TMessageHolder<TCommandRequest> command) 
     return entry;
 }
 
+// Bounded by the image format; Raft checks the result against the node's own
+// image limit, which in large-image mode exceeds TSnapshot::MaxBytes.
 std::optional<uint64_t> TKv::SnapshotSizeUpperBound() const {
     uint64_t encodedSize = 16; // magic[8] and entry count[8]
     const auto account = [&](size_t amount) {
-        if (amount > TSnapshot::MaxBytes - encodedSize)
+        if (amount > TSnapshot::MaxLargeBytes - encodedSize)
             throw std::runtime_error("KV snapshot exceeds size limit");
         encodedSize += amount;
     };
@@ -171,6 +173,10 @@ std::optional<uint64_t> TKv::SnapshotSizeUpperBound() const {
 
 std::string TKv::SaveSnapshot() const {
     using namespace NSnapshotCodec;
+    // A materialized image stays within the in-memory snapshot limit; larger
+    // images go through WriteSnapshot.
+    if (SnapshotSizeUpperBound().value() > TSnapshot::MaxBytes)
+        throw std::runtime_error("KV snapshot exceeds size limit");
     const auto encodedSize = size_t(SnapshotSizeUpperBound().value());
     std::vector<std::string_view> keys;
     keys.reserve(H.size());

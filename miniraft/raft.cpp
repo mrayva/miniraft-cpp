@@ -4906,8 +4906,11 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         maxSnapshotBytes = TSnapshot::LegacyMaxBytes;
     }
     const auto encoding = EncodeLocalSnapshot(snapshot);
+    // A wait, not an error: voters' limits rise again once they reconnect and
+    // renegotiate (a peer briefly without manifest support certifies only
+    // MaxBytes), or a voter with a smaller limit leaves the voter set.
     if (SnapshotEncodingSize(*encoding) > maxSnapshotBytes)
-        throw std::logic_error("Snapshot exceeds the maximum size accepted by an active voter");
+        throw TCompactionDeferred("Snapshot exceeds the maximum size accepted by an active voter");
     if (snapshot->DataSource) {
         // Validate through the range-based installer when available. Legacy
         // application validators still receive a materialized payload.
@@ -6220,9 +6223,12 @@ TRequestProcessor::TRequestProcessor(std::shared_ptr<TRaft> raft, std::shared_pt
                 throw std::invalid_argument("Retained idempotency log entries require an idempotent RSM");
     }
     if (Raft->LogLimits.MaxLargeSnapshotImageBytes) {
-        if (!dynamic_cast<IStreamingSnapshotRsm*>(Rsm.get()))
-            throw std::invalid_argument(
-                "Large snapshot images require range-readable application capture (IStreamingSnapshotRsm)");
+        // Large mode requires a staging directory, so a writer's output goes
+        // to a staging file rather than the heap, as a range source's does.
+        if (!dynamic_cast<IStreamingSnapshotRsm*>(Rsm.get()) &&
+            !dynamic_cast<IStreamingSnapshotWriterRsm*>(Rsm.get()))
+            throw std::invalid_argument("Large snapshot images require file-backed application capture "
+                "(IStreamingSnapshotRsm or IStreamingSnapshotWriterRsm)");
         if (!dynamic_cast<IStreamingSnapshotInstallRsm*>(Rsm.get()) &&
             !dynamic_cast<IApplicationSnapshotGenerationRsm*>(Rsm.get()))
             throw std::invalid_argument("Large snapshot images require source-backed application install "

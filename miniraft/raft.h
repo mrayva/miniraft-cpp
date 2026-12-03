@@ -835,7 +835,8 @@ public:
         // off. Otherwise it must exceed MaxStreamedBytes, stay within
         // TSnapshot::MaxLargeBytes, and needs a staging directory, a state
         // backend with ILargeSnapshotState (TDurableState), and an application
-        // with range-readable capture (IStreamingSnapshotRsm) and source-backed
+        // with file-backed capture (IStreamingSnapshotRsm, or
+        // IStreamingSnapshotWriterRsm writing to staging) and source-backed
         // install (IStreamingSnapshotInstallRsm or snapshot generations).
         // TRaft and TRequestProcessor reject anything else. A node in this mode
         // captures, receives, installs and reopens images up to this limit;
