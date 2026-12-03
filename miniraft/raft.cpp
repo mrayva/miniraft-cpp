@@ -2506,6 +2506,13 @@ TMessageHolder<TAppendEntriesRequest> TRaft::CreateAppendEntries(uint32_t nodeId
     std::vector<TMessageHolder<TLogEntry>> entries;
     for (auto i = prevIndex + 1; i <= lastIndex && entries.size() < limits.MaxEntries; ++i) {
         auto entry = State->Get(i);
+        // A configuration entry leaves the leader only once it is durable
+        // there. Otherwise a leader that crashed and lost it could leave
+        // followers holding it: their longer logs refuse the restarted
+        // leader's vote requests, and a stable successor that removes them
+        // stops them campaigning (the simulation's asynchronous storage,
+        // seed 1443). Other entries may go ahead of the leader's own write.
+        if (entry->Flags == TLogEntry::EConfiguration && i > State->DurableIndex()) break;
         ValidateMessageHeader(entry->Type, entry->Len, limits);
         if (entry->Len > limits.MaxBatchBytes - bytes) break;
         bytes += entry->Len;
@@ -3912,8 +3919,18 @@ uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
         const auto index = State->LastLogIndex + 1;
         std::vector<TMessageHolder<TLogEntry>> entries;
         entries.push_back(std::move(entry));
-        State->AppendBatchAndCommit(entries, index);
-        AdvanceCommitIndex(index);
+        if (State->PublishesAsynchronously()) {
+            // The only copy commits once it is durable: append without
+            // raising the stored commit index, which AdvanceCommitIndex would
+            // adopt, and let completions commit it (the simulation's
+            // asynchronous storage, seed 75).
+            State->AppendBatchAndCommit(entries, State->CommitIndex);
+            RecordUncommittedLogEntry(State->LastLogIndex, bytes);
+            AdvanceLeaderCommit();
+        } else {
+            State->AppendBatchAndCommit(entries, index);
+            AdvanceCommitIndex(index);
+        }
     } else {
         State->Append(std::move(entry));
         RecordUncommittedLogEntry(State->LastLogIndex, bytes);
@@ -3931,7 +3948,8 @@ bool TRaft::IsSoleVoter() const {
 void TRaft::FlushLog() {
     if (HasStagedEntries()) {
         // As in Append, one publication covers both for a single voter.
-        if (StateName == EState::LEADER && IsSoleVoter()) State->CommitIndex = State->LastLogIndex;
+        if (StateName == EState::LEADER && IsSoleVoter() && !State->PublishesAsynchronously())
+            State->CommitIndex = State->LastLogIndex;
         State->Flush();
     }
     if (StateName == EState::LEADER) AdvanceLeaderCommit();
@@ -4318,6 +4336,12 @@ void TRaft::SendWhenDurable(uint32_t to, TMessageHolder<TMessage> message) {
 
 void TRaft::ReleaseDurableMessages() {
     const auto durable = State->DurableTicket();
+    // A leader's own copy counts toward commit only once durable, so a
+    // completion can commit entries.
+    if (durable != LastReleasedDurableTicket) {
+        LastReleasedDurableTicket = durable;
+        if (StateName == EState::LEADER) AdvanceLeaderCommit();
+    }
     while (!DurableOutbox.empty() && DurableOutbox.front().Ticket <= durable) {
         auto message = std::move(DurableOutbox.front());
         DurableOutbox.pop_front();

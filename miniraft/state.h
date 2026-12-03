@@ -94,6 +94,8 @@ struct IState: TStateFields {
     // depends on durable state only once DurableTicket() reaches the ticket of
     // the state it reports. Stores that publish synchronously keep both 0.
     virtual uint64_t MutationTicket() const { return 0; }
+    // True for a store whose publications complete after the call returns.
+    virtual bool PublishesAsynchronously() const { return false; }
     virtual uint64_t DurableTicket() const { return MutationTicket(); }
     virtual void Flush() {}
     // True only when Commit() durably records CommitIndex and recovery restores

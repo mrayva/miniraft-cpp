@@ -1,6 +1,6 @@
 # Durable storage off the Raft worker: design
 
-Status: accepted design (2026-12-03); phase 1 implemented. NuRaft parity item from the
+Status: accepted design (2026-12-03); phases 1 and 2 implemented. NuRaft parity item from the
 [repository review](repository-review-2026-11-17.md): storage off the event
 loop and parallel log appending.
 
@@ -133,6 +133,37 @@ durability the test advances, and checks that a vote grant, a successful
 ticket is durable (it fails when every message is sent at once). The snapshot
 acknowledgement is gated but not yet covered; phase 2's simulator mode will
 exercise all four points.
+
+Phase 2 (2026-12-03): the simulation's `SIM_ASYNC_STORAGE=1` mode.
+`TAsyncDurableState` gives every mutation of `TDurableState` a ticket; each node
+gets a completion event for its newest ticket, with a copy of its files at
+that point, and the simulation delivers completions on a random 5% of steps
+(`SIM_ASYNC_COMPLETION_PERCENT`), every tick while converging. A crash with
+publications outstanding restores the copy taken at the last completion, so
+the restarted node loses what was not durable. Its `DurableIndex()` follows the
+durable ticket. It found three gaps, now fixed:
+- a sole voter committed its client entry before it was durable (`Append`
+  raised the stored commit index with the entry): with asynchronous
+  publication it now appends without raising it, records the entry as
+  uncommitted, and commits once completions report it durable
+  (`ReleaseDurableMessages` advances a leader's commit); seed 75;
+- that path first left a gap in the uncommitted-log accounting (seeds 4338
+  and 4409);
+- a leader that sent a configuration entry before writing it, then crashed
+  and lost it, left followers holding it: their longer logs refused the
+  restarted leader, and the stable successor they held stopped them
+  campaigning. A configuration entry now leaves the leader only once durable
+  there; other entries may still go first (seed 1443).
+
+Seeds 1-5000 then pass with asynchronous storage, alone and with group commit,
+clients and skewed clocks. Mutation checks at 5% completions: removing the
+gate on a successful `AppendEntries` response fails 155 of about 1,040 seeds,
+removing the vote-grant gate one of about 2,040; removing the gates on a
+candidate's vote requests or on snapshot acknowledgements is not caught in
+about 2,040 seeds each, since a loss needs a rare combination of crashes, and
+needs targeted scenarios. At 30% completions no gate removal was caught, so
+the default is 5%. CI runs 500 seeds of the mode with group commit and
+clients.
 
 ## Open questions
 

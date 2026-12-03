@@ -2713,6 +2713,7 @@ struct TDeferredState : TState {
             const std::vector<TMessageHolder<TLogEntry>>& entries, uint64_t commitIndex) override {
         TState::ReplaceSuffixAndAppendBatch(firstIndex, entries, commitIndex); ++Ticket;
     }
+    bool PublishesAsynchronously() const override { return true; }
     uint64_t MutationTicket() const override { return Ticket; }
     uint64_t DurableTicket() const override { return Durable; }
 };

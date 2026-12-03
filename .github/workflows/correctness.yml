@@ -40,6 +40,11 @@ jobs:
           SIM_CLIENTS=1 SIM_CLOCK_SKEW=1 SIM_GROUP_COMMIT=1 SIM_TRANSFERS=1 SIM_PRIORITY=1 SIM_ADMIN=1 \
             SIM_FIRST_SEED=$(( ${{ github.run_number }} * 1000 )) SIM_SEEDS=500 \
             build/core/test/test_simulation
+          # Storage whose publications complete later, with crashes that lose
+          # those not yet complete (docs/storage-off-event-loop-design.md).
+          SIM_ASYNC_STORAGE=1 SIM_GROUP_COMMIT=1 SIM_CLIENTS=1 \
+            SIM_FIRST_SEED=$(( ${{ github.run_number }} * 1000 )) SIM_SEEDS=500 \
+            build/core/test/test_simulation
   sanitizers:
     runs-on: ubuntu-latest
     steps:

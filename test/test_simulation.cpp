@@ -185,8 +185,58 @@ struct TClient : INode {
     void Drain() override { }
 };
 
+// TDurableState with publications that complete later (SIM_ASYNC_STORAGE=1,
+// docs/storage-off-event-loop-design.md): every mutation gets a ticket, and
+// the simulation decides when tickets are durable. DurableIndex() follows the
+// durable ticket, so a leader counts its own copy only once it is durable.
+struct TAsyncDurableState : TDurableState {
+    using TDurableState::TDurableState;
+    uint64_t Ticket = 0, Durable = 0, DurableLogIndex = 0;
+    void Bump() { ++Ticket; }
+    void RemoveLast() override { TDurableState::RemoveLast(); Bump(); }
+    void Append(TMessageHolder<TLogEntry> entry) override { TDurableState::Append(std::move(entry)); Bump(); }
+    void AppendBatch(const std::vector<TMessageHolder<TLogEntry>>& entries) override {
+        TDurableState::AppendBatch(entries); Bump();
+    }
+    void AppendBatchAndCommit(const std::vector<TMessageHolder<TLogEntry>>& entries, uint64_t commitIndex) override {
+        TDurableState::AppendBatchAndCommit(entries, commitIndex); Bump();
+    }
+    void ReplaceSuffixAndAppendBatch(uint64_t firstIndex, const std::vector<TMessageHolder<TLogEntry>>& entries,
+            uint64_t commitIndex) override {
+        TDurableState::ReplaceSuffixAndAppendBatch(firstIndex, entries, commitIndex); Bump();
+    }
+    void Commit() override { TDurableState::Commit(); Bump(); }
+    void Flush() override { TDurableState::Flush(); Bump(); }
+    void InstallSnapshot(const TSnapshot& snapshot) override { TDurableState::InstallSnapshot(snapshot); Bump(); }
+    void InstallRaftSnapshot(const TSnapshot& snapshot, const TRaftInstallSnapshotPermit& permit) override {
+        TDurableState::InstallRaftSnapshot(snapshot, permit); Bump();
+    }
+    void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot, const TRaftInstallSnapshotPermit& permit) override {
+        TDurableState::InstallRaftSnapshot(std::move(snapshot), permit); Bump();
+    }
+    void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot, const TRaftInstallSnapshotPermit& permit,
+            std::optional<TApplicationSnapshotGenerationReference> generation) override {
+        TDurableState::InstallRaftSnapshot(std::move(snapshot), permit, std::move(generation)); Bump();
+    }
+    void InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot, const TRaftInstallSnapshotPermit& permit,
+            std::optional<TApplicationSnapshotGenerationReference> generation,
+            std::optional<TSnapshotCompactionCertificate> certificate) override {
+        TDurableState::InstallRaftSnapshot(std::move(snapshot), permit, std::move(generation), std::move(certificate));
+        Bump();
+    }
+    void BindVoters(const std::vector<uint32_t>& voters) override { TDurableState::BindVoters(voters); Bump(); }
+    bool PublishesAsynchronously() const override { return true; }
+    uint64_t MutationTicket() const override { return Ticket; }
+    uint64_t DurableTicket() const override { return Durable; }
+    uint64_t DurableIndex() const override { return std::min(TDurableState::DurableIndex(), DurableLogIndex); }
+    uint64_t PublishedIndex() const { return TDurableState::DurableIndex(); }
+};
+
 struct TSimNode {
     std::shared_ptr<TDurableState> State;
+    std::shared_ptr<TAsyncDurableState> Async;  // The same state, with SIM_ASYNC_STORAGE=1.
+    // A completion scheduled for this ticket, with the log index it covers.
+    std::deque<std::pair<uint64_t, uint64_t>> Completions;
     std::shared_ptr<TRaft> Raft;
     std::shared_ptr<TCheckRsm> Rsm;
     std::shared_ptr<TRequestProcessor> Processor;
@@ -228,6 +278,11 @@ struct TSimulation {
     // (TCommandRequest::EMembership) and leaders follow committed targets.
     bool Admin = false;
     std::set<uint32_t> AdminCookies;
+    // With SIM_ASYNC_STORAGE=1 publications complete at random later steps
+    // and a crash loses those that have not.
+    bool AsyncStorage = false;
+    // Chance that a step completes some publication (SIM_ASYNC_COMPLETION_PERCENT).
+    double AsyncCompletionChance = 0.05;
     // With SIM_PRIORITY=1 every node has an election priority from 1 to 3.
     std::map<uint32_t, uint32_t> Priorities;
     struct TRequest {
@@ -251,6 +306,8 @@ struct TSimulation {
         , Clients(EnvNumber("SIM_CLIENTS", 0) != 0)
         , Transfers(EnvNumber("SIM_TRANSFERS", 0) != 0)
         , Admin(EnvNumber("SIM_ADMIN", 0) != 0)
+        , AsyncStorage(EnvNumber("SIM_ASYNC_STORAGE", 0) != 0)
+        , AsyncCompletionChance(double(EnvNumber("SIM_ASYNC_COMPLETION_PERCENT", 5)) / 100)
     {
         Client = std::make_shared<TClient>();
         Client->Simulation = this;
@@ -318,15 +375,93 @@ struct TSimulation {
         return limits;
     }
 
+    // A node's durable files (not its lock), and copies of them: one per
+    // scheduled completion, promoted to the durable image when it completes.
+    std::vector<std::filesystem::path> NodeFiles(uint32_t id) const {
+        std::vector<std::filesystem::path> files;
+        const auto prefix = "raft.durable." + std::to_string(id);
+        for (const auto& entry : std::filesystem::directory_iterator(Dir)) {
+            const auto name = entry.path().filename().string();
+            const bool ofNode = name.rfind(prefix, 0) == 0 &&
+                (name.size() == prefix.size() || name[prefix.size()] == '.');
+            const bool lock = name.size() >= 5 && name.compare(name.size() - 5, 5, ".lock") == 0;
+            if (entry.is_regular_file() && ofNode && !lock) files.push_back(entry.path());
+        }
+        return files;
+    }
+    std::filesystem::path Image(uint32_t id, const std::string& name) const {
+        return Dir / ("image-" + std::to_string(id) + "-" + name);
+    }
+    void CopyFilesTo(uint32_t id, const std::filesystem::path& image) {
+        std::filesystem::remove_all(image);
+        std::filesystem::create_directories(image);
+        for (const auto& file : NodeFiles(id)) std::filesystem::copy_file(file, image / file.filename());
+    }
+    void RestoreDurableImage(uint32_t id) {
+        for (const auto& file : NodeFiles(id)) std::filesystem::remove(file);
+        for (const auto& entry : std::filesystem::directory_iterator(Image(id, "durable")))
+            std::filesystem::copy_file(entry.path(), Dir / entry.path().filename());
+    }
+
+    // Schedule a completion for each node's newest ticket.
+    void ScheduleCompletions() {
+        if (!AsyncStorage) return;
+        for (uint32_t id = 1; id <= NodeCount; ++id) {
+            auto& node = Nodes[id];
+            if (!node.Up) continue;
+            const auto scheduled = node.Completions.empty() ? node.Async->Durable : node.Completions.back().first;
+            if (node.Async->Ticket > scheduled) {
+                node.Completions.emplace_back(node.Async->Ticket, node.Async->PublishedIndex());
+                CopyFilesTo(id, Image(id, std::to_string(node.Async->Ticket)));
+            }
+        }
+    }
+    // Complete a node's oldest pending publication: what it covers is now on
+    // "disk" and survives a crash.
+    void Complete(uint32_t id) {
+        auto& node = Nodes[id];
+        if (!node.Up || node.Completions.empty()) return;
+        const auto [ticket, index] = node.Completions.front();
+        node.Completions.pop_front();
+        node.Async->Durable = ticket;
+        node.Async->DurableLogIndex = index;
+        std::filesystem::remove_all(Image(id, "durable"));
+        std::filesystem::rename(Image(id, std::to_string(ticket)), Image(id, "durable"));
+        ++Stats["publications completed"];
+        Guard(id, "ReleaseDurableMessages", [&] {
+            node.Raft->ReleaseDurableMessages();
+            Settle(node);
+        });
+    }
+    void CompleteAll() {
+        if (!AsyncStorage) return;
+        ScheduleCompletions();
+        for (uint32_t id = 1; id <= NodeCount; ++id)
+            while (Nodes[id].Up && !Nodes[id].Completions.empty()) Complete(id);
+    }
+
     void Start(uint32_t id) {
         auto& node = Nodes[id];
-        node.State = std::make_shared<TDurableState>((Dir / "raft").string(), id);
+        if (AsyncStorage) {
+            node.Async = std::make_shared<TAsyncDurableState>((Dir / "raft").string(), id);
+            node.State = node.Async;
+            node.Async->DurableLogIndex = node.Async->LastLogIndex;
+            node.Completions.clear();
+        } else {
+            node.State = std::make_shared<TDurableState>((Dir / "raft").string(), id);
+        }
         auto peers = Peers(id);
         node.Raft = std::make_shared<TRaft>(node.State, id, peers, std::vector<uint32_t>{4, 5}, Limits());
         node.Rsm = std::make_shared<TCheckRsm>(Checker, id);
         node.Processor = std::make_shared<TRequestProcessor>(node.Raft, node.Rsm, peers);
         node.Up = true;
         node.CheckedCommit = node.State->SnapshotIndex;
+        if (AsyncStorage) {
+            // What it recovered is on disk; so is anything Raft wrote while starting.
+            node.Async->Durable = node.Async->Ticket;
+            node.Async->DurableLogIndex = node.Async->PublishedIndex();
+            CopyFilesTo(id, Image(id, "durable"));
+        }
     }
 
     void Stop(uint32_t id) {
@@ -336,6 +471,10 @@ struct TSimulation {
         node.Raft.reset();
         node.Rsm.reset();
         node.State.reset();
+        node.Async.reset();
+        for (const auto& [ticket, index] : node.Completions)
+            std::filesystem::remove_all(Image(id, std::to_string(ticket)));
+        node.Completions.clear();
     }
 
     void Send(uint32_t from, uint32_t to, TMessageHolder<TMessage> message) {
@@ -793,6 +932,18 @@ struct TSimulation {
 
     void RandomStep() {
         // Only in these modes, so other schedules stay as they were.
+        if (AsyncStorage) {
+            ScheduleCompletions();
+            if (Chance(AsyncCompletionChance)) {
+                std::vector<uint32_t> pending;
+                for (uint32_t id = 1; id <= NodeCount; ++id)
+                    if (Nodes[id].Up && !Nodes[id].Completions.empty()) pending.push_back(id);
+                if (!pending.empty()) {
+                    Complete(pending[Random(pending.size())]);
+                    return;
+                }
+            }
+        }
         if (Transfers && Chance(0.01)) {
             for (auto id : Leaders()) RandomTransfer(id);
             return;
@@ -841,7 +992,13 @@ struct TSimulation {
                     ++Stats["crashes losing staged entries"];
                     Stats["staged entries lost"] += Nodes[id].State->LastLogIndex - Nodes[id].State->DurableIndex();
                 }
+                const bool unsynced = AsyncStorage && Nodes[id].Async->Durable < Nodes[id].Async->Ticket;
                 Stop(id);
+                if (unsynced) {
+                    // Power loss: publications that had not completed are gone.
+                    RestoreDurableImage(id);
+                    ++Stats["crashes losing unsynced publications"];
+                }
                 ++Stats["crashes"];
             }
         } else if (roll < 860) {
@@ -912,6 +1069,7 @@ struct TSimulation {
             // a heartbeat always in flight to some peer, readiness, which
             // needs every added voter to have answered the latest request,
             // could never be reached.)
+            CompleteAll();
             TickAll();
             for (size_t i = 0; i < 4096 && !Network.empty(); ++i) Deliver(Random(Network.size()));
             for (auto id : Leaders()) Reconcile(id);
@@ -988,6 +1146,7 @@ struct TSimulation {
 
     // A healthy network for one tick: every message sent arrives within it.
     void HealthyTick() {
+        CompleteAll();
         TickAll();
         for (size_t i = 0; i < 4096 && !Network.empty(); ++i) Deliver(Random(Network.size()));
         CheckInvariants();
@@ -1083,6 +1242,7 @@ struct TSimulation {
                 toOld.insert(NextCookie);
                 ClientRequest(old, true, true);
             }
+            CompleteAll();
             TickAll();
             if ((transferred = handedOver())) break;
             for (size_t j = 0; j < 4096 && !Network.empty(); ++j) Deliver(Random(Network.size()));
