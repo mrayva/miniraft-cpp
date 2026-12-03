@@ -2,7 +2,8 @@
 
 `tools/faults/kv_linearizability.py` complements the [Maelstrom
 checks](maelstrom.md) with real processes: five durable `kv` servers on
-localhost (`--durable --snapshots 50 --election-timeout-ms 300`), ten concurrent
+localhost (`--durable --snapshots 50 --election-timeout-ms 300`, publishing on an
+I/O thread unless the harness's `--sync-storage` is given), ten concurrent
 clients, and a nemesis that
 
 - kills one or two servers with SIGKILL and restarts them from disk,

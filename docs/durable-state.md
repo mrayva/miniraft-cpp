@@ -112,6 +112,15 @@ both through the trusted-baseline API before Raft startup.
 
 ## Publication protocol
 
+`TDurableState::TOptions::AsyncPublication` moves the file operations below to
+an I/O thread: a mutation returns once its publication is prepared, queued
+publications that only append are coalesced into one write, and Raft sends
+what depends on durable state only once the store reports it written
+([design](storage-off-event-loop-design.md)). The KV example's `--durable`
+uses it by default since 2026-12-03; `--sync-storage` publishes on the Raft
+worker instead. The library's own default is still synchronous. Either way
+each publication follows this protocol:
+
 Each `Append`, `RemoveLast`, and `Commit` call publishes one complete manifest
 containing the current term, vote, snapshot reference and selected log prefix.
 A follower `AppendEntries` request that changes state is published once before the follower

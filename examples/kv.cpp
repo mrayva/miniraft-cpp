@@ -498,7 +498,7 @@ static void ReloadPeerConfig(const std::string& path, uint32_t localId,
 void usage(const char* prog) {
     std::cerr << prog << " --client|--server --id myid "
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
-        "[--persist|--durable [--async-storage]] [--snapshots entries] "
+        "[--persist|--durable [--sync-storage]] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--compaction-certificate-max-term-age terms (0 disables)] "
         "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
@@ -666,7 +666,9 @@ int main(int argc, char** argv) {
     bool server = false;
     bool persist = false;
     bool durable = false;
-    bool asyncStorage = false;
+    // --durable publishes on an I/O thread unless --sync-storage is given
+    // (docs/storage-off-event-loop-design.md).
+    std::optional<bool> asyncStorage;
     bool idempotent = false;
     std::string peerConfig;
     std::string membershipFile;
@@ -716,8 +718,12 @@ int main(int argc, char** argv) {
         } else if (!strcmp(argv[i], "--durable")) {
             persist = true;
             durable = true;
-        } else if (!strcmp(argv[i], "--async-storage")) {
-            asyncStorage = true;
+        } else if (!strcmp(argv[i], "--async-storage") || !strcmp(argv[i], "--sync-storage")) {
+            const bool async = !strcmp(argv[i], "--async-storage");
+            if (asyncStorage && *asyncStorage != async) {
+                std::cerr << "--async-storage and --sync-storage are exclusive\n"; return 1;
+            }
+            asyncStorage = async;
         } else if (!strcmp(argv[i], "--idempotent")) {
             idempotent = true;
         } else if (!strcmp(argv[i], "--client-state")) {
@@ -783,7 +789,8 @@ int main(int argc, char** argv) {
     }
 
     if (asyncStorage && (!server || !durable)) {
-        std::cerr << "--async-storage requires --server --durable\n"; return 1;
+        std::cerr << (*asyncStorage ? "--async-storage" : "--sync-storage")
+                  << " requires --server --durable\n"; return 1;
     }
     if (!membershipFile.empty() && (!server || !durable)) {
         std::cerr << "--membership-file requires --server --durable\n"; return 1;
@@ -893,7 +900,7 @@ int main(int argc, char** argv) {
         std::shared_ptr<IState> state = std::make_shared<TState>();
         if (persist) {
             if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
-                TDurableState::TOptions{.AsyncPublication = asyncStorage});
+                TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true)});
             else state = std::make_shared<TDiskState>("state", myHost.Id);
         }
         // A server that was down while a voter was removed may restart with a

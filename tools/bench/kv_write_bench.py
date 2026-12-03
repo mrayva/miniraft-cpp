@@ -12,7 +12,7 @@ tmpfs).
       --workdir ~/.cache/miniraft-bench --modes sync,async --shapes 1x1,32x1,128x1,1x100
 
 A shape is CLIENTSxIN_FLIGHT. --modes picks the storage: sync is --durable,
-async adds --async-storage (an I/O thread publishes durable state).
+async is its default (an I/O thread publishes durable state).
 
 --first-write N instead starts a single-node cluster N times per mode, with a
 300 ms election timeout, and reports how long the first write takes to be
@@ -149,7 +149,7 @@ def run(binary, workdir, mode, clients, in_flight, warmup, seconds):
     directory = os.path.join(workdir, f"{mode}-{clients}x{in_flight}")
     shutil.rmtree(directory, ignore_errors=True)
     os.makedirs(directory)
-    servers = Servers(binary, directory, ["--async-storage"] if mode == "async" else [])
+    servers = Servers(binary, directory, ["--sync-storage"] if mode == "sync" else [])
     try:
         deadline = time.monotonic() + 20
         leader = None
@@ -204,7 +204,7 @@ def run_first_write(binary, workdir, mode, repeats):
         directory = os.path.join(workdir, f"first-{mode}-{repeat}")
         shutil.rmtree(directory, ignore_errors=True)
         os.makedirs(directory)
-        extra = ["--election-timeout-ms", "300", *(["--async-storage"] if mode == "async" else [])]
+        extra = ["--election-timeout-ms", "300", *(["--sync-storage"] if mode == "sync" else [])]
         started = time.monotonic()
         servers = Servers(binary, directory, extra, nodes=1)
         try:

@@ -351,10 +351,11 @@ The numbers justify it. Before switching `--durable` (and
 3. **TLA+.** Done (2026-12-03): `formal/JointConsensus.tla`'s `Durability`
    mode, see [formal/README.md](../formal/README.md#durability).
 4. **Switch the default in the KV example first**, keeping a `--sync-storage`
-   opt-out, then the library's `TOptions` default, with a release note: the
-   completion callback means embedders that drive `TRaft` directly (without
-   `TRaftServer`) must call `ReleaseDurableMessages()` on completion, or
-   messages wait for the next tick.
+   opt-out (done 2026-12-03, see below), then the library's `TOptions`
+   default, with a release note: the completion callback means embedders that
+   drive `TRaft` directly (without `TRaftServer`) must call
+   `ReleaseDurableMessages()` on completion, or messages wait for the next
+   tick.
 
 ### Step 1 done: the simulation on the real store (2026-12-03)
 
@@ -416,6 +417,26 @@ reproduces the bug the simulation found (seed 1071) in 13 steps; dropping
 configuration; with several voters either of `vote` and `win` alone suffices. The existing configurations' state spaces are unchanged. The
 nightly Linearizability workflow checks both configurations and the `win`
 mutant (`tlc-durability`).
+
+### Step 4, first half: the KV example's default (2026-12-03)
+
+`kv --durable` publishes asynchronously by default; `--sync-storage` keeps the
+synchronous store (`--async-storage` is still accepted). The KV fault harness
+follows it, with `--sync-storage` as its opt-out, and the nightly workflow's
+dedicated modes now cover the synchronous store instead: the `sync-storage`
+kv-faults mode (`--sync-storage --idempotent`) and one synchronous power-loss
+run, while every other mode and power-loss repeat runs asynchronously. The
+smoke tests that start `kv --durable` now exercise the asynchronous store.
+Before switching, a manually dispatched Linearizability run on `2810a7f`
+(47027274063) passed every job, including the `async-storage` mode, the
+asynchronous power-loss run and `tlc-durability` (15,673 and 9,255,711 states,
+and the `win` mutant's `LogMatching` violation). With the new default the
+suite, the KV harness's basic, `--membership-long`, `--power-loss
+--torn-writes` and `--sync-storage --idempotent` runs pass, and
+`tools/bench/kv_write_bench.py` measures sync against the default at 43 / 51
+(1 x 1), 566 / 979 (32 x 1), 2,072 / 3,443 (128 x 1) and 1,739 / 3,130 (1 x 100)
+writes/s, with a first single-node write of 58 / 53 ms. The library's `TOptions` default stays synchronous until
+several nightly runs pass with this one.
 
 ## Open questions
 
