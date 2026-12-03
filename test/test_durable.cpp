@@ -990,6 +990,48 @@ void test_durable_async_removes_replaced_snapshot_files_on_publisher(void**) {
     }
 }
 
+// With asynchronous publication, a snapshot's payload and sidecar are
+// written before the queue drains: they come before a queued log append's
+// stages, and the log generation and manifest come after them. The result
+// recovers like any other publication.
+void test_durable_async_writes_snapshot_files_before_queue_drain(void**) {
+    using EStage = TDurableState::EStage;
+    TFiles files;
+    files.Seed();
+    std::vector<EStage> stages;
+    auto options = AdoptingOptions();
+    options.AsyncPublication = true;
+    options.ManualExecution = true;
+    {
+        TDurableState state(files.Name, 1, options, [&](EStage stage) { stages.push_back(stage); });
+        state.InstallSnapshot(StagedSnapshot(files.Directory, 2, 2, PayloadPattern(40000, 1)));
+        while (state.ExecuteQueuedPublication()) { }
+        state.Append(Entry(2, "third"));
+        state.CommitIndex = 3;
+        state.Commit();
+        stages.clear();
+        state.InstallSnapshot(StagedSnapshot(files.Directory, 3, 2, PayloadPattern(40000, 2)));
+        const auto at = [&](EStage stage) {
+            return size_t(std::find(stages.begin(), stages.end(), stage) - stages.begin());
+        };
+        assert_true(at(EStage::LogAppendStarted) < stages.size());
+        assert_true(at(EStage::PayloadRenamed) < at(EStage::LogAppendStarted));
+        assert_true(at(EStage::SnapshotRenamed) < at(EStage::LogAppendStarted));
+        assert_true(at(EStage::LogTempCreated) > at(EStage::LogAppendFileSynced));
+        assert_int_equal(stages.back(), EStage::DirectorySynced);
+        // The drain is timed apart from the stages.
+        const auto& timings = state.LastSnapshotPublicationTimings();
+        assert_int_equal(timings.Index, 3);
+        assert_true(timings.Stages[size_t(EStage::PayloadFileSynced)].count() > 0);
+        assert_true(timings.Stages[size_t(EStage::DirectorySynced)].count() > 0);
+        while (state.ExecuteQueuedPublication()) { }
+    }
+    TDurableState recovered(files.Name, 1);
+    assert_int_equal(recovered.SnapshotIndex, 3);
+    assert_int_equal(recovered.LastLogIndex, 3);
+    assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+}
+
 // A later snapshot replaces the payload file and removes the previous one;
 // a snapshot that is not adoptable (a materialized payload) goes back into
 // the sidecar, removes the payload file and the manifest returns to MRFTD009.
@@ -2876,6 +2918,7 @@ int main() {
         cmocka_unit_test(test_durable_adopts_staged_snapshot_payload),
         cmocka_unit_test(test_durable_snapshot_publication_timings),
         cmocka_unit_test(test_durable_async_removes_replaced_snapshot_files_on_publisher),
+        cmocka_unit_test(test_durable_async_writes_snapshot_files_before_queue_drain),
         cmocka_unit_test(test_durable_adopted_payload_follows_snapshot_replacement),
         cmocka_unit_test(test_durable_rejects_damaged_adopted_payload),
         cmocka_unit_test(test_adopted_payload_crash_at_every_publication_boundary),

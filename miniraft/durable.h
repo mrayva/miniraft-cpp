@@ -224,6 +224,12 @@ private:
     struct TPublication;
     TPublication PreparePublication() const;
     void ExecutePublication(TPublication& publication) const;
+    // ExecutePublication's first part for a snapshot publication: the
+    // payload and sidecar, written, synced and renamed. They depend on no
+    // queued publication, so asynchronous mode writes them before draining
+    // the queue; the directory sync before the manifest covers them.
+    void WriteSnapshotFiles(TPublication& publication) const;
+    void BeginSnapshotTimings(const TPublication& publication) const;
     void WriteSnapshotPayload(const TPublication& publication) const;
     void ApplyPublication(const TPublication& publication);
     // ApplyPublication's two halves: the published counters, which advance as

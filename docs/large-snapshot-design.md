@@ -1335,6 +1335,46 @@ execution) checks that:
 
 Removing synchronously again fails it, and so does a queued item that
 removes nothing.
+
+**Snapshot files are written while the queue drains (2026-12-03).** In
+asynchronous mode, a snapshot publication now writes, syncs and renames
+its payload and sidecar before `WaitDurable()`. Only the log generation
+and the manifest wait for queued log publications. This is safe for two
+reasons:
+- **No clobbering.** `WriteSnapshot` is set only when the new sidecar name
+  differs from the published one, so a queued manifest never names a file
+  being written. Until the manifest is renamed, the new files are orphans
+  that recovery removes.
+- **The directory sync still precedes the manifest.** The one sync after
+  the log rename covers the earlier renames too.
+
+Name reuse needs a guard. A queued removal could delete a name the new
+publication reuses (the `.alt` alternation at one boundary). So the
+publication drains first whenever its sidecar or payload name is among
+`PendingRemovals`, the names that queued removals will delete. Through
+the public API that cannot happen today: only `BindVotersFromTrustedHistory`
+rewrites a boundary, once per process. So the guard is defensive and has
+no test. Stage timing now records only the timing thread's stages,
+because the publisher thread stages queued publications meanwhile.
+
+`test_durable_async_writes_snapshot_files_before_queue_drain` (manual
+execution, stage hook) checks the order:
+- the payload and sidecar renames come before a queued append's stages;
+- the log generation follows that append's sync;
+- the publication ends with the manifest directory sync;
+- the store recovers.
+
+Writing the snapshot files after the drain again fails it.
+
+`--netem --large-image 300` (seeds 2100001 and 2150001) and
+`--power-loss --large-image 300` (seeds 2100001 and 2200001, three
+two-server power losses each) all pass. Every node ended with one log,
+payload and sidecar. Storage time per checkpoint was 19–86 ms. However,
+`queue drain` was 0 ms on every checkpoint in these runs: none hit the
+disk contention behind the earlier 0.2–1.7 s drains. So they show the
+change is safe, not how much it shortens a long drain. At best it
+overlaps the payload and sidecar syncs (typically 10–30 ms, 1–2 s under
+contention) with the drain.
 Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
 about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains

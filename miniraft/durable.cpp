@@ -2,6 +2,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <set>
 #include <thread>
 #include "durable.h"
 #include "persist.h"
@@ -413,6 +414,8 @@ struct TDurableState::TPublication {
     // publication could reuse a name it removes; recovery removes whatever
     // a crash leaves behind.
     bool RemovalOnly = false;
+    // WriteSnapshotFiles already ran (asynchronous mode, before the drain).
+    bool SnapshotFilesWritten = false;
 };
 #endif
 
@@ -459,12 +462,18 @@ struct TDurableState::TImpl {
     std::atomic<uint64_t> Durable{0}, DurableLastIndex{0}, Writes{0};
     std::function<void(uint64_t)> OnDurable;
 #endif
-    // Set while a snapshot publication runs, on the thread running it.
+    // Names that queued removal-only items will remove; guarded by
+    // QueueMutex. A snapshot publication reusing one of them drains the
+    // queue before writing it.
+    std::multiset<std::string> PendingRemovals;
+    // Set while a snapshot publication runs; only that thread's stages count
+    // (the publisher thread may stage queued publications meanwhile).
+    std::thread::id TimingThread;
     bool TimeStages = false;
     std::chrono::steady_clock::time_point StageMark;
     TSnapshotPublicationTimings Timings;
     void Stage(EStage stage) {
-        if (TimeStages) {
+        if (TimeStages && std::this_thread::get_id() == TimingThread) {
             const auto now = std::chrono::steady_clock::now();
             Timings.Stages[size_t(stage)] += now - StageMark;
             StageMark = now;
@@ -990,6 +999,8 @@ bool TDurableState::RunQueuedPublication(bool wait)
     if (publication.RemovalOnly) {
         {
             std::lock_guard lock(Impl->QueueMutex);
+            for (const auto* name : {&publication.PreviousSnapshotFile, &publication.PreviousPayloadFile})
+                if (!name->empty()) Impl->PendingRemovals.erase(Impl->PendingRemovals.find(*name));
             Impl->Executing = false;
         }
         Impl->QueueChanged.notify_all();
@@ -1035,10 +1046,23 @@ void TDurableState::Publish()
     publication.Ticket = ++Impl->NextTicket;
     publication.DurableLastIndex = publication.SnapshotIndex + publication.LogCount;
     if (publication.WriteSnapshot) {
-        // Snapshot images stay synchronous: drain the queue, then write.
+        // Snapshot images stay synchronous. The payload and sidecar depend
+        // on no queued publication, so they are written while the queue
+        // drains, unless a queued removal would remove one of their names;
+        // the log generation and the manifest follow the drain.
+        bool reused = false;
+        {
+            std::lock_guard lock(Impl->QueueMutex);
+            reused = Impl->PendingRemovals.contains(publication.SnapshotFile) ||
+                (!publication.PayloadFile.empty() && Impl->PendingRemovals.contains(publication.PayloadFile));
+        }
+        BeginSnapshotTimings(publication);
+        if (!reused) WriteSnapshotFiles(publication);
         const auto drainBegan = std::chrono::steady_clock::now();
         WaitDurable();
         const auto drained = std::chrono::steady_clock::now() - drainBegan;
+        // The drain is not a stage.
+        Impl->StageMark = std::chrono::steady_clock::now();
         ExecutePublication(publication);
         Impl->Timings.QueueDrain = drained;
         ApplyCounters(publication);
@@ -1055,6 +1079,8 @@ void TDurableState::Publish()
         removal.LogGeneration = publication.LogGeneration;
         {
             std::lock_guard lock(Impl->QueueMutex);
+            for (const auto* name : {&removal.PreviousSnapshotFile, &removal.PreviousPayloadFile})
+                if (!name->empty()) Impl->PendingRemovals.insert(*name);
             Impl->Queue.push_back(std::move(removal));
         }
         Impl->QueueChanged.notify_all();
@@ -1286,53 +1312,60 @@ void TDurableState::WriteSnapshotPayload(const TPublication& publication) const
     // The sidecar's rename follows, and one directory sync covers both.
 }
 
+void TDurableState::BeginSnapshotTimings(const TPublication& publication) const
+{
+    Impl->Timings = {};
+    Impl->Timings.Index = publication.SnapshotIndex;
+    Impl->TimingThread = std::this_thread::get_id();
+    Impl->StageMark = std::chrono::steady_clock::now();
+    Impl->TimeStages = true;
+}
+
+void TDurableState::WriteSnapshotFiles(TPublication& publication) const
+{
+    if (publication.PayloadSource) WriteSnapshotPayload(publication);
+    const auto& snapshotToPersist = *publication.Snapshot;
+    const auto snapshotEncoding = PrepareSnapshotEncoding(snapshotToPersist);
+    publication.ImageBytes = SnapshotEncodingSize(*snapshotEncoding);
+    const auto snapshotTemp = publication.SnapshotFile + ".tmp";
+    TFd snapshot(openat(Impl->Directory.Value, snapshotTemp.c_str(),
+        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
+    Require(snapshot.Value >= 0, "create durable snapshot image");
+    struct stat snapshotInfo;
+    Require(fstat(snapshot.Value, &snapshotInfo) == 0, "stat durable snapshot image");
+    if (!S_ISREG(snapshotInfo.st_mode)) throw std::runtime_error("Invalid durable snapshot image type");
+    Impl->Stage(EStage::SnapshotTempCreated);
+    std::array<char, 64 * 1024> chunk{};
+    TSha256DigestBuilder snapshotDigest;
+    for (uint64_t offset = 0; offset < publication.ImageBytes;) {
+        const auto count = size_t(std::min<uint64_t>(chunk.size(), publication.ImageBytes - offset));
+        CopySnapshotEncodingRange(snapshotToPersist, *snapshotEncoding, offset, chunk.data(), count);
+        snapshotDigest.Update(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(chunk.data()), count));
+        WriteAll(snapshot.Value, chunk.data(), count);
+        offset += count;
+    }
+    Require(fstat(snapshot.Value, &snapshotInfo) == 0, "stat completed durable snapshot image");
+    if (!S_ISREG(snapshotInfo.st_mode) || snapshotInfo.st_size < 0 ||
+        uint64_t(snapshotInfo.st_size) != publication.ImageBytes)
+        throw std::runtime_error("Unexpected durable snapshot length after write");
+    Impl->Stage(EStage::SnapshotWritten);
+    publication.ImageDigest = snapshotDigest.Finish();
+    Sync(snapshot.Value);
+    Impl->Stage(EStage::SnapshotFileSynced);
+    Require(renameat(Impl->Directory.Value, snapshotTemp.c_str(),
+        Impl->Directory.Value, publication.SnapshotFile.c_str()) == 0, "publish durable snapshot image");
+    Impl->Stage(EStage::SnapshotRenamed);
+    publication.SnapshotFilesWritten = true;
+}
+
 void TDurableState::ExecutePublication(TPublication& publication) const
 {
-    bool snapshotDirectoryChanged = false;
+    const bool snapshotDirectoryChanged = publication.WriteSnapshot;
     bool logDirectoryChanged = false;
-    // Snapshot publications run after the queue drains, on the caller's
-    // thread, so nothing else stages meanwhile.
-    Impl->TimeStages = publication.WriteSnapshot;
-    if (publication.WriteSnapshot) {
-        Impl->Timings = {};
-        Impl->Timings.Index = publication.SnapshotIndex;
-        Impl->StageMark = std::chrono::steady_clock::now();
-    }
-    if (publication.WriteSnapshot) {
-        if (publication.PayloadSource) WriteSnapshotPayload(publication);
-        const auto& snapshotToPersist = *publication.Snapshot;
-        const auto snapshotEncoding = PrepareSnapshotEncoding(snapshotToPersist);
-        publication.ImageBytes = SnapshotEncodingSize(*snapshotEncoding);
-        const auto snapshotTemp = publication.SnapshotFile + ".tmp";
-        TFd snapshot(openat(Impl->Directory.Value, snapshotTemp.c_str(),
-            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
-        Require(snapshot.Value >= 0, "create durable snapshot image");
-        struct stat snapshotInfo;
-        Require(fstat(snapshot.Value, &snapshotInfo) == 0, "stat durable snapshot image");
-        if (!S_ISREG(snapshotInfo.st_mode)) throw std::runtime_error("Invalid durable snapshot image type");
-        Impl->Stage(EStage::SnapshotTempCreated);
-        std::array<char, 64 * 1024> chunk{};
-        TSha256DigestBuilder snapshotDigest;
-        for (uint64_t offset = 0; offset < publication.ImageBytes;) {
-            const auto count = size_t(std::min<uint64_t>(chunk.size(), publication.ImageBytes - offset));
-            CopySnapshotEncodingRange(snapshotToPersist, *snapshotEncoding, offset, chunk.data(), count);
-            snapshotDigest.Update(std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(chunk.data()), count));
-            WriteAll(snapshot.Value, chunk.data(), count);
-            offset += count;
-        }
-        Require(fstat(snapshot.Value, &snapshotInfo) == 0, "stat completed durable snapshot image");
-        if (!S_ISREG(snapshotInfo.st_mode) || snapshotInfo.st_size < 0 ||
-            uint64_t(snapshotInfo.st_size) != publication.ImageBytes)
-            throw std::runtime_error("Unexpected durable snapshot length after write");
-        Impl->Stage(EStage::SnapshotWritten);
-        publication.ImageDigest = snapshotDigest.Finish();
-        Sync(snapshot.Value);
-        Impl->Stage(EStage::SnapshotFileSynced);
-        Require(renameat(Impl->Directory.Value, snapshotTemp.c_str(),
-            Impl->Directory.Value, publication.SnapshotFile.c_str()) == 0, "publish durable snapshot image");
-        Impl->Stage(EStage::SnapshotRenamed);
-        snapshotDirectoryChanged = true;
+    if (publication.WriteSnapshot && !publication.SnapshotFilesWritten) {
+        BeginSnapshotTimings(publication);
+        WriteSnapshotFiles(publication);
     }
 
     if (publication.RewriteLog) {
@@ -1455,7 +1488,7 @@ void TDurableState::ExecutePublication(TPublication& publication) const
     Impl->Stage(EStage::Renamed);
     Sync(Impl->Directory.Value);
     Impl->Stage(EStage::DirectorySynced);
-    Impl->TimeStages = false;
+    if (publication.WriteSnapshot) Impl->TimeStages = false;
 }
 
 void TDurableState::ApplyPublication(const TPublication& publication)
