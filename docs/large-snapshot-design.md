@@ -586,6 +586,72 @@ per-peer queue of windowed ranges (`MaxQueuedWindowMessages`) grew from 64 to
 `--snapshot-transfer-window` up to 256. KV fault runs (netem and power-loss
 seeds 1-3, `--value-bytes 60000`) at the new default all passed.
 
+## Phase 4 audit (2026-12-03)
+
+`TSnapshot::MaxStreamedBytes` (256 MiB) appears in 33 checks. The image
+format is not one of the limits: metadata stores the payload size in 8 bytes,
+and every wire field that carries a size or offset is 64-bit
+(`TInstallSnapshotRangeRequest`, `TInstallSnapshotResponse::NextOffset`,
+the legacy `TotalBytes`, the stage record, the compaction certificate's
+`MaxSnapshotBytes`). The constant serves as a hard ceiling in five roles:
+
+| Role | Sites | Large mode |
+| --- | --- | --- |
+| Format validation | `snapshot.cpp`: `Validate` (73-95), `EncodeSnapshotMetadata` (370), `PrepareSnapshotEncoding` (787), `PrepareSnapshotTransferManifest` (845), `CopySnapshotEncodingRange` (860), manifest decode (933), legacy decode (961), `DecodeSnapshotBacked` (1094), `TSnapshot::DataSize` (594), `TApplicationSnapshotSource` (479), `TSnapshotImageMap` (440), `CaptureSnapshot` (1129) | Replace with a new hard ceiling, `TSnapshot::MaxLargeBytes`; per-node limits enforce the rest. The streamed magics already mark images above `MaxBytes`, so no new format is needed. |
+| Wire validation | `raft.cpp`: range converter (2875-2879), InstallSnapshot request (3067), response `NextOffset` (3126) | Same ceiling. A range request above `MaxStreamedBytes` is accepted only when this node advertises large mode. |
+| Limit negotiation | `raft.cpp`: `LocalAppendCapabilityBits` (33), `LocalSnapshotReceiveLimit` (2173), configuration barrier format limit (4562), limits check (1868); `compaction_certificate.cpp` (52) | The AppendEntries padding cannot carry the limit; see below. |
+| Durable storage | `durable.cpp`: external snapshot identity (501) and map (554), state-file map (295); `persist.cpp`: generation map (406), `TDiskState` load (575) | The state file keeps its bound. Sidecars and generations map the image, so they need only the new ceiling. `TDiskState` reads the whole image into a `std::string`, so it must refuse large mode. |
+| Receiver stage record | `raft.cpp`: `RestoreIncomingSnapshot` (1412, 1445) | Same ceiling. |
+
+**Limit negotiation is the real constraint.** A receiver advertises its limit
+in `TAppendEntriesResponse::Padding`: 64 KiB units in bits 10-28 (bits 29-31
+are capability flags), which tops out just under 32 GiB. Worse,
+`LocalAppendCapabilityBits` passes the limit as `uint32_t(maxSnapshotBytes)`,
+which wraps at 4 GiB: a 4 GiB limit would advertise 0, "accepts nothing".
+Today's 256 MiB ceiling hides this. The configuration barrier's limit field
+(bits 0-28, 64 KiB units) reaches 32 TiB and the certificate stores 8 bytes,
+so those two are fine.
+
+**Beyond `MaxStreamedBytes`.** Large mode also needs:
+- A staging directory. Without one, the receiver keeps the payload in the
+  snapshot heap budget (256 MiB).
+- Source-backed capture (an unmetered `ISnapshotSource`) and a source-backed
+  installer (`IStreamingSnapshotInstallRsm` or a generation), not
+  `TSnapshot::Data`.
+- `TDurableState`. Generations avoid the sidecar's second copy of the image.
+- The single CRC32 over the image, computed once per generation, takes about
+  a minute for 64 GiB, and CRC32 is weak for that much data. The generation
+  digest (`TSnapshotDigest`) could replace it in the manifest, verified per
+  batch as the receiver stages.
+
+**Proposal.**
+1. `TSnapshot::MaxLargeBytes`, a hard ceiling (for example 1 TiB), replaces
+   `MaxStreamedBytes` in the format, wire and storage checks above.
+   `MaxStreamedBytes` stays the ceiling for nodes not in large mode.
+2. `TLogLimits::MaxLargeSnapshotImageBytes`, 0 by default (off). Setting it
+   above `MaxStreamedBytes` enables large mode and requires a staging
+   directory, `TDurableState`, and an application with source-backed capture
+   and install. `TRaft` refuses the combination otherwise, as it does for
+   `MaxSnapshotImageBytes` today.
+3. A transport capability bit, `SnapshotTransferLarge` (bit 6 of the
+   connection probe), says the peer understands large-mode range requests.
+   Large images also require `SnapshotTransferManifest` and
+   `SnapshotTransferWindow`.
+4. A padding bit, `SupportsLargeSnapshotUnits` (bit 28), switches the size
+   field (bits 10-27) to 1 MiB units: up to 256 GiB. An older leader decodes
+   bit 28 as a larger limit, still capped by its own maximum, which is the
+   rule bits 29-31 already rely on. `LocalAppendCapabilityBits` takes the
+   limit as `uint64_t` and saturates instead of wrapping.
+5. Readiness: `TCompactionMembershipReadiness` gains
+   `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
+   without snapshot or application install support, so an operator can see
+   why a large image is not compacted.
+
+Exit (unchanged): a 64 GiB snapshot compacts, transfers, survives receiver
+and sender restarts mid-transfer, and installs, in the KV harness's
+membership mode. That needs a 64 GiB synthetic image in
+`test/large_snapshot_rsm.h` and about 200 GiB of free disk.
+
 ## Verification plan
 
 - **Simulation:** windowed transfers with dropped, duplicated and reordered
