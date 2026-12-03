@@ -517,10 +517,20 @@ pending state, the 60 s bound and the reset after a timeout.
 | power loss 3 | 52% / 42% / 17% |
 
 All passed, as did a 60 s ThreadSanitizer run with large values: 626 windowed
-ranges, no legacy chunks and no reports. What remains probably comes from
-probes that time out on live connections (paused servers; not yet confirmed
-by logging). There the peer
-may really be old, so it keeps the legacy fallback.
+ranges, no legacy chunks and no reports.
+
+What remains comes from probes that time out on live connections. Temporary
+logging of why each legacy chunk's connection fell back, over netem seed 3 and
+power-loss seeds 2 and 3, found:
+- Netem seed 3 (two pause-leader faults and one pause): all 22 legacy chunks
+  the proxies saw went over fallback connections whose probe had timed out
+  on a live connection. A paused server accepts the connection but does not
+  answer, which is what an old peer that ignores probes does too, so this
+  fallback stays.
+- Power-loss seeds 2 and 3: no legacy chunks reached a peer.
+- Every run also wrote 4-8 legacy chunks into connections whose probe had
+  just failed with the connection. They were queued before the break, and
+  the proxies never forwarded them.
 
 ## Verification plan
 
