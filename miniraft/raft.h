@@ -47,6 +47,11 @@ struct ISnapshotTransferResumeNode {
     virtual bool SupportsSnapshotTransferResume() const = 0;
     virtual bool SupportsDurableSnapshotTransferResume() const { return false; }
     virtual bool SupportsSnapshotTransferWindow() const { return false; }
+    // True while the transport does not yet know which snapshot formats the
+    // peer supports: it is disconnected or still probing its capabilities.
+    // A leader then sends no snapshot data instead of falling back to the
+    // legacy format (or judging a large image too big for that format).
+    virtual bool SnapshotTransferCapabilitiesPending() const { return false; }
 };
 
 // Immutable, range-readable application snapshot data. A source must remain
@@ -580,6 +585,9 @@ struct TVolatileState {
         // has its own Seqno.
         struct TWindowRange { uint64_t Seqno = 0, Offset = 0, End = 0; };
         bool Windowed = false;
+        // Set once a range went out. The transfer then waits rather than
+        // continue in the legacy format over a connection without ranges.
+        bool ManifestProtocol = false;
         std::deque<TWindowRange> InFlight;
         ITimeSource::Time LastSend{};
         // Lack of forward progress releases this pin so stalled peers cannot
@@ -1038,6 +1046,7 @@ private:
     void OnConfigurationBarrier(ITimeSource::Time now, TMessageHolder<TConfigurationBarrierResponse> message);
     void MaybeDistributeConfigurationBarrier(ITimeSource::Time now);
     TMessageHolder<TMessage> CreateInstallSnapshot(uint32_t nodeId);
+    bool SnapshotTransferAwaitsFormat(uint32_t nodeId) const;
     void Candidate(ITimeSource::Time now, TMessageHolder<TMessage> message);
     void Follower(ITimeSource::Time now, TMessageHolder<TMessage> message);
     void Leader(ITimeSource::Time now, TMessageHolder<TMessage> message);

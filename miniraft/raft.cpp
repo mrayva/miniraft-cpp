@@ -3664,19 +3664,30 @@ void TRaft::SendReadProbe(uint32_t nodeId, INode& node) {
 void TRaft::SendSnapshotOrProbe(uint32_t nodeId, INode& node) {
     if (PeerAcceptsSnapshot(nodeId)) {
         if (auto snapshot = CreateInstallSnapshot(nodeId)) {
-            (void)node.TrySend(std::move(snapshot));
             // Fill the window. A transport that refuses a range loses it like
-            // the network would; the receiver's gap reply recovers it.
-            const auto rpc = VolatileState->SnapshotRpcs.find(nodeId);
-            if (rpc != VolatileState->SnapshotRpcs.end() && rpc->second.Windowed)
-                while (auto next = CreateInstallSnapshot(nodeId)) (void)node.TrySend(std::move(next));
+            // the network would; the receiver's gap reply recovers it. Only a
+            // windowed range advances the send offset: anything else would be
+            // the same chunk again.
+            auto windowedRange = [](TMessageHolder<TMessage> message) {
+                return message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST) &&
+                    (message.Cast<TInstallSnapshotRangeRequest>()->Flags & TInstallSnapshotRangeRequest::Windowed);
+            };
+            bool more = windowedRange(snapshot);
+            (void)node.TrySend(std::move(snapshot));
+            while (more) {
+                auto next = CreateInstallSnapshot(nodeId);
+                if (!next) break;
+                more = windowedRange(next);
+                (void)node.TrySend(std::move(next));
+            }
             return;
         }
         // Nothing to send this round: the budget is exhausted or a chunk awaits
-        // its reply. Only a peer that cannot take the image needs a probe.
+        // its reply. Only a peer that cannot take the image, or whose
+        // connection cannot carry its transfer's format yet, needs a probe.
         const auto oversized = VolatileState->OversizedSnapshotIndex.find(nodeId);
-        if (oversized == VolatileState->OversizedSnapshotIndex.end() ||
-            oversized->second != State->SnapshotIndex) return;
+        if ((oversized == VolatileState->OversizedSnapshotIndex.end() ||
+                oversized->second != State->SnapshotIndex) && !SnapshotTransferAwaitsFormat(nodeId)) return;
     }
     // Without leader contact the peer would start elections it cannot win, and
     // its response is how the leader learns about a raised limit.
@@ -4933,7 +4944,24 @@ std::shared_ptr<const TSnapshotEncoding> TRaft::EncodeLocalSnapshot(
         includeMembershipHistory, PayloadChecksum);
 }
 
+bool TRaft::SnapshotTransferAwaitsFormat(uint32_t nodeId) const {
+    const auto peer = Nodes.find(nodeId);
+    if (peer == Nodes.end() || !peer->second) return false;
+    // Until the transport knows the peer's formats, a chunk would go out in
+    // the legacy format (and an image above its limit would count as too big).
+    if (const auto* resume = dynamic_cast<const ISnapshotTransferResumeNode*>(peer->second.get());
+            resume && resume->SnapshotTransferCapabilitiesPending())
+        return true;
+    // A transfer that sent ranges keeps them: a connection that fell back to
+    // the legacy format after a failed probe is reprobed within seconds, and
+    // idle expiry ends the wait if the peer really lost range support.
+    const auto rpc = VolatileState->SnapshotRpcs.find(nodeId);
+    return rpc != VolatileState->SnapshotRpcs.end() && rpc->second.ManifestProtocol &&
+        !peer->second->SupportsSnapshotTransferManifest();
+}
+
 TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
+    if (SnapshotTransferAwaitsFormat(nodeId)) return {};
     const auto capability = VolatileState->PeerCapabilities.find(nodeId);
     const auto maxSnapshotBytes = capability == VolatileState->PeerCapabilities.end()
         ? uint64_t(TSnapshot::LegacyMaxBytes) : capability->second.MaxSnapshotBytes;
@@ -5004,12 +5032,6 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
         rpc = TVolatileState::TSnapshotRpc{snapshot, std::move(encoding)};
         rpc.Manifest = PrepareSnapshotTransferManifest(*snapshot, *rpc.Encoding);
         rpc.LastProgress = LastRaftTime;
-        const auto peerNode = Nodes.find(nodeId);
-        const auto* windowPeer = peerNode == Nodes.end() || !peerNode->second ? nullptr :
-            dynamic_cast<const ISnapshotTransferResumeNode*>(peerNode->second.get());
-        rpc.Windowed = LogLimits.SnapshotTransferWindow > 1 && windowPeer &&
-            peerNode->second->SupportsSnapshotTransferManifest() &&
-            windowPeer->SupportsSnapshotTransferWindow();
         VolatileState->PendingAppendRpcs[nodeId].clear();
     }
     // Pin one immutable image until this peer finishes. Periodic compaction
@@ -5036,6 +5058,17 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
     }
     VolatileState->OversizedSnapshotIndex.erase(nodeId);
     if (rpc.Offset >= totalBytes) return {};
+    if (useManifestProtocol && !rpc.ManifestProtocol) {
+        // The first range, or a legacy transfer whose peer now takes ranges.
+        const auto* windowPeer = dynamic_cast<const ISnapshotTransferResumeNode*>(node->second.get());
+        rpc.ManifestProtocol = true;
+        rpc.Windowed = LogLimits.SnapshotTransferWindow > 1 && windowPeer &&
+            windowPeer->SupportsSnapshotTransferWindow();
+        // Ranges start at the acknowledged offset; a legacy chunk still in
+        // flight is resent as a range, and its late reply no longer matches.
+        rpc.SentEnd = rpc.Offset;
+        rpc.Seqno = 0;
+    }
     const bool windowed = rpc.Windowed && useManifestProtocol;
     uint64_t sendOffset = rpc.Offset;
     if (windowed) {

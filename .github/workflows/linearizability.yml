@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [default, idempotent, membership, clock-skew, clock-drift, netem, membership-long, sync-storage]
+        mode: [default, idempotent, membership, clock-skew, clock-drift, netem, netem-large-snapshot, membership-long, sync-storage]
         # Repeat each mode with a different seed to find rare failures.
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
         # Each entry matches a mode and adds its flags and seed offset to
@@ -83,6 +83,12 @@ jobs:
           - mode: netem
             flags: --netem
             offset: 1300000
+          # Values of 60 KB make snapshot images of about 2 MiB, which go
+          # through the windowed manifest transfer under netem's loss,
+          # duplication and reordering.
+          - mode: netem-large-snapshot
+            flags: --netem --value-bytes 60000
+            offset: 1900000
           # Its schedule makes the last membership change at 52 s.
           - mode: membership-long
             flags: --membership-long
@@ -105,7 +111,7 @@ jobs:
       # unprivileged user namespace, which Ubuntu's AppArmor policy forbids by
       # default, and needs the netem queueing discipline.
       - name: Allow unprivileged user namespaces and load sch_netem
-        if: matrix.mode == 'netem'
+        if: startsWith(matrix.mode, 'netem')
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo modprobe sch_netem || {
@@ -186,19 +192,29 @@ jobs:
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
         # Asynchronous publication is the default; synchronous publication
         # (--sync-storage) runs once per night, with its own seed offset.
-        storage: [async, sync]
+        # large-snapshot (once per night) skips torn writes, which compact
+        # only every 2000 entries, and pads values to 60 KB so that power
+        # losses hit snapshot transfers of about 2 MiB.
+        storage: [async, sync, large-snapshot]
         exclude:
           - storage: sync
             repeat: 2
           - storage: sync
             repeat: 3
+          - storage: large-snapshot
+            repeat: 2
+          - storage: large-snapshot
+            repeat: 3
         include:
           - storage: async
-            flags: ""
+            flags: --torn-writes
             offset: 0
           - storage: sync
-            flags: --sync-storage
+            flags: --sync-storage --torn-writes
             offset: 25000
+          - storage: large-snapshot
+            flags: --value-bytes 60000
+            offset: 35000
     env:
       LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
     steps:
@@ -220,7 +236,7 @@ jobs:
           cmake --build lazyfs/build --parallel 2
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - run: cmake --build build --target kv --parallel 2
-      - name: Power losses and torn writes of five durable KV servers on LazyFS (${{ matrix.storage }} storage, repeat ${{ matrix.repeat }})
+      - name: Power losses of five durable KV servers on LazyFS (${{ matrix.storage }} storage, repeat ${{ matrix.repeat }})
         id: faults
         env:
           BASE_SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
@@ -230,7 +246,7 @@ jobs:
           echo "SEED=$SEED" >> "$GITHUB_ENV"
           echo "SECONDS_LIMIT=$SECONDS_LIMIT" >> "$GITHUB_ENV"
           echo "fault schedule seed: $SEED (power loss, torn writes, ${{ matrix.storage }} storage, repeat ${{ matrix.repeat }})"
-          python3 tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss --torn-writes \
+          python3 tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss \
             --lazyfs "$RUNNER_TEMP/lazyfs/lazyfs/build/lazyfs" \
             --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-power-loss"
       - name: Record the seed and result in the job summary
@@ -238,7 +254,7 @@ jobs:
         run: |
           echo "kv-faults-power-loss ${{ matrix.storage }} repeat ${{ matrix.repeat }}: seed $SEED, ${{ steps.faults.outcome }}" >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.faults.outcome }}" = failure ]; then
-            echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss --torn-writes --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload server and LazyFS logs
         if: failure()

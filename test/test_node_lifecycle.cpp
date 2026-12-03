@@ -291,9 +291,12 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     TNode<TCapabilitySocket> node([&](const auto&) { return TCapabilitySocket{state}; }, "peer",
         NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
 
+    // Snapshot formats are unknown before the connection and during its probe.
+    assert_true(node.SnapshotTransferCapabilitiesPending());
     node.Drain(); poller.Tick();
     assert_true(node.IsConnected());
     assert_true(node.IsCapabilityNegotiating());
+    assert_true(node.SnapshotTransferCapabilitiesPending());
     assert_int_equal(state->ProbeWrites, 1);
     assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferManifest);
     assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferResume);
@@ -323,9 +326,11 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     assert_true(node.SupportsSnapshotTransferResume());
     assert_true(node.SupportsDurableSnapshotTransferResume());
     assert_true(node.SupportsSnapshotTransferWindow());
+    assert_false(node.SnapshotTransferCapabilitiesPending());
 
     auto generation = node.GetConnectionGeneration();
     node.Disconnect(generation);
+    assert_true(node.SnapshotTransferCapabilitiesPending());
     assert_false(node.SupportsExtendedForwarding());
     assert_false(node.SupportsSessionizedForwarding());
     assert_false(node.SupportsSnapshotTransferManifest());
@@ -347,6 +352,8 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     assert_false(node.IsCapabilityNegotiating());
     assert_false(node.SupportsExtendedForwarding());
     assert_false(node.SupportsSessionizedForwarding());
+    // A legacy connection is known: the leader sends it legacy chunks.
+    assert_false(node.SnapshotTransferCapabilitiesPending());
     assert_int_equal(state->ProbeWrites, 2);
 
     node.Disconnect(generation);

@@ -454,6 +454,42 @@ window 32, all passed. Each run moved 18-37 MiB of snapshot data, and
 at window 32 62-401 windowed ranges. No regression against window 1. See
 `docs/kv-linearizability.md`.
 
+**Transfer format across reconnects (2026-12-03).** Those runs also sent many
+legacy chunks, and up to 82 manifest ranges per run without the window. A
+reconnecting transport reports no manifest support while it is disconnected
+or probing, and after a failed probe it falls back to the legacy format for
+up to 5 s. The leader then switched formats in the middle of a transfer. That
+lost the window for the rest of it and dropped images above 128 MiB as
+"oversized". Now:
+- `ISnapshotTransferResumeNode::SnapshotTransferCapabilitiesPending()` (on
+  `TNode`: disconnected or probing) makes the leader send no snapshot data.
+- A transfer that sent ranges keeps them. Over a legacy-fallback connection it
+  waits, and idle expiry (30 s) ends the wait if the peer really lost range
+  support. A legacy transfer switches to ranges, windowed if the peer
+  allows it, once the peer supports them.
+- While waiting, the leader sends the boundary AppendEntries probe it sends
+  oversized peers, so the follower keeps leader contact.
+- The window-fill loop stops at the first chunk that is not a windowed range.
+  Before, a non-windowed chunk was the same chunk on every call, and the loop
+  sent it until the send budget ran out (4,081 copies in the unit test).
+
+`test_snapshot_waits_for_pending_transport_capabilities` fails without each
+of the first three. Netem and power-loss seeds 1-3 with `--value-bytes 60000`
+all passed:
+
+| Run | Legacy share of snapshot frames, before / after | Non-windowed ranges, before / after |
+| --- | ---: | ---: |
+| netem 1 | 51% / 30% | 6 / 0 |
+| netem 2 | 54% / 48% | 0 / 0 |
+| netem 3 | 39% / 26% | 0 / 0 |
+| power loss 1 | 45% / 43% | 82 / 0 |
+| power loss 2 | 69% / 68% | 60 / 0 |
+| power loss 3 | 62% / 52% | 11 / 0 |
+
+The remaining legacy chunks are whole transfers that start on a
+legacy-fallback connection. Waiting there too would cut off a peer that
+really is old, since that is the only way such a peer is reached.
+
 ## Verification plan
 
 - **Simulation:** windowed transfers with dropped, duplicated and reordered

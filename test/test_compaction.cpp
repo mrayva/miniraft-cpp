@@ -42,6 +42,7 @@ template<class F> void Reject(F action) {
 struct TEndpoint : INode, ISnapshotTransferResumeNode {
     std::function<void(TMessageHolder<TMessage>)> SendTo;
     bool ManifestTransfer = false, TransferResume = false, TransferWindow = false;
+    bool CapabilitiesPending = false;
     explicit TEndpoint(std::function<void(TMessageHolder<TMessage>)> send,
             bool manifestTransfer = false, bool transferResume = false)
         : SendTo(std::move(send)), ManifestTransfer(manifestTransfer), TransferResume(transferResume) {}
@@ -50,6 +51,7 @@ struct TEndpoint : INode, ISnapshotTransferResumeNode {
     bool SupportsSnapshotTransferManifest() const override { return ManifestTransfer; }
     bool SupportsSnapshotTransferResume() const override { return TransferResume; }
     bool SupportsSnapshotTransferWindow() const override { return TransferWindow; }
+    bool SnapshotTransferCapabilitiesPending() const override { return CapabilitiesPending; }
 };
 TMessageHolder<TWriteKv> Command(const std::string& key, const std::string& value) {
     auto message = NewHoldedMessage<TWriteKv>(sizeof(TWriteKv) + key.size() + value.size());
@@ -2008,6 +2010,7 @@ struct TCluster {
     bool AsymmetricManifest = false;
     bool SnapshotTransferResume = false;
     bool SnapshotTransferWindow = false;
+    std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<TEndpoint>> Endpoints; // (src, dst)
     uint64_t MaxSnapshotImageBytes = TSnapshot::MaxBytes;
     std::string SnapshotStagingDirectory;
     uint64_t CompactionCertificateMaxTermAge = 8;
@@ -2031,6 +2034,7 @@ struct TCluster {
                 [this](auto message) { Packets.push_back(std::move(message)); }, manifestTransfer,
                 SnapshotTransferResume);
             endpoint->TransferWindow = SnapshotTransferWindow;
+            Endpoints[{id, dst}] = endpoint;
             peers[dst] = std::move(endpoint);
         }
         Processors[id - 1].reset();
@@ -5640,6 +5644,80 @@ void test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress(
     }
 }
 
+// A reconnecting transport does not know the peer's snapshot formats until
+// its capability probe completes. The leader must wait rather than start (or
+// continue) the transfer in the legacy format.
+void test_snapshot_waits_for_pending_transport_capabilities(void**) {
+    TCluster cluster({}, 3, true);
+    cluster.SnapshotTransferWindow = true;
+    for (uint32_t id = 1; id <= 3; ++id) cluster.Restart(id);
+    cluster.Prepare();
+    auto& endpoint = *cluster.Endpoints.at({1, 3});
+    auto sentToPeer = [&](EMessageType type) {
+        return std::count_if(cluster.Packets.begin(), cluster.Packets.end(), [&](auto message) {
+            const auto header = message.template Cast<TMessageEx>();
+            return header->Src == 1 && header->Dst == 3 && header->Type == uint32_t(type);
+        });
+    };
+    // Node 3 is unreachable while its transport probes; node 2 keeps the
+    // leader's quorum.
+    auto deliverExceptPeer = [&] {
+        std::erase_if(cluster.Packets, [](auto message) {
+            const auto header = message.template Cast<TMessageEx>();
+            return header->Src == 3 || header->Dst == 3;
+        });
+        cluster.Drain();
+    };
+    endpoint.CapabilitiesPending = true;
+    endpoint.ManifestTransfer = false; // What a probing transport reports.
+    endpoint.TransferWindow = false;
+    for (int round = 0; round < 10; ++round) {
+        cluster.Now += std::chrono::seconds(1);
+        cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+        assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
+        assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST), 0);
+        deliverExceptPeer();
+    }
+    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    endpoint.CapabilitiesPending = false;
+    endpoint.ManifestTransfer = endpoint.TransferWindow = true;
+    cluster.Now += std::chrono::seconds(3);
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+    assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
+    assert_true(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST) > 1);
+    // Node 3 gets only the first range, and its reply is lost, so the
+    // transfer is part done.
+    {
+        auto first = cluster.Take(1, 3, EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST);
+        deliverExceptPeer();
+        cluster.Deliver(first);
+        deliverExceptPeer();
+    }
+    const auto term = cluster.Nodes[2]->GetState()->CurrentTerm;
+
+    // The connection falls back to the legacy format after a failed probe.
+    // The transfer neither switches format nor leaves the follower without
+    // leader contact.
+    endpoint.ManifestTransfer = endpoint.TransferWindow = false;
+    for (int round = 0; round < 20; ++round) {
+        cluster.Now += std::chrono::milliseconds(500);
+        cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+        cluster.Nodes[2]->ProcessTimeout(cluster.Now);
+        assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
+        assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST), 0);
+        cluster.Drain();
+    }
+    assert_int_equal(cluster.Nodes[2]->CurrentStateName(), EState::FOLLOWER);
+    assert_int_equal(cluster.Nodes[2]->GetState()->CurrentTerm, term);
+    assert_true(cluster.Nodes[0]->GetVolatileState()->SnapshotRpcs.contains(3));
+
+    // Reprobed: the transfer goes on with ranges.
+    endpoint.ManifestTransfer = endpoint.TransferWindow = true;
+    cluster.Pump(1, 80);
+    assert_true(cluster.Apps[2]->LastAppliedIndex >= cluster.Nodes[0]->GetState()->SnapshotIndex);
+    assert_true(Read(*cluster.Apps[2], "a") == std::string(60000, 'a'));
+}
+
 void test_manifest_snapshot_receive_syncs_once_per_batch(void**) {
     TFiles files;
     TKv source;
@@ -7307,6 +7385,7 @@ int main() {
         cmocka_unit_test(test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader),
         cmocka_unit_test(test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart),
         cmocka_unit_test(test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress),
+        cmocka_unit_test(test_snapshot_waits_for_pending_transport_capabilities),
         cmocka_unit_test(test_manifest_snapshot_receive_syncs_once_per_batch),
         cmocka_unit_test(test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor),
         cmocka_unit_test(test_incremental_snapshot_capture_uses_disk_staging_quota),

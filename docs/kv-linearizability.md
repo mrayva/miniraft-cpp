@@ -322,7 +322,9 @@ rename.
 The `Linearizability` workflow's `kv-faults-power-loss` job builds LazyFS from
 a pinned commit (`3edad01`) with `fuse3` and `libfuse3-dev` and runs this mode
 with `--torn-writes` for 60 s nightly and on demand, uploading server and
-LazyFS logs on failure.
+LazyFS logs on failure. Its `large-snapshot` entry runs once a night without
+torn writes and with `--value-bytes 60000` (see "Large snapshots and the
+transfer window").
 
 ## Clock skew
 
@@ -411,7 +413,8 @@ Results (2026-11-30, 60 s each): four seeds, one idempotent and one with
 and 1-3 per-link episodes; the per-link profiles handled 3,300-10,700 packets
 per run.
 
-The `kv-faults` job's `netem` matrix entry runs this mode nightly. GitHub's
+The `kv-faults` job's `netem` matrix entry runs this mode nightly, and its
+`netem-large-snapshot` entry adds `--value-bytes 60000`. GitHub's
 Ubuntu runners restrict unprivileged user namespaces through AppArmor, so
 that entry lifts the restriction and loads `sch_netem` first.
 
@@ -428,8 +431,9 @@ Two options make the runs exercise snapshot transfer:
 
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks
-go to a peer before its connection has re-advertised manifest support after a
-reconnect.
+are transfers that started on a connection in legacy fallback: after a failed
+capability probe (the peer was down, paused or partitioned) the next
+connection skips its probe for up to 5 s.
 
 Results (2026-12-03, 60 s, `--value-bytes 60000`), each seed at window 32 and
 at window 1. All passed with no crashes:

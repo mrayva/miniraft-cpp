@@ -775,6 +775,11 @@ public:
         return Connected && !CapabilityNegotiating &&
             (PeerFeatures & TPeerCapabilitiesRequest::SnapshotTransferWindow);
     }
+    // A failed or skipped probe leaves the connection known to be legacy, so
+    // only a missing connection or a probe in flight is pending.
+    bool SnapshotTransferCapabilitiesPending() const override {
+        return !Retired && (!Connected || CapabilityNegotiating);
+    }
     bool IsCapabilityNegotiating() const { return CapabilityNegotiating; }
     // Lets the server judge an inbound connection by its socket (for example
     // its remote address or TLS certificate).
