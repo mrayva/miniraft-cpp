@@ -1403,7 +1403,7 @@ bool WriteIncomingSnapshotStageRecord(const std::string& directory, std::string_
 }
 
 std::optional<TIncomingSnapshotStageRecord> ReadIncomingSnapshotStageRecord(
-        const std::string& directory, std::string_view nameSpace, uint32_t id) {
+        const std::string& directory, std::string_view nameSpace, uint32_t id, uint64_t maxImageBytes) {
     const auto path = IncomingSnapshotStagePath(directory, nameSpace, id, ".state");
     const auto fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return {};
@@ -1447,8 +1447,8 @@ std::optional<TIncomingSnapshotStageRecord> ReadIncomingSnapshotStageRecord(
         uint64_t(info.st_size) != IncomingSnapshotStageHeaderBytes + record.MetadataPrefixBytes)
         return {};
     record.JointElectionFenceLeader = jointFence != 0;
-    if (record.MetadataBytes > TSnapshot::MaxStreamedBytes ||
-        record.PayloadBytes > TSnapshot::MaxStreamedBytes - record.MetadataBytes ||
+    if (record.MetadataBytes > maxImageBytes ||
+        record.PayloadBytes > maxImageBytes - record.MetadataBytes ||
         record.Total != record.MetadataBytes + record.PayloadBytes + 4 ||
         record.ReceivedBytes > record.Total ||
         record.MetadataPrefixBytes != std::min(record.ReceivedBytes, record.MetadataBytes))
@@ -2186,8 +2186,12 @@ uint64_t TRaft::LocalSnapshotReceiveLimit(bool splitManifest) const {
     const bool sourceBackedInstall = application &&
         (dynamic_cast<IStreamingSnapshotInstallRsm*>(application.get()) ||
          dynamic_cast<IIdempotentRsm*>(application.get()));
-    const auto formatLimit = splitManifest ? TSnapshot::MaxStreamedBytes : TSnapshot::MaxBytes;
-    const auto imageLimit = std::min<uint64_t>(LogLimits.MaxSnapshotImageBytes, formatLimit);
+    const auto formatLimit = splitManifest ? SnapshotImageCeiling() : uint64_t(TSnapshot::MaxBytes);
+    // Large-image mode raises the limit for manifest transfers only; a
+    // whole-image transfer is held in memory.
+    const auto imageLimit = std::min<uint64_t>(splitManifest
+        ? std::max(LogLimits.MaxSnapshotImageBytes, LogLimits.MaxLargeSnapshotImageBytes)
+        : LogLimits.MaxSnapshotImageBytes, formatLimit);
     if (LogLimits.SnapshotStagingDirectory.empty()) {
         auto limit = std::min<uint64_t>(imageLimit, heapLimit);
         // A split transfer keeps its received payload alive while a legacy RSM
@@ -2661,7 +2665,7 @@ void TRaft::AccountDormantSnapshotStage(ITimeSource::Time now) noexcept {
         !SupportsDurableSnapshotTransferResume()) return;
     try {
         auto record = ReadIncomingSnapshotStageRecord(LogLimits.SnapshotStagingDirectory,
-            LogLimits.SnapshotStagingNamespace, Id);
+            LogLimits.SnapshotStagingNamespace, Id, SnapshotImageCeiling());
         if (!record || record->ReceiverId != Id || !record->ReceivedBytes ||
             record->ReceivedBytes >= record->Total ||
             !IncomingSnapshotPayloadHasSize(LogLimits.SnapshotStagingDirectory,
@@ -2763,7 +2767,7 @@ TRaft::EIncomingSnapshotRestore TRaft::RestoreIncomingSnapshot(ITimeSource::Time
     auto metadataReservation = SnapshotInstallBudget->TryReserve(transfer.MetadataBytes);
     if (!metadataReservation) return EIncomingSnapshotRestore::OverBudget;
     auto record = ReadIncomingSnapshotStageRecord(LogLimits.SnapshotStagingDirectory,
-        LogLimits.SnapshotStagingNamespace, Id);
+        LogLimits.SnapshotStagingNamespace, Id, SnapshotImageCeiling());
     if (!record) {
         RemoveIncomingSnapshotStage(LogLimits.SnapshotStagingDirectory,
             LogLimits.SnapshotStagingNamespace, Id);
@@ -2870,7 +2874,8 @@ void TRaft::AdvanceTerm(ITimeSource::Time now, uint64_t term, bool preserveIncom
 }
 
 namespace {
-TMessageHolder<TMessage> NormalizeSnapshotTransferRange(TMessageHolder<TMessage> message) {
+TMessageHolder<TMessage> NormalizeSnapshotTransferRange(TMessageHolder<TMessage> message,
+        uint64_t maxImageBytes) {
     if (!message || !message.HasValidExtent()) return {};
     try {
         ValidateMessageTree(message);
@@ -2888,11 +2893,11 @@ TMessageHolder<TMessage> NormalizeSnapshotTransferRange(TMessageHolder<TMessage>
         range->Reserved != 0 ||
         (range->Flags & ~(TInstallSnapshotRangeRequest::JointElectionFenceLeader |
             TInstallSnapshotRangeRequest::Windowed)) ||
-        range->MetadataBytes == 0 || range->PayloadBytes > TSnapshot::MaxStreamedBytes - 4 ||
-        range->MetadataBytes > TSnapshot::MaxStreamedBytes - 4 - range->PayloadBytes)
+        range->MetadataBytes == 0 || range->PayloadBytes > maxImageBytes - 4 ||
+        range->MetadataBytes > maxImageBytes - 4 - range->PayloadBytes)
         return {};
     const auto totalBytes = range->MetadataBytes + range->PayloadBytes + 4;
-    if (totalBytes < 44 || totalBytes > TSnapshot::MaxStreamedBytes) return {};
+    if (totalBytes < 44 || totalBytes > maxImageBytes) return {};
 
     uint64_t imageOffset = 0;
     switch (TInstallSnapshotRangeRequest::EPhase(range->Phase)) {
@@ -2951,7 +2956,7 @@ void TRaft::ProcessImpl(ITimeSource::Time now, TMessageHolder<TMessage> message,
     std::optional<TSnapshotTransferIdentity> snapshotTransfer;
     if (message && message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST)) {
         auto original = message;
-        message = NormalizeSnapshotTransferRange(std::move(message));
+        message = NormalizeSnapshotTransferRange(std::move(message), SnapshotImageCeiling());
         if (!message) return;
         const auto range = original.Cast<TInstallSnapshotRangeRequest>();
         snapshotTransfer = TSnapshotTransferIdentity{
@@ -3080,7 +3085,7 @@ bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer)
                 request->SnapshotTerm == State->LogTerm(request->SnapshotIndex)) &&
             (request->SnapshotIndex >= State->SnapshotIndex || request->SnapshotTerm <= State->SnapshotTerm) &&
             request->TotalBytes >= 44 && request->TotalBytes <=
-                (manifestTransfer ? TSnapshot::MaxStreamedBytes : TSnapshot::MaxBytes) &&
+                (manifestTransfer ? SnapshotImageCeiling() : uint64_t(TSnapshot::MaxBytes)) &&
             request->Offset <= request->TotalBytes && length > 0 && length <= TInstallSnapshotRequest::MaxChunkBytes &&
             length <= request->TotalBytes - request->Offset &&
             bool(done) == (request->Offset + length == request->TotalBytes);
@@ -3139,7 +3144,7 @@ bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer)
     case EMessageType::INSTALL_SNAPSHOT_RESPONSE: {
         auto response = message.Cast<TInstallSnapshotResponse>();
         return response->SnapshotIndex > 0 && response->SnapshotIndex <= maxIndex &&
-            response->NextOffset <= TSnapshot::MaxStreamedBytes && response->Success <= 1 && response->Installed <= 1 &&
+            response->NextOffset <= SnapshotImageCeiling() && response->Success <= 1 && response->Installed <= 1 &&
             (!response->Installed || response->Success) && (response->Success || response->NextOffset == 0);
     }
     case EMessageType::TIMEOUT_NOW_REQUEST: {
@@ -4573,9 +4578,15 @@ void TRaft::MaybeDistributeConfigurationBarrier(ITimeSource::Time now) {
         // The receive budget is directional. A peer can advertise room for
         // streamed images because this leader can send manifests to it, while
         // this leader may still lack manifest support on the reverse route.
+        // A peer in large-image mode may advertise up to the large maximum;
+        // the barrier still starts from this leader's own image limit.
+        const auto* transferPeer = peer != Nodes.end() && peer->second
+            ? dynamic_cast<const ISnapshotTransferResumeNode*>(peer->second.get()) : nullptr;
         const auto formatLimit = peer != Nodes.end() && peer->second &&
             peer->second->SupportsSnapshotTransferManifest()
-            ? TSnapshot::MaxStreamedBytes : TSnapshot::MaxBytes;
+            ? (transferPeer && transferPeer->SupportsSnapshotTransferLarge()
+                ? TSnapshot::MaxLargeBytes : uint64_t(TSnapshot::MaxStreamedBytes))
+            : uint64_t(TSnapshot::MaxBytes);
         if (capability == VolatileState->PeerCapabilities.end() ||
                 capability->second.Term != State->CurrentTerm) {
             // Not heard from this term: only a usable certificate can vouch.

@@ -3697,6 +3697,105 @@ void test_large_versioned_snapshot_installs_over_manifest_ranges(void**) {
     assert_true(state->GetSnapshot()->DataSize() == payload->Size());
     assert_true(bool(state->GetSnapshot()->DataSource));
 }
+// Only a follower in large-image mode accepts a manifest transfer above
+// MaxStreamedBytes; with the same durable state, staging and application, a
+// normal follower refuses the offer at its first range.
+void test_large_mode_follower_accepts_manifest_above_streamed_maximum(void**) {
+#ifdef __linux__
+    struct TLargeModeApplication final : TLargeStreamingInstallApplication, IStreamingSnapshotRsm {
+        std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t) const override { return {}; }
+    };
+    char directoryTemplate[] = "/tmp/miniraft-large-receive-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+    const std::filesystem::path directory = createdDirectory;
+
+    auto payload = std::make_shared<TGeneratedSnapshotDataSource>(TSnapshot::MaxStreamedBytes + (1 << 20));
+    TSnapshot snapshot;
+    snapshot.Index = 1;
+    snapshot.Term = 1;
+    snapshot.Voters = {1, 2};
+    snapshot.DataSource = payload;
+    const auto manifest = PrepareSnapshotTransferManifest(snapshot);
+    assert_true(manifest.Metadata.size() + manifest.PayloadBytes + 4 > TSnapshot::MaxStreamedBytes);
+
+    struct TFollower {
+        std::shared_ptr<TDurableState> State;
+        std::shared_ptr<TRaft> Raft;
+        std::shared_ptr<TLargeModeApplication> Application;
+        std::unique_ptr<TRequestProcessor> Processor;
+        std::vector<TMessageHolder<TInstallSnapshotResponse>> Responses;
+        uint64_t Sequence = 1;
+        std::optional<TMessageHolder<TInstallSnapshotResponse>> Send(TMessageHolder<TInstallSnapshotRangeRequest> request) {
+            const auto before = Responses.size();
+            Raft->Process({}, request);
+            if (Responses.size() == before) return std::nullopt;
+            return Responses.back();
+        }
+    };
+    auto follower = [&](std::string name, uint64_t largeBytes) {
+        auto result = std::make_unique<TFollower>();
+        auto* raw = result.get();
+        auto peer = std::make_shared<TEndpoint>([raw](auto message) {
+            if (message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE))
+                raw->Responses.push_back(message.template Cast<TInstallSnapshotResponse>());
+        });
+        std::filesystem::create_directories(directory / name / "staging");
+        result->State = std::make_shared<TDurableState>((directory / name / "raft").string(), 2);
+        result->State->BindVoters({1, 2});
+        result->State->CurrentTerm = 3;
+        result->State->Commit();
+        TRaft::TLogLimits limits;
+        limits.SnapshotStagingDirectory = (directory / name / "staging").string();
+        limits.SnapshotStagingNamespace = "test-large-receive";
+        limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>(uint64_t(1) << 30);
+        limits.MaxLargeSnapshotImageBytes = largeBytes;
+        result->Raft = std::make_shared<TRaft>(result->State, 2, TNodeDict{{1, peer}},
+            std::vector<uint32_t>{}, limits);
+        result->Application = std::make_shared<TLargeModeApplication>();
+        result->Application->ExpectedBytes = payload->Size();
+        result->Processor = std::make_unique<TRequestProcessor>(result->Raft, result->Application, TNodeDict{});
+        return result;
+    };
+
+    auto normal = follower("normal", 0);
+    assert_int_equal(normal->Raft->SnapshotImageCeiling(), TSnapshot::MaxStreamedBytes);
+    const auto refused = normal->Send(RangeChunk(snapshot, manifest,
+        TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata, normal->Sequence++));
+    assert_true(!refused || !(*refused)->Success);
+    assert_false(bool(normal->State->GetSnapshot()));
+
+    auto large = follower("large", uint64_t(1) << 30);
+    assert_int_equal(large->Raft->SnapshotImageCeiling(), uint64_t(1) << 30);
+    auto metadata = large->Send(RangeChunk(snapshot, manifest,
+        TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata, large->Sequence++));
+    assert_true(metadata && (*metadata)->Success);
+    assert_int_equal((*metadata)->NextOffset, manifest.Metadata.size());
+    const std::string chunk(TInstallSnapshotRangeRequest::MaxChunkBytes, 's');
+    for (uint64_t offset = 0; offset < manifest.PayloadBytes;) {
+        const auto count = size_t(std::min<uint64_t>(chunk.size(), manifest.PayloadBytes - offset));
+        auto response = large->Send(RangeChunk(snapshot, manifest, TInstallSnapshotRangeRequest::EPhase::Payload,
+            offset, std::string_view(chunk).substr(0, count), large->Sequence++));
+        offset += count;
+        assert_true(response && (*response)->Success);
+        assert_int_equal((*response)->NextOffset, manifest.Metadata.size() + offset);
+    }
+    std::string checksum(4, '\0');
+    for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
+    auto installed = large->Send(RangeChunk(snapshot, manifest,
+        TInstallSnapshotRangeRequest::EPhase::Checksum, 0, checksum, large->Sequence++));
+    assert_true(installed && (*installed)->Success && (*installed)->Installed);
+    assert_int_equal(large->Application->LastAppliedIndex, snapshot.Index);
+    assert_true(large->State->GetSnapshot()->DataSize() == payload->Size());
+#endif
+}
 void test_idle_snapshot_transfer_discards_partial_image_and_restarts(void**) {
     TCluster cluster({3}); // Learners must also reclaim stalled transfers.
     cluster.Prepare();
@@ -7428,6 +7527,7 @@ int main() {
         cmocka_unit_test(test_single_voter_compacts_snapshot_above_legacy_limit),
         cmocka_unit_test(test_learner_without_voter_size_certificate_keeps_legacy_compaction_limit),
         cmocka_unit_test(test_snapshot_history_encoding_is_negotiated_per_peer),
+        cmocka_unit_test(test_large_mode_follower_accepts_manifest_above_streamed_maximum),
         cmocka_unit_test(test_idle_snapshot_transfer_discards_partial_image_and_restarts),
         cmocka_unit_test(test_snapshot_install_budget_is_shared_and_reclaimed_after_idle_expiry),
         cmocka_unit_test(test_snapshot_install_budget_releases_after_application_validation_failure),

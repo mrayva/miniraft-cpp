@@ -837,8 +837,11 @@ public:
         // backend with ILargeSnapshotState (TDurableState), and an application
         // with range-readable capture (IStreamingSnapshotRsm) and source-backed
         // install (IStreamingSnapshotInstallRsm or snapshot generations).
-        // TRaft and TRequestProcessor reject anything else. Images are not yet
-        // allowed past MaxSnapshotImageBytes: this only validates the setup.
+        // TRaft and TRequestProcessor reject anything else. Incomplete and not
+        // for production: a follower in this mode receives and installs
+        // manifest transfers up to this limit, but TDurableState cannot yet
+        // reopen an image above MaxStreamedBytes, and capture is still bounded
+        // by MaxSnapshotImageBytes.
         uint64_t MaxLargeSnapshotImageBytes = 0;
         // Optional deterministic crash-test hook for durable manifest cursor
         // publication. Leave empty in normal deployments.
@@ -865,6 +868,12 @@ public:
     bool SupportsDurableSnapshotTransferResume() const noexcept;
     // Large-image mode is configured (TLogLimits::MaxLargeSnapshotImageBytes).
     bool SupportsLargeSnapshots() const noexcept { return LogLimits.MaxLargeSnapshotImageBytes != 0; }
+    // The largest manifest-transferred image this node handles: the
+    // large-image limit in large-image mode, otherwise MaxStreamedBytes.
+    uint64_t SnapshotImageCeiling() const noexcept {
+        return LogLimits.MaxLargeSnapshotImageBytes
+            ? LogLimits.MaxLargeSnapshotImageBytes : uint64_t(TSnapshot::MaxStreamedBytes);
+    }
 
     // Local proposals require leader state. Role rejection leaves storage and
     // the supplied entry unchanged; followers receive entries through Process.

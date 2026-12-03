@@ -688,6 +688,32 @@ directory. Per-node admission is unchanged: `TRaft` still captures and
 receives at most `MaxSnapshotImageBytes` (no more than 256 MiB), and
 `raft.cpp`, `durable.cpp`, `persist.cpp` and `compaction_certificate.cpp`
 still check `MaxStreamedBytes`. Moving those to the node's ceiling is next.
+
+**Receive side (2026-12-03).** `TRaft::SnapshotImageCeiling()` is
+`MaxLargeSnapshotImageBytes` in large-image mode, otherwise
+`MaxStreamedBytes`. It now bounds the range validation
+(`NormalizeSnapshotTransferRange`), whole-request manifest validation, the
+`NextOffset` of a transfer response, and the durable resume record. For
+manifest transfers, `LocalSnapshotReceiveLimit` uses the larger of
+`MaxSnapshotImageBytes` and the large limit, still bounded by the heap and
+staging budgets. That limit is what the AppendEntries padding advertises, so
+a large-mode node advertises more than 256 MiB in 1 MiB units. A leader's
+configuration barrier caps a peer's advertised limit at `MaxLargeBytes`
+only when the peer negotiated `SnapshotTransferLarge`, otherwise at
+`MaxStreamedBytes`. It still starts from the leader's own
+`MaxSnapshotImageBytes`, so certificates stay at 256 MiB or less.
+
+`test_large_mode_follower_accepts_manifest_above_streamed_maximum` sends a
+257 MiB manifest to two durable followers with staging that differ only in
+the large limit. The normal one refuses the first range; the large one
+receives and installs the image. Reverting either the range validation or
+the receive limit makes it fail.
+
+Open: `TDurableState` refuses to reopen the installed image ("Invalid
+durable snapshot identity") because `durable.cpp` still checks
+`MaxStreamedBytes`. Until that is fixed, a large-mode follower that installs
+an image above 256 MiB cannot restart, which is why the option is marked
+incomplete in `raft.h`.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see
