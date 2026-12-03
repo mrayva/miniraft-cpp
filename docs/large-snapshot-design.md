@@ -1440,3 +1440,156 @@ membership mode. That needs a 64 GiB synthetic image in
 - Whether recovery may skip rehashing a generation the application vouches
   for (for example a file system with checksums), trading startup time for
   trust in the application.
+
+## Design: asynchronous compaction publication (2026-12-03)
+
+Not implemented. This section decides the design before any code.
+
+**Goal.** In asynchronous mode, a local compaction should cost the Raft
+worker only its capture. Today `TRaft::CompactShared` waits for the
+snapshot publication: the payload and sidecar fsyncs, the log rewrite and
+the manifest. That is 20–90 ms typically and 0.4–3.2 s under disk
+contention (see "Longer runs" above).
+
+**Scope.** Only compaction by the local application (`CompactShared`).
+The following stay synchronous, for these reasons:
+- **Follower snapshot installs.** The application's state jumps to the
+  snapshot when it installs. An application that persists its own applied
+  index could then be durably ahead of a store that crashes back to the
+  previous snapshot, and startup rejects that ("Application progress
+  exceeds recovered Raft log" in `TRaft::RestoreAppliedIndex`). Installs
+  are also bounded by the network, not by the fsync.
+- **Snapshots with an application generation reference** (sql). The
+  application activates the new generation after storage installs it and
+  may then delete the old one, so the manifest naming the new generation
+  must be durable first.
+- **Synchronous mode**, the library default, is unchanged.
+
+Compaction changes how the store holds the replicated state, not the
+state itself: the snapshot covers only committed entries that are already
+durable in the current log generation. So a crash before the new manifest
+lands is harmless. Recovery finds the previous snapshot and the full log,
+and removes the new files as orphans.
+
+### Why not queue the snapshot publication as one item
+
+Tickets are totally ordered and the queue runs in order. A queued snapshot
+publication with its own ticket would hold back the durable ticket of
+every later mutation until its payload fsync ends. Every append
+acknowledgement, vote and leader commit after a compaction would wait as
+long as the Raft worker waits today. The stall would move from the worker
+to commit latency.
+
+### Two phases
+
+1. **Files, in the background, with no ticket.** The store records a
+   *pending compaction* and hands `WriteSnapshotFiles` (payload and
+   sidecar: write, sync, rename) to a background task. Nothing waits for
+   it, and it does not block the publication queue. Log publications keep
+   appending to the current generation, and their manifests still name the
+   previous snapshot.
+2. **Switch, as an ordinary queued publication.** When the files are
+   ready, the next publication prepared on the Raft worker includes the
+   switch. It names the new sidecar and payload (with the digest from
+   phase 1), rewrites the retained suffix into a new log generation, and
+   starts a new batch, as a new generation does today. Its cost is the
+   log rewrite plus the manifest, about 20–30 ms of fsyncs, on the
+   publisher thread. Only acknowledgements queued behind it wait for that
+   much. A store with no traffic still needs a nudge to switch:
+   - the background task calls the completion callback;
+   - `TRaftServer`'s `FollowDurability` job then calls a new
+     `IState::PublishPendingSnapshot()` (a no-op by default) on the
+     worker.
+
+### What the store reports during a pending compaction
+
+| Query | Answer | Why |
+|---|---|---|
+| `GetSnapshot()`, `SnapshotIndex`, `Get(i)` | The new snapshot; entries it covers are gone | Raft and the application already moved on. The image is readable from the capture file, which the pending compaction keeps alive |
+| Manifest fields (snapshot index and term, image size and digest, payload, log count, log generation) | The previous snapshot's, and every entry since it | Only what is on disk may be named. The current generation still holds the compacted entries |
+| `DurableIndex()` | Unchanged by the compaction | The compacted entries stay durable in the current generation until the switch replaces it with the same suffix. Unlike a suffix replacement, the switch never lowers it |
+| `MutationTicket()` / `DurableTicket()` | Phase 1 takes no ticket. The switch takes the ticket of the publication that carries it | Later acknowledgements wait only for the cheap switch |
+
+The store keeps two snapshot views: the *current* one (memory, served)
+and the *published* one (named in manifests). Today they are always
+equal. `PreparePublication` uses the published view for manifest fields
+and the current view for everything else. The switch makes them equal
+again.
+
+### Serving a snapshot that is not yet durable
+
+A leader may send the new snapshot to followers during phase 1. It holds
+only committed entries, so a follower installing it, and acknowledging
+only once its own store is durable, is safe even if the leader then
+crashes back to the previous snapshot. That leader still has the
+compacted entries in its log and can serve them again. kv's checkpoint
+export reads the same capture file and is unaffected.
+
+### What must wait
+
+- **Another compaction.** At most one is pending. A second
+  `CompactShared` waits for the pending one's switch to be queued, which
+  bounds staging to one extra image. The kv checkpoint loop compacts at
+  most once per interval, so this rarely waits.
+- **A suffix replacement (new log generation) or a follower snapshot
+  install.** These first complete the pending compaction (phase 1, then
+  the switch), then drain as today. Their manifests would otherwise have to
+  describe a log the current view no longer holds. Both are rare, and
+  neither happens to a stable leader.
+- **Shutdown.** The destructor waits for phase 1, queues the switch, then
+  drains as today. Abandoning phase 1 would also be safe, since recovery
+  removes the orphans, but draining keeps restarts cheap.
+- **A name pending removal.** The existing `PendingRemovals` guard
+  applies to phase 1 as it does to pre-writing.
+
+### Raft changes
+
+- `CompactShared` returns once the store has recorded the pending
+  compaction. `LastCompactionTimings().Install` becomes the time to
+  prepare it.
+- Log truncation in memory is unchanged: Raft already drops the prefix
+  at install. Nothing in Raft assumes `SnapshotIndex` is durable after
+  `CompactShared`, because the durable index and tickets already carry
+  durability.
+- `TRaftServer::FollowDurability` calls `PublishPendingSnapshot()` after
+  releasing durable messages.
+
+### Verification plan
+
+1. **Unit tests** (`test/test_durable.cpp`, manual execution):
+   - during a pending compaction, `GetSnapshot()` is new while the manifest
+     on disk names the previous snapshot;
+   - appends during phase 1 complete their tickets without waiting for it;
+   - the switch is folded into the next publication and carries the right
+     digest;
+   - `PublishPendingSnapshot()` switches an idle store;
+   - a second compaction, a suffix replacement and a destructor each
+     complete a pending compaction first;
+   - a crash at every stage of phase 1 and of the switch recovers either
+     snapshot with the full log.
+2. **Raft test** (`test/test_compaction.cpp`): after `CompactShared` on an
+   asynchronous store, a follower append acknowledgement is released
+   without waiting for phase 1.
+3. **TLA+.** `JointConsensus.tla` assumes `Durability => ~Snapshots`.
+   Add a durable snapshot index that lags the in-memory one, where a crash
+   restores the durable index and the durable log. Then check
+   `CommittedNeverChange` and `LeaderCompleteness` with both enabled, as a
+   new `tlc-durability` configuration.
+4. **Harness:**
+   - `--netem --large-image 300` and `--power-loss --large-image 300`
+     with the usual seeds;
+   - the Raft worker figure should drop to about the capture time;
+   - append latency should show no fsync-length stalls after
+     checkpoints.
+
+### Rejected alternatives
+
+- **One queued snapshot publication:** commit latency stalls behind its
+  fsync, as explained above.
+- **Folding log appends into the old generation while a queued snapshot
+  publication waits:** this breaks the rule that a batch never spans a
+  generation, for little gain over two phases.
+- **Moving capture off the worker** (copy-on-write application
+  snapshots): it would cut the remaining ~200–300 ms. But it needs
+  application support. It is separate work, which this design does not
+  block.
