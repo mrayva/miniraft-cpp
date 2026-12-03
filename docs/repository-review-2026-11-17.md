@@ -246,6 +246,30 @@ prerequisites for a robust standard Raft core.
 NuRaft's user-defined log-store support is not itself a guarantee that any
 particular storage implementation is durable.
 
+Update (2026-12-02). Three NuRaft features now have miniraft counterparts:
+- leadership transfer between any voters of a committed stable
+  configuration, like NuRaft's leadership yield, draining client writes until
+  the target has caught up ([leadership transfer](leadership-transfer.md));
+- election priority (`TLogLimits::ElectionPriority`): lower-priority nodes wait
+  longer before campaigning, and a leader yields to a reachable higher-priority
+  voter;
+- a membership admin API, like NuRaft's `add_srv` and `remove_srv`: requests to
+  any node, replicated targets with endpoints, leader-driven reconciliation,
+  authorization, compare-and-set between concurrent admins, and the
+  `kv --admin` client ([membership admin API](membership-admin-api-design.md)).
+
+What remains for parity is mostly throughput and scale rather than safety:
+- storage off the event loop and parallel log appending: durable writes are
+  still synchronous on the Raft worker, and the leader does not write its log
+  in parallel with replication;
+- logical-object or streaming snapshots for state beyond the 256 MiB image
+  limit;
+- optional semantics that weaken Raft's guarantees (custom quorum sizes,
+  asynchronous replication, full-consensus mode), which remain deliberately
+  out of scope;
+- NuRaft's production track record, which only long-running real-world use
+  can match.
+
 Sources consulted:
 
 - https://github.com/eBay/NuRaft
