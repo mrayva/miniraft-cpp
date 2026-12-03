@@ -1,6 +1,6 @@
 # Snapshots beyond 256 MiB: design
 
-Status: proposed (2026-12-03). Closes the remaining NuRaft parity gap for large
+Status: proposed (2026-12-03); phase 1 measured (see "Phase 1 results"). Closes the remaining NuRaft parity gap for large
 application state listed in the [capability matrix](capability-matrix.md):
 "end-to-end streaming or logical-object snapshots for large application
 state".
@@ -74,6 +74,11 @@ RocksDB checkpoint ships as its files.
    1.3 MB/s across a 50 ms WAN link, where 10 GiB would take over two hours.
 5. **One byte image:** an application whose state is several files must
    produce one concatenated, immutable image, which usually means a full copy.
+
+Phase 1 found three more (see "Phase 1 results"): with a staging directory,
+capture copies the application's immutable source into a staging capture
+file; the receiver syncs about six times per 64 KiB range; and the tick that
+starts a transfer computes the image CRC over the whole payload.
 
 ## Proposal
 
@@ -156,25 +161,95 @@ phases below test explicitly.
 
 ## Phases
 
-1. **Measure.** A synthetic file-backed RSM (`test/large_snapshot_rsm.h`) that
-   produces an N GiB source and installs from a source, and a benchmark that
-   reports, for 1, 4 and 16 GiB images: Raft-worker stall times (capture,
-   publication, install), transfer throughput at 0, 10 and 50 ms RTT
-   (the KV harness's `--netem` profiles), and peak RSS. This fixes the numbers
-   the later phases must improve, with the ceiling lifted only in the test
-   build.
+1. **Measure** (done, see "Phase 1 results"). A synthetic file-backed RSM
+   (`test/large_snapshot_rsm.h`) and `tools/bench/large_snapshot_bench.cpp`,
+   measured up to the current ceiling; every cost is linear in the image size,
+   so the larger sizes are extrapolated rather than run with a lifted ceiling.
 2. **Off-worker work (B).** Capture task, digest carried in the generation
-   reference, rolling receive digest. Exit: worker stalls independent of image
-   size in the phase 1 benchmark.
+   reference, rolling receive digest and CRC, and capture that retains an
+   immutable, unmetered source instead of copying it into staging. Exit:
+   worker stalls independent of image size in the phase 1 benchmark.
 3. **Windowed transfer (C).** Capability bit, receiver out-of-order staging,
-   cursor rule unchanged. Exit: 50 ms RTT throughput within a factor of two of
-   the link bandwidth.
+   cursor rule unchanged, and syncs batched per window (or per few MiB)
+   instead of per 64 KiB range: phase 1 shows the per-range syncs, not the
+   network, limit a LAN transfer. Exit: 0 ms RTT throughput near the disk's
+   sequential write rate, and 50 ms RTT within a factor of two of the link
+   bandwidth.
 4. **Large-image mode (A).** Audit every `MaxStreamedBytes` check, the
    `SnapshotTransferLarge` bit, readiness reporting, `MaxLargeSnapshotImageBytes`.
    Exit: a 64 GiB snapshot compacts, transfers, survives receiver and sender
    restarts mid-transfer, and installs, in the KV harness's membership mode.
 5. **Logical objects (D).** Composite source and installer, used by the SQL
    example (database plus WAL files) or a RocksDB-style example.
+
+## Phase 1 results (2026-12-03)
+
+`tools/bench/large_snapshot_bench.cpp` runs three in-process `TRaft` nodes on
+`TDurableState`, each with `NLargeSnapshot::TLargeSnapshotRsm`
+(`test/large_snapshot_rsm.h`): a KV state machine whose snapshot is a separate
+file-backed image of any size, captured as an unmetered range source and
+installed from a range source (copied and checked into a new image file).
+Node 3 is isolated while the leader compacts, then receives the image over the
+manifest transfer into its staging directory. Messages are delivered one at a
+time and every Raft call is timed, with a tick after each delivery as
+`TRaftServer` does; each size runs in a forked child. Transfer time at an RTT
+is the measured processing time plus one RTT per range request, exact for the
+stop-and-wait sender. `sidecar` stores the payload in the durable sidecar;
+`generation` adds the application-generation lifecycle (the leader hard-links
+its image; the receiver copies and hashes) and a metadata-only sidecar.
+A 1 MiB run is the `test_large_snapshot_bench` ctest.
+
+Results on the development machine (WSL2, ext4 on a virtual disk, about 2 ms
+per fsync), images in the page cache:
+
+| Storage | Image MiB | Capture ms (app) | Leader longest call ms | Install call ms (app) | Range requests | Receiver s | MB/s at 0 / 10 / 50 ms | Peak RSS / anonymous MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| sidecar | 32 | 282 (50) | 52 | 278 (45) | 514 | 5.2 | 6.4 / 3.2 / 1.1 | 37 / 2 |
+| sidecar | 64 | 517 (82) | 104 | 536 (88) | 1,026 | 10.5 | 6.2 / 3.2 / 1.1 | 69 / 2 |
+| sidecar | 128 | 1,016 (166) | 208 | 1,083 (229) | 2,050 | 21.7 | 6.1 / 3.1 / 1.1 | 133 / 2 |
+| sidecar | 255 | 1,918 (257) | 416 | 2,031 (404) | 4,082 | 42.8 | 6.1 / 3.2 / 1.1 | 260 / 2 |
+| generation | 32 | 552 (226) | 52 | 651 (332) | 514 | 6.9 | 4.8 / 2.7 / 1.0 | 37 / 2 |
+| generation | 64 | 1,188 (544) | 104 | 1,632 (999) | 1,026 | 15.1 | 4.3 / 2.6 / 1.0 | 69 / 2 |
+| generation | 128 | 2,121 (890) | 207 | 1,680 (492) | 2,050 | 21.8 | 6.0 / 3.1 / 1.1 | 133 / 2 |
+| generation | 255 | 2,735 (309) | 411 | 3,350 (961) | 4,082 | 43.9 | 6.0 / 3.1 / 1.1 | 260 / 2 |
+
+"App" is the share spent in the RSM's own callbacks; the application numbers
+in `generation` mode vary between runs with the virtual disk's sync latency.
+
+What they show:
+
+- **Transfer is limited by syncs, not the network.** At zero RTT a transfer
+  moves about 6 MB/s at every size. An 8 MiB transfer made 765 `fsync` /
+  `fdatasync` calls for 128 payload ranges (about six per 64 KiB: payload,
+  cursor file, directories), 1.59 s of its 1.74 s. RTT then adds one round
+  trip per 64 KiB: 3.1 MB/s at 10 ms and 1.1 MB/s at 50 ms, so 255 MiB takes
+  44 s on a LAN and about 4 minutes at 50 ms. Windowing alone (C) would not
+  help a LAN; syncs must be batched too.
+- **Capture copies the source.** With `SnapshotStagingDirectory` set,
+  `CaptureSnapshot` (`snapshot.cpp`) copies the application's immutable source
+  into a staging capture file and charges the staging quota, instead of
+  retaining the source. That is most of capture's 7.5 ms/MiB on the worker
+  (1.9 s at 255 MiB; 2.7 s with generations, which add Raft's SHA-256 of the
+  reference). Because the default staging quota is process-wide, a captured
+  image above half the quota also blocks any receive in the same process: the
+  benchmark's receiver rejected every image above 128 MiB at offset 0 until
+  each node got its own `SnapshotStagingBudget`. Embedders running several
+  nodes or groups per process should configure separate budgets.
+- **Starting a transfer reads the image.** The leader's longest call is the
+  tick that starts a transfer: `PrepareSnapshotEncoding` computes the CRC over
+  the whole payload, 1.6 ms/MiB (416 ms at 255 MiB). Each later range costs
+  the leader well under a millisecond.
+- **Install is the largest stall.** The receiver's final (checksum) call
+  verifies the staged image, prepares the application install and publishes
+  durably: 2.0 s at 255 MiB with a sidecar (the payload is copied into it) and
+  3.4 s with generations (the application copies and hashes, then Raft hashes
+  again).
+- **Memory is already bounded.** Peak anonymous memory is 2 MiB at every size;
+  RSS grows with the image only through touched pages of mapped files.
+
+Extrapolated linearly to 64 GiB on this machine: capture about 8 minutes and
+install about 9 to 14 minutes of Raft-worker stall, and about 3 hours of
+transfer on a LAN. These are the numbers phases 2 and 3 must remove.
 
 ## Verification plan
 

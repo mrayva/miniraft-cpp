@@ -89,3 +89,11 @@ endif()
 endif()
 endif()
 endif ()
+
+# The large-snapshot benchmark on a 1 MiB image, so it keeps building and
+# completing a capture, transfer and install in both storage modes.
+if(TARGET large_snapshot_bench)
+add_test(NAME test_large_snapshot_bench COMMAND large_snapshot_bench
+  --workdir ${CMAKE_CURRENT_BINARY_DIR}/large-snapshot-bench --sizes-mib 1 --rtt-ms 0)
+set_tests_properties(test_large_snapshot_bench PROPERTIES TIMEOUT 120)
+endif()
