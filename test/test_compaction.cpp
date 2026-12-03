@@ -4,6 +4,9 @@
 #include <miniraft/snapshot_codec.h>
 #include "../examples/kv.h"
 #include "../examples/kv_messages.h"
+#ifdef __linux__
+#include "large_snapshot_rsm.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -6071,6 +6074,48 @@ void test_durable_term_lookup_avoids_payload_copies_across_compaction(void**) {
     auto read = state.Get(2); read->Data[0] = 'y'; read->Term = 2;
     assert_int_equal(state.LogTerm(2), 1); assert_int_equal(state.Get(2)->Data[0], 'x');
 }
+void test_generation_compaction_hashes_the_image_once(void**) {
+    char directoryTemplate[] = "/tmp/miniraft-generation-hash-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+    const std::filesystem::path directory = createdDirectory;
+    std::filesystem::create_directories(directory / "staging");
+    auto app = std::make_shared<NLargeSnapshot::TLargeSnapshotGenerationRsm>(directory / "app", 7);
+    auto state = std::make_shared<TDurableState>((directory / "raft").string(), 1,
+        TDurableState::THook{}, app->Resolver());
+    state->CurrentTerm = 1;
+    auto entry = NewHoldedMessage<TLogEntry>();
+    entry->Term = 1;
+    state->Append(entry);
+    state->CommitIndex = 1;
+    state->Commit();
+    app->LastAppliedIndex = 1;
+    constexpr uint64_t imageBytes = 4 << 20;
+    app->CreateImage(imageBytes);
+    TRaft::TLogLimits limits;
+    limits.SnapshotStagingDirectory = (directory / "staging").string();
+    limits.SnapshotStagingNamespace = "test-compaction";
+    limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>();
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{}, std::vector<uint32_t>{}, limits);
+    TRequestProcessor processor(raft, app, {});
+
+    const auto before = NLargeSnapshot::SourceBytesRead.load();
+    const auto snapshot = raft->CompactShared();
+    const auto read = NLargeSnapshot::SourceBytesRead.load() - before;
+    assert_int_equal(snapshot->Index, 1);
+    assert_true(state->GetApplicationSnapshotGenerationReference().has_value());
+    // Capture's validating read, the payload CRC, Raft's SHA-256 of the
+    // generation reference, the resolver's check of the published generation
+    // and the application's two-block check. Storage must not hash again.
+    assert_true(read <= 4 * imageBytes + 2 * NLargeSnapshot::BlockBytes);
+}
 void test_durable_compacted_boundary_survives_restart(void**) {
     TFiles files;
     { TDurableState state(files.Name, 1); ExerciseBoundary(state); }
@@ -7112,6 +7157,7 @@ int main() {
         cmocka_unit_test(test_durable_storage_rejects_index_exhaustion),
         cmocka_unit_test(test_durable_term_lookup_avoids_payload_copies_across_compaction),
         cmocka_unit_test(test_durable_compacted_boundary_survives_restart),
+        cmocka_unit_test(test_generation_compaction_hashes_the_image_once),
         cmocka_unit_test(test_snapshot_and_suffix_are_atomic_at_every_publication_stage),
         cmocka_unit_test(test_remote_snapshot_install_crash_before_application_load_recovers_on_restart),
         cmocka_unit_test(test_remote_snapshot_install_crash_during_staged_activation_recovers_on_restart),

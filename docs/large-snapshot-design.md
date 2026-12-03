@@ -341,12 +341,33 @@ generation image three or more times (9.5 ms/MiB). Extrapolated to 64 GiB,
 that is about 7 and 10 minutes of worker stall. Transfer throughput is
 unchanged.
 
+**A generation is hashed once by Raft (2026-12-03).** `TRaftInstallSnapshotPermit`
+now records the generation reference and snapshot object that Raft checked in
+`PrepareApplicationSnapshotGeneration`, and `TDurableState`, `TDiskState` and
+`TState` skip their own SHA-256 when `permit.VerifiedGeneration` matches
+exactly; any other reference is still hashed. Only `TRaft` can construct the
+permit, and both of its callers (compaction and a received snapshot) fill it.
+The resolver's check of the published generation file stays: it reads the
+application's file, not the captured image, and catches an application that
+published different bytes from those it described before recovery would
+(`test_generation_compaction_hashes_the_image_once` bounds compaction's image
+reads at four passes plus the application's check). Generation mode:
+
+| Image MiB | Compaction ms (app) | Install call ms (app) |
+| ---: | ---: | ---: |
+| 32 | 258 (7) | 378 (130) |
+| 64 | 466 (6) | 701 (251) |
+| 128 | 899 (7) | 1,359 (484) |
+| 255 | 1,738 (10) | 2,707 (995) |
+
+Compaction is now 6.8 ms/MiB (was 9.5), and the receiver's install also lost
+its second hash (2.7 s at 255 MiB, was 3.3 s).
+
 Compaction still stalls the worker for time linear in the image. To remove
 that, phase 2 still has to:
 - move the remaining payload CRC pass off the worker, into the capture task;
-- move the sidecar copy, or the generation digest, to the capture task, and
-  hash a generation once: trust the digest computed at preparation instead
-  of recomputing it at durable publication.
+- move the sidecar copy, the generation digest and the resolver's check to the
+  capture task.
 
 ## Verification plan
 

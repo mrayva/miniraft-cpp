@@ -4852,7 +4852,11 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     }
     auto stagedApplicationGeneration = PrepareApplicationSnapshotGeneration(*application, *snapshot);
     std::optional<TApplicationSnapshotGenerationReference> generationReference;
+    // PrepareApplicationSnapshotGeneration checked this reference's digest
+    // against *snapshot; storage need not hash the image again.
+    std::optional<TApplicationSnapshotGenerationReference> verifiedReference;
     if (stagedApplicationGeneration) {
+        verifiedReference = stagedApplicationGeneration->Reference();
         generationReference = stagedApplicationGeneration->Reference();
         stagedApplicationGeneration->Publish();
     }
@@ -4861,6 +4865,8 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     // and store it with the boundary.
     auto certificate = SnapshotCompactionCertificate(snapshot->Index);
     TRaftInstallSnapshotPermit permit;
+    permit.VerifiedSnapshot = snapshot.get();
+    permit.VerifiedReference = std::move(verifiedReference);
     State->InstallRaftSnapshot(snapshot, permit, std::move(generationReference), std::move(certificate));
     if (stagedApplicationGeneration) stagedApplicationGeneration->Activate();
     RebuildUncommittedLogUsage();
@@ -5591,6 +5597,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
     std::shared_ptr<void> installationReservation;
     std::unique_ptr<IStagedSnapshotInstallation> stagedApplicationInstall;
     std::unique_ptr<IStagedApplicationSnapshotGeneration> stagedApplicationGeneration;
+    std::optional<TApplicationSnapshotGenerationReference> verifiedReference;
     TSnapshot snapshot;
     try {
         const bool sourceBackedInstall = incoming.File && supportsSourceBackedInstall;
@@ -5838,6 +5845,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         snapshot.HeapReservationBudget = SnapshotInstallBudget;
         stagedApplicationGeneration = PrepareApplicationSnapshotGeneration(*application, snapshot);
         if (stagedApplicationGeneration) {
+            verifiedReference = stagedApplicationGeneration->Reference();
             stagedApplicationGeneration->Publish();
         } else {
             stagedApplicationInstall = PrepareApplicationSnapshotInstallation(*application, snapshot);
@@ -5850,6 +5858,10 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
     try {
         installedSnapshot = std::make_shared<const TSnapshot>(std::move(snapshot));
         TRaftInstallSnapshotPermit permit;
+        // The generation was checked against the snapshot just moved here;
+        // only its heap reservation changed since, not its payload source.
+        permit.VerifiedSnapshot = installedSnapshot.get();
+        permit.VerifiedReference = std::move(verifiedReference);
         std::optional<TApplicationSnapshotGenerationReference> generationReference;
         if (stagedApplicationGeneration)
             generationReference = stagedApplicationGeneration->Reference();

@@ -1410,11 +1410,12 @@ std::optional<TSnapshotCompactionCertificate> TDurableState::GetSnapshotCompacti
 }
 
 void TDurableState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
-        const TRaftInstallSnapshotPermit&,
+        const TRaftInstallSnapshotPermit& permit,
         std::optional<TApplicationSnapshotGenerationReference> generation,
         std::optional<TSnapshotCompactionCertificate> certificate) {
     if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
-    if (generation) ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+    if (generation && !permit.VerifiedGeneration(*generation, *snapshot))
+        ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
     if (certificate) ValidateSnapshotCompactionCertificate(*certificate, snapshot->Index, snapshot->Term);
     ValidateSnapshot(*snapshot);
     InstallValidatedSnapshot(std::move(snapshot), std::move(generation), std::move(certificate));
@@ -1435,10 +1436,11 @@ void TDurableState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapsho
 }
 
 void TDurableState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
-        const TRaftInstallSnapshotPermit&,
+        const TRaftInstallSnapshotPermit& permit,
         std::optional<TApplicationSnapshotGenerationReference> generation) {
     if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
-    if (generation) ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+    if (generation && !permit.VerifiedGeneration(*generation, *snapshot))
+        ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
     ValidateSnapshot(*snapshot);
     InstallValidatedSnapshot(std::move(snapshot), std::move(generation));
 }

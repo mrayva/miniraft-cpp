@@ -80,6 +80,10 @@ private:
 
 // Read-only file range source, usable both as an application capture source
 // and as a durable backend's resolved generation payload.
+// Payload bytes read through every TFileSource in this process, so tests can
+// count how often Raft reads an image.
+inline std::atomic<uint64_t> SourceBytesRead{0};
+
 class TFileSource final : public ISnapshotSource, public ISnapshotSourceHeapUsage,
         public TSnapshotDataSource, public ISnapshotDataHeapUsage {
 public:
@@ -97,6 +101,7 @@ public:
             const auto read = pread(File.Get(), destination.data(), count, off_t(offset));
             if (read < 0 && errno == EINTR) continue;
             if (read < 0) throw std::runtime_error("snapshot image read failed");
+            SourceBytesRead += uint64_t(read);
             return size_t(read);
         }
     }

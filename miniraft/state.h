@@ -177,8 +177,18 @@ struct IState: TStateFields {
 };
 
 class TRaftInstallSnapshotPermit {
+public:
+    // True when Raft has already checked this generation reference's size and
+    // SHA-256 against this snapshot object's payload, so a backend need not
+    // read the image again. Anything else must still be validated.
+    bool VerifiedGeneration(const TApplicationSnapshotGenerationReference& reference,
+            const TSnapshot& snapshot) const {
+        return VerifiedSnapshot == &snapshot && VerifiedReference && *VerifiedReference == reference;
+    }
 private:
     TRaftInstallSnapshotPermit() = default;
+    const TSnapshot* VerifiedSnapshot = nullptr;
+    std::optional<TApplicationSnapshotGenerationReference> VerifiedReference;
     friend class TRaft;
 };
 
@@ -383,7 +393,8 @@ struct TState: IState {
             std::optional<TApplicationSnapshotGenerationReference> generation) override {
         if (generation) {
             if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
-            ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+            if (!permit.VerifiedGeneration(*generation, *snapshot))
+                ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
         }
         InstallRaftSnapshot(std::move(snapshot), permit);
         SnapshotGeneration = std::move(generation);

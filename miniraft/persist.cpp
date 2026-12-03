@@ -1017,20 +1017,22 @@ void TDiskState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
 }
 
 void TDiskState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
-        const TRaftInstallSnapshotPermit&,
+        const TRaftInstallSnapshotPermit& permit,
         std::optional<TApplicationSnapshotGenerationReference> generation) {
     if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
-    if (generation) ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+    if (generation && !permit.VerifiedGeneration(*generation, *snapshot))
+        ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
     ValidateSnapshot(*snapshot);
     InstallValidatedSnapshot(std::move(snapshot), false, std::move(generation));
 }
 
 void TDiskState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapshot,
-        const TRaftInstallSnapshotPermit&,
+        const TRaftInstallSnapshotPermit& permit,
         std::optional<TApplicationSnapshotGenerationReference> generation,
         std::optional<TSnapshotCompactionCertificate> certificate) {
     if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
-    if (generation) ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+    if (generation && !permit.VerifiedGeneration(*generation, *snapshot))
+        ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
     if (certificate) ValidateSnapshotCompactionCertificate(*certificate, snapshot->Index, snapshot->Term);
     ValidateSnapshot(*snapshot);
     InstallValidatedSnapshot(std::move(snapshot), false, std::move(generation), std::move(certificate));
@@ -1058,7 +1060,7 @@ void TDiskState::InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> snaps
         throw std::invalid_argument("Snapshot is incompatible with the persisted voter binding");
     const bool sameBoundary = allowSameBoundary && snapshot->Index == SnapshotIndex &&
         snapshot->Term == SnapshotTerm;
-    if (generation) ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+    // Both callers with a generation validated it against this snapshot.
     if ((!sameBoundary && snapshot->Index <= SnapshotIndex) || snapshot->Term < SnapshotTerm ||
         snapshot->Term > CurrentTerm)
         throw std::invalid_argument("Obsolete or future disk snapshot");
