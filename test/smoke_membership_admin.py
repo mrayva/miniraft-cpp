@@ -101,6 +101,25 @@ def main():
                 assert error == 0 and index > 0, (index, error, reason)
                 _, error, report = request(sock, EMEMBERSHIP_STATUS, b"", 5)
                 assert error == 0 and f"target {index} 1\n" in report, (error, report)
+
+                # The admin client: status, add and remove, each sent with the
+                # committed configuration's index as a compare-and-set.
+                server = f"127.0.0.1:{sock.getpeername()[1]}"
+                def admin(*args):
+                    return subprocess.run([binary, "--admin", server, *args], cwd=root, capture_output=True,
+                                          text=True, timeout=30, preexec_fn=no_core)
+                status = admin("status")
+                assert status.returncode == 0 and "configuration 0 1\n" in status.stdout, status
+                added = admin("add", "2", f"127.0.0.1:{port()}")
+                assert added.returncode == 0 and "accepted target 1 2 at index" in added.stdout, added
+                _, error, report = request(sock, EMEMBERSHIP_STATUS, b"", 6)
+                assert error == 0 and " 1,2\n" in report, (error, report)
+                removed = admin("remove", "2")
+                assert removed.returncode == 0 and "accepted target 1 at index" in removed.stdout, removed
+                _, error, report = request(sock, EMEMBERSHIP_STATUS, b"", 7)
+                assert error == 0 and report.rstrip().endswith(" 1"), (error, report)
+                usage = admin("add", "2")
+                assert usage.returncode == 2 and "usage" in usage.stderr, usage
             finally:
                 stop(child, sock)
             log.seek(0)

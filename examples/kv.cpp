@@ -1,3 +1,6 @@
+#include <system_error>
+#include <iostream>
+#include <thread>
 #include <string_view>
 #include <algorithm>
 #include <chrono>
@@ -15,6 +18,7 @@
 #include <unordered_set>
 
 #include <miniraft/membership_reconciler.h>
+#include <miniraft/membership_target.h>
 #include <miniraft/net/server.h>
 #include <miniraft/persist.h>
 #include <miniraft/durable.h>
@@ -506,8 +510,147 @@ void usage(const char* prog) {
     exit(0);
 }
 
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+// kv --admin ip:port status | add <id> <ip:port> | remove <id>
+// Membership admin client: reads the status from any server, builds the new
+// voter set from the committed configuration and sends it as a membership
+// target with that configuration's index as a compare-and-set, retrying when
+// another change got there first or a change is still in progress.
+namespace NAdmin {
+
+struct TReply { uint64_t Index = 0; uint32_t Error = 0; std::string Text; };
+
+TReply Exchange(const std::string& server, uint32_t flags, const std::string& data, uint32_t cookie) {
+    const auto colon = server.rfind(':');
+    if (colon == std::string::npos) throw std::invalid_argument("--admin requires ip:port");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(uint16_t(std::stoi(server.substr(colon + 1))));
+    if (inet_pton(AF_INET, server.substr(0, colon).c_str(), &address.sin_addr) != 1)
+        throw std::invalid_argument("--admin requires an IPv4 ip:port");
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "socket");
+    timeval timeout{10, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    struct TCloser { int Fd; ~TCloser() { ::close(Fd); } } closer{fd};
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+        throw std::system_error(errno, std::generic_category(), "connect");
+    std::string frame(16, '\0');
+    const uint32_t header[4] = {uint32_t(EMessageType::COMMAND_REQUEST), uint32_t(16 + data.size()), flags, cookie};
+    memcpy(frame.data(), header, sizeof(header));
+    frame += data;
+    if (::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL) != ssize_t(frame.size()))
+        throw std::runtime_error("send failed");
+    auto readAll = [&](size_t size) {
+        std::string bytes(size, '\0');
+        for (size_t done = 0; done < size;) {
+            const auto got = ::recv(fd, bytes.data() + done, size - done, 0);
+            if (got <= 0) throw std::runtime_error("connection closed");
+            done += size_t(got);
+        }
+        return bytes;
+    };
+    uint32_t kindLength[2];
+    memcpy(kindLength, readAll(8).data(), 8);
+    if (kindLength[0] != uint32_t(EMessageType::COMMAND_RESPONSE) || kindLength[1] < 24 || kindLength[1] > (1u << 24))
+        throw std::runtime_error("unexpected reply");
+    const auto body = readAll(kindLength[1] - 8);
+    TReply reply;
+    uint32_t cookieAndError[2];
+    memcpy(&reply.Index, body.data(), 8);
+    memcpy(cookieAndError, body.data() + 8, 8);
+    reply.Error = cookieAndError[1];
+    reply.Text = body.substr(16);
+    return reply;
+}
+
+// The committed configuration from a status report: its index, voters, and
+// whether it is settled (stable, nothing pending).
+struct TStatus { uint64_t Index = 0; std::vector<uint32_t> Voters; bool Settled = false; };
+
+TStatus ParseStatus(const std::string& report) {
+    std::istringstream lines(report);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.rfind("configuration ", 0) != 0) continue;
+        std::istringstream fields(line.substr(14));
+        TStatus status;
+        std::string voters, pending;
+        fields >> status.Index >> voters >> pending;
+        status.Settled = voters.find("->") == std::string::npos && pending.empty();
+        std::istringstream ids(voters.substr(0, voters.find("->")));
+        for (std::string id; std::getline(ids, id, ',');) status.Voters.push_back(uint32_t(std::stoul(id)));
+        return status;
+    }
+    throw std::runtime_error("status report without a configuration");
+}
+
+int Run(int argc, char** argv) {
+    if (argc < 4) {
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> | remove <id>\n";
+        return 2;
+    }
+    const std::string server = argv[2], command = argv[3];
+    uint32_t cookie = 1;
+    if (command == "status") {
+        const auto reply = Exchange(server, TCommandRequest::EMembershipStatus, "", cookie);
+        std::cout << reply.Text;
+        return reply.Error ? 1 : 0;
+    }
+    if ((command != "add" || argc != 6) && (command != "remove" || argc != 5)) {
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> | remove <id>\n";
+        return 2;
+    }
+    const auto id = uint32_t(std::stoul(argv[4]));
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const auto status = ParseStatus(Exchange(server, TCommandRequest::EMembershipStatus, "", ++cookie).Text);
+        if (!status.Settled) continue;  // A change is in progress.
+        TMembershipTarget target;
+        target.Voters = status.Voters;
+        if (command == "add") {
+            if (std::find(target.Voters.begin(), target.Voters.end(), id) == target.Voters.end())
+                target.Voters.push_back(id);
+            std::sort(target.Voters.begin(), target.Voters.end());
+            target.Endpoints = {{id, argv[5]}};
+        } else {
+            target.Voters.erase(std::remove(target.Voters.begin(), target.Voters.end(), id), target.Voters.end());
+        }
+        target.ExpectedConfigurationIndex = status.Index;
+        const auto reply = Exchange(server, TCommandRequest::EMembership, EncodeMembershipTarget(target), ++cookie);
+        if (!reply.Error) {
+            std::cout << "accepted target";
+            for (auto voter : target.Voters) std::cout << ' ' << voter;
+            std::cout << " at index " << reply.Index << "\n";
+            return 0;
+        }
+        // Another change committed first: read the status again.
+        if (reply.Text.find("not the expected") != std::string::npos) continue;
+        if (reply.Error != TCommandResponse::Failed && reply.Error != TCommandResponse::Overloaded) {
+            std::cerr << "refused: " << reply.Text << "\n";
+            return 1;
+        }
+    }
+    std::cerr << "gave up after 30 attempts\n";
+    return 1;
+}
+
+} // namespace NAdmin
+#endif
+
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
+#ifdef __linux__
+    if (argc >= 2 && !strcmp(argv[1], "--admin")) {
+        try { return NAdmin::Run(argc, argv); }
+        catch (const std::exception& error) { std::cerr << "kv --admin: " << error.what() << "\n"; return 1; }
+    }
+#endif
     std::vector<THost> hosts;
     THost myHost;
     TNodeDict nodes;

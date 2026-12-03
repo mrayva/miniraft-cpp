@@ -223,8 +223,16 @@ messages. Status requests stay open. The KV example's
 harness allows 127.0.0.1, and `test_membership_admin_cli` checks refusal
 without an authorizer, refusal from another address and acceptance.
 
-Not yet: `AddServer`/`RemoveServer` client wrappers, and forwarding in the
-simulation (requests go to leaders there; the KV harness covers forwarding).
+Slice 6 (2026-12-02): the KV example's admin client,
+`kv --admin ip:port status | add <id> <ip:port> | remove <id>`. `add` and `remove`
+read the status, build the voter set from the committed configuration (waiting
+while a change is in progress), and send the target with that configuration's
+index as the compare-and-set, reading the status again after a conflict;
+`test_membership_admin_cli` covers status, add, remove and usage errors.
+
+Not yet: forwarding in the simulation (requests go to leaders there; the KV
+harness covers forwarding), and a test of the compare-and-set retry against a
+concurrent change.
 
 ## Decisions (2026-12-02)
 
