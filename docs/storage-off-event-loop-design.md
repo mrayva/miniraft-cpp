@@ -351,11 +351,8 @@ The numbers justify it. Before switching `--durable` (and
 3. **TLA+.** Done (2026-12-03): `formal/JointConsensus.tla`'s `Durability`
    mode, see [formal/README.md](../formal/README.md#durability).
 4. **Switch the default in the KV example first**, keeping a `--sync-storage`
-   opt-out (done 2026-12-03, see below), then the library's `TOptions`
-   default, with a release note: the completion callback means embedders that
-   drive `TRaft` directly (without `TRaftServer`) must call
-   `ReleaseDurableMessages()` on completion, or messages wait for the next
-   tick.
+   opt-out (done 2026-12-03, see below). Decided 2026-12-03: the library stays
+   opt-in, see "Step 4, second half".
 
 ### Step 1 done: the simulation on the real store (2026-12-03)
 
@@ -437,6 +434,22 @@ suite, the KV harness's basic, `--membership-long`, `--power-loss
 (1 x 1), 566 / 979 (32 x 1), 2,072 / 3,443 (128 x 1) and 1,739 / 3,130 (1 x 100)
 writes/s, with a first single-node write of 58 / 53 ms. The library's `TOptions` default stays synchronous until
 several nightly runs pass with this one.
+
+### Step 4, second half: the library stays opt-in (2026-12-03)
+
+Flipping `TOptions::AsyncPublication`'s default would have changed nothing:
+every caller that passes `TOptions` (the KV example, the simulation and the
+durable tests) sets it, and the constructor without options, used by the SQL
+example, `tools/migrate_disk_state.cpp`, the install-snapshot fuzzer and about
+350 test sites, is always synchronous. Making that constructor asynchronous
+would silently change its contract (a mutation returns once it is on disk) for
+tools, tests and embedders that drive `TRaft` without `TRaftServer`, which
+would then have to release durability-gated messages after completions
+themselves. So the library stays opt-in, and applications choose: the SQL
+example now matches the KV example (asynchronous by default, `--sync-storage`
+to opt out; its smoke tests pass), the migration tool and the fuzzer stay
+synchronous, and `README.md` notes what an embedder that opts in without
+`TRaftServer` must do.
 
 ## Open questions
 

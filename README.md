@@ -18,6 +18,14 @@ of the durable backend.
 For new Linux stores, the opt-in [durable state backend](docs/durable-state.md)
 adds checksummed atomic publication with file and directory synchronization.
 The KV example selects it with `--durable`.
+The KV and SQL examples publish that durable state on an I/O thread by default
+(`--sync-storage` publishes on the Raft worker instead); the library's
+`TDurableState` stays synchronous unless constructed with
+`TDurableState::TOptions{.AsyncPublication = true}`. An application that opts in
+and drives `TRaft` itself, without `TRaftServer`, must call
+`TRaft::ReleaseDurableMessages()` (or `ProcessTimeout`) after each completion
+reported by `IState::SetCompletionCallback`, or Raft messages and commits wait
+for its next tick; see [storage off the event loop](docs/storage-off-event-loop-design.md).
 The [strong-read follow-up](docs/strong-reads.md) requires a fresh majority for
 `--consistent` reads and rejects pending reads when their leadership term ends.
 Election, heartbeat, RPC and transfer intervals are configurable per instance;

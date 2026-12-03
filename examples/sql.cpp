@@ -93,7 +93,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)]" << "\n";
     exit(0);
 }
 
@@ -106,6 +106,9 @@ int main(int argc, char** argv)
     uint32_t id = 0;
     bool server = false;
     bool durable = false;
+    // --durable publishes on an I/O thread unless --sync-storage is given
+    // (docs/storage-off-event-loop-design.md).
+    bool syncStorage = false;
     uint64_t snapshotInterval = 0;
     std::string snapshotStagingDirectory;
     std::string snapshotStagingNamespace;
@@ -129,6 +132,8 @@ int main(int argc, char** argv)
             id = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--durable")) {
             durable = true;
+        } else if (!strcmp(argv[i], "--sync-storage")) {
+            syncStorage = true;
         } else if (!strcmp(argv[i], "--snapshots")) {
             if (i + 1 >= argc) { std::cerr << "--snapshots requires a positive entry interval\n"; return 1; }
             const std::string_view value(argv[++i]);
@@ -166,6 +171,9 @@ int main(int argc, char** argv)
 
     if (certificateMaxTermAge && !server) {
         std::cerr << "--compaction-certificate-max-term-age requires --server\n"; return 1;
+    }
+    if (syncStorage && (!server || !durable)) {
+        std::cerr << "--sync-storage requires --server --durable\n"; return 1;
     }
     if (snapshotInterval && (!server || !durable)) {
         std::cerr << "--snapshots requires --server --durable\n"; return 1;
@@ -225,7 +233,8 @@ int main(int argc, char** argv)
 #endif
         std::shared_ptr<IState> state = durable
             ? std::static_pointer_cast<IState>(std::make_shared<TDurableState>(
-                "sql_state", myHost.Id, TDurableState::THook{}, generationResolver))
+                "sql_state", myHost.Id, TDurableState::TOptions{.AsyncPublication = !syncStorage},
+                TDurableState::THook{}, generationResolver))
             : std::static_pointer_cast<IState>(std::make_shared<TDiskState>(
                 "sql_state", myHost.Id, TDiskState::TCommitHook{}, true, generationResolver));
 #ifdef __linux__
