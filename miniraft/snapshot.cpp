@@ -75,7 +75,7 @@ void Validate(const TSnapshot& snapshot, size_t dataSize) {
     for (const auto& transition : snapshot.ConfigurationTransitions) {
         if (transition.OldVoters.size() > TSnapshot::MaxVoters ||
             transition.NewVoters.size() > TSnapshot::MaxVoters ||
-            historyBytes > TSnapshot::MaxStreamedBytes - 56 -
+            historyBytes > TSnapshot::MaxLargeBytes - 56 -
                 4 * (transition.OldVoters.size() + transition.NewVoters.size()))
             throw std::runtime_error("Invalid snapshot configuration history size");
         historyBytes += 56 + 4 * (transition.OldVoters.size() + transition.NewVoters.size());
@@ -90,9 +90,9 @@ void Validate(const TSnapshot& snapshot, size_t dataSize) {
         snapshot.JointVoters.size() > TSnapshot::MaxVoters ||
         snapshot.PreviousVoters.size() > TSnapshot::MaxVoters ||
         snapshot.ConfigurationTransitions.size() > TSnapshot::MaxConfigurationTransitions ||
-        baseBytes > TSnapshot::MaxStreamedBytes || voterBytes > TSnapshot::MaxStreamedBytes - baseBytes ||
-        historyBytes > TSnapshot::MaxStreamedBytes - baseBytes - voterBytes ||
-        dataSize > TSnapshot::MaxStreamedBytes - baseBytes - voterBytes - historyBytes)
+        baseBytes > TSnapshot::MaxLargeBytes || voterBytes > TSnapshot::MaxLargeBytes - baseBytes ||
+        historyBytes > TSnapshot::MaxLargeBytes - baseBytes - voterBytes ||
+        dataSize > TSnapshot::MaxLargeBytes - baseBytes - voterBytes - historyBytes)
         throw std::runtime_error("Invalid snapshot metadata/size");
     const auto validateVoters = [](const auto& voters) {
         uint32_t previous = 0;
@@ -367,7 +367,7 @@ std::string EncodeSnapshotMetadata(const TSnapshot& snapshot, size_t maxConfigur
     if (metadataSize > TSnapshot::MaxBytes)
         throw std::runtime_error("Snapshot metadata exceeds size limit");
     const auto payloadBytes = snapshot.DataSize();
-    if (payloadBytes > TSnapshot::MaxStreamedBytes - 4 - metadataSize)
+    if (payloadBytes > TSnapshot::MaxLargeBytes - 4 - metadataSize)
         throw std::runtime_error("Snapshot exceeds size limit");
     const auto magic = metadataSize + payloadBytes + 4 > TSnapshot::MaxBytes
         ? StreamedMagicFor(baseMagic) : baseMagic;
@@ -437,7 +437,7 @@ public:
         struct stat info{};
         Require(fstat(fd, &info) == 0, "stat snapshot image");
         if (!S_ISREG(info.st_mode) || info.st_size < 44 ||
-            uint64_t(info.st_size) > TSnapshot::MaxStreamedBytes)
+            uint64_t(info.st_size) > TSnapshot::MaxLargeBytes)
             throw std::runtime_error("Invalid snapshot file type/size");
         SizeBytes = size_t(info.st_size);
         Mapping = mmap(nullptr, SizeBytes, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -476,7 +476,7 @@ public:
     TApplicationSnapshotSource(std::shared_ptr<const ISnapshotSource> source, uint64_t size)
         : Source(std::move(source)), SizeBytes(size) {
         if (!Source) throw std::invalid_argument("Missing application snapshot source");
-        if (SizeBytes > TSnapshot::MaxStreamedBytes || SizeBytes > SIZE_MAX)
+        if (SizeBytes > TSnapshot::MaxLargeBytes || SizeBytes > SIZE_MAX)
             throw std::runtime_error("Application snapshot source exceeds the size limit");
         if (Source->Size() != SizeBytes)
             throw std::logic_error("Application snapshot source changed size during capture");
@@ -591,7 +591,7 @@ size_t TSnapshot::DataSize() const {
     if (!DataSource) return Data.size();
     if (!Data.empty()) throw std::logic_error("Snapshot cannot own and source the payload at once");
     const auto size = DataSource->Size();
-    if (size > TSnapshot::MaxStreamedBytes || size > SIZE_MAX)
+    if (size > TSnapshot::MaxLargeBytes || size > SIZE_MAX)
         throw std::runtime_error("Snapshot payload source exceeds the size limit");
     return size_t(size);
 }
@@ -784,7 +784,7 @@ std::shared_ptr<TSnapshotEncoding> PrepareSnapshotMetadataEncoding(
     auto encoding = std::make_shared<TSnapshotEncoding>();
     encoding->Metadata = EncodeSnapshotMetadata(snapshot, maxConfigurationTransitions, includeMembershipHistory);
     const auto dataSize = snapshot.DataSize();
-    if (dataSize > TSnapshot::MaxStreamedBytes - 4 - encoding->Metadata.size())
+    if (dataSize > TSnapshot::MaxLargeBytes - 4 - encoding->Metadata.size())
         throw std::runtime_error("Snapshot exceeds size limit");
     encoding->TotalBytes = encoding->Metadata.size() + dataSize + 4;
     return encoding;
@@ -842,7 +842,7 @@ TSnapshotTransferManifest PrepareSnapshotTransferManifest(
         const TSnapshot& snapshot, const TSnapshotEncoding& encoding) {
     const auto payloadBytes = snapshot.DataSize();
     if (encoding.TotalBytes != encoding.Metadata.size() + payloadBytes + 4 ||
-        encoding.TotalBytes > TSnapshot::MaxStreamedBytes)
+        encoding.TotalBytes > TSnapshot::MaxLargeBytes)
         throw std::invalid_argument("Snapshot encoding does not match its transfer manifest");
     TSnapshotTransferManifest manifest;
     manifest.Metadata = encoding.Metadata;
@@ -857,7 +857,7 @@ uint64_t SnapshotEncodingSize(const TSnapshotEncoding& encoding) {
 
 void CopySnapshotEncodingRange(const TSnapshot& snapshot, const TSnapshotEncoding& encoding,
         uint64_t offset, char* destination, size_t length) {
-    if (encoding.TotalBytes > TSnapshot::MaxStreamedBytes ||
+    if (encoding.TotalBytes > TSnapshot::MaxLargeBytes ||
         offset > encoding.TotalBytes || length > encoding.TotalBytes - offset ||
         (length && !destination) || encoding.TotalBytes != encoding.Metadata.size() + snapshot.DataSize() + 4)
         throw std::invalid_argument("Invalid snapshot encoding range");
@@ -930,7 +930,7 @@ TSnapshot DecodeSnapshotImpl(std::string_view bytes, std::string* reusableStorag
         if (manifest->Version != TSnapshotTransferManifest::CurrentVersion)
             throw std::runtime_error("Unsupported snapshot transfer manifest version");
         if (bytes.size() > TSnapshot::MaxBytes - 4 ||
-            manifest->PayloadBytes > TSnapshot::MaxStreamedBytes - 4 - bytes.size() ||
+            manifest->PayloadBytes > TSnapshot::MaxLargeBytes - 4 - bytes.size() ||
             bytes.size() + manifest->PayloadBytes + 4 < 44 ||
             manifest->PayloadBytes > SIZE_MAX)
             throw std::runtime_error("Invalid snapshot transfer manifest size");
@@ -958,7 +958,7 @@ TSnapshot DecodeSnapshotImpl(std::string_view bytes, std::string* reusableStorag
         if (checksum.Finish() != manifest->Checksum)
             throw std::runtime_error("Snapshot transfer checksum mismatch");
     } else {
-        if (bytes.size() < 44 || bytes.size() > TSnapshot::MaxStreamedBytes ||
+        if (bytes.size() < 44 || bytes.size() > TSnapshot::MaxLargeBytes ||
             (bytes.size() > TSnapshot::MaxBytes && !reusableStorage && !image))
             throw std::runtime_error("Invalid snapshot size");
         if (reusableStorage && bytes.data() != reusableStorage->data())
@@ -1091,7 +1091,7 @@ TSnapshot DecodeSnapshotTransferManifest(const TSnapshotTransferManifest& manife
 TSnapshot DecodeSnapshotBacked(std::string_view bytes,
         std::shared_ptr<const TSnapshotDataSource> image) {
     if (!image) throw std::invalid_argument("Missing snapshot image source");
-    if (bytes.size() < 44 || bytes.size() > TSnapshot::MaxStreamedBytes)
+    if (bytes.size() < 44 || bytes.size() > TSnapshot::MaxLargeBytes)
         throw std::runtime_error("Invalid snapshot size");
     if (image->Size() != bytes.size())
         throw std::invalid_argument("Snapshot image source size does not match its view");
@@ -1126,8 +1126,12 @@ TSnapshot CaptureSnapshot(const TRaft& raft, const IRsm& rsm,
         std::shared_ptr<TSnapshotInstallBudget> heapBudget,
         std::shared_ptr<TSnapshotInstallBudget> stagingBudget,
         std::string_view stagingDirectory, uint64_t maxImageBytes) {
-    if (!maxImageBytes || maxImageBytes > TSnapshot::MaxStreamedBytes)
+    if (!maxImageBytes || maxImageBytes > TSnapshot::MaxLargeBytes)
         throw std::invalid_argument("Snapshot capture limit must be positive and within the format maximum");
+    // Above MaxStreamedBytes only large-image mode captures, and its images
+    // are written to staging files rather than held in memory.
+    if (maxImageBytes > TSnapshot::MaxStreamedBytes && stagingDirectory.empty())
+        throw std::invalid_argument("Snapshot capture above the streamed maximum requires a staging directory");
     const auto index = rsm.LastAppliedIndex;
     if (!index || index > raft.GetVolatileState()->CommitIndex || index > raft.GetLastIndex())
         throw std::runtime_error("Snapshot requires applied committed progress");

@@ -93,7 +93,10 @@ struct TSnapshot {
     static constexpr size_t MaxStreamedBytes = 256 * 1024 * 1024;
     // Hard ceiling for the large-image mode (docs/large-snapshot-design.md,
     // phase 4), within what AppendEntries padding can advertise (just under
-    // 256 GiB). Not enforced yet: MaxStreamedBytes still bounds every image.
+    // 256 GiB). It is the image format's limit: the encode, decode and range
+    // checks in snapshot.cpp use it. Each node admits less where an image
+    // enters (capture limit, receive limit, persistence), and outside
+    // large-image mode that is still at most MaxStreamedBytes.
     static constexpr uint64_t MaxLargeBytes = uint64_t(255) << 30;
     static constexpr uint32_t MaxVoters = 4096;
     static constexpr size_t MaxLegacyConfigurationTransitions = 32;

@@ -509,6 +509,40 @@ void test_kv_invalid_snapshot_preserves_existing_state_and_progress(void**) {
     assert_true(Read(target, "old") == "preserved");
     assert_int_equal(target.LastAppliedIndex, 1);
 }
+// Capture accepts limits up to the format maximum, but above
+// MaxStreamedBytes only with a staging directory to write the image to.
+void test_capture_limit_above_streamed_maximum_requires_staging(void**) {
+    auto state = std::make_shared<TState>();
+    TRaft raft(state, 1, {});
+    TKv kv;
+    auto entry = kv.Prepare(Command("a", "one"));
+    state->Append(entry);
+    kv.Write(entry, 1);
+    const_cast<TVolatileState*>(raft.GetVolatileState())->CommitIndex = 1;
+    char directoryTemplate[] = "/tmp/miniraft-capture-limit-XXXXXX";
+    assert_non_null(mkdtemp(directoryTemplate));
+    const std::string staging = directoryTemplate;
+    auto rejectsWith = [&](uint64_t limit, std::string_view directory, std::string_view reason) {
+        try {
+            CaptureSnapshot(raft, kv, std::make_shared<TSnapshotInstallBudget>(),
+                std::make_shared<TSnapshotInstallBudget>(), directory, limit);
+        } catch (const std::invalid_argument& error) {
+            if (std::string_view(error.what()).find(reason) != std::string_view::npos) return;
+            fail_msg("unexpected rejection: %s", error.what());
+        }
+        fail_msg("capture limit %llu accepted", (unsigned long long)limit);
+    };
+    rejectsWith(0, staging, "positive");
+    rejectsWith(TSnapshot::MaxLargeBytes + 1, staging, "format maximum");
+    rejectsWith(TSnapshot::MaxStreamedBytes + 1, "", "requires a staging directory");
+    for (const uint64_t limit : {uint64_t(TSnapshot::MaxStreamedBytes), TSnapshot::MaxLargeBytes}) {
+        const auto snapshot = CaptureSnapshot(raft, kv, std::make_shared<TSnapshotInstallBudget>(),
+            std::make_shared<TSnapshotInstallBudget>(), limit > TSnapshot::MaxStreamedBytes ? staging : "",
+            limit);
+        assert_int_equal(snapshot.Index, 1);
+    }
+    std::filesystem::remove_all(staging);
+}
 void test_capture_requires_committed_applied_progress(void**) {
     auto state = std::make_shared<TState>();
     TRaft raft(state, 1, {});
@@ -1042,27 +1076,32 @@ void test_streamed_snapshot_hard_limit_includes_metadata_and_checksum(void**) {
     snapshot.Term = 1;
     snapshot.Voters = {1};
     const auto emptyManifest = PrepareSnapshotTransferManifest(snapshot);
-    const auto maxPayload = TSnapshot::MaxStreamedBytes - emptyManifest.Metadata.size() - 4;
-    auto exactSource = std::make_shared<TCountingSource>(maxPayload);
-    snapshot.DataSource = exactSource;
+    // The format's hard limit is TSnapshot::MaxLargeBytes; nodes admit less
+    // (MaxStreamedBytes outside large-image mode). An image above the old
+    // 256 MiB format limit round-trips.
+    const auto streamedPayload = TSnapshot::MaxStreamedBytes - emptyManifest.Metadata.size() - 4;
+    auto aboveStreamedSource = std::make_shared<TCountingSource>(streamedPayload + (1 << 20));
+    snapshot.DataSource = aboveStreamedSource;
     const auto manifest = PrepareSnapshotTransferManifest(snapshot);
     assert_int_equal(manifest.Metadata.size() + manifest.PayloadBytes + 4,
-        TSnapshot::MaxStreamedBytes);
+        TSnapshot::MaxStreamedBytes + (1 << 20));
     assert_true(manifest.Metadata.substr(0, 8) == "MRFTS012");
-    auto decoded = DecodeSnapshotTransferManifest(manifest, exactSource);
-    assert_true(decoded.DataSize() == maxPayload);
-    assert_true(exactSource->Reads > 0);
+    auto decoded = DecodeSnapshotTransferManifest(manifest, aboveStreamedSource);
+    assert_true(decoded.DataSize() == streamedPayload + (1 << 20));
+    assert_true(aboveStreamedSource->Reads > 0);
 
+    // One byte past the hard limit, counting metadata and checksum, is
+    // rejected before the source is read.
+    const auto maxPayload = TSnapshot::MaxLargeBytes - emptyManifest.Metadata.size() - 4;
     auto tooLargeSource = std::make_shared<TCountingSource>(maxPayload + 1);
     snapshot.DataSource = tooLargeSource;
     Reject([&] { PrepareSnapshotTransferManifest(snapshot); });
     assert_int_equal(tooLargeSource->Reads, 0);
 
     auto oversizedManifest = manifest;
-    ++oversizedManifest.PayloadBytes;
-    const auto readsBeforeReject = exactSource->Reads;
-    Reject([&] { DecodeSnapshotTransferManifest(oversizedManifest, exactSource); });
-    assert_int_equal(exactSource->Reads, readsBeforeReject);
+    oversizedManifest.PayloadBytes = maxPayload + 1;
+    Reject([&] { DecodeSnapshotTransferManifest(oversizedManifest, tooLargeSource); });
+    assert_int_equal(tooLargeSource->Reads, 0);
 }
 void test_disk_backends_recover_versioned_large_snapshots(void**) {
     struct TConstantSource final : TSnapshotDataSource {
@@ -1246,6 +1285,7 @@ int main() {
         cmocka_unit_test(test_snapshot_metadata_and_declared_lengths_are_bounded),
         cmocka_unit_test(test_kv_snapshot_is_canonical_and_binary_safe),
         cmocka_unit_test(test_kv_invalid_snapshot_preserves_existing_state_and_progress),
+        cmocka_unit_test(test_capture_limit_above_streamed_maximum_requires_staging),
         cmocka_unit_test(test_capture_requires_committed_applied_progress),
         cmocka_unit_test(test_capture_reads_immutable_snapshot_source_in_bounded_ranges),
         cmocka_unit_test(test_restore_rejects_mismatched_log_configuration_and_used_application),

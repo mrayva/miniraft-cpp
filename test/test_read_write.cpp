@@ -51,6 +51,16 @@ TMessageHolder<TLogEntry> MakeEntry(const char* text) {
     return mes;
 }
 
+// The address a listener bound to port 0 actually got, so tests never
+// collide with a fixed port held by another process.
+NNet::TAddress BoundAddress(NNet::TSocket& listener) {
+    sockaddr_in bound{};
+    socklen_t boundSize = sizeof(bound);
+    if (::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize) != 0)
+        throw std::system_error(errno, std::generic_category(), "getsockname");
+    return NNet::TAddress(reinterpret_cast<sockaddr*>(&bound), boundSize);
+}
+
 template<typename TSocket>
 NNet::TVoidTask StopServerAndMark(TRaftServer<TSocket>& server, bool& stopped) {
     co_await server.Stop();
@@ -489,6 +499,99 @@ void test_server_keeps_accepting_after_accept_failure(void**) {
     assert_true(stopped);
     assert_int_equal(requestsWhileExhausted, 0);
     assert_int_equal(requests, 1);
+}
+#endif
+
+#ifdef __linux__
+// A server grants the durable-resume and large-image capabilities only when
+// its Raft supports them; the other snapshot transfer features are always
+// granted when asked for.
+void test_server_grants_snapshot_capabilities_only_when_supported(void**) {
+    using namespace std::chrono_literals;
+    struct TLargeModeRsm final : TDummyRsm, IStreamingSnapshotRsm, IStreamingSnapshotInstallRsm {
+        std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t) const override { return {}; }
+        std::unique_ptr<IStagedSnapshotInstallation> PrepareSnapshotInstallation(
+                const TSnapshotDataSource&, uint64_t) override { return {}; }
+    };
+    char directoryTemplate[] = "/tmp/miniraft-capabilities-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+    const std::filesystem::path directory = createdDirectory;
+    std::filesystem::create_directories(directory / "staging");
+
+    constexpr auto requested = TPeerCapabilitiesRequest::ExtendedForwarding |
+        TPeerCapabilitiesRequest::SessionizedForwarding |
+        TPeerCapabilitiesRequest::SnapshotTransferManifest |
+        TPeerCapabilitiesRequest::SnapshotTransferResume |
+        TPeerCapabilitiesRequest::SnapshotTransferDurableResume |
+        TPeerCapabilitiesRequest::SnapshotTransferWindow |
+        TPeerCapabilitiesRequest::SnapshotTransferLarge;
+    auto granted = [&](std::shared_ptr<TRaft> raft, std::shared_ptr<IRsm> rsm) {
+        NNet::TLoop<NNet::TPoll> loop;
+        loop.Poller().SetMaxDuration(1ms);
+        NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+        listener.Bind();
+        listener.Listen();
+        const auto address = BoundAddress(listener);
+        TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
+            rsm, TNodeDict{}, std::make_shared<TTimeSource>());
+        server.Serve();
+
+        NNet::TSocket client(address, loop.Poller());
+        std::optional<uint64_t> features;
+        auto probe = [](NNet::TSocket& socket, std::optional<uint64_t>& features) -> NNet::TVoidTask {
+            co_await socket.Connect();
+            auto request = NewHoldedMessage<TPeerCapabilitiesRequest>();
+            request->Features = requested;
+            request->ConnectionId = 1;
+            co_await TMessageWriter(socket).Write(std::move(request));
+            auto reply = co_await TMessageReader(socket).Read();
+            auto response = reply.Maybe<TPeerCapabilitiesResponse>();
+            if (response && response.Cast()->ConnectionId == 1 &&
+                    response.Cast()->Version == TPeerCapabilitiesRequest::CurrentVersion)
+                features = response.Cast()->Features;
+        };
+        probe(client, features);
+        const auto deadline = NNet::TClock::now() + 3s;
+        while (!features && NNet::TClock::now() < deadline) loop.Step();
+
+        bool stopped = false;
+        StopServerAndMark(server, stopped);
+        const auto stopDeadline = NNet::TClock::now() + 3s;
+        while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
+        assert_true(stopped);
+        assert_true(features.has_value());
+        return *features;
+    };
+    constexpr auto alwaysGranted = requested & ~(TPeerCapabilitiesRequest::SnapshotTransferDurableResume |
+        TPeerCapabilitiesRequest::SnapshotTransferLarge);
+
+    // In memory, without staging: neither.
+    assert_int_equal(granted(std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{}),
+        std::make_shared<TDummyRsm>()), alwaysGranted);
+
+    // Durable, with staging, in large-image mode: both.
+    TRaft::TLogLimits limits;
+    limits.SnapshotStagingDirectory = (directory / "staging").string();
+    limits.SnapshotStagingNamespace = "test-capabilities";
+    limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>();
+    limits.MaxLargeSnapshotImageBytes = uint64_t(64) << 30;
+    auto state = std::make_shared<TDurableState>((directory / "raft").string(), 1);
+    assert_int_equal(granted(std::make_shared<TRaft>(state, 1, TNodeDict{}, std::vector<uint32_t>{}, limits),
+        std::make_shared<TLargeModeRsm>()), requested);
+
+    // Durable with staging but not in large-image mode: durable resume only.
+    limits.MaxLargeSnapshotImageBytes = 0;
+    auto plainState = std::make_shared<TDurableState>((directory / "raft2").string(), 1);
+    assert_int_equal(granted(std::make_shared<TRaft>(plainState, 1, TNodeDict{}, std::vector<uint32_t>{}, limits),
+        std::make_shared<TLargeModeRsm>()), alwaysGranted | TPeerCapabilitiesRequest::SnapshotTransferDurableResume);
 }
 #endif
 
@@ -1400,11 +1503,11 @@ void test_message_send_recv(void**) {
     auto mes = MakeEntry("MESSAGE");
 
     NNet::TLoop<NNet::TPoll> loop;
-    NNet::TSocket socket(NNet::TAddress{"127.0.0.1", 8890}, loop.Poller());
+    NNet::TSocket socket(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
     socket.Bind();
     socket.Listen();
 
-    NNet::TSocket client(NNet::TAddress{"127.0.0.1", 8890}, loop.Poller());
+    NNet::TSocket client(BoundAddress(socket), loop.Poller());
 
     NNet::TVoidSuspendedTask h1 = [](NNet::TSocket& client, TMessageHolder<TLogEntry> mes) -> NNet::TVoidSuspendedTask
     {
@@ -1441,11 +1544,11 @@ void test_read_write(void**) {
     auto mes = MakeEntry("MESSAGE");
 
     NNet::TLoop<NNet::TPoll> loop;
-    NNet::TSocket socket(NNet::TAddress{"127.0.0.1", 8888}, loop.Poller());
+    NNet::TSocket socket(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
     socket.Bind();
     socket.Listen();
 
-    NNet::TSocket client(NNet::TAddress{"127.0.0.1", 8888}, loop.Poller());
+    NNet::TSocket client(BoundAddress(socket), loop.Poller());
 
     NNet::TVoidSuspendedTask h1 = [](NNet::TSocket& client, TMessageHolder<TLogEntry> mes) -> NNet::TVoidSuspendedTask
     {
@@ -1485,11 +1588,11 @@ void test_read_write_payload(void**) {
     mes->Nentries = mes.PayloadSize;
 
     NNet::TLoop<NNet::TPoll> loop;
-    NNet::TSocket socket(NNet::TAddress{"127.0.0.1", 8889}, loop.Poller());
+    NNet::TSocket socket(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
     socket.Bind();
     socket.Listen();
 
-    NNet::TSocket client(NNet::TAddress{"127.0.0.1", 8889}, loop.Poller());
+    NNet::TSocket client(BoundAddress(socket), loop.Poller());
 
     NNet::TVoidSuspendedTask h1 = [](NNet::TSocket& client, TMessageHolder<TMessage> mes) -> NNet::TVoidSuspendedTask
     {
@@ -2368,6 +2471,7 @@ int main() {
 #endif
 #ifdef __linux__
         cmocka_unit_test(test_server_keeps_accepting_after_accept_failure),
+        cmocka_unit_test(test_server_grants_snapshot_capabilities_only_when_supported),
 #endif
         cmocka_unit_test(test_node_send_queue_bounds_data_and_coalesces_raft_retries),
         cmocka_unit_test(test_message_send_recv),

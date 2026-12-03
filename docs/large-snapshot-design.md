@@ -672,7 +672,22 @@ configuration only; no image may exceed `MaxSnapshotImageBytes` yet.
 
 `test_large_snapshot_mode_requires_file_backed_setup` covers each rejection
 and accepts both synthetic RSMs (range source with streaming install, and
-generations). `test_node_lifecycle` covers the probe bit.
+generations). `test_node_lifecycle` covers the probe bit, and
+`test_server_grants_snapshot_capabilities_only_when_supported` covers the
+server's answer: durable resume only with a staging directory, large only in
+large-image mode.
+
+**Format ceiling (2026-12-03).** The image format stores the payload length
+in 64 bits, so 256 MiB was a policy limit, not a format one. The 15 checks in
+`snapshot.cpp` now use `TSnapshot::MaxLargeBytes` as the format limit. They
+guard arithmetic and consistency on images some caller has already admitted,
+and none allocates by image size. The in-memory decode copy stays bounded by
+`MaxBytes`, and the metadata by `MaxBytes`. `CaptureSnapshot` accepts limits
+up to `MaxLargeBytes`, but above `MaxStreamedBytes` only with a staging
+directory. Per-node admission is unchanged: `TRaft` still captures and
+receives at most `MaxSnapshotImageBytes` (no more than 256 MiB), and
+`raft.cpp`, `durable.cpp`, `persist.cpp` and `compaction_certificate.cpp`
+still check `MaxStreamedBytes`. Moving those to the node's ceiling is next.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see
