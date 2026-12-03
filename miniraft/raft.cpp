@@ -804,9 +804,15 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
     // A pending stable entry works the same way when the image's history
     // continues from it (randomized simulation, seed 2631): the history paths
     // then require the image's transitions to start at the entry's identity.
+    //
+    // An image that ends at the pending entry itself, with its term, holds
+    // that entry, so it is committed in the sender's log too (randomized
+    // simulation, seed 957892: a leader outside the entry's voters otherwise
+    // never caught the receiver up).
     if (pendingConfiguration && committedConfiguration &&
         pendingConfiguration->ConfigurationIndex() > committedConfiguration->ConfigurationIndex() &&
-        index > pendingConfiguration->ConfigurationIndex()) {
+        (index > pendingConfiguration->ConfigurationIndex() ||
+         (index == pendingConfiguration->ConfigurationIndex() && term == pendingConfiguration->ConfigurationTerm()))) {
         // Its history may also report the pending joint entry finalized and
         // later changes (randomized simulation, seed 7933); the history paths
         // then anchor at the entry's identity too (see CompleteJointFromHistory).

@@ -493,6 +493,23 @@ recover, from three older bugs in snapshot acceptance:
   `test_outside_leader_snapshot_past_pending_stable_successor_is_installed`;
   `test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix`
   now expects a newer term's leader to be accepted).
+- **Fixed: an image ending exactly at a pending entry was dropped.** A
+  follower held a stable entry pending (54/4), and the term's leader,
+  outside the voters the follower knew, sent an image ending at that very
+  entry. The probe treated a pending entry as committed only for an image
+  *past* it, so the image failed authentication. `ValidateRpc` dropped it
+  without a reply, and the leader resent it forever (CI seed 957892, plain
+  mode, on master at `6e2d466`; it also fails before that day's changes).
+  An image ending at the pending entry, with the entry's term, holds it, so
+  the entry is committed in the sender's log; the probe now accepts that
+  case as it does an image past the entry. The seed is now a regression
+  seed (it fails without the fix). A unit test modelled on
+  `test_outside_leader_snapshot_past_pending_stable_successor_is_installed`
+  but ending at the entry passed even without the fix, because it lacks the
+  seed's earlier snapshot and second transition. So the seed is the only
+  test of this path. Sweeps with strict liveness from seed 957000 are all
+  clean: 3,000 plain, 2,000 group-commit, 1,000 with clients, transfers and
+  admin, and 1,000 with asynchronous storage.
 
 ## Limits
 
