@@ -66,7 +66,10 @@ finalizes. Step 1 and the snapshot-support prerequisites still apply.
   accepted payload before invocation and shrink the lease to retained capacity.
   Callback allocations beyond that bound, application-owned state and other
   untracked allocations remain outside it. The required
-  staged-image and durable-manifest contract is outlined in [the streaming design](snapshot-streaming-design.md).
+  staged-image and durable-manifest contract is outlined in [the streaming design](snapshot-streaming-design.md);
+  the plan for images beyond the 256 MiB ceiling (off-worker capture and
+  digests, windowed transfer, a negotiated large-image mode and logical objects)
+  is in [the large-snapshot design](large-snapshot-design.md).
 - Automatic recovery when a stale store lacks an allowed history anchor, or
   its transition chain is disjoint from the sender's voter lineage.
 - An efficient WAL or cross-request group-commit storage path. `TDurableState`
