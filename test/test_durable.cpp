@@ -1232,6 +1232,35 @@ void test_async_publication_coalesced_crash_recovers(void**) {
     }
 }
 
+// TOptions::ManualExecution: nothing is written until the caller executes
+// it, queued appends coalesce, and destroying the store loses the queue.
+void test_async_publication_manual_execution(void**) {
+    TFiles files;
+    TDurableState::TOptions options{.AsyncPublication = true, .ManualExecution = true};
+    {
+        TDurableState state(files.Name, 1, options);
+        state.CurrentTerm = 2;
+        state.Commit();
+        assert_int_equal(state.PendingPublications(), 1);
+        assert_true(state.ExecuteQueuedPublication());
+        assert_false(state.ExecuteQueuedPublication());
+        for (int i = 0; i < 5; ++i) state.Append(Entry(2, std::to_string(i)));
+        assert_int_equal(state.DurableIndex(), 0);
+        assert_true(state.ExecuteQueuedPublication());  // All five at once.
+        assert_int_equal(state.PendingPublications(), 0);
+        assert_int_equal(state.DurableIndex(), 5);
+        assert_int_equal(state.DurableTicket(), state.MutationTicket());
+        state.Append(Entry(2, "lost"));
+        state.CurrentTerm = 3;
+        state.Commit();
+        assert_int_equal(state.PendingPublications(), 2);
+    }
+    TDurableState reopened(files.Name, 1);
+    assert_int_equal(reopened.LastLogIndex, 5);
+    assert_int_equal(reopened.CurrentTerm, 2);
+    assert_true(Data(reopened, 5) == "4");
+}
+
 void test_live_publication_failure_is_fatal(void**) {
     TFiles files;
     files.Seed();
@@ -2500,6 +2529,7 @@ int main() {
         cmocka_unit_test(test_async_publication_applies_backpressure),
         cmocka_unit_test(test_async_publication_coalesces_queued_appends),
         cmocka_unit_test(test_async_publication_coalesced_crash_recovers),
+        cmocka_unit_test(test_async_publication_manual_execution),
         cmocka_unit_test(test_v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish),
         cmocka_unit_test(test_v4_inline_snapshot_recovers_and_upgrades_to_sidecar),
         cmocka_unit_test(test_v5_sidecar_is_bound_on_next_manifest_publication),

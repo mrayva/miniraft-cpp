@@ -66,6 +66,13 @@ public:
         // A mutation blocks while the queue holds this much (backpressure).
         size_t MaxQueuedBytes = size_t(64) << 20;
         size_t MaxQueuedPublications = 4096;
+        // Tests and simulations: no I/O thread. Publications queue until
+        // ExecuteQueuedPublication() runs one on the caller's thread, so the
+        // caller decides when each becomes durable. The queue never blocks;
+        // a drain (before a snapshot image or a new log generation) runs what
+        // is queued inline; destroying the store discards the queue, as a
+        // crash would.
+        bool ManualExecution = false;
     };
     TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook = {},
         TApplicationSnapshotGenerationResolver generationResolver = {});
@@ -83,6 +90,9 @@ public:
     // Writes the I/O thread has made; consecutive queued publications that
     // only append to the same log generation share one (for tests).
     uint64_t PublicationWrites() const;
+    // TOptions::ManualExecution: write the oldest queued publication, with
+    // those coalesced into it. Returns false if none was queued.
+    bool ExecuteQueuedPublication();
     ~TDurableState() override;
     TDurableState(const TDurableState&) = delete;
     TDurableState& operator=(const TDurableState&) = delete;
@@ -182,5 +192,6 @@ private:
     void ApplyCounters(const TPublication& publication);
     void RemoveReplacedFiles(const TPublication& publication) const;
     void PublisherLoop();
+    bool RunQueuedPublication(bool wait);
     void Stage(TMessageHolder<TLogEntry> entry);
 };

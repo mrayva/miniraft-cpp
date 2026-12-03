@@ -344,11 +344,7 @@ What this shows:
 The numbers justify it. Before switching `--durable` (and
 `TDurableState`'s default) over:
 
-1. **Simulation on the real store.** The simulator's asynchronous mode still
-   models lag in a wrapper; run it against `TDurableState` with
-   `AsyncPublication` (completions delivered by the simulated clock, the I/O
-   thread replaced by a deterministic executor), so the 5000-seed sweeps cover
-   the real queue, coalescing and snapshot drain.
+1. **Simulation on the real store.** Done (2026-12-03), see below.
 2. **Nightly evidence.** The `async-storage` kv-faults mode has to pass on
    several consecutive nightly runs, and the power-loss job should get an
    `--async-storage` repeat as well.
@@ -359,6 +355,32 @@ The numbers justify it. Before switching `--durable` (and
    completion callback means embedders that drive `TRaft` directly (without
    `TRaftServer`) must call `ReleaseDurableMessages()` on completion, or
    messages wait for the next tick.
+
+### Step 1 done: the simulation on the real store (2026-12-03)
+
+`TDurableState::TOptions::ManualExecution` runs the asynchronous store without
+its I/O thread: publications queue until `ExecuteQueuedPublication()` writes
+the oldest (with those coalesced into it) on the caller's thread, the queue
+never blocks, a drain runs what is queued inline, and destroying the store
+discards the queue, as a crash would. The simulation's `SIM_ASYNC_STORAGE=1`
+mode now uses it in place of the phase 2 wrapper (`TAsyncDurableState`, which
+copied each node's files per ticket and restored the copy on a crash): a random
+step writes one node's oldest queued publication, then releases its
+durability-gated messages, and a crash simply loses what was not written. The
+sweep therefore covers the real queue, coalescing, the drains before snapshot
+images and new log generations, and recovery from the files actually written.
+
+Its first 5000-seed sweep found a gap the wrapper had missed (seeds 1071 and
+3312): **a sole voter led before its term was durable.** With several voters a
+candidate wins only through votes answering its requests, which wait for its
+new term and self-vote to be durable. A sole voter needs no votes, so it became
+leader at once and replicated entries to learners in a term that existed only
+in memory; after a crash it recovered the previous term, elected itself into
+the same term again, and wrote different entries at the same indexes, which a
+learner that already held the first ones then applied. A candidate now wins
+only once the store reports its election ticket durable
+(`TVolatileState::ElectionTicket`), and
+`test_sole_voter_leads_only_once_its_term_is_durable` checks it directly.
 
 ## Open questions
 

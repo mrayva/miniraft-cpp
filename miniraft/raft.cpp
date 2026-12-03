@@ -3379,6 +3379,7 @@ void TRaft::StartElection(ITimeSource::Time now) {
     State->CurrentTerm++;
     State->VotedFor = Id;
     State->Commit();
+    VolatileState->ElectionTicket = State->MutationTicket();
     VolatileState->PreVoting = false;
     VolatileState->PreVoteTerm = 0;
     VolatileState->Votes.clear();
@@ -3706,7 +3707,8 @@ void TRaft::ProcessTimeoutImpl(ITimeSource::Time now) {
         if (VolatileState->PreVoting && VotingQuorum->HasQuorum(VolatileState->Votes, Id))
             StartElection(now);
 
-        if (!VolatileState->PreVoting && VotingQuorum->HasQuorum(VolatileState->Votes, Id)) {
+        if (!VolatileState->PreVoting && VotingQuorum->HasQuorum(VolatileState->Votes, Id) &&
+                State->DurableTicket() >= VolatileState->ElectionTicket) {
             if (State->LastLogIndex >= uint64_t(INT64_MAX))
                 throw std::overflow_error("Raft log index exhausted");
             auto value = State->LastLogIndex+1;

@@ -397,7 +397,7 @@ struct TDurableState::TImpl {
     std::condition_variable QueueChanged;
     std::deque<TPublication> Queue;
     size_t QueuedBytes = 0;
-    bool Executing = false, Stopping = false;
+    bool Executing = false, Stopping = false, Manual = false;
     std::thread Publisher;
     uint64_t NextTicket = 0;
     std::atomic<uint64_t> Durable{0}, DurableLastIndex{0}, Writes{0};
@@ -727,7 +727,8 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, TOptions opti
     Impl->MaxQueuedBytes = options.MaxQueuedBytes;
     Impl->MaxQueuedPublications = options.MaxQueuedPublications;
     Impl->Async = true;
-    Impl->Publisher = std::thread([this] { PublisherLoop(); });
+    Impl->Manual = options.ManualExecution;
+    if (!Impl->Manual) Impl->Publisher = std::thread([this] { PublisherLoop(); });
 #endif
 }
 
@@ -786,6 +787,10 @@ void TDurableState::WaitDurable()
 {
 #ifdef __linux__
     if (!Impl->Async) return;
+    if (Impl->Manual) {
+        while (RunQueuedPublication(false)) { }
+        return;
+    }
     std::unique_lock lock(Impl->QueueMutex);
     Impl->QueueChanged.wait(lock, [&] { return Impl->Queue.empty() && !Impl->Executing; });
 #endif
@@ -820,7 +825,7 @@ size_t TDurableState::PendingPublications() const
 // result is the same append, sync and manifest a single later publication
 // would make, so a crash at any stage leaves the manifest before or after all
 // of them, and every folded ticket completes together.
-void TDurableState::PublisherLoop()
+bool TDurableState::RunQueuedPublication(bool wait)
 {
     const auto absorb = [](TPublication& into, TPublication&& next) {
         if (!into.RewriteLog && !into.AppendLog && next.AppendLog)
@@ -845,44 +850,54 @@ void TDurableState::PublisherLoop()
         into.DurableLastIndex = next.DurableLastIndex;
         into.Bytes += next.Bytes;
     };
-    for (;;) {
-        TPublication publication;
-        std::function<void(uint64_t)> onDurable;
-        {
-            std::unique_lock lock(Impl->QueueMutex);
-            Impl->QueueChanged.wait(lock, [&] { return Impl->Stopping || !Impl->Queue.empty(); });
-            if (Impl->Queue.empty()) return;  // Stopping, and drained.
-            publication = std::move(Impl->Queue.front());
+    TPublication publication;
+    std::function<void(uint64_t)> onDurable;
+    {
+        std::unique_lock lock(Impl->QueueMutex);
+        if (wait) Impl->QueueChanged.wait(lock, [&] { return Impl->Stopping || !Impl->Queue.empty(); });
+        if (Impl->Queue.empty()) return false;  // Nothing queued (stopping, and drained).
+        publication = std::move(Impl->Queue.front());
+        Impl->Queue.pop_front();
+        // Snapshot images are never queued; a new log generation starts a
+        // batch but is never folded into one.
+        while (!Impl->Queue.empty() && !Impl->Queue.front().WriteSnapshot &&
+               !Impl->Queue.front().RewriteLog &&
+               Impl->Queue.front().LogGeneration == publication.LogGeneration) {
+            absorb(publication, std::move(Impl->Queue.front()));
             Impl->Queue.pop_front();
-            // Snapshot images are never queued; a new log generation starts a
-            // batch but is never folded into one.
-            while (!Impl->Queue.empty() && !Impl->Queue.front().WriteSnapshot &&
-                   !Impl->Queue.front().RewriteLog &&
-                   Impl->Queue.front().LogGeneration == publication.LogGeneration) {
-                absorb(publication, std::move(Impl->Queue.front()));
-                Impl->Queue.pop_front();
-            }
-            Impl->Executing = true;
-            onDurable = Impl->OnDurable;
         }
-        try {
-            ExecutePublication(publication);
-            RemoveReplacedFiles(publication);
-        } catch (const std::exception& error) {
-            std::cerr << "Fatal durable storage error: " << error.what() << '\n';
-            std::terminate();
-        } catch (...) { std::terminate(); }
-        Impl->DurableLastIndex = publication.DurableLastIndex;
-        Impl->Durable = publication.Ticket;
-        ++Impl->Writes;
-        {
-            std::lock_guard lock(Impl->QueueMutex);
-            Impl->QueuedBytes -= publication.Bytes;
-            Impl->Executing = false;
-        }
-        Impl->QueueChanged.notify_all();
-        if (onDurable) onDurable(publication.Ticket);
+        Impl->Executing = true;
+        onDurable = Impl->OnDurable;
     }
+    try {
+        ExecutePublication(publication);
+        RemoveReplacedFiles(publication);
+    } catch (const std::exception& error) {
+        std::cerr << "Fatal durable storage error: " << error.what() << '\n';
+        std::terminate();
+    } catch (...) { std::terminate(); }
+    Impl->DurableLastIndex = publication.DurableLastIndex;
+    Impl->Durable = publication.Ticket;
+    ++Impl->Writes;
+    {
+        std::lock_guard lock(Impl->QueueMutex);
+        Impl->QueuedBytes -= publication.Bytes;
+        Impl->Executing = false;
+    }
+    Impl->QueueChanged.notify_all();
+    if (onDurable) onDurable(publication.Ticket);
+    return true;
+}
+
+void TDurableState::PublisherLoop()
+{
+    while (RunQueuedPublication(true)) { }
+}
+
+bool TDurableState::ExecuteQueuedPublication()
+{
+    if (!Impl->Manual) throw std::logic_error("ExecuteQueuedPublication needs TOptions::ManualExecution");
+    return RunQueuedPublication(false);
 }
 #endif
 
@@ -931,7 +946,7 @@ void TDurableState::Publish()
         // Backpressure: wait while the queue is full, unless it is empty (a
         // single oversized publication still goes through).
         Impl->QueueChanged.wait(lock, [&] {
-            return (Impl->Queue.empty() && !Impl->Executing) ||
+            return Impl->Manual || (Impl->Queue.empty() && !Impl->Executing) ||
                 (Impl->Queue.size() < Impl->MaxQueuedPublications &&
                  Impl->QueuedBytes + publication.Bytes <= Impl->MaxQueuedBytes);
         });

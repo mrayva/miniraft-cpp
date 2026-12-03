@@ -2718,6 +2718,34 @@ struct TDeferredState : TState {
     uint64_t DurableTicket() const override { return Durable; }
 };
 
+// A sole voter needs no votes, so nothing else holds it back: it may lead only
+// once its election term and self-vote are durable. Otherwise a crash could
+// recover the previous term, and it would lead the same term again with a
+// different log (simulation seed 1071 with SIM_ASYNC_STORAGE=1).
+void test_sole_voter_leads_only_once_its_term_is_durable(void**) {
+    auto deferred = std::make_shared<TDeferredState>();
+    TRaft raft(deferred, 1, TNodeDict{});
+    ITimeSource::Time now{};
+    const auto initialTerm = deferred->CurrentTerm;
+    for (int i = 0; i < 100 && deferred->CurrentTerm == initialTerm; ++i) {
+        now += std::chrono::milliseconds(100);
+        raft.ProcessTimeout(now);
+    }
+    const auto electionTerm = deferred->CurrentTerm;
+    assert_int_equal(electionTerm, initialTerm + 1);
+    assert_true(raft.CurrentStateName() == EState::CANDIDATE);
+    assert_true(deferred->DurableTicket() < deferred->MutationTicket());
+    for (int i = 0; i < 5; ++i) {
+        now += std::chrono::milliseconds(10);
+        raft.ProcessTimeout(now);
+        assert_true(raft.CurrentStateName() != EState::LEADER);
+    }
+    deferred->Durable = deferred->Ticket;
+    raft.ProcessTimeout(now);
+    assert_true(raft.CurrentStateName() == EState::LEADER);
+    assert_int_equal(deferred->CurrentTerm, electionTerm);
+}
+
 // Messages that report durable state wait for it: a vote grant, a candidate's
 // vote requests (its new term and self-vote) and a successful AppendEntries
 // response are held until the store reports their ticket durable; pre-votes
@@ -8512,6 +8540,7 @@ int main() {
         cmocka_unit_test(test_learner_promotion_ready_under_steady_writes),
         cmocka_unit_test(test_transfer_drains_writes_until_target_catches_up),
         cmocka_unit_test(test_durable_messages_wait_for_their_tickets),
+        cmocka_unit_test(test_sole_voter_leads_only_once_its_term_is_durable),
         cmocka_unit_test(test_transfer_between_voters_of_stable_configuration),
         cmocka_unit_test(test_leader_yields_to_higher_priority_voter),
         cmocka_unit_test(test_membership_target_entry_encoding),

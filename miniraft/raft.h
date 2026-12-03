@@ -643,6 +643,12 @@ struct TVolatileState {
     // persist a term or vote until a joint-aware quorum has granted them.
     bool PreVoting = false;
     uint64_t PreVoteTerm = 0;
+    // The store's ticket for this election's term and self-vote. A candidate
+    // wins only once it is durable: a sole voter needs no vote requests (which
+    // wait for it), and leading before its term is on disk would let it crash,
+    // recover the previous term and lead the same term again with a
+    // different log.
+    uint64_t ElectionTicket = 0;
     uint64_t PreVoteSeqno = 0;
     std::unordered_map<uint32_t, ITimeSource::Time> HeartbeatDue;
     std::unordered_map<uint32_t, ITimeSource::Time> RpcDue;
