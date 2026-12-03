@@ -1872,6 +1872,17 @@ TRaft::TRaft(std::shared_ptr<IState> state, uint32_t node, const TNodeDict& node
     if (!LogLimits.MaxSnapshotImageBytes ||
         LogLimits.MaxSnapshotImageBytes > TSnapshot::MaxStreamedBytes)
         throw std::invalid_argument("Raft snapshot image limit must be positive and within the format maximum");
+    if (LogLimits.MaxLargeSnapshotImageBytes) {
+        if (LogLimits.MaxLargeSnapshotImageBytes <= TSnapshot::MaxStreamedBytes ||
+            LogLimits.MaxLargeSnapshotImageBytes > TSnapshot::MaxLargeBytes)
+            throw std::invalid_argument(
+                "Large snapshot image limit must exceed the streamed maximum and stay within the large maximum");
+        if (LogLimits.SnapshotStagingDirectory.empty())
+            throw std::invalid_argument("Large snapshot images require a snapshot staging directory");
+        const auto* largeState = dynamic_cast<const ILargeSnapshotState*>(State.get());
+        if (!largeState || !largeState->SupportsLargeSnapshots())
+            throw std::invalid_argument("Large snapshot images require a file-backed state (TDurableState)");
+    }
     if (!LogLimits.MaxUncommittedBytes || !LogLimits.MaxUncommittedEntries ||
         LogLimits.ReservedControlBytes < sizeof(TLogEntry) || !LogLimits.ReservedControlEntries ||
         LogLimits.ReservedControlBytes > LogLimits.MaxUncommittedBytes ||
@@ -6193,6 +6204,15 @@ TRequestProcessor::TRequestProcessor(std::shared_ptr<TRaft> raft, std::shared_pt
         for (uint64_t index = state->SnapshotIndex + 1; index <= state->LastLogIndex; ++index)
             if (state->RetainedLogFlags(index) & (TLogEntry::EIdempotent | TLogEntry::EIdempotencyControl))
                 throw std::invalid_argument("Retained idempotency log entries require an idempotent RSM");
+    }
+    if (Raft->LogLimits.MaxLargeSnapshotImageBytes) {
+        if (!dynamic_cast<IStreamingSnapshotRsm*>(Rsm.get()))
+            throw std::invalid_argument(
+                "Large snapshot images require range-readable application capture (IStreamingSnapshotRsm)");
+        if (!dynamic_cast<IStreamingSnapshotInstallRsm*>(Rsm.get()) &&
+            !dynamic_cast<IApplicationSnapshotGenerationRsm*>(Rsm.get()))
+            throw std::invalid_argument("Large snapshot images require source-backed application install "
+                "(IStreamingSnapshotInstallRsm or snapshot generations)");
     }
     Raft->SetLocalIdempotentLogSupport(supportsIdempotentLog);
     Raft->SetLocalApplicationSnapshotInstallSupport(Rsm->SupportsApplicationSnapshotInstall());

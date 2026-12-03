@@ -77,6 +77,9 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                 if (compatible && Raft->SupportsDurableSnapshotTransferResume() &&
                     (request->Features & TPeerCapabilitiesRequest::SnapshotTransferDurableResume))
                     response->Features |= TPeerCapabilitiesRequest::SnapshotTransferDurableResume;
+                if (compatible && Raft->SupportsLargeSnapshots() &&
+                    (request->Features & TPeerCapabilitiesRequest::SnapshotTransferLarge))
+                    response->Features |= TPeerCapabilitiesRequest::SnapshotTransferLarge;
                 response->ConnectionId = request->ConnectionId;
                 client->Send(std::move(response));
                 handledCapabilities = true;

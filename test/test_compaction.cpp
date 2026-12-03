@@ -6369,6 +6369,85 @@ void test_durable_term_lookup_avoids_payload_copies_across_compaction(void**) {
     auto read = state.Get(2); read->Data[0] = 'y'; read->Term = 2;
     assert_int_equal(state.LogTerm(2), 1); assert_int_equal(state.Get(2)->Data[0], 'x');
 }
+// Large-image mode is only accepted with everything it relies on: a staging
+// directory, a file-backed state, and an application that captures and
+// installs from ranges.
+void test_large_snapshot_mode_requires_file_backed_setup(void**) {
+    char directoryTemplate[] = "/tmp/miniraft-large-mode-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+    const std::filesystem::path directory = createdDirectory;
+    std::filesystem::create_directories(directory / "staging");
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto largeLimits = [&](uint64_t largeBytes, bool staging = true) {
+        TRaft::TLogLimits limits;
+        limits.MaxLargeSnapshotImageBytes = largeBytes;
+        if (staging) {
+            limits.SnapshotStagingDirectory = (directory / "staging").string();
+            limits.SnapshotStagingNamespace = "test-large-mode";
+            limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>();
+        }
+        return limits;
+    };
+    int stateNumber = 0;
+    auto durableState = [&](TApplicationSnapshotGenerationResolver resolver = {}) {
+        return std::make_shared<TDurableState>(
+            (directory / ("raft" + std::to_string(++stateNumber))).string(), 1,
+            TDurableState::THook{}, std::move(resolver));
+    };
+    auto rejects = [](auto construct, std::string_view reason) {
+        try {
+            construct();
+        } catch (const std::invalid_argument& error) {
+            if (std::string_view(error.what()).find(reason) != std::string_view::npos) return;
+            fail_msg("unexpected rejection: %s", error.what());
+        }
+        fail_msg("large-image mode accepted without: %.*s", int(reason.size()), reason.data());
+    };
+    auto newRaft = [&](std::shared_ptr<IState> state, const TRaft::TLogLimits& limits) {
+        return std::make_shared<TRaft>(state, 1, TNodeDict{}, std::vector<uint32_t>{}, limits);
+    };
+
+    // TRaft: the limit's range, a staging directory and a file-backed state.
+    rejects([&] { newRaft(durableState(), largeLimits(TSnapshot::MaxStreamedBytes)); },
+        "must exceed the streamed maximum");
+    rejects([&] { newRaft(durableState(), largeLimits(TSnapshot::MaxLargeBytes + 1)); },
+        "must exceed the streamed maximum");
+    rejects([&] { newRaft(durableState(), largeLimits(64 * GiB, false)); }, "staging directory");
+    rejects([&] { newRaft(std::make_shared<TState>(), largeLimits(64 * GiB)); }, "file-backed state");
+    assert_false(newRaft(durableState(), TRaft::TLogLimits{})->SupportsLargeSnapshots());
+
+    // TRequestProcessor: range capture and source-backed install.
+    rejects([&] {
+        TRequestProcessor processor(newRaft(durableState(), largeLimits(64 * GiB)),
+            std::make_shared<TKv>(), {});
+    }, "range-readable application capture");
+    struct TCaptureOnlyRsm : TKv, IStreamingSnapshotRsm {
+        std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t) const override { return {}; }
+    };
+    rejects([&] {
+        TRequestProcessor processor(newRaft(durableState(), largeLimits(64 * GiB)),
+            std::make_shared<TCaptureOnlyRsm>(), {});
+    }, "source-backed application install");
+    {
+        auto raft = newRaft(durableState(), largeLimits(64 * GiB));
+        assert_true(raft->SupportsLargeSnapshots());
+        TRequestProcessor processor(raft,
+            std::make_shared<NLargeSnapshot::TLargeSnapshotRsm>(directory / "app", 3), {});
+    }
+    {
+        auto app = std::make_shared<NLargeSnapshot::TLargeSnapshotGenerationRsm>(directory / "generations", 3);
+        TRequestProcessor processor(newRaft(durableState(app->Resolver()), largeLimits(64 * GiB)), app, {});
+    }
+}
+
 void test_generation_compaction_hashes_the_image_once(void**) {
     char directoryTemplate[] = "/tmp/miniraft-generation-hash-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
@@ -7456,6 +7535,7 @@ int main() {
         cmocka_unit_test(test_durable_storage_rejects_index_exhaustion),
         cmocka_unit_test(test_durable_term_lookup_avoids_payload_copies_across_compaction),
         cmocka_unit_test(test_durable_compacted_boundary_survives_restart),
+        cmocka_unit_test(test_large_snapshot_mode_requires_file_backed_setup),
         cmocka_unit_test(test_generation_compaction_hashes_the_image_once),
         cmocka_unit_test(test_snapshot_and_suffix_are_atomic_at_every_publication_stage),
         cmocka_unit_test(test_remote_snapshot_install_crash_before_application_load_recovers_on_restart),

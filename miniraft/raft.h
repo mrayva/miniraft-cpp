@@ -47,6 +47,9 @@ struct ISnapshotTransferResumeNode {
     virtual bool SupportsSnapshotTransferResume() const = 0;
     virtual bool SupportsDurableSnapshotTransferResume() const { return false; }
     virtual bool SupportsSnapshotTransferWindow() const { return false; }
+    // The peer runs in large-image mode and accepts manifest transfers above
+    // TSnapshot::MaxStreamedBytes.
+    virtual bool SupportsSnapshotTransferLarge() const { return false; }
     // True while the transport does not yet know which snapshot formats the
     // peer supports: it is disconnected or still probing its capabilities.
     // A leader then sends no snapshot data instead of falling back to the
@@ -828,6 +831,15 @@ public:
         // Per-node snapshot image ceiling. A value above MaxBytes enables the
         // versioned streamed-image formats up to MaxStreamedBytes.
         uint64_t MaxSnapshotImageBytes = TSnapshot::MaxBytes;
+        // Large-image mode (docs/large-snapshot-design.md, phase 4). 0 turns it
+        // off. Otherwise it must exceed MaxStreamedBytes, stay within
+        // TSnapshot::MaxLargeBytes, and needs a staging directory, a state
+        // backend with ILargeSnapshotState (TDurableState), and an application
+        // with range-readable capture (IStreamingSnapshotRsm) and source-backed
+        // install (IStreamingSnapshotInstallRsm or snapshot generations).
+        // TRaft and TRequestProcessor reject anything else. Images are not yet
+        // allowed past MaxSnapshotImageBytes: this only validates the setup.
+        uint64_t MaxLargeSnapshotImageBytes = 0;
         // Optional deterministic crash-test hook for durable manifest cursor
         // publication. Leave empty in normal deployments.
         std::function<void(ESnapshotTransferStage)> SnapshotTransferStageHook;
@@ -851,6 +863,8 @@ public:
     void Process(ITimeSource::Time now, TMessageHolder<TMessage> message, const std::shared_ptr<INode>& replyTo = {});
     void ProcessTimeout(ITimeSource::Time now);
     bool SupportsDurableSnapshotTransferResume() const noexcept;
+    // Large-image mode is configured (TLogLimits::MaxLargeSnapshotImageBytes).
+    bool SupportsLargeSnapshots() const noexcept { return LogLimits.MaxLargeSnapshotImageBytes != 0; }
 
     // Local proposals require leader state. Role rejection leaves storage and
     // the supplied entry unchanged; followers receive entries through Process.

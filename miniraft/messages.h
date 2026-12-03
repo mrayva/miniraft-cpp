@@ -452,6 +452,10 @@ struct TPeerCapabilitiesRequest: public TMessage {
     // beyond its received offset (one lost in transit) with that offset
     // instead of rejecting the transfer, when the range is marked Windowed.
     static constexpr uint64_t SnapshotTransferWindow = uint64_t(1) << 5;
+    // The responder runs in large-image mode (TLogLimits::
+    // MaxLargeSnapshotImageBytes) and accepts manifest transfers above
+    // TSnapshot::MaxStreamedBytes. Only a server in that mode answers it.
+    static constexpr uint64_t SnapshotTransferLarge = uint64_t(1) << 6;
     uint32_t MinVersion = CurrentVersion;
     uint32_t MaxVersion = CurrentVersion;
     uint64_t Features = 0;

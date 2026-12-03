@@ -778,6 +778,10 @@ public:
         return Connected && !CapabilityNegotiating &&
             (PeerFeatures & TPeerCapabilitiesRequest::SnapshotTransferWindow);
     }
+    bool SupportsSnapshotTransferLarge() const override {
+        return Connected && !CapabilityNegotiating &&
+            (PeerFeatures & TPeerCapabilitiesRequest::SnapshotTransferLarge);
+    }
     // Pending: no connection, a probe in flight, or a legacy fallback to a
     // known peer, which is reprobed shortly. A legacy fallback to any other
     // peer is known to be legacy, so the leader sends it legacy chunks.
@@ -865,7 +869,8 @@ public:
                 TPeerCapabilitiesRequest::SnapshotTransferManifest |
                 TPeerCapabilitiesRequest::SnapshotTransferResume |
                 TPeerCapabilitiesRequest::SnapshotTransferDurableResume |
-                TPeerCapabilitiesRequest::SnapshotTransferWindow)))
+                TPeerCapabilitiesRequest::SnapshotTransferWindow |
+                TPeerCapabilitiesRequest::SnapshotTransferLarge)))
             return false;
         PeerFeatures = response->Version == TPeerCapabilitiesRequest::CurrentVersion
             ? response->Features : 0;

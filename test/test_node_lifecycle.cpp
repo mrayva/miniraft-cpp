@@ -302,6 +302,7 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferResume);
     assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferDurableResume);
     assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferWindow);
+    assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferLarge);
     auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
     response->Features = TPeerCapabilitiesRequest::ExtendedForwarding |
         TPeerCapabilitiesRequest::SessionizedForwarding;
@@ -309,7 +310,7 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     assert_false(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
     assert_true(node.IsCapabilityNegotiating());
     response->ConnectionId = node.GetConnectionGeneration();
-    response->Features = uint64_t(1) << 6; // not a known feature
+    response->Features = uint64_t(1) << 7; // not a known feature
     assert_false(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
     assert_true(node.IsCapabilityNegotiating());
     response->Features = TPeerCapabilitiesRequest::ExtendedForwarding |
@@ -317,9 +318,11 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
         TPeerCapabilitiesRequest::SnapshotTransferManifest |
         TPeerCapabilitiesRequest::SnapshotTransferResume |
         TPeerCapabilitiesRequest::SnapshotTransferDurableResume |
-        TPeerCapabilitiesRequest::SnapshotTransferWindow;
+        TPeerCapabilitiesRequest::SnapshotTransferWindow |
+        TPeerCapabilitiesRequest::SnapshotTransferLarge;
     response->ConnectionId = node.GetConnectionGeneration();
     assert_true(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
+    assert_true(node.SupportsSnapshotTransferLarge());
     assert_true(node.SupportsExtendedForwarding());
     assert_true(node.SupportsSessionizedForwarding());
     assert_true(node.SupportsSnapshotTransferManifest());
@@ -337,6 +340,7 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     assert_false(node.SupportsSnapshotTransferResume());
     assert_false(node.SupportsDurableSnapshotTransferResume());
     assert_false(node.SupportsSnapshotTransferWindow());
+    assert_false(node.SupportsSnapshotTransferLarge());
     node.Drain(); poller.Tick();
     generation = node.GetConnectionGeneration();
     assert_true(node.IsCapabilityNegotiating());

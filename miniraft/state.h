@@ -20,6 +20,16 @@ struct TStateFields {
     bool operator==(const TStateFields& other) const = default;
 };
 
+// Optional backend contract for large-image mode
+// (TRaft::TLogLimits::MaxLargeSnapshotImageBytes). Separate from IState so
+// existing backends keep their virtual ABI. A backend implements it when it
+// keeps snapshot images in files (a sidecar or an application generation)
+// rather than in memory.
+struct ILargeSnapshotState {
+    virtual ~ILargeSnapshotState() = default;
+    virtual bool SupportsLargeSnapshots() const = 0;
+};
+
 struct IState: TStateFields {
     virtual void RemoveLast() = 0;
     virtual void Append(TMessageHolder<TLogEntry>) = 0;

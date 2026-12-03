@@ -38,8 +38,10 @@ TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(
 // Linux: atomic hard-state + snapshot + suffix replacement, with file/directory
 // fsync. Snapshot sidecars are immutable between snapshots, so ordinary
 // updates append to the selected log generation and publish a small manifest.
-class TDurableState : public IState {
+class TDurableState : public IState, public ILargeSnapshotState {
 public:
+    // Sidecars and generations are files, mapped rather than read into memory.
+    bool SupportsLargeSnapshots() const override { return true; }
     enum class EStage {
         TempCreated, PayloadStarted, Written, FileSynced, Renamed, DirectorySynced,
         SnapshotTempCreated, SnapshotWritten, SnapshotFileSynced, SnapshotRenamed,

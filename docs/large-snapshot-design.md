@@ -652,6 +652,27 @@ so those two are fine.
    `test_snapshot_size_negotiation_large_units` checks every limit class
    against today's decoder and an older one. Below 16 GiB the encoding is
    unchanged, and nothing yet advertises more than 256 MiB.
+
+**Large-mode configuration (2026-12-03).** Items 2 and 3 are in place as
+configuration only; no image may exceed `MaxSnapshotImageBytes` yet.
+- `TLogLimits::MaxLargeSnapshotImageBytes` (0, off, by default). `TRaft`
+  rejects a value not above `MaxStreamedBytes` or above `MaxLargeBytes`.
+  It also rejects large mode without a staging directory, or with a state
+  backend that does not implement `ILargeSnapshotState`. That is a new
+  optional interface, kept separate from `IState` for its ABI, and only
+  `TDurableState` implements it, since it maps sidecars and generations
+  instead of reading them into memory.
+- `TRequestProcessor` rejects an application without range-readable capture
+  (`IStreamingSnapshotRsm`), or without source-backed install
+  (`IStreamingSnapshotInstallRsm` or `IApplicationSnapshotGenerationRsm`).
+- `TRaft::SupportsLargeSnapshots()`, and the `SnapshotTransferLarge` probe
+  bit (6). Every node asks for it, and a server answers it only in large
+  mode. `TNode::SupportsSnapshotTransferLarge()` reports it to Raft through
+  `ISnapshotTransferResumeNode`, which nothing reads yet.
+
+`test_large_snapshot_mode_requires_file_backed_setup` covers each rejection
+and accepts both synthetic RSMs (range source with streaming install, and
+generations). `test_node_lifecycle` covers the probe bit.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see

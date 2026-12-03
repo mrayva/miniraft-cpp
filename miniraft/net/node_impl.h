@@ -363,7 +363,8 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
                         TPeerCapabilitiesRequest::SnapshotTransferManifest |
                         TPeerCapabilitiesRequest::SnapshotTransferResume |
                         TPeerCapabilitiesRequest::SnapshotTransferDurableResume |
-                        TPeerCapabilitiesRequest::SnapshotTransferWindow;
+                        TPeerCapabilitiesRequest::SnapshotTransferWindow |
+                        TPeerCapabilitiesRequest::SnapshotTransferLarge;
                     probe->ConnectionId = ConnectionGeneration;
                     co_await TMessageWriter(Socket).Write(std::move(probe));
                 }
