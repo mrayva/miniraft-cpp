@@ -47,6 +47,16 @@ struct ISnapshotDataChecksum {
     virtual uint32_t PayloadChecksum() const = 0;
 };
 
+// Optional contract for a source whose payload is the whole content of an
+// immutable regular file: Size() bytes from offset 0, never written again.
+// A durable store may then link that file into place instead of copying it
+// (TDurableState::TOptions::AdoptSnapshotPayload). The descriptor stays open
+// while the source lives.
+struct ISnapshotDataFile {
+    virtual ~ISnapshotDataFile() = default;
+    virtual int FileDescriptor() const = 0;
+};
+
 // Application-owned immutable snapshot object. The ID is opaque to Raft and
 // must remain resolvable until Raft retires the referencing snapshot. Its
 // index, size and digest bind the object to one exact application checkpoint.

@@ -41,11 +41,21 @@ constexpr std::array<uint8_t, 8> ExternalLogMagic{'M','R','F','T','D','0','0','7
 constexpr std::array<uint8_t, 8> ApplicationGenerationMagic{'M','R','F','T','D','0','0','8'};
 // MRFTD008 plus the compaction certificate stored with the snapshot boundary.
 constexpr std::array<uint8_t, 8> CompactionCertificateMagic{'M','R','F','T','D','0','0','9'};
+// MRFTD009 followed by a snapshot payload record (length, CRC-32) for a
+// payload kept in its own file. Written only while such a file is in use.
+constexpr std::array<uint8_t, 8> PayloadFileMagic{'M','R','F','T','D','0','1','0'};
 constexpr std::array<uint8_t, 8> DurableLogMagic{'M','R','F','T','L','0','0','1'};
 constexpr size_t DurableLogHeaderSize = 20;
 using TSnapshotDigest = std::array<uint8_t, 32>;
 std::string SnapshotImageName(const std::string& stateFile, uint64_t index, uint64_t term) {
     return stateFile + ".snapshot." + std::to_string(index) + "." + std::to_string(term);
+}
+// The payload file adopted with a snapshot sidecar: the same identity and
+// alternate suffix under ".payload.".
+std::string PayloadNameFor(const std::string& stateFile, const std::string& sidecar) {
+    const auto prefix = stateFile + ".snapshot.";
+    if (!sidecar.starts_with(prefix)) throw std::logic_error("Invalid durable snapshot sidecar name");
+    return stateFile + ".payload." + sidecar.substr(prefix.size());
 }
 // A snapshot replaced at an unchanged boundary takes the other of two names,
 // so that the published manifest's image survives until the new manifest does.
@@ -175,14 +185,15 @@ bool IsLogGenerationOrTemp(std::string_view name, std::string_view prefix) {
     if (generation.ends_with(".tmp")) generation.remove_suffix(4);
     return IsPositiveDecimal(generation, UINT64_MAX);
 }
-bool HasSnapshotSidecarWithoutManifest(int directory, const std::string& stateFile) {
+bool HasSnapshotSidecarWithoutManifest(int directory, const std::string& stateFile,
+        std::string_view kind = ".snapshot.") {
     TFd scanFd(openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     Require(scanFd.Value >= 0, "open durable directory for snapshot check");
     auto* rawStream = fdopendir(scanFd.Value);
     Require(rawStream != nullptr, "read durable directory for snapshot check");
     scanFd.Value = -1;
     TDir stream(rawStream);
-    const auto prefix = stateFile + ".snapshot.";
+    const auto prefix = stateFile + std::string(kind);
     for (;;) {
         errno = 0;
         const auto* entry = readdir(stream.Value);
@@ -220,15 +231,17 @@ bool HasLogSidecarWithoutManifest(int directory, const std::string& stateFile) {
         if (errno != ENOENT) Require(false, "inspect log without durable manifest");
     }
 }
+// Removes sidecars (kind ".snapshot.") or payload files (".payload.") other
+// than the referenced one, with their temps.
 void RemoveOrphanedSnapshotFiles(int directory, const std::string& stateFile,
-        const std::string& referencedSnapshotFile) {
+        const std::string& referencedSnapshotFile, std::string_view kind = ".snapshot.") {
     TFd scanFd(openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     Require(scanFd.Value >= 0, "open durable directory for snapshot cleanup");
     auto* rawStream = fdopendir(scanFd.Value);
     Require(rawStream != nullptr, "read durable directory for snapshot cleanup");
     scanFd.Value = -1; // fdopendir owns the descriptor now.
     TDir stream(rawStream);
-    const auto prefix = stateFile + ".snapshot.";
+    const auto prefix = stateFile + std::string(kind);
     bool removed = false;
     for (;;) {
         errno = 0;
@@ -293,10 +306,10 @@ public:
     // file and log sidecars default to the platform offset limit, which is
     // what Publish() lets them grow to: a log that grows while compaction is
     // deferred must still reopen after a restart.
-    explicit TReadOnlyMap(int fd, uint64_t maxBytes = uint64_t(INT64_MAX)) {
+    explicit TReadOnlyMap(int fd, uint64_t maxBytes = uint64_t(INT64_MAX), uint64_t minBytes = 20) {
         struct stat info;
         Require(fstat(fd, &info) == 0, "stat durable state");
-        if (!S_ISREG(info.st_mode) || info.st_size < 20 ||
+        if (!S_ISREG(info.st_mode) || info.st_size < off_t(std::max<uint64_t>(minBytes, 1)) ||
             uint64_t(info.st_size) > maxBytes || uint64_t(info.st_size) > SIZE_MAX)
             throw std::runtime_error("Invalid durable state file size/type");
         SizeBytes = size_t(info.st_size);
@@ -326,6 +339,27 @@ private:
     void* Address = MAP_FAILED;
     size_t SizeBytes = 0;
 };
+// A snapshot payload kept in its own file, mapped. It reports the checksum
+// the manifest bound it with (verified on open) and its descriptor, so a
+// republication can link it again rather than copy it.
+class TPayloadFileSource final : public TSnapshotDataSource, public ISnapshotDataHeapUsage,
+        public ISnapshotDataChecksum, public ISnapshotDataFile {
+public:
+    TPayloadFileSource(int fd, uint32_t checksum)
+        : File(fd), Map(File.Value, TSnapshot::MaxLargeBytes, 1), Crc(checksum) { }
+    std::span<const uint8_t> Bytes() const { return Map.Bytes(); }
+    uint64_t Size() const override { return Map.Size(); }
+    uint64_t HeapBytes() const override { return 0; }
+    size_t Read(uint64_t offset, std::span<char> destination) const override {
+        return Map.Read(offset, destination);
+    }
+    uint32_t PayloadChecksum() const override { return Crc; }
+    int FileDescriptor() const override { return File.Value; }
+private:
+    TFd File;
+    TReadOnlyMap Map;
+    uint32_t Crc;
+};
 bool HasImage(int directory, const std::string& name, uint64_t bytes, const TSnapshotDigest& digest) {
     TFd file(openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (file.Value < 0) {
@@ -348,6 +382,12 @@ struct TDurableState::TPublication {
     bool WriteSnapshot = false;
     uint64_t ImageBytes = 0;
     TSnapshotDigest ImageDigest{};
+    // Payload file (TOptions::AdoptSnapshotPayload): empty when the sidecar
+    // holds the payload. PayloadSource is set when it must be written.
+    std::string PreviousPayloadFile, PayloadFile;
+    std::shared_ptr<const TSnapshotDataSource> PayloadSource;
+    uint64_t PayloadBytes = 0;
+    uint32_t PayloadChecksum = 0;
     // Log: a new generation (header and every record) or an append.
     std::string PreviousLogFile;
     bool RewriteLog = false, AppendLog = false;
@@ -384,6 +424,10 @@ struct TDurableState::TImpl {
     uint64_t PublishedSnapshotBytes = 0;
     TSnapshotDigest PublishedSnapshotDigest{};
     std::string PublishedSnapshotFile;
+    std::string PublishedPayloadFile;
+    uint64_t PublishedPayloadBytes = 0;
+    uint32_t PublishedPayloadChecksum = 0;
+    bool AdoptPayload = false, CopyPayload = false;
     // The snapshot changed without moving its boundary.
     bool ReplaceSnapshotImage = false;
     // Original trusted voter set; configuration snapshots can carry a later
@@ -444,7 +488,8 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
     if (file.Value < 0) {
         Require(errno == ENOENT, "open durable state");
         if (!newLock) throw std::runtime_error("Published durable state is missing");
-        if (HasSnapshotSidecarWithoutManifest(Impl->Directory.Value, Impl->File))
+        if (HasSnapshotSidecarWithoutManifest(Impl->Directory.Value, Impl->File) ||
+            HasSnapshotSidecarWithoutManifest(Impl->Directory.Value, Impl->File, ".payload."))
             throw std::runtime_error("Snapshot sidecar exists without a durable manifest");
         if (HasLogSidecarWithoutManifest(Impl->Directory.Value, Impl->File))
             throw std::runtime_error("Log sidecar exists without a durable manifest");
@@ -454,7 +499,8 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
     TReadOnlyMap mapped(file.Value);
     const auto bytes = mapped.Bytes();
     if (bytes.size() < Magic.size()) throw std::runtime_error("Truncated durable state magic");
-    const bool compactionCertificate = std::equal(
+    const bool payloadRecord = std::equal(PayloadFileMagic.begin(), PayloadFileMagic.end(), bytes.begin());
+    const bool compactionCertificate = payloadRecord || std::equal(
         CompactionCertificateMagic.begin(), CompactionCertificateMagic.end(), bytes.begin());
     const bool applicationGeneration = compactionCertificate || std::equal(
         ApplicationGenerationMagic.begin(), ApplicationGenerationMagic.end(), bytes.begin());
@@ -467,7 +513,7 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
     const bool commitAware = externalSnapshot || std::equal(CommitMagic.begin(), CommitMagic.end(), bytes.begin());
     const bool configured = std::equal(ConfigurationMagic.begin(), ConfigurationMagic.end(), bytes.begin());
     const bool compacted = std::equal(SnapshotMagic.begin(), SnapshotMagic.end(), bytes.begin());
-    const auto* version = compactionCertificate ? &CompactionCertificateMagic :
+    const auto* version = payloadRecord ? &PayloadFileMagic : compactionCertificate ? &CompactionCertificateMagic :
         applicationGeneration ? &ApplicationGenerationMagic :
         externalLog ? &ExternalLogMagic : boundSnapshot ? &BoundSnapshotMagic : externalSnapshot ? &ExternalSnapshotMagic :
         commitAware ? &CommitMagic : configured ? &ConfigurationMagic : compacted ? &SnapshotMagic : nullptr;
@@ -547,6 +593,15 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
                 }
             }
         }
+        uint64_t payloadBytes = 0;
+        uint32_t payloadChecksum = 0;
+        if (payloadRecord) {
+            payloadBytes = Take(bytes, position, 8);
+            payloadChecksum = uint32_t(Take(bytes, position, 4));
+            if (!SnapshotIndex || !payloadBytes || payloadBytes > TSnapshot::MaxLargeBytes ||
+                Impl->SnapshotGenerationReference)
+                throw std::runtime_error("Invalid durable snapshot payload record");
+        }
         if (SnapshotIndex) {
             auto snapshotFileName = SnapshotImageName(Impl->File, SnapshotIndex, SnapshotTerm);
             const auto alternateName = snapshotFileName + std::string(AlternateSuffix);
@@ -565,6 +620,32 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
             if (boundSnapshot && digest != expectedDigest)
                 throw std::runtime_error("External durable snapshot digest does not match its manifest");
             auto snapshot = DecodeSnapshotBacked(image, snapshotMap);
+            if (payloadRecord) {
+                if (snapshot.DataSize())
+                    throw std::runtime_error("Durable snapshot sidecar holds a payload its manifest keeps apart");
+                const auto payloadName = PayloadNameFor(Impl->File, snapshotFileName);
+                const int payloadFd = openat(Impl->Directory.Value, payloadName.c_str(),
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                if (payloadFd < 0) {
+                    Require(errno == ENOENT, "open durable snapshot payload");
+                    throw std::runtime_error("Durable snapshot payload file is missing");
+                }
+                struct stat payloadInfo;
+                if (fstat(payloadFd, &payloadInfo) != 0 || !S_ISREG(payloadInfo.st_mode) ||
+                        uint64_t(payloadInfo.st_size) != payloadBytes) {
+                    close(payloadFd);
+                    throw std::runtime_error("Durable snapshot payload length does not match its manifest");
+                }
+                auto payload = std::make_shared<TPayloadFileSource>(payloadFd, payloadChecksum);
+                NSnapshotCodec::TChecksum check;
+                check.Update(payload->Bytes().data(), payload->Bytes().size());
+                if (check.Finish() != payloadChecksum)
+                    throw std::runtime_error("Durable snapshot payload checksum does not match its manifest");
+                snapshot.DataSource = std::move(payload);
+                Impl->PublishedPayloadFile = payloadName;
+                Impl->PublishedPayloadBytes = payloadBytes;
+                Impl->PublishedPayloadChecksum = payloadChecksum;
+            }
             if (snapshot.Index != SnapshotIndex || snapshot.Term != SnapshotTerm || snapshot.Term > CurrentTerm ||
                 (!Impl->Voters.empty() && !SnapshotCompatibleWithVoterBinding(snapshot, Impl->Voters)))
                 throw std::runtime_error("External durable snapshot does not match its manifest");
@@ -712,6 +793,7 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
                   << " unpublished tail bytes\n";
     }
     RemoveOrphanedSnapshotFiles(Impl->Directory.Value, Impl->File, Impl->PublishedSnapshotFile);
+    RemoveOrphanedSnapshotFiles(Impl->Directory.Value, Impl->File, Impl->PublishedPayloadFile, ".payload.");
     RemoveOrphanedLogFiles(Impl->Directory.Value, Impl->File,
         externalLog ? LogImageName(Impl->File, Impl->LogGeneration) : std::string{});
     Impl->Recovered = true;
@@ -724,6 +806,8 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, TOptions opti
     : TDurableState(name, id, std::move(hook), std::move(generationResolver))
 {
 #ifdef __linux__
+    Impl->AdoptPayload = options.AdoptSnapshotPayload;
+    Impl->CopyPayload = options.CopySnapshotPayload;
     if (!options.AsyncPublication) return;
     if (!options.MaxQueuedBytes || !options.MaxQueuedPublications)
         throw std::invalid_argument("Durable publication queue limits must be positive");
@@ -842,6 +926,9 @@ bool TDurableState::RunQueuedPublication(bool wait)
         into.SnapshotFile = std::move(next.SnapshotFile);
         into.ImageBytes = next.ImageBytes;
         into.ImageDigest = next.ImageDigest;
+        into.PayloadFile = std::move(next.PayloadFile);
+        into.PayloadBytes = next.PayloadBytes;
+        into.PayloadChecksum = next.PayloadChecksum;
         into.CurrentTerm = next.CurrentTerm;
         into.VotedFor = next.VotedFor;
         into.LogCount = next.LogCount;
@@ -1001,10 +1088,28 @@ TDurableState::TPublication TDurableState::PreparePublication() const
     }
     publication.ImageBytes = Impl->PublishedSnapshotBytes;
     publication.ImageDigest = Impl->PublishedSnapshotDigest;
+    publication.PreviousPayloadFile = Impl->PublishedPayloadFile;
+    publication.PayloadFile = Impl->PublishedPayloadFile;
+    publication.PayloadBytes = Impl->PublishedPayloadBytes;
+    publication.PayloadChecksum = Impl->PublishedPayloadChecksum;
     if (Impl->Snapshot && publication.SnapshotFile != publication.PreviousSnapshotFile) {
         publication.WriteSnapshot = true;
         publication.Snapshot = Impl->Snapshot;
-        if (Impl->SnapshotGenerationResolver && Impl->SnapshotGenerationReference &&
+        publication.PayloadFile.clear();
+        publication.PayloadBytes = 0;
+        publication.PayloadChecksum = 0;
+        const auto& source = Impl->Snapshot->DataSource;
+        const auto* payloadFile = dynamic_cast<const ISnapshotDataFile*>(source.get());
+        const auto* payloadChecksum = dynamic_cast<const ISnapshotDataChecksum*>(source.get());
+        if (Impl->AdoptPayload && !Impl->SnapshotGenerationReference && payloadFile && payloadChecksum &&
+                source->Size() > 0) {
+            // The payload keeps a file of its own; the sidecar holds metadata.
+            publication.PayloadSource = source;
+            publication.PayloadFile = PayloadNameFor(Impl->File, publication.SnapshotFile);
+            publication.PayloadBytes = source->Size();
+            publication.PayloadChecksum = payloadChecksum->PayloadChecksum();
+            publication.Snapshot = std::make_shared<const TSnapshot>(SnapshotMetadataOnly(*Impl->Snapshot));
+        } else if (Impl->SnapshotGenerationResolver && Impl->SnapshotGenerationReference &&
             Impl->SnapshotGenerationReference->DataBytes > 0) {
             const auto& reference = *Impl->SnapshotGenerationReference;
             auto source = Impl->SnapshotGenerationResolver(reference);
@@ -1078,11 +1183,68 @@ TDurableState::TPublication TDurableState::PreparePublication() const
     return publication;
 }
 
+// Puts an adopted payload under its final name, durably, before the sidecar
+// and manifest that name it. A capture's file is linked; it was written once
+// and its checksum computed as it was. A source on another filesystem, or
+// TOptions::CopySnapshotPayload, is copied, and the copy is checked against
+// that checksum.
+void TDurableState::WriteSnapshotPayload(const TPublication& publication) const
+{
+    const auto& source = *publication.PayloadSource;
+    const auto* file = dynamic_cast<const ISnapshotDataFile*>(&source);
+    if (!file || source.Size() != publication.PayloadBytes)
+        throw std::logic_error("Snapshot payload source changed before publication");
+    const auto temp = publication.PayloadFile + ".tmp";
+    if (unlinkat(Impl->Directory.Value, temp.c_str(), 0) < 0)
+        Require(errno == ENOENT, "remove stale snapshot payload temp");
+    bool linked = false;
+    if (!Impl->CopyPayload) {
+        Sync(file->FileDescriptor());
+        const auto path = "/proc/self/fd/" + std::to_string(file->FileDescriptor());
+        linked = linkat(AT_FDCWD, path.c_str(), Impl->Directory.Value, temp.c_str(), AT_SYMLINK_FOLLOW) == 0;
+        if (!linked && errno != EXDEV && errno != ENOENT && errno != EPERM && errno != EACCES)
+            Require(false, "link snapshot payload");
+    }
+    if (!linked) {
+        TFd copy(openat(Impl->Directory.Value, temp.c_str(),
+            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+        Require(copy.Value >= 0, "create snapshot payload copy");
+        std::vector<char> chunk(size_t(1) << 20);
+        NSnapshotCodec::TChecksum checksum;
+        for (uint64_t offset = 0; offset < publication.PayloadBytes;) {
+            const auto count = size_t(std::min<uint64_t>(chunk.size(), publication.PayloadBytes - offset));
+            size_t copied = 0;
+            while (copied < count) {
+                const auto read = source.Read(offset + copied, std::span<char>(chunk.data() + copied, count - copied));
+                if (!read || read > count - copied) throw std::runtime_error("Snapshot payload source ended early");
+                copied += read;
+            }
+            checksum.Update(reinterpret_cast<const uint8_t*>(chunk.data()), count);
+            WriteAll(copy.Value, chunk.data(), count);
+            offset += count;
+        }
+        if (checksum.Finish() != publication.PayloadChecksum)
+            throw std::runtime_error("Snapshot payload does not match its checksum");
+        Sync(copy.Value);
+    }
+    struct stat info;
+    Require(fstatat(Impl->Directory.Value, temp.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0,
+        "stat snapshot payload");
+    if (!S_ISREG(info.st_mode) || info.st_size < 0 || uint64_t(info.st_size) != publication.PayloadBytes)
+        throw std::runtime_error("Unexpected snapshot payload length before publication");
+    Impl->Stage(EStage::PayloadFileSynced);
+    Require(renameat(Impl->Directory.Value, temp.c_str(),
+        Impl->Directory.Value, publication.PayloadFile.c_str()) == 0, "publish snapshot payload");
+    Impl->Stage(EStage::PayloadRenamed);
+    // The sidecar's rename follows, and one directory sync covers both.
+}
+
 void TDurableState::ExecutePublication(TPublication& publication) const
 {
     bool snapshotDirectoryChanged = false;
     bool logDirectoryChanged = false;
     if (publication.WriteSnapshot) {
+        if (publication.PayloadSource) WriteSnapshotPayload(publication);
         const auto& snapshotToPersist = *publication.Snapshot;
         const auto snapshotEncoding = PrepareSnapshotEncoding(snapshotToPersist);
         publication.ImageBytes = SnapshotEncodingSize(*snapshotEncoding);
@@ -1168,14 +1330,15 @@ void TDurableState::ExecutePublication(TPublication& publication) const
     Impl->Stage(EStage::TempCreated);
     constexpr size_t PayloadOffset = CommitMagic.size() + 8 + 4;
     std::array<uint8_t, PayloadOffset> header{};
-    std::copy(CompactionCertificateMagic.begin(), CompactionCertificateMagic.end(), header.begin());
+    const auto& magic = publication.PayloadFile.empty() ? CompactionCertificateMagic : PayloadFileMagic;
+    std::copy(magic.begin(), magic.end(), header.begin());
     WriteAll(temp.Value, header.data(), header.size());
 
     NSnapshotCodec::TChecksum checksum;
     auto updateChecksum = [&](const uint8_t* data, size_t size) {
         checksum.Update(data, size);
     };
-    updateChecksum(CompactionCertificateMagic.data(), CompactionCertificateMagic.size());
+    updateChecksum(magic.data(), magic.size());
     uint64_t payloadLength = 0;
     bool payloadStarted = false;
     auto writePayload = [&](const void* data, size_t size) {
@@ -1218,6 +1381,11 @@ void TDurableState::ExecutePublication(TPublication& publication) const
         writePayload(reference.Id.data(), reference.Id.size());
     }
     writePayload(publication.Certificate.data(), publication.Certificate.size());
+    if (!publication.PayloadFile.empty()) {
+        // Its name follows the sidecar's; length and CRC-32 bind it.
+        writeInteger(publication.PayloadBytes, 8);
+        writeInteger(publication.PayloadChecksum, 4);
+    }
 
     std::array<uint8_t, 12> encodedHeader{};
     for (unsigned i = 0; i < 8; ++i) encodedHeader[i] = uint8_t(payloadLength >> (8 * i));
@@ -1246,6 +1414,9 @@ void TDurableState::ApplyCounters(const TPublication& publication)
     Impl->ReplaceSnapshotImage = false;
     Impl->PublishedSnapshotBytes = publication.ImageBytes;
     Impl->PublishedSnapshotDigest = publication.ImageDigest;
+    Impl->PublishedPayloadFile = publication.PayloadFile;
+    Impl->PublishedPayloadBytes = publication.PayloadBytes;
+    Impl->PublishedPayloadChecksum = publication.PayloadChecksum;
     Impl->LogGeneration = publication.LogGeneration;
     Impl->LogBytes = publication.LogBytes;
     Impl->LogChecksum = ~publication.LogChecksumState;
@@ -1259,6 +1430,10 @@ void TDurableState::RemoveReplacedFiles(const TPublication& publication) const
     const auto& previousSnapshotFile = publication.PreviousSnapshotFile;
     if (!previousSnapshotFile.empty() && previousSnapshotFile != publication.SnapshotFile &&
         unlinkat(Impl->Directory.Value, previousSnapshotFile.c_str(), 0) == 0)
+        Sync(Impl->Directory.Value);
+    const auto& previousPayloadFile = publication.PreviousPayloadFile;
+    if (!previousPayloadFile.empty() && previousPayloadFile != publication.PayloadFile &&
+        unlinkat(Impl->Directory.Value, previousPayloadFile.c_str(), 0) == 0)
         Sync(Impl->Directory.Value);
     const auto& previousLogFile = publication.PreviousLogFile;
     if (!previousLogFile.empty() && previousLogFile != LogImageName(Impl->File, publication.LogGeneration) &&

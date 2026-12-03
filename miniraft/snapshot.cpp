@@ -500,7 +500,7 @@ private:
 };
 
 class TSnapshotCaptureFile final : public TSnapshotDataSource, public ISnapshotDataHeapUsage,
-        public ISnapshotDataChecksum {
+        public ISnapshotDataChecksum, public ISnapshotDataFile {
 public:
     explicit TSnapshotCaptureFile(const std::string& directory)
 #ifdef __linux__
@@ -523,6 +523,14 @@ public:
     // Computed as the capture appends, so compaction, durable publication
     // and checkpoint export need not read a large image back to checksum it.
     uint32_t PayloadChecksum() const override { return Crc.Finish(); }
+    // Complete once capture returns; the snapshot never appends again.
+    int FileDescriptor() const override {
+#ifdef __linux__
+        return File.Value;
+#else
+        return -1;
+#endif
+    }
 
     size_t Read(uint64_t offset, std::span<char> destination) const override {
         if (offset >= WrittenBytes || destination.empty()) return 0;

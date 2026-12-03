@@ -25,6 +25,8 @@
 #include <sys/resource.h>
 #include <csignal>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 extern "C" {
 #include <cmocka.h>
 }
@@ -786,6 +788,238 @@ void test_snapshot_install_crash_at_every_publication_boundary(void**) {
             assert_false(fs::exists(imageBase + ".snapshot.2.2.tmp"));
             assert_false(fs::exists(imageBase + ".log.2"));
             assert_false(fs::exists(imageBase + ".log.2.tmp"));
+        }
+    }
+}
+
+// A staged snapshot payload: an unnamed file written once, with its CRC, as
+// a capture produces it (ISnapshotDataFile and ISnapshotDataChecksum).
+class TStagedPayload final : public TSnapshotDataSource, public ISnapshotDataChecksum,
+        public ISnapshotDataFile {
+public:
+    TStagedPayload(const fs::path& directory, std::string bytes)
+        : Fd(open(directory.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600)), Bytes(std::move(bytes)) {
+        assert_true(Fd >= 0);
+        assert_int_equal(write(Fd, Bytes.data(), Bytes.size()), Bytes.size());
+    }
+    ~TStagedPayload() override { close(Fd); }
+    uint64_t Size() const override { return Bytes.size(); }
+    size_t Read(uint64_t offset, std::span<char> destination) const override {
+        if (offset >= Bytes.size()) return 0;
+        const auto count = std::min<size_t>(destination.size(), Bytes.size() - offset);
+        memcpy(destination.data(), Bytes.data() + offset, count);
+        return count;
+    }
+    uint32_t PayloadChecksum() const override { return Crc32(Bytes); }
+    int FileDescriptor() const override { return Fd; }
+    ino_t Inode() const {
+        struct stat info;
+        assert_int_equal(fstat(Fd, &info), 0);
+        return info.st_ino;
+    }
+private:
+    int Fd;
+    std::string Bytes;
+};
+std::string PayloadPattern(size_t size, unsigned seed) {
+    std::string bytes(size, '\0');
+    uint32_t state = seed * 2654435761u + 1;
+    for (auto& byte : bytes) {
+        state = state * 1664525u + 1013904223u;
+        byte = char(state >> 24);
+    }
+    return bytes;
+}
+TSnapshot StagedSnapshot(const fs::path& directory, uint64_t index, uint64_t term, const std::string& payload) {
+    TSnapshot snapshot{index, term, {1, 2}, {}};
+    snapshot.DataSource = std::make_shared<TStagedPayload>(directory, payload);
+    return snapshot;
+}
+std::string SnapshotPayload(const TSnapshot& snapshot) {
+    std::string bytes(snapshot.DataSize(), '\0');
+    for (size_t offset = 0; offset < bytes.size();) {
+        const auto read = snapshot.ReadDataRange(offset, std::span<char>(bytes.data() + offset, bytes.size() - offset));
+        assert_true(read > 0);
+        offset += read;
+    }
+    return bytes;
+}
+std::string ManifestMagic(const TFiles& files) {
+    std::ifstream in(files.Image(), std::ios::binary);
+    std::string magic(8, '\0');
+    in.read(magic.data(), magic.size());
+    return magic;
+}
+TDurableState::TOptions AdoptingOptions(bool copy = false) {
+    TDurableState::TOptions options;
+    options.AdoptSnapshotPayload = true;
+    options.CopySnapshotPayload = copy;
+    return options;
+}
+
+// With AdoptSnapshotPayload, a staged payload is linked into the state
+// directory (the same inode), the sidecar holds only metadata, and the
+// manifest binds the payload by length and CRC-32 (MRFTD010). The store
+// reopens without the option. Copying gives the same store with a file of
+// its own; without the option nothing changes.
+void test_durable_adopts_staged_snapshot_payload(void**) {
+    const auto payload = PayloadPattern(300000, 1);
+    for (const auto mode : {0, 1, 2}) {  // link, copy, option off
+        TFiles files;
+        files.Seed();
+        const auto base = files.Image().string();
+        ino_t sourceInode = 0;
+        {
+            TDurableState state(files.Name, 1, mode == 2 ? TDurableState::TOptions{} : AdoptingOptions(mode == 1));
+            auto snapshot = StagedSnapshot(files.Directory, 2, 2, payload);
+            sourceInode = static_cast<const TStagedPayload&>(*snapshot.DataSource).Inode();
+            state.InstallSnapshot(snapshot);
+        }
+        if (mode == 2) {
+            assert_false(fs::exists(base + ".payload.2.2"));
+            assert_true(fs::file_size(base + ".snapshot.2.2") > payload.size());
+            assert_string_equal(ManifestMagic(files).c_str(), "MRFTD009");
+        } else {
+            assert_true(fs::exists(base + ".payload.2.2"));
+            assert_int_equal(fs::file_size(base + ".payload.2.2"), payload.size());
+            assert_true(fs::file_size(base + ".snapshot.2.2") < 4096);
+            assert_string_equal(ManifestMagic(files).c_str(), "MRFTD010");
+            struct stat info;
+            assert_int_equal(stat((base + ".payload.2.2").c_str(), &info), 0);
+            assert_true(mode == 0 ? info.st_ino == sourceInode : info.st_ino != sourceInode);
+        }
+        TDurableState recovered(files.Name, 1);
+        assert_int_equal(recovered.SnapshotIndex, 2);
+        assert_int_equal(recovered.CommitIndex, 2);
+        assert_int_equal(recovered.LastLogIndex, 2);
+        assert_true(bool(recovered.GetSnapshot()));
+        assert_true(SnapshotPayload(*recovered.GetSnapshot()) == payload);
+    }
+}
+
+// A later snapshot replaces the payload file and removes the previous one;
+// a snapshot that is not adoptable (a materialized payload) goes back into
+// the sidecar, removes the payload file and the manifest returns to MRFTD009.
+void test_durable_adopted_payload_follows_snapshot_replacement(void**) {
+    TFiles files;
+    files.Seed();
+    const auto base = files.Image().string();
+    const auto second = PayloadPattern(50000, 2);
+    {
+        TDurableState state(files.Name, 1, AdoptingOptions());
+        state.InstallSnapshot(StagedSnapshot(files.Directory, 2, 2, PayloadPattern(40000, 1)));
+        state.Append(Entry(3, "third"));
+        state.CommitIndex = 3;
+        state.Commit();
+        state.InstallSnapshot(StagedSnapshot(files.Directory, 3, 3, second));
+        assert_false(fs::exists(base + ".payload.2.2"));
+        assert_false(fs::exists(base + ".snapshot.2.2"));
+        assert_true(fs::exists(base + ".payload.3.3"));
+    }
+    {
+        TDurableState reopened(files.Name, 1, AdoptingOptions());
+        assert_true(SnapshotPayload(*reopened.GetSnapshot()) == second);
+        reopened.Append(Entry(3, "fourth"));
+        reopened.CommitIndex = 4;
+        reopened.Commit();
+        reopened.InstallSnapshot(TSnapshot{4, 3, {1, 2}, "materialized"});
+        assert_false(fs::exists(base + ".payload.3.3"));
+    }
+    assert_string_equal(ManifestMagic(files).c_str(), "MRFTD009");
+    TDurableState recovered(files.Name, 1);
+    assert_true(SnapshotPayload(*recovered.GetSnapshot()) == "materialized");
+    assert_false(fs::exists(base + ".payload.3.3"));
+}
+
+// Recovery checks the payload file against the manifest: a missing file, a
+// wrong length or one changed byte each refuse to open, with its own message.
+void test_durable_rejects_damaged_adopted_payload(void**) {
+    const auto payload = PayloadPattern(70000, 3);
+    const std::vector<std::pair<std::string, std::function<void(const std::string&)>>> damages{
+        {"missing", [](const std::string& path) { assert_int_equal(unlink(path.c_str()), 0); }},
+        {"length", [](const std::string& path) { fs::resize_file(path, fs::file_size(path) - 1); }},
+        {"length", [](const std::string& path) { fs::resize_file(path, fs::file_size(path) + 1); }},
+        {"checksum", [](const std::string& path) {
+            const int fd = open(path.c_str(), O_RDWR);
+            assert_true(fd >= 0);
+            char byte = 0;
+            assert_int_equal(pread(fd, &byte, 1, 12345), 1);
+            byte ^= 0x20;
+            assert_int_equal(pwrite(fd, &byte, 1, 12345), 1);
+            close(fd);
+        }},
+    };
+    for (const auto& [expected, damage] : damages) {
+        TFiles files;
+        files.Seed();
+        {
+            TDurableState state(files.Name, 1, AdoptingOptions());
+            state.InstallSnapshot(StagedSnapshot(files.Directory, 2, 2, payload));
+        }
+        damage(files.Image().string() + ".payload.2.2");
+        try {
+            TDurableState recovered(files.Name, 1);
+            fail_msg("a damaged payload (%s) was accepted", expected.c_str());
+        } catch (const std::runtime_error& error) {
+            if (!strstr(error.what(), expected.c_str()))
+                fail_msg("expected '%s' in: %s", expected.c_str(), error.what());
+        }
+    }
+}
+
+// A crash at any boundary of an adopted publication recovers either the
+// previous state, with no payload or sidecar left behind, or the new
+// snapshot with its payload, never a manifest naming a missing payload.
+void test_adopted_payload_crash_at_every_publication_boundary(void**) {
+    const std::vector<std::pair<TStage, bool>> crashStages{
+        {TStage::PayloadFileSynced, false},
+        {TStage::PayloadRenamed, false},
+        {TStage::SnapshotTempCreated, false},
+        {TStage::SnapshotWritten, false},
+        {TStage::SnapshotFileSynced, false},
+        {TStage::SnapshotRenamed, false},
+        {TStage::SnapshotDirectorySynced, false},
+        {TStage::LogDirectorySynced, false},
+        {TStage::TempCreated, false},
+        {TStage::Written, false},
+        {TStage::FileSynced, false},
+        {TStage::Renamed, true},
+        {TStage::DirectorySynced, true},
+    };
+    const auto payload = PayloadPattern(120000, 4);
+    for (const bool copy : {false, true}) {
+        for (const auto& [stage, updated] : crashStages) {
+            TFiles files;
+            files.Seed();
+            const auto child = fork();
+            assert_true(child >= 0);
+            if (child == 0) {
+                try {
+                    bool armed = false;
+                    TDurableState state(files.Name, 1, AdoptingOptions(copy), [&](auto point) {
+                        if (armed && point == stage) _exit(90);
+                    });
+                    auto snapshot = StagedSnapshot(files.Directory, 2, 2, payload);
+                    armed = true;
+                    state.InstallSnapshot(snapshot);
+                } catch (...) { _exit(2); }
+                _exit(3);
+            }
+            Wait(child, 90);
+            TDurableState recovered(files.Name, 1);
+            const auto base = files.Image().string();
+            assert_int_equal(recovered.CurrentTerm, 3);
+            if (updated) {
+                assert_true(bool(recovered.GetSnapshot()));
+                assert_true(SnapshotPayload(*recovered.GetSnapshot()) == payload);
+                assert_true(fs::exists(base + ".payload.2.2"));
+            } else {
+                assert_false(bool(recovered.GetSnapshot()));
+                assert_string_equal(Data(recovered, 2).c_str(), "second");
+                assert_false(fs::exists(base + ".payload.2.2"));
+                assert_false(fs::exists(base + ".payload.2.2.tmp"));
+                assert_false(fs::exists(base + ".snapshot.2.2"));
+            }
         }
     }
 }
@@ -2546,6 +2780,10 @@ int main() {
         cmocka_unit_test(test_tdurablestate_reopens_log_above_streamed_maximum),
         cmocka_unit_test(test_crash_at_every_publication_boundary),
         cmocka_unit_test(test_snapshot_install_crash_at_every_publication_boundary),
+        cmocka_unit_test(test_durable_adopts_staged_snapshot_payload),
+        cmocka_unit_test(test_durable_adopted_payload_follows_snapshot_replacement),
+        cmocka_unit_test(test_durable_rejects_damaged_adopted_payload),
+        cmocka_unit_test(test_adopted_payload_crash_at_every_publication_boundary),
         cmocka_unit_test(test_crash_before_manifest_publication_discards_unpublished_log_changes),
         cmocka_unit_test(test_acknowledged_updates_survive_immediate_exit),
         cmocka_unit_test(test_follower_persists_commit_before_ack_and_recovers_it),

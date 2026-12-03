@@ -42,6 +42,36 @@ still has it after a restart. Recovery checks that the index and term do not
 exceed the snapshot boundary and that the certificate decodes, including its own
 CRC. The manifest CRC covers the v9 magic.
 
+### Adopted snapshot payloads: MRFTD010
+
+With `TDurableState::TOptions::AdoptSnapshotPayload`, a snapshot whose
+payload source is an immutable file with a known CRC-32 (`ISnapshotDataFile`
+and `ISnapshotDataChecksum`, as a staged capture is) keeps that payload in a
+file of its own, `<state>.payload.<index>.<term>` (with `.alt` when its
+sidecar has it). The sidecar holds only the snapshot metadata. The source
+file is linked into place (`linkat` through `/proc/self/fd`), not copied.
+It is copied instead, with its CRC checked, if linking fails (another
+filesystem, no `/proc`) or `CopySnapshotPayload` is set.
+
+The manifest is then MRFTD010: MRFTD009 followed by the payload's length[8]
+and CRC-32[4]. The manifest CRC covers the v10 magic. The payload's name
+follows the selected sidecar's, so it is not stored. The payload is
+published before its sidecar, in this order:
+1. sync the payload (`PayloadFileSynced`);
+2. link or copy it to `.tmp`, and rename it into place (`PayloadRenamed`);
+3. write the sidecar as before; one directory sync covers both names;
+4. publish the manifest;
+5. remove the previous payload and sidecar.
+
+Recovery opens the payload named by the selected sidecar and requires a
+regular file of exactly the recorded length and CRC. It then maps it as
+the snapshot's data source. A missing, resized or changed payload refuses
+to open. Unreferenced payload files and temps are removed, like orphaned
+sidecars. Application generations take precedence: a snapshot with a
+generation reference is never adopted. A snapshot that is not adoptable
+goes into its sidecar as before, and the manifest is MRFTD009 again. So a
+store that never adopts stays readable by binaries that predate MRFTD010.
+
 Snapshot sidecars are immutable and named
 `NAME.durable.ID.snapshot.INDEX.TERM`; without a generation resolver they
 contain the encoded snapshot, and with one they contain only snapshot metadata
@@ -75,7 +105,8 @@ the sidecar that passed legacy recovery checks without rewriting it. MRFTD004
 remains readable with its snapshot inline. MRFTD001 through MRFTD003 also
 remain readable and initialize their commit floor to SnapshotIndex because
 those formats did not record commit progress. All new publications write
-MRFTD009, which older binaries cannot open. MRFTD008 remains readable and
+MRFTD009, or MRFTD010 while an adopted payload is in use, which older
+binaries cannot open. MRFTD008 remains readable and
 recovers without a stored compaction certificate.
 Recovered unbound MRFTD002 snapshots with configuration metadata remain offline
 until explicitly bound. `BindVotersFromTrustedHistory` accepts them only when

@@ -952,8 +952,11 @@ int main(int argc, char** argv) {
             : std::static_pointer_cast<IRsm>(std::make_shared<TStreamingKv>());
         std::shared_ptr<IState> state = std::make_shared<TState>();
         if (persist) {
+            // With a staging directory, captured snapshot payloads are
+            // linked into the state directory rather than copied and hashed.
             if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
-                TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true)});
+                TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
+                    .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty()});
             else state = std::make_shared<TDiskState>("state", myHost.Id);
         }
         // A server that was down while a voter was removed may restart with a

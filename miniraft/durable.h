@@ -47,7 +47,11 @@ public:
         SnapshotTempCreated, SnapshotWritten, SnapshotFileSynced, SnapshotRenamed,
         SnapshotDirectorySynced,
         LogTempCreated, LogWritten, LogFileSynced, LogRenamed, LogDirectorySynced,
-        LogAppendStarted, LogAppendWritten, LogAppendFileSynced
+        LogAppendStarted, LogAppendWritten, LogAppendFileSynced,
+        // An adopted snapshot payload (TOptions::AdoptSnapshotPayload): its
+        // data is on disk, then its final name is visible. Both precede the
+        // metadata sidecar, which records no payload.
+        PayloadFileSynced, PayloadRenamed
     };
     // Diagnostics/fault injection. Throwing from this hook during a live
     // operation is fatal, just like an I/O failure.
@@ -75,6 +79,18 @@ public:
         // is queued inline; destroying the store discards the queue, as a
         // crash would.
         bool ManualExecution = false;
+        // Keep a snapshot's payload in a file of its own, bound in the
+        // manifest by length and CRC-32, beside a metadata-only sidecar
+        // (docs/large-snapshot-design.md). A payload whose source is an
+        // immutable file with a known checksum (ISnapshotDataFile and
+        // ISnapshotDataChecksum, such as a staged capture) is linked into
+        // place rather than copied and hashed. Other payloads are written
+        // into the sidecar as before. Stores using it need this version or
+        // later to open; reading them never depends on this option.
+        bool AdoptSnapshotPayload = false;
+        // Copy an adoptable payload instead of linking it: for tests, and
+        // forced anyway when the source is on another filesystem.
+        bool CopySnapshotPayload = false;
     };
     TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook = {},
         TApplicationSnapshotGenerationResolver generationResolver = {});
@@ -187,6 +203,7 @@ private:
     struct TPublication;
     TPublication PreparePublication() const;
     void ExecutePublication(TPublication& publication) const;
+    void WriteSnapshotPayload(const TPublication& publication) const;
     void ApplyPublication(const TPublication& publication);
     // ApplyPublication's two halves: the published counters, which advance as
     // soon as a publication is prepared in asynchronous mode, and removing the

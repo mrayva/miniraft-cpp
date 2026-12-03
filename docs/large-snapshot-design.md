@@ -982,7 +982,17 @@ file (item 1) remains the large step.
 
 ### Design: adopting the capture payload in `TDurableState` (2026-12-03)
 
-Not yet implemented.
+Implemented the same day; see "Payload adoption: results" below and
+[durable state](durable-state.md#adopted-snapshot-payloads-mrftd010). Two
+points of the design changed:
+- Snapshot images are always written synchronously, even with asynchronous
+  publication, after the queue drains. The "async ≈ 0" row below does not
+  apply.
+- The stages are `PayloadFileSynced` and `PayloadRenamed`.
+
+sql is unaffected: its snapshots carry an application-generation
+reference, whose sidecar is already metadata-only, and adoption gives way to
+it.
 
 **What install costs now.** `TDurableState::ExecutePublication` writes the
 whole encoded image (metadata, payload, CRC) to
@@ -1101,6 +1111,48 @@ capture and validation, about 330 ms. Of that, `PrepareApplicationSnapshotInstal
 parses the whole image to validate it. A capture produced locally by the
 application's own writer could skip that, which would bring the worker
 under the 300 ms election timeout.
+
+**Payload adoption: results (2026-12-03).** `TOptions::AdoptSnapshotPayload`
+is in place, and kv enables it whenever `--snapshot-staging-dir` is given.
+New tests in `test_durable`:
+- `test_durable_adopts_staged_snapshot_payload`: the payload is linked (the
+  same inode) or copied, the sidecar is under 4 KiB, the manifest is
+  MRFTD010, and with the option off nothing changes (MRFTD009).
+- `test_durable_adopted_payload_follows_snapshot_replacement`: a newer
+  adopted snapshot removes the previous payload, and a materialized one
+  returns the store to MRFTD009.
+- `test_durable_rejects_damaged_adopted_payload`: a missing payload, one
+  shorter or longer by a byte, or one with a flipped byte each refuse to
+  open.
+- `test_adopted_payload_crash_at_every_publication_boundary`: 13 stages,
+  linking and copying.
+
+Skipping the recovery CRC check, or the cleanup of unreferenced payloads,
+fails these tests.
+
+`--netem --large-image 300`, 60 s: seeds 2100001, 2150001 and 2200001 pass
+with the default 3 s timeout, and 2100001 also with 300 ms. Checkpoints
+around 300–311 MiB (ms):
+
+| Phase | Before adoption | Adopted, typical | Adopted, outliers |
+|---|---|---|---|
+| capture | ~210 | 194–219 | 262 |
+| validate | ~120 | 63–184 | |
+| install | ~1100 | 107–152 | 237–919, and 2118–4368 |
+| Raft worker | ~1450 | 405–516 | up to 4757 |
+
+What install has left is mostly syncing the payload. The outliers are those
+syncs on a disk shared by five servers, with several hundred MiB dirty at
+once. At 300 ms, seed 2100001 reached term 10, against 16 before adoption
+and 9 without `--large-image`. Startup verification is a CRC pass (about
+80 ms per 300 MiB) instead of SHA-256.
+
+Not yet adopted: images a follower receives by transfer. They are staged
+in `TIncomingSnapshotFile` (`raft.cpp`), which does not implement
+`ISnapshotDataFile`, so they are still copied into a sidecar with SHA-256.
+In the first run, n2, which received its snapshot, held a 460 MiB sidecar.
+Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
+about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see

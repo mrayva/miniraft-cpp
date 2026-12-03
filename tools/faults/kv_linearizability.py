@@ -352,23 +352,26 @@ class Cluster:
                 *(["--idempotent"] if self.idempotent else [])]
 
     def leader_snapshot_bytes(self):
-        """Size of the current leader's newest durable snapshot image, or 0."""
+        """Size of the current leader's newest durable snapshot, or 0: its
+        sidecar, plus its payload file when the payload was adopted
+        (TDurableState::TOptions::AdoptSnapshotPayload)."""
         leader = self.leader()
         if leader is None:
             return 0
         directory = self.data_dir(leader)
-        best = 0
+        newest = {}
         for name in os.listdir(directory):
-            parts = name.split(".snapshot.")
-            if len(parts) == 2 and parts[0].startswith("state.durable.") and \
-                    parts[1].replace(".", "").isdigit():
-                try:
-                    index = int(parts[1].split(".")[0])
-                    if index > best:
-                        best, size = index, os.path.getsize(os.path.join(directory, name))
-                except (OSError, ValueError):
-                    pass
-        return size if best else 0
+            for kind in (".snapshot.", ".payload."):
+                parts = name.split(kind)
+                if len(parts) == 2 and parts[0].startswith("state.durable.") and \
+                        parts[1].replace(".", "").isdigit():
+                    try:
+                        index = int(parts[1].split(".")[0])
+                        newest.setdefault(index, 0)
+                        newest[index] += os.path.getsize(os.path.join(directory, name))
+                    except (OSError, ValueError):
+                        pass
+        return newest[max(newest)] if newest else 0
 
     def staging_dir(self, i):
         directory = os.path.join(self.workdir, f"n{i}", "staging")
