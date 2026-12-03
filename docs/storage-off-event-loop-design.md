@@ -1,0 +1,129 @@
+# Durable storage off the Raft worker: design
+
+Status: proposal (2026-12-03), not implemented. NuRaft parity item from the
+[repository review](repository-review-2026-11-17.md): storage off the event
+loop and parallel log appending.
+
+## Where things stand
+
+`TRaftServer` already keeps Raft off the network poller: every Raft call runs
+on a dedicated serialized worker (`TSerializedRaftWorker`), and the poller only
+moves bytes. What blocks is that worker. `TDurableState` publishes every
+change synchronously (`Publish()`: write, `fsync` or `fdatasync`, rename,
+directory sync) inside the Raft call that made it, so while one `fsync` runs,
+the worker processes nothing else: no heartbeats, votes, replies, reads or
+timers. Leader group commit (`TLogLimits::GroupCommit`, on by default under
+`TRaftServer`) stages client entries in memory, but `FlushLog()` still
+publishes them on the same worker.
+
+That costs throughput (one node does one durable write at a time, and the
+worker sleeps during it) and latency (a slow disk delays unrelated work, up
+to missed heartbeats and spurious elections under I/O stalls).
+
+## Goal
+
+The Raft worker never waits for a disk. A dedicated I/O thread publishes
+changes in order, and Raft holds back only the messages whose correctness
+depends on durability until the I/O thread reports them durable. The on-disk
+formats, recovery and crash semantics stay as they are.
+
+## What Raft must not do before a change is durable
+
+These are the points where today's synchronous publication is load-bearing.
+Each becomes a wait on a durability ticket instead of a blocking call:
+
+1. **Term and vote.** A node must persist `CurrentTerm` and `VotedFor` before
+   granting a vote (`OnRequestVote`) and before asking for votes as a
+   candidate. Otherwise a crash could let it vote twice in one term.
+2. **Follower log changes.** A follower must persist appended entries,
+   including a suffix replacement, before acknowledging them with a
+   successful `AppendEntries` response, since the leader counts that
+   acknowledgement toward a commit quorum.
+3. **Snapshot installation.** A follower acknowledges an installed snapshot
+   (`Installed`) only after the snapshot, its boundary and the retained suffix
+   are published atomically.
+4. **The leader's own copy.** The leader may replicate an entry before
+   writing it, but counts itself toward a quorum only for entries that are
+   durable. `TVolatileState::CommitAdvance` already does this through
+   `DurableIndex()`, which is what makes parallel appending safe.
+5. **Commit index and membership metadata.** miniraft persists the commit
+   index and the voter binding for membership safety across restarts.
+   Persisting a commit index that lags is safe: a restarted node only ever
+   believes less is committed. Persisting one ahead of the durable log never
+   happens, because both go into the same publication.
+
+Everything else can go out at once: `AppendEntries` requests from the leader,
+heartbeats, read-barrier probes, pre-votes, and rejections, which promise
+nothing.
+
+## Mechanism
+
+- **Staging and tickets.** Every `IState` mutation applies to the in-memory
+  state at once, as now, and returns a monotonically increasing durability
+  ticket. `TDurableState` hands the I/O thread a description of the pending
+  publication; consecutive mutations coalesce into one publication, which
+  gives group commit across all requests, not only client entries.
+- **An outbox gated by tickets.** Raft sends a message that depends on
+  durability (points 1 to 3) through an outbox entry tagged with the ticket
+  of the newest mutation it depends on. The outbox releases entries in order
+  once the durable ticket reaches theirs. Messages that depend on nothing
+  bypass it.
+- **Completion events.** The I/O thread posts "durable through ticket T" back
+  to the Raft worker as a job, like an incoming message. The worker advances
+  `DurableIndex()`, releases outbox entries, and lets the leader advance its
+  commit index.
+- **Ordering.** The I/O thread publishes in ticket order. A suffix replacement
+  and the entries that follow it are one publication, as now, so recovery
+  never sees a truncated log with later entries missing.
+- **Failure.** A failed publication stays fatal (`TDurableState::Commit` calls
+  `std::terminate` today), because the in-memory state can no longer be
+  trusted to match the disk.
+- **Backpressure.** The staged bytes not yet durable are bounded, like the
+  uncommitted-log budget; above the bound the leader refuses new client
+  writes as overloaded and a follower delays its acknowledgements.
+- **Parallel leader appending** falls out of this: the leader appends a client
+  entry to memory, sends `AppendEntries` immediately, and the I/O thread writes
+  it in parallel. The commit needs a majority including the leader's own
+  durable copy, or a majority of followers without it.
+
+`TDiskState` (the legacy store) and `TState` (in memory) keep synchronous
+semantics: their tickets are durable on return.
+
+## Verification plan
+
+The danger is a missed gating point: an acknowledgement for data a crash then
+loses. The existing tools can find exactly that:
+
+- **Simulator mode `SIM_ASYNC_STORAGE=1`.** Wrap `TDurableState` so each
+  publication completes only when the simulator delivers its completion event,
+  in random order with other events. A crash discards publications not yet
+  completed, so the node restarts without them. The existing checks then
+  catch any acknowledged-but-lost write ("committed entries never change",
+  client acknowledgements) or double vote (election safety).
+- **Mutation checks.** Remove each gating point in turn and confirm the
+  simulator catches it, as for the read and transfer mutations.
+- **TLA+.** Extend `formal/JointConsensus.tla` with a per-server durable log
+  distinct from the in-memory log, a crash action that reverts to it, and
+  messages sent only from durable state at the gated points.
+- **KV harness.** Run `--power-loss` and `--torn-writes` with the asynchronous
+  store, and measure throughput and tail latency against the synchronous one.
+
+## Phases
+
+1. Tickets and the outbox, with publication still synchronous (every ticket
+   durable on return). This changes no behaviour and makes every gating point
+   explicit and testable.
+2. The simulator's asynchronous-storage mode, run against phase 1 with
+   completions deferred, to find missing gating points before any real
+   concurrency exists.
+3. The I/O thread for `TDurableState`, completion events, and backpressure.
+4. Measurement with the KV harness and the TLA+ extension.
+
+## Open questions
+
+- Whether the I/O thread should also take snapshot capture and installation,
+  which can be large, or keep them on their existing paths.
+- How many publications to coalesce before syncing, and whether to sync on a
+  short timer under light load.
+- Whether `TRaftServer`'s explicit `FlushStagedEntries` job remains once every
+  mutation is asynchronous.
