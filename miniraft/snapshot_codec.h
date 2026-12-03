@@ -14,6 +14,16 @@ inline constexpr auto Crc32Table = [] {
     }
     return table;
 }();
+// Slicing-by-8 tables: Crc32Slices[k][b] is the CRC state contribution of
+// byte b followed by k zero bytes; Crc32Slices[0] is Crc32Table.
+inline constexpr auto Crc32Slices = [] {
+    std::array<std::array<uint32_t, 256>, 8> slices{};
+    slices[0] = Crc32Table;
+    for (size_t k = 1; k < slices.size(); ++k)
+        for (size_t b = 0; b < 256; ++b)
+            slices[k][b] = (slices[k - 1][b] >> 8) ^ Crc32Table[slices[k - 1][b] & 0xffu];
+    return slices;
+}();
 
 inline void Append(std::string& out, std::string_view part) {
     if (out.size() > TSnapshot::MaxBytes || part.size() > TSnapshot::MaxBytes - out.size())
@@ -46,9 +56,22 @@ struct TChecksum {
     void Update(std::string_view bytes) {
         Update(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
     }
+    // Eight bytes per step (slicing-by-8), the same CRC as the byte-wise
+    // table loop used for the tail. Bytes are combined explicitly, so the
+    // result does not depend on the host's byte order or alignment.
     void Update(const uint8_t* bytes, size_t size) {
-        for (size_t i = 0; i < size; ++i)
-            State = (State >> 8) ^ Crc32Table[(State ^ bytes[i]) & 0xffu];
+        const auto& t = Crc32Slices;
+        auto crc = State;
+        for (; size >= 8; bytes += 8, size -= 8) {
+            const uint32_t low = crc ^ (uint32_t(bytes[0]) | uint32_t(bytes[1]) << 8 |
+                uint32_t(bytes[2]) << 16 | uint32_t(bytes[3]) << 24);
+            crc = t[7][low & 0xffu] ^ t[6][(low >> 8) & 0xffu] ^
+                t[5][(low >> 16) & 0xffu] ^ t[4][low >> 24] ^
+                t[3][bytes[4]] ^ t[2][bytes[5]] ^ t[1][bytes[6]] ^ t[0][bytes[7]];
+        }
+        for (; size; ++bytes, --size)
+            crc = (crc >> 8) ^ Crc32Table[(crc ^ *bytes) & 0xffu];
+        State = crc;
     }
     uint32_t Finish() const { return ~State; }
 };

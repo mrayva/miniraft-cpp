@@ -99,6 +99,38 @@ void test_crc32_ieee_golden_vector_and_incremental_updates(void**) {
     incremental.Update("56789");
     assert_true(incremental.Finish() == expected);
 }
+// The slicing-by-8 update matches the byte-wise table loop for every
+// length, buffer alignment and split into updates, including lengths that
+// leave a tail of fewer than eight bytes.
+void test_crc32_slicing_matches_bytewise(void**) {
+    const auto bytewise = [](uint32_t state, const uint8_t* bytes, size_t size) {
+        for (size_t i = 0; i < size; ++i)
+            state = (state >> 8) ^ NSnapshotCodec::Crc32Table[(state ^ bytes[i]) & 0xffu];
+        return state;
+    };
+    std::vector<uint8_t> data(4096 + 16);
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    for (auto& byte : data) {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        byte = uint8_t(seed);
+    }
+    for (size_t offset = 0; offset < 8; ++offset)
+        for (size_t length = 0; length <= 64; ++length) {
+            NSnapshotCodec::TChecksum sliced;
+            sliced.Update(data.data() + offset, length);
+            assert_int_equal(sliced.State, bytewise(UINT32_MAX, data.data() + offset, length));
+        }
+    for (int round = 0; round < 200; ++round) {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        const size_t offset = seed % 16;
+        const size_t length = (seed >> 8) % 4096;
+        const size_t split = length ? (seed >> 24) % (length + 1) : 0;
+        NSnapshotCodec::TChecksum sliced;
+        sliced.Update(data.data() + offset, split);
+        sliced.Update(data.data() + offset + split, length - split);
+        assert_int_equal(sliced.State, bytewise(UINT32_MAX, data.data() + offset, length));
+    }
+}
 struct TFiles {
     std::filesystem::path Directory;
     std::string Name;
@@ -1274,6 +1306,7 @@ void test_durable_kv_restart_restores_checkpoint_and_replays_only_tail(void**) {
 int main() {
     const CMUnitTest tests[] = {
         cmocka_unit_test(test_crc32_ieee_golden_vector_and_incremental_updates),
+        cmocka_unit_test(test_crc32_slicing_matches_bytewise),
         cmocka_unit_test(test_snapshot_heap_bytes_include_retained_string_capacity),
         cmocka_unit_test(test_raft_binds_custom_snapshot_budget_to_effective_process_root),
         cmocka_unit_test(test_snapshot_codec_roundtrip_and_all_byte_corruption),

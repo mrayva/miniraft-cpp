@@ -952,6 +952,33 @@ roughly 650 MB/s. Install still copies and syncs the image. Next, in order:
 - adopt the capture file in `TDurableState` (item 1 above, about 0.9 s);
 - a faster CRC-32 (slicing-by-8, or the carry-less multiply instructions),
   which would take most of the remaining 0.47 s out of capture.
+
+**Slicing-by-8 CRC-32: done (2026-12-03).** `TChecksum::Update`
+(`miniraft/snapshot_codec.h`) folds eight bytes per step through eight
+compile-time tables derived from `Crc32Table`. It handles the tail byte by
+byte and assembles bytes explicitly, so the result does not depend on byte
+order or alignment. On 300 MiB at `-O2` it takes 82 ms, against 464 ms for
+the byte-wise loop, with the same result.
+`test_crc32_slicing_matches_bytewise` compares the two:
+- every length up to 64 at offsets 0–7;
+- 200 random lengths and offsets, each split into two updates.
+
+Swapping two of the slice tables fails it.
+
+Same run and seed, around 311 MiB (ms):
+
+| Phase | Byte-wise CRC | Slicing-by-8 |
+|---|---|---|
+| capture | 580–581 | 210–216 |
+| validate | 119–174 | 101–138 |
+| install | 915–1084 | 1076–1158 |
+| Raft worker | 1671–1785 | 1424–1476 |
+| export (own thread) | 160–261 | 192–301 |
+
+Install is now about 75% of the time. It copies the image into the snapshot
+sidecar, computes a SHA-256 of it (`snapshotDigest` in
+`TDurableState::ExecutePublication`), and syncs it. Adopting the capture
+file (item 1) remains the large step.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see
