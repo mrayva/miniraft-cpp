@@ -1375,6 +1375,34 @@ disk contention behind the earlier 0.2–1.7 s drains. So they show the
 change is safe, not how much it shortens a long drain. At best it
 overlaps the payload and sidecar syncs (typically 10–30 ms, 1–2 s under
 contention) with the drain.
+
+**Longer runs (2026-12-03).** `--netem --large-image 300 --seconds 120`,
+seeds 2100001–2100005, all pass: 154 checkpoints, 95 of them at least
+250 MiB.
+
+| Measure | min | median | p95 | max |
+|---|---|---|---|---|
+| queue drain (ms) | 0 | 0 | 0 | 19 |
+| install, Raft wall clock (ms) | 20 | 41 | 495 | 3214 |
+| Raft worker, images of 250 MiB or more (ms) | 216 | 299 | 563 | 3484 |
+
+Queue drain was nonzero in only 4 checkpoints, at most 19 ms. Before
+pre-writing, 0.2–1.7 s drains appeared in a few checkpoints per pair of
+60-second runs. Raft's wall-clock install equals the sum of storage's
+stages to within 9 ms in every checkpoint. So the queued log publications
+finished during the payload fsync, and the drain then had nothing left to
+wait for: it was hidden, not shortened. These runs are not the ones
+measured before, and disk contention varies between runs. So this is
+strong evidence rather than a controlled comparison.
+
+Every checkpoint above 300 ms (9 of 154) is the payload fsync, 0.4–3.2 s,
+despite early writeback. Several are the same index on several nodes at
+once: for example checkpoint 2141, 122 MiB, about 1.9 s on n1, n4 and n5,
+with n2 doing the same at index 2136. The harness runs five nodes on one
+disk, and they compact at nearly the same index, so their fsyncs queue
+behind each other. With a disk per node, as deployed, those outliers
+should mostly go away. Removing the fsync from the Raft worker entirely
+needs asynchronous snapshot publication.
 Remaining worker time per 300 MiB is about 200 ms of capture (sort and CRC),
 about 120 ms of validation, and the payload sync.
 5. Readiness: `TCompactionMembershipReadiness` gains
