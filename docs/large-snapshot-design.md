@@ -979,6 +979,128 @@ Install is now about 75% of the time. It copies the image into the snapshot
 sidecar, computes a SHA-256 of it (`snapshotDigest` in
 `TDurableState::ExecutePublication`), and syncs it. Adopting the capture
 file (item 1) remains the large step.
+
+### Design: adopting the capture payload in `TDurableState` (2026-12-03)
+
+Not yet implemented.
+
+**What install costs now.** `TDurableState::ExecutePublication` writes the
+whole encoded image (metadata, payload, CRC) to
+`<state>.snapshot.<index>.<term>.tmp`, hashing it with SHA-256 as it goes.
+It then syncs the file, renames it, syncs the directory, and records length
+and digest in the manifest. Measured on 300 MiB on the test machine
+(`-O2`, data in memory):
+
+| Step | ms |
+|---|---|
+| SHA-256 (`TSha256DigestBuilder`, portable) | 721–726 |
+| write | 66–79 |
+| fsync | 49–53 |
+
+The digest dominates, not the copy. Recovery pays it again: `TDurableState`
+maps the sidecar and recomputes its SHA-256, as does `HasImage` when it
+checks an alternate image. Adopting the file without changing the binding
+would save only about 120 ms. So the design changes both what is stored
+and how it is bound.
+
+**What is stored.**
+- The payload is the capture's staging file, linked into the state
+  directory as `<state>.payload.<index>.<term>`. It is immutable from then
+  on and is never copied.
+- The snapshot sidecar becomes metadata-only (`SnapshotMetadataOnly`, as the
+  application-generation mode already writes). It is a few KiB, so its
+  SHA-256 binding stays and costs nothing.
+- The manifest gains a payload record: length, and the CRC-32 the capture
+  already computed (`ISnapshotDataChecksum`). It has no SHA-256.
+
+**Why CRC-32 is enough for the payload.** The manifest's digest detects
+accidental mismatch: a torn write, a stale image under the alternate name,
+a file from another index. It does not defend against tampering, because
+anything that can rewrite the payload can rewrite the manifest. A
+uniquely named, write-once file, checked for exact length and CRC-32,
+detects those accidents. The snapshot encoding already relies on CRC-32
+for the same purpose. Should a cryptographic binding be wanted anyway, the
+alternative is SHA-256 computed during capture with the CPU's SHA
+extensions (x86 SHA-NI, ARMv8 crypto), estimated at 4–5 times the portable
+speed. That would keep about 150 ms on the worker per 300 MiB, and it
+needs a runtime-dispatched implementation in the core library.
+
+**Publication order** (each step is a new `EStage` for the crash tests):
+1. `PayloadSynced`: `fsync` the capture's file descriptor.
+2. `PayloadLinked`: `linkat("/proc/self/fd/N", AT_SYMLINK_FOLLOW)` to
+   `<payload>.tmp`, then `renameat` to the final name, replacing any
+   unreferenced leftover from a crash.
+3. The metadata sidecar is written, synced and renamed as today.
+4. One directory sync covers both names, then the manifest is published.
+5. After the manifest, the previous payload and sidecar are unlinked, as
+   the previous sidecar is today.
+
+The capture file sits in the staging directory. `linkat` cannot cross
+filesystems, so on `EXDEV`, or for a source that is not a capture file,
+publication falls back to copying. It needs no digest pass even then,
+since the CRC is known. With asynchronous publication, steps 1–5 run on
+the I/O thread, so the Raft worker pays only capture and validation.
+
+**What the store needs from the source.** A new optional interface next
+to `ISnapshotDataChecksum`, for example `ISnapshotDataFile` with
+`int FileDescriptor() const`, implemented by `TSnapshotCaptureFile`.
+`TIncomingSnapshotFile` (received transfers, `raft.cpp`) can implement it
+later, so followers adopt installed images too. The staging quota lease
+moves with the file: it is released when the snapshot that retains the
+source is released, as today.
+
+**Recovery.** When a manifest has a payload record:
+- open `<payload>`, require a regular file of exactly the recorded length,
+  and map it (`TReadOnlyMap`, `MaxLargeBytes`) as the snapshot's
+  `DataSource`;
+- check its CRC-32 with the slicing-by-8 loop, about 80 ms per 300 MiB
+  instead of about 720 ms of SHA-256;
+- decode the metadata sidecar as today, then combine the two. The image
+  checksum comes from `Crc32Combine`, without reading the payload again.
+
+On open, payload and sidecar files that the manifest does not name are
+removed, along with any `.tmp`.
+
+**Tests.**
+- `test_crash_at_every_publication_boundary` and its async variant gain the
+  two new stages. A crash after linking but before the manifest recovers
+  the previous snapshot, and the new payload is removed as unreferenced.
+  A crash after the manifest but before cleanup recovers the new snapshot,
+  and the previous files are removed.
+- Recovery rejects a payload with one flipped byte (CRC), one truncated or
+  extended by a byte (length), or a missing one. Each fails with a
+  distinct message.
+- An injected `EXDEV` takes the copy path and recovers the same snapshot.
+- A store written before this change still opens unchanged.
+- The kv harness (`--large-image`, power loss) covers the end-to-end path.
+
+**Compatibility.** The payload record is a new manifest magic, so an older
+binary refuses the store cleanly ("unknown durable format") rather than
+misreading it. The library keeps its current behaviour unless
+`TDurableState::TOptions{.AdoptSnapshotPayload = true}` is set, as with
+asynchronous publication. kv and sql turn it on whenever a snapshot
+staging directory is configured. Reading payload records is always
+supported, so turning the option off later only stops new adoptions.
+Downgrading a store that used it needs the offline converter
+(`docs/legacy-disk-state-migration.md`) extended to write the image back
+into one sidecar.
+
+**Expected effect** at 300 MiB, on the Raft worker:
+
+| Phase | Now (ms) | Expected (ms) |
+|---|---|---|
+| capture | ~210 | ~210 |
+| validate | ~120 | ~120 |
+| install, sync publication | ~1100 | ~60–100 (sync and link) |
+| install, async publication | ~1100 | ~0 |
+| Raft worker total | ~1450 | ~0.33–0.43 s |
+
+Startup verification drops from about 720 ms to about 80 ms, and the
+second full copy of the image disappears from disk. What remains is
+capture and validation, about 330 ms. Of that, `PrepareApplicationSnapshotInstallation`
+parses the whole image to validate it. A capture produced locally by the
+application's own writer could skip that, which would bring the worker
+under the 300 ms election timeout.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters
    without snapshot or application install support, so an operator can see
