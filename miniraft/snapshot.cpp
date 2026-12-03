@@ -1253,7 +1253,13 @@ TSnapshot CaptureSnapshot(const TRaft& raft, const IRsm& rsm,
             throw std::logic_error("Application snapshot source exceeded its declared size bound");
         std::shared_ptr<TSnapshotCaptureFile> stagedSource;
         std::shared_ptr<TApplicationSnapshotSource> retainedSource;
-        if (!stagingDirectory.empty()) {
+        // A source that declares no heap use (for example, an immutable file
+        // the application keeps for this index) is retained as is: copying it
+        // into staging would only cost a full read, a full write and staging
+        // quota. Sources that may hold heap are still moved to disk.
+        const auto heapUsage = dynamic_cast<const ISnapshotSourceHeapUsage*>(source.get());
+        const bool unmetered = heapUsage && heapUsage->HeapBytes() == 0;
+        if (!stagingDirectory.empty() && !unmetered) {
             if (!stagingBudget)
                 stagingBudget = TSnapshotInstallBudget::DefaultStagingBudget();
             stagedSource = std::make_shared<TSnapshotCaptureFile>(std::string(stagingDirectory));

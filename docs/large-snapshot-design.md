@@ -1,6 +1,6 @@
 # Snapshots beyond 256 MiB: design
 
-Status: proposed (2026-12-03); phase 1 measured (see "Phase 1 results"). Closes the remaining NuRaft parity gap for large
+Status: proposed (2026-12-03); phase 1 measured (see "Phase 1 results"); phase 2 started (see "Phase 2 progress"). Closes the remaining NuRaft parity gap for large
 application state listed in the [capability matrix](capability-matrix.md):
 "end-to-end streaming or logical-object snapshots for large application
 state".
@@ -78,7 +78,8 @@ RocksDB checkpoint ships as its files.
 Phase 1 found three more (see "Phase 1 results"): with a staging directory,
 capture copies the application's immutable source into a staging capture
 file; the receiver syncs about six times per 64 KiB range; and the tick that
-starts a transfer computes the image CRC over the whole payload.
+starts a transfer computes the image CRC over the whole payload. The first
+is fixed (see "Phase 2 progress").
 
 ## Proposal
 
@@ -167,7 +168,10 @@ phases below test explicitly.
    so the larger sizes are extrapolated rather than run with a lifted ceiling.
 2. **Off-worker work (B).** Capture task, digest carried in the generation
    reference, rolling receive digest and CRC, and capture that retains an
-   immutable, unmetered source instead of copying it into staging. Exit:
+   immutable, unmetered source instead of copying it into staging (done).
+   Compaction's own steps after capture (see "Phase 2 progress") are the
+   larger stalls: CRC at compaction, validation through the application's
+   installer, and the sidecar copy or generation hash. Exit:
    worker stalls independent of image size in the phase 1 benchmark.
 3. **Windowed transfer (C).** Capability bit, receiver out-of-order staging,
    cursor rule unchanged, and syncs batched per window (or per few MiB)
@@ -228,9 +232,10 @@ What they show:
 - **Capture copies the source.** With `SnapshotStagingDirectory` set,
   `CaptureSnapshot` (`snapshot.cpp`) copies the application's immutable source
   into a staging capture file and charges the staging quota, instead of
-  retaining the source. That is most of capture's 7.5 ms/MiB on the worker
-  (1.9 s at 255 MiB; 2.7 s with generations, which add Raft's SHA-256 of the
-  reference). Because the default staging quota is process-wide, a captured
+  retaining the source. (Phase 2 timed the steps: the copy itself is only
+  about 0.25 ms/MiB in the page cache; the "capture" column is all of
+  `CompactShared`, whose later steps dominate.) Because the default staging
+  quota is process-wide, a captured
   image above half the quota also blocks any receive in the same process: the
   benchmark's receiver rejected every image above 128 MiB at offset 0 until
   each node got its own `SnapshotStagingBudget`. Embedders running several
@@ -250,6 +255,51 @@ What they show:
 Extrapolated linearly to 64 GiB on this machine: capture about 8 minutes and
 install about 9 to 14 minutes of Raft-worker stall, and about 3 hours of
 transfer on a LAN. These are the numbers phases 2 and 3 must remove.
+
+## Phase 2 progress
+
+**Capture retains unmetered sources (2026-12-03).** `CaptureSnapshot` now
+keeps an application source that implements `ISnapshotSourceHeapUsage` and
+reports zero heap bytes, even when a staging directory is configured; sources
+that may hold heap are still copied to disk. Such a capture charges neither
+the heap nor the staging budget
+(`test_unmetered_range_source_is_retained_without_staging`), so a large
+captured image no longer blocks receives that share a process-wide staging
+quota, and the image is no longer stored twice on disk.
+
+Timing each step of `CompactShared` at 128 MiB shows where compaction's worker
+stall actually goes (ms, sidecar / generation):
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| `CaptureSnapshot` (staging copy before, a validating read after) | 31 / 31 | 8 / 8 |
+| `PrepareSnapshotEncoding` (whole-image CRC) | 207 / 207 | 208 / 204 |
+| Validation through the application's installer | 166 / 145 | 171 / 810 |
+| Application generation preparation | 0 / 326 | 0 / 327 |
+| Durable publication (sidecar copy and sync, or the reference's SHA-256) | 592 / 669 | 592 / 685 |
+
+The validation and generation rows are mostly the synthetic RSM's own copy
+and hash, and vary with the virtual disk's sync latency. Rerunning the
+benchmark with the change:
+
+| Storage | Image MiB | Capture ms (app) | Leader longest call ms | Install call ms (app) | MB/s at 0 / 10 / 50 ms | Peak RSS / anonymous MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| sidecar | 32 | 267 (46) | 52 | 267 (46) | 6.4 / 3.2 / 1.1 | 37 / 2 |
+| sidecar | 64 | 485 (76) | 102 | 526 (92) | 6.3 / 3.2 / 1.1 | 69 / 2 |
+| sidecar | 128 | 960 (153) | 204 | 1,003 (201) | 6.2 / 3.2 / 1.1 | 133 / 2 |
+| sidecar | 255 | 1,901 (304) | 408 | 1,974 (378) | 6.2 / 3.2 / 1.1 | 260 / 2 |
+| generation | 32 | 358 (39) | 51 | 447 (129) | 6.0 / 3.1 / 1.1 | 37 / 2 |
+| generation | 64 | 697 (89) | 104 | 866 (247) | 6.1 / 3.2 / 1.1 | 69 / 2 |
+| generation | 128 | 1,412 (152) | 207 | 1,676 (480) | 6.0 / 3.1 / 1.1 | 133 / 2 |
+| generation | 255 | 2,632 (288) | 410 | 3,329 (965) | 6.0 / 3.1 / 1.1 | 260 / 2 |
+
+Compaction still stalls the worker for time linear in the image. To remove
+that, phase 2 has to do three things:
+- compute the CRC once, off the worker, and keep it with the snapshot (it is
+  also the 408 ms "leader longest call" when a transfer starts);
+- skip installer validation for an image this node just captured from its own
+  application;
+- move the sidecar copy, or the generation digest, to the capture task.
 
 ## Verification plan
 

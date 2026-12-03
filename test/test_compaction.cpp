@@ -1711,6 +1711,47 @@ void test_range_snapshot_source_uses_disk_staging_quota(void**) {
     assert_int_equal(rejectedHeapBudget->UsedBytes(), 0);
     assert_int_equal(rejectedStagingBudget->UsedBytes(), 0);
 }
+void test_unmetered_range_source_is_retained_without_staging(void**) {
+    char directoryTemplate[] = "/tmp/miniraft-unmetered-capture-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+
+    auto state = std::make_shared<TState>();
+    auto entry = NewHoldedMessage<TLogEntry>();
+    entry->Term = 1;
+    state->Append(entry);
+    state->CommitIndex = 1;
+    // Both budgets are far smaller than the image: retaining the source must
+    // charge neither, where copying it into staging would be rejected.
+    auto heapBudget = std::make_shared<TSnapshotInstallBudget>(1);
+    auto stagingBudget = std::make_shared<TSnapshotInstallBudget>(1);
+    TRaft::TLogLimits limits;
+    limits.SnapshotInstallBudget = heapBudget;
+    limits.SnapshotStagingBudget = stagingBudget;
+    limits.SnapshotStagingDirectory = createdDirectory;
+    limits.SnapshotStagingNamespace = "test-compaction";
+    auto app = std::make_shared<TUnchargedLargeSourceSnapshotApplication>();
+    app->Bytes = 40;
+    app->LastAppliedIndex = 1;
+    auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{},
+        std::vector<uint32_t>{}, limits);
+    TRequestProcessor processor(raft, app, {});
+    const auto snapshot = raft->CompactShared();
+    assert_true(snapshot->Data.empty());
+    assert_true(bool(snapshot->DataSource));
+    assert_int_equal(snapshot->HeapBytes(), 0);
+    assert_true(snapshot->MaterializeData() == std::string(40, 's'));
+    assert_int_equal(heapBudget->UsedBytes(), 0);
+    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    assert_true(std::filesystem::is_empty(createdDirectory));
+}
 void test_legacy_bounded_snapshot_uses_disk_staging_quota(void**) {
     char directoryTemplate[] = "/tmp/miniraft-legacy-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
@@ -7060,6 +7101,7 @@ int main() {
         cmocka_unit_test(test_split_application_snapshot_generation_crash_boundaries),
         cmocka_unit_test(test_remote_application_snapshot_generation_crash_boundaries),
         cmocka_unit_test(test_range_snapshot_source_uses_disk_staging_quota),
+        cmocka_unit_test(test_unmetered_range_source_is_retained_without_staging),
         cmocka_unit_test(test_legacy_bounded_snapshot_uses_disk_staging_quota),
         cmocka_unit_test(test_legacy_unbounded_snapshot_uses_disk_staging_quota),
         cmocka_unit_test(test_file_staging_failure_releases_snapshot_reservation),
