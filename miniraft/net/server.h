@@ -1274,6 +1274,10 @@ private:
         FlushStagedEntries();
     }
     NNet::TVoidTask FlushStagedEntries();
+    // Asynchronous storage: the store's I/O thread counts completions and
+    // wakes this task, which releases messages and commits on the worker.
+    NNet::TVoidTask FollowDurability();
+    std::shared_ptr<std::atomic<uint64_t>> DurableCompletions;
     ITimeSource::Time CurrentTime() {
         std::lock_guard lock(TimeSourceMutex);
         const auto now = TimeSource->Now();
@@ -1409,6 +1413,7 @@ private:
     // Must outlive the worker, which signals it.
     std::shared_ptr<TNodeGraveyard> Graveyard;
     TCompletionPointer Completion;
+    TCompletionPointer DurabilityCompletion{};
     TSerializedRaftWorker RaftWorker;
 };
 

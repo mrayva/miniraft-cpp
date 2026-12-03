@@ -277,6 +277,20 @@ integration, and the simulation's asynchronous mode on the real store.
 Tests: ticket order and reopening, durability reported only once written,
 draining at shutdown, and backpressure, also under ThreadSanitizer.
 
+Phase 3, third step (2026-12-03): `TRaftServer` integration. When the store
+publishes asynchronously, `Serve()` installs a completion callback
+(`IState::SetCompletionCallback`) that counts completions and signals an
+eventfd of its own (the worker completion resumes waiters in order, so a
+long-lived waiter there would hold up worker jobs). A poller task,
+`FollowDurability`, then runs a worker job that releases durability-gated
+messages, applies committed entries and answers waiting requests, and drains
+the outbound queues. `IState::PreparedIndex()` (the last index handed to the
+store) replaces `DurableIndex()` in `TRaft::HasStagedEntries`, so entries in
+flight do not make the flush loop spin. The KV example's `--async-storage`
+enables it, as does the KV harness's option of the same name; runs with it pass
+the basic schedule (16.7k operations against 17.1k synchronously),
+`--membership-long` and `--power-loss` under LazyFS.
+
 ## Open questions
 
 - Whether a later phase should move snapshot publication to the I/O thread as

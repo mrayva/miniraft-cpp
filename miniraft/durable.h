@@ -74,7 +74,8 @@ public:
     bool PublishesAsynchronously() const override;
     // Called on the I/O thread after each publication, with its ticket, once it
     // is durable. Set it before mutating the state.
-    void SetCompletionCallback(std::function<void(uint64_t ticket)> callback);
+    void SetCompletionCallback(std::function<void(uint64_t ticket)> callback) override;
+    uint64_t PreparedIndex() const override;
     // Blocks until every queued publication is durable.
     void WaitDurable();
     // Publications queued or being written (for tests and diagnostics).

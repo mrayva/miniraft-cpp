@@ -4,6 +4,7 @@
 #include "messages.h"
 #include "snapshot.h"
 #include <algorithm>
+#include <functional>
 
 struct TStateFields {
     uint64_t CurrentTerm = 1;
@@ -97,6 +98,12 @@ struct IState: TStateFields {
     // True for a store whose publications complete after the call returns.
     virtual bool PublishesAsynchronously() const { return false; }
     virtual uint64_t DurableTicket() const { return MutationTicket(); }
+    // Last log index already handed to the store's publication, durable or
+    // not. Flushing helps only entries past it.
+    virtual uint64_t PreparedIndex() const { return DurableIndex(); }
+    // An asynchronous store calls this from its own thread after each
+    // publication becomes durable, with its ticket.
+    virtual void SetCompletionCallback(std::function<void(uint64_t ticket)> callback) { (void)callback; }
     virtual void Flush() {}
     // True only when Commit() durably records CommitIndex and recovery restores
     // it. Membership protocols can require this before trusting recovered history.

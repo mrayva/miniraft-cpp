@@ -1228,6 +1228,11 @@ uint64_t TDurableState::DurableIndex() const
     return std::min<uint64_t>(SnapshotIndex + Impl->PublishedLogCount, LastLogIndex);
 }
 
+uint64_t TDurableState::PreparedIndex() const
+{
+    return std::min<uint64_t>(SnapshotIndex + Impl->PublishedLogCount, LastLogIndex);
+}
+
 void TDurableState::Flush()
 {
     // Asynchronously, prepared entries are on their way: publish only what is

@@ -190,7 +190,60 @@ void TRaftServer<TSocket>::Serve() {
         throw;
     }
     Idle();
+    if (Raft->GetState()->PublishesAsynchronously()) {
+        DurableCompletions = std::make_shared<std::atomic<uint64_t>>(0);
+        // Its own eventfd: the worker completion resumes waiters in order,
+        // so a long-lived waiter there would hold up worker jobs.
+        DurabilityCompletion = CreateCompletion(Poller);
+        Raft->GetState()->SetCompletionCallback(
+            [completions = DurableCompletions, completion = DurabilityCompletion](uint64_t) {
+                completions->fetch_add(1, std::memory_order_release);
+#ifdef __linux__
+                if (completion) completion->Signal();
+#else
+                (void)completion;
+#endif
+            });
+        FollowDurability();
+    }
     InboundServe();
+}
+
+template<typename TSocket>
+NNet::TVoidTask TRaftServer<TSocket>::FollowDurability() {
+    TTaskGuard taskGuard(*this);
+    uint64_t seen = 0;
+    while (!Stopping) {
+        const auto ready = [this, &seen] {
+            return Stopping || DurableCompletions->load(std::memory_order_acquire) != seen;
+        };
+        bool notified = false;
+#ifdef __linux__
+        if constexpr (SupportsCompletionEvents) {
+            co_await TWorkerCompletion::TAwaiter(DurabilityCompletion, ready);
+            notified = true;
+        }
+#endif
+        while (!notified && !ready())
+            co_await Poller.Sleep(std::chrono::milliseconds(1));
+        if (Stopping) break;
+        seen = DurableCompletions->load(std::memory_order_acquire);
+        try {
+            const bool staged = co_await RunOnRaftWorker([this] {
+                Raft->ReleaseDurableMessages();
+                RequestProcessor->CheckStateChange();
+                ApplyCommitted();
+                RequestProcessor->ProcessWaiting();
+                return Raft->HasStagedEntries();
+            });
+            if (staged) ScheduleFlush();
+            DrainNodes();
+        } catch (const std::exception& ex) {
+            // The next completion or tick retries.
+            std::cerr << "Durable completion: " << ex.what() << "\n";
+        }
+    }
+    co_return;
 }
 
 template<typename TSocket>
@@ -216,6 +269,9 @@ void TRaftServer<TSocket>::RequestStop() {
         validateRetirement(RetiredPeerNodes);
 
         Stopping = true;
+#ifdef __linux__
+        if (DurabilityCompletion) DurabilityCompletion->Signal();  // Wakes FollowDurability.
+#endif
         Socket.Close();
         for (const auto& node : Nodes)
             if (auto realNode = std::dynamic_pointer_cast<TNode<TSocket>>(node))

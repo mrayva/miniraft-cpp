@@ -202,6 +202,7 @@ class Cluster:
     def __init__(self, binary, workdir, idempotent=False, seed=0, membership=False, lazyfs=None):
         self.lazyfs = lazyfs
         self.torn_writes = False
+        self.async_storage = False
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
         self.faketime_checked = set()
@@ -243,6 +244,7 @@ class Cluster:
                 ["--membership-admin", "--membership-admin-from", "127.0.0.1"] if self.membership_admin
                 else ["--membership-file", self.membership_file])
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
+                *(["--async-storage"] if self.async_storage else []),
                 # Torn writes target the current log file, which each
                 # compaction replaces; compact less often so it stays current.
                 "--snapshots", "2000" if self.torn_writes else "50", "--election-timeout-ms", "300",
@@ -1104,6 +1106,7 @@ async def run(args):
     cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
     cluster.torn_writes = args.torn_writes
+    cluster.async_storage = args.async_storage
     if args.clock_drift:
         args.clock_skew = True
         cluster.clock_drift = True
@@ -1470,6 +1473,8 @@ def main():
     parser.add_argument("--membership-file-target", action="store_true",
                         help="send membership targets through the membership file and SIGUSR1, "
                              "not as admin requests")
+    parser.add_argument("--async-storage", action="store_true",
+                        help="servers publish durable state on an I/O thread")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")

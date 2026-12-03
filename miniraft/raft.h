@@ -885,7 +885,9 @@ public:
     void EnableGroupCommitByDefault() noexcept {
         if (!LogLimits.GroupCommit) LogLimits.GroupCommit = true;
     }
-    bool HasStagedEntries() const { return State->DurableIndex() < State->LastLogIndex; }
+    // Entries not yet handed to the store; an asynchronous store's entries in
+    // flight need no flush, only their completion.
+    bool HasStagedEntries() const { return State->PreparedIndex() < State->LastLogIndex; }
     // Make staged entries durable and advance the leader's commit index.
     void FlushLog();
     // Callers of ProcessTimeout should tick more often than this.
