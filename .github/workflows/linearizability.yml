@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [default, idempotent, membership, clock-skew, clock-drift, netem, netem-large-snapshot, membership-long, sync-storage]
+        mode: [default, idempotent, membership, clock-skew, clock-drift, netem, netem-large-snapshot, netem-large-image, membership-long, sync-storage]
         # Repeat each mode with a different seed to find rare failures.
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
         # Each entry matches a mode and adds its flags and seed offset to
@@ -89,6 +89,11 @@ jobs:
           - mode: netem-large-snapshot
             flags: --netem --value-bytes 60000
             offset: 1900000
+          # Large-image mode: n3 misses a 300 MiB snapshot while down and
+          # catches up from it under netem.
+          - mode: netem-large-image
+            flags: --netem --large-image 300
+            offset: 2100000
           # Its schedule makes the last membership change at 52 s.
           - mode: membership-long
             flags: --membership-long

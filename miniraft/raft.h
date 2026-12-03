@@ -1072,6 +1072,15 @@ private:
         std::optional<TSnapshotTransferIdentity> transfer = std::nullopt);
     uint64_t LocalSnapshotSizeLimit() const;
     uint64_t LocalSnapshotReceiveLimit(bool splitManifest) const;
+    // The largest image this node's route to a peer can carry, for capping
+    // the peer's advertised or certified limit. A route still negotiating,
+    // or down, is unknown: the peer's own limit then stands, since a peer
+    // advertises more than MaxBytes only when it can receive manifests, and
+    // a sender waits for negotiation rather than fall back to legacy chunks.
+    uint64_t PeerRouteSnapshotLimit(uint32_t peer) const;
+    // Whether this node's route to a leader negotiated manifests, for its
+    // AppendEntries responses: kept while the route renegotiates.
+    bool ManifestRouteTo(uint32_t leader);
     void OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnapshotResponse> message);
     void OnTimeoutNow(ITimeSource::Time now, TMessageHolder<TTimeoutNowRequest> message);
     void OnConfigurationBarrier(TMessageHolder<TConfigurationBarrierRequest> message);
@@ -1206,6 +1215,8 @@ private:
     std::unique_ptr<TVolatileState> VolatileState;
     uint64_t Seqno = 1; // zero is reserved for an unconfirmed read
     std::weak_ptr<IRsm> SnapshotApplication;
+    // Last negotiated manifest support of this node's route to each peer.
+    std::unordered_map<uint32_t, bool> NegotiatedManifestRoutes;
     class TIncomingSnapshotFile;
     class TIncomingSnapshotMemoryPayload;
     struct TIncomingSnapshot {

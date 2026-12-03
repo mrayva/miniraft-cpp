@@ -802,7 +802,7 @@ follower last advertised is what the certificate keeps. Likewise the barrier
 caps any voter without a negotiated connection, including one that is down,
 at `MaxBytes`. Both are safe, since the log is kept and n3 replays it, but
 they keep a large-mode cluster from compacting while any voter is away.
-The CI entry is left out until this is resolved.
+Resolved below by judging the budget by route.
 
 Found on the way and fixed:
 - `TDurableState` could not reopen a log sidecar above 256 MiB, although
@@ -818,9 +818,43 @@ Found on the way and fixed:
   snapshot exceeds 256 MiB, counts only transfers to n3, and caps its
   top-up at 1.5 times the target.
 
-Open: a leader's own certificate entry is
-`min(LocalSnapshotReceiveLimit(false), LocalSnapshotReceiveLimit(true))`,
-never above `MaxBytes`. Compaction also holds the Raft worker, and kv's
+**Receive budget by route (2026-12-03).** The receive budget is no longer
+judged only by the follower:
+- A follower still advertises its manifest receive limit only after its
+  route to the leader negotiates manifests. While that route is down or
+  renegotiating (`SnapshotTransferCapabilitiesPending()`), it now keeps
+  advertising what the route last negotiated (`TRaft::ManifestRouteTo`),
+  defaulting to legacy. A dropped connection no longer turns into a 128 MiB
+  certificate entry.
+- The leader caps every voter's advertised or certified limit by its own
+  route to that voter (`TRaft::PeerRouteSnapshotLimit`): `MaxBytes` without
+  manifests, `MaxStreamedBytes` with manifests but not large images,
+  `MaxLargeBytes` with both. It does so in `CompactShared` too, not only in
+  the barrier. A route that is down or negotiating is unknown and leaves
+  the voter's limit standing. A voter advertises more than `MaxBytes` only
+  if it can receive manifests, and a sender waits for negotiation instead of
+  falling back to legacy chunks. A transport without
+  `ISnapshotTransferResumeNode` is never pending, so its
+  `SupportsSnapshotTransferManifest()` stays authoritative.
+- A leader's own certificate entry is its manifest receive limit. Later
+  leaders cap it by their route like any other.
+
+The barrier therefore no longer caps a down voter at `MaxBytes`.
+`test_configuration_barrier_respects_each_voters_manifest_capability`
+passes unchanged; only its comment changed. New tests:
+- `test_follower_keeps_manifest_limit_while_route_renegotiates`: nothing
+  negotiated, manifests, renegotiating, then legacy. Making the pending case
+  report legacy fails it.
+- `test_large_mode_leader_compacts_above_streamed_maximum`: a leader with a
+  streamed-only or legacy route refuses a 300 MiB image even though the
+  voter advertises 1 GiB, and one whose route is pending accepts it.
+
+With this rule all three netem seeds pass: n3 caught up from 302–310 MiB
+in 3.5–9.5 s. The remaining 128 MiB deferrals are brief, while a route is
+still known only as legacy. The `netem-large-image` entry (offset 2100000)
+is in the scheduled Linearizability workflow.
+
+Open: Compaction also holds the Raft worker, and kv's
 checkpoint export then holds the event loop, for seconds at 300 MiB.
 5. Readiness: `TCompactionMembershipReadiness` gains
    `ActiveVotersWithoutLargeSnapshotSupport`, next to its lists of voters

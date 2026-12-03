@@ -2218,6 +2218,33 @@ uint64_t TRaft::LocalSnapshotReceiveLimit(bool splitManifest) const {
     return std::min<uint64_t>(imageLimit, combinedLimit);
 }
 
+uint64_t TRaft::PeerRouteSnapshotLimit(uint32_t peer) const {
+    const auto node = Nodes.find(peer);
+    if (node == Nodes.end() || !node->second) return TSnapshot::MaxBytes;
+    const auto* transfer = dynamic_cast<const ISnapshotTransferResumeNode*>(node->second.get());
+    if (transfer && transfer->SnapshotTransferCapabilitiesPending()) return TSnapshot::MaxLargeBytes;
+    if (!node->second->SupportsSnapshotTransferManifest()) return TSnapshot::MaxBytes;
+    return transfer && transfer->SupportsSnapshotTransferLarge()
+        ? TSnapshot::MaxLargeBytes : uint64_t(TSnapshot::MaxStreamedBytes);
+}
+
+bool TRaft::ManifestRouteTo(uint32_t leader) {
+    const auto node = Nodes.find(leader);
+    if (node == Nodes.end() || !node->second) return false;
+    const auto* transfer = dynamic_cast<const ISnapshotTransferResumeNode*>(node->second.get());
+    if (transfer && transfer->SnapshotTransferCapabilitiesPending()) {
+        // Renegotiating, typically after a reconnect: advertise what the
+        // route last negotiated, not the legacy limit. A follower that went
+        // down mid-negotiation would otherwise leave the legacy limit in the
+        // leader's compaction certificate.
+        const auto known = NegotiatedManifestRoutes.find(leader);
+        return known != NegotiatedManifestRoutes.end() && known->second;
+    }
+    const bool manifest = node->second->SupportsSnapshotTransferManifest();
+    NegotiatedManifestRoutes[leader] = manifest;
+    return manifest;
+}
+
 void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntriesRequest> message) {
     if (message->Term < State->CurrentTerm) {
         auto reply = NewHoldedMessage(
@@ -2360,9 +2387,7 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
     }
 
     if (!success && message->PrevLogIndex < State->SnapshotIndex) matchIndex = State->SnapshotIndex;
-    const auto sourceNode = Nodes.find(message->Src);
-    const bool supportsSnapshotManifest = sourceNode != Nodes.end() && sourceNode->second &&
-        sourceNode->second->SupportsSnapshotTransferManifest();
+    const bool supportsSnapshotManifest = ManifestRouteTo(message->Src);
     auto reply = NewHoldedMessage(
         TMessageEx {.Src = Id, .Dst = message->Src, .Term = State->CurrentTerm, .Seqno = message->Seqno},
         TAppendEntriesResponse {
@@ -3634,9 +3659,10 @@ void TRaft::MaybeAppendCompactionCertificate() {
     bool complete = State->SupportsInstallSnapshot() && LocalApplicationSnapshotInstallSupport;
     for (auto voter : Voters) {
         if (voter == Id) {
+            // A later leader caps this entry by its own route to this node,
+            // as it does every voter's.
             observed.Voters.push_back({Id, State->SupportsInstallSnapshot(),
-                LocalApplicationSnapshotInstallSupport,
-                std::min(LocalSnapshotReceiveLimit(false), LocalSnapshotReceiveLimit(true)),
+                LocalApplicationSnapshotInstallSupport, LocalSnapshotReceiveLimit(true),
                 LocalIdempotentLogSupport, LocalIdempotentLogSupport});
             continue;
         }
@@ -4578,18 +4604,10 @@ void TRaft::MaybeDistributeConfigurationBarrier(ITimeSource::Time now) {
     for (auto voter : Voters) {
         if (voter == Id) continue;
         const auto capability = VolatileState->PeerCapabilities.find(voter);
-        const auto peer = Nodes.find(voter);
-        // The receive budget is directional. A peer can advertise room for
-        // streamed images because this leader can send manifests to it, while
-        // this leader may still lack manifest support on the reverse route.
-        // A peer in large-image mode may advertise up to the large maximum.
-        const auto* transferPeer = peer != Nodes.end() && peer->second
-            ? dynamic_cast<const ISnapshotTransferResumeNode*>(peer->second.get()) : nullptr;
-        const auto formatLimit = peer != Nodes.end() && peer->second &&
-            peer->second->SupportsSnapshotTransferManifest()
-            ? (transferPeer && transferPeer->SupportsSnapshotTransferLarge()
-                ? TSnapshot::MaxLargeBytes : uint64_t(TSnapshot::MaxStreamedBytes))
-            : uint64_t(TSnapshot::MaxBytes);
+        // A peer advertises what it can receive; this leader's own route to
+        // it bounds what it can send. A route that is down or negotiating is
+        // unknown and leaves the peer's limit standing.
+        const auto formatLimit = PeerRouteSnapshotLimit(voter);
         if (capability == VolatileState->PeerCapabilities.end() ||
                 capability->second.Term != State->CurrentTerm) {
             // Not heard from this term: only a usable certificate can vouch.
@@ -4893,7 +4911,9 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         for (auto voter : Voters) {
             if (voter == Id) continue;
             const auto facts = VoterCompactionFacts(voter, certificate);
-            const auto limit = facts.Known ? facts.MaxSnapshotBytes : uint64_t(TSnapshot::LegacyMaxBytes);
+            const auto limit = facts.Known
+                ? std::min(facts.MaxSnapshotBytes, PeerRouteSnapshotLimit(voter))
+                : uint64_t(TSnapshot::LegacyMaxBytes);
             if (limit < maxSnapshotBytes) {
                 maxSnapshotBytes = limit;
                 limitSource = "voter " + std::to_string(voter) + (!facts.Known ? " (unknown, legacy limit)"

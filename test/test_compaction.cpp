@@ -42,6 +42,7 @@ template<class F> void Reject(F action) {
 struct TEndpoint : INode, ISnapshotTransferResumeNode {
     std::function<void(TMessageHolder<TMessage>)> SendTo;
     bool ManifestTransfer = false, TransferResume = false, TransferWindow = false;
+    bool TransferLarge = false;
     bool CapabilitiesPending = false;
     explicit TEndpoint(std::function<void(TMessageHolder<TMessage>)> send,
             bool manifestTransfer = false, bool transferResume = false)
@@ -51,6 +52,7 @@ struct TEndpoint : INode, ISnapshotTransferResumeNode {
     bool SupportsSnapshotTransferManifest() const override { return ManifestTransfer; }
     bool SupportsSnapshotTransferResume() const override { return TransferResume; }
     bool SupportsSnapshotTransferWindow() const override { return TransferWindow; }
+    bool SupportsSnapshotTransferLarge() const override { return TransferLarge; }
     bool SnapshotTransferCapabilitiesPending() const override { return CapabilitiesPending; }
 };
 TMessageHolder<TWriteKv> Command(const std::string& key, const std::string& value) {
@@ -2328,9 +2330,10 @@ void test_snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_li
     assert_int_equal(cluster.Nodes[2]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, legacyLimit);
 }
 void test_configuration_barrier_respects_each_voters_manifest_capability(void**) {
-    // The follower can accept a 256 MiB manifest from this leader, so its
-    // response advertises that budget. The leader cannot send manifests to
-    // this follower, though, and must certify only the legacy 128 MiB limit.
+    // The follower's route to the leader negotiated manifests, so it
+    // advertises its 256 MiB manifest budget. The leader's own route to the
+    // follower is negotiated without manifests, so it caps that by the
+    // legacy format and certifies only 128 MiB.
     TCluster cluster({}, 3, false, TSnapshot::MaxStreamedBytes,
         std::filesystem::temp_directory_path().string(), true);
     cluster.Elect(1);
@@ -2344,6 +2347,49 @@ void test_configuration_barrier_respects_each_voters_manifest_capability(void**)
         TSnapshot::MaxBytes);
     assert_int_equal(cluster.Nodes[2]->GetVolatileState()->CompactionSafeMaxSnapshotBytes,
         TSnapshot::MaxBytes);
+}
+// A follower advertises its manifest receive limit while its route to the
+// leader has negotiated manifests, and keeps doing so while that route
+// renegotiates: a follower that went down mid-negotiation would otherwise
+// leave the legacy limit in the leader's compaction certificate. Once the
+// route is known to be legacy it advertises the legacy limit.
+void test_follower_keeps_manifest_limit_while_route_renegotiates(void**) {
+    std::vector<TMessageHolder<TAppendEntriesResponse>> responses;
+    auto leader = std::make_shared<TEndpoint>([&](auto message) {
+        if (message->Type == uint32_t(EMessageType::APPEND_ENTRIES_RESPONSE))
+            responses.push_back(message.template Cast<TAppendEntriesResponse>());
+    });
+    auto state = std::make_shared<TState>();
+    state->BindVoters({1, 2});
+    state->CurrentTerm = 3;
+    state->Commit();
+    TRaft::TLogLimits limits;
+    limits.MaxSnapshotImageBytes = TSnapshot::MaxStreamedBytes;
+    auto raft = std::make_shared<TRaft>(state, 2, TNodeDict{{1, leader}}, std::vector<uint32_t>{}, limits);
+    auto application = std::make_shared<TLargeStreamingInstallApplication>();
+    TRequestProcessor processor(raft, application, {});
+    uint64_t seqno = 0;
+    auto advertised = [&] {
+        raft->Process({}, NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 2, .Term = 3, .Seqno = ++seqno},
+            TAppendEntriesRequest{.LeaderId = 1}));
+        assert_false(responses.empty());
+        return TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
+            responses.back()->Padding, TSnapshot::LegacyMaxBytes);
+    };
+    // Nothing negotiated yet: the legacy limit.
+    leader->CapabilitiesPending = true;
+    assert_int_equal(advertised(), TSnapshot::MaxBytes);
+    // Negotiated manifests: the manifest limit.
+    leader->CapabilitiesPending = false;
+    leader->ManifestTransfer = true;
+    assert_int_equal(advertised(), TSnapshot::MaxStreamedBytes);
+    // Reconnecting or reprobing: still the manifest limit.
+    leader->CapabilitiesPending = true;
+    leader->ManifestTransfer = false;
+    assert_int_equal(advertised(), TSnapshot::MaxStreamedBytes);
+    // Negotiated legacy: the legacy limit.
+    leader->CapabilitiesPending = false;
+    assert_int_equal(advertised(), TSnapshot::MaxBytes);
 }
 void test_snapshot_size_capability_respects_receiver_budgets(void**) {
     constexpr uint64_t unit = TAppendEntriesResponse::SnapshotSizeUnitBytes;
@@ -2576,9 +2622,12 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
         }
     };
     int captures = 0;
+    // How this leader's route to node 2 stands.
+    enum class ERoute { Large, Streamed, Legacy, Pending };
     // Voters {1, 2} or {1} with 2 as a learner. Node 2's advertised limit is
     // peerLimit; it is in large-image mode only if that exceeds 256 MiB.
-    auto compact = [&](std::string name, bool peerIsVoter, uint64_t peerLimit, bool bounded = true) {
+    auto compact = [&](std::string name, bool peerIsVoter, uint64_t peerLimit, bool bounded = true,
+            ERoute route = ERoute::Large) {
         std::filesystem::create_directories(directory / name / "staging");
         auto state = std::make_shared<TDurableState>((directory / name / "raft").string(), 1);
         state->BindVoters(peerIsVoter ? std::vector<uint32_t>{1, 2} : std::vector<uint32_t>{1});
@@ -2594,8 +2643,11 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
         limits.SnapshotStagingNamespace = "test-large-compact";
         limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>(GiB);
         limits.MaxLargeSnapshotImageBytes = GiB;
-        auto raft = std::make_shared<TRaft>(state, 1,
-            TNodeDict{{2, std::make_shared<TEndpoint>([](auto) { })}},
+        auto endpoint = std::make_shared<TEndpoint>([](auto) { });
+        endpoint->ManifestTransfer = route == ERoute::Large || route == ERoute::Streamed;
+        endpoint->TransferLarge = route == ERoute::Large;
+        endpoint->CapabilitiesPending = route == ERoute::Pending;
+        auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{{2, endpoint}},
             peerIsVoter ? std::vector<uint32_t>{} : std::vector<uint32_t>{2}, limits);
         auto application = std::make_shared<TCountingApplication>();
         application->Bytes = imageBytes;
@@ -2636,6 +2688,16 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
     const auto unbounded = compact("normal-voter-unbounded", true, TSnapshot::MaxStreamedBytes, false);
     assert_true(unbounded.has_value());
     assert_true(captures > 0);
+    // This leader's route to the voter bounds what it can send, whatever the
+    // voter advertises: a route negotiated without large-image support, or
+    // without manifests, refuses the image.
+    const auto streamedRoute = compact("streamed-route", true, GiB, true, ERoute::Streamed);
+    assert_true(streamedRoute && streamedRoute->find("limit 268435456 from voter 2") != std::string::npos);
+    const auto legacyRoute = compact("legacy-route", true, GiB, true, ERoute::Legacy);
+    assert_true(legacyRoute && legacyRoute->find("limit 134217728 from voter 2") != std::string::npos);
+    // A route that is down or still negotiating is unknown: the voter's own
+    // limit stands, and a transfer waits for the route to negotiate.
+    assert_false(compact("pending-route", true, GiB, true, ERoute::Pending).has_value());
     assert_false(compact("normal-learner", false, TSnapshot::MaxStreamedBytes).has_value());
 #endif
 }
@@ -7715,6 +7777,7 @@ int main() {
         cmocka_unit_test(test_restarted_follower_reacquires_compaction_certificate_without_new_term),
         cmocka_unit_test(test_snapshot_size_negotiation_large_units),
         cmocka_unit_test(test_snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_limit),
+        cmocka_unit_test(test_follower_keeps_manifest_limit_while_route_renegotiates),
         cmocka_unit_test(test_snapshot_size_capability_respects_receiver_budgets),
         cmocka_unit_test(test_snapshot_encoder_accepts_image_above_legacy_limit),
         cmocka_unit_test(test_stale_peer_capability_cannot_authorize_snapshot_or_barrier),

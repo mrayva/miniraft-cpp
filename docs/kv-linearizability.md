@@ -430,12 +430,16 @@ Two options make the runs exercise snapshot transfer:
   (1 sends ranges one at a time; the servers' default is 128).
 - `--large-image MIB` (257 to 900; not with `--idempotent`) runs the servers
   in large-image mode: `--large-snapshot-image-bytes` of 1 GiB, a staging
-  directory each, and compaction every 1000 entries rather than 50. Before
-  the workload, with n3 down, it writes MIB of 60 KB values to distinct
-  `fill` keys, outside the checked history. n3 then restarts behind the
-  leader's snapshot and must catch up from that image. The run fails unless
-  the proxies forward the checksum range of an image above 256 MiB within
-  300 s, and it reports how long that took.
+  directory each, compaction every 1000 entries rather than 50, and a 3 s
+  election timeout, since a large compaction holds the Raft worker for
+  seconds. Before the workload it writes MIB of 60 KB values to distinct
+  `fill` keys, outside the checked history: the first 63 MiB with every
+  server up, so the leader learns n3's large limit, and the rest with n3
+  down, topping up until the leader's snapshot exceeds 256 MiB (at most 1.5
+  times MIB). n3 then restarts behind that snapshot and must catch up from
+  it. The run fails unless the proxies forward, to n3, the checksum range
+  of an image above 256 MiB within 300 s, and it reports how long that
+  took.
 
 Results (2026-12-03, `--large-image 300 --seconds 30`, no netem): seeds 8
 and 9 pass, with 5375 and 5264 operations. The preload took 7-10 s. n3
@@ -447,6 +451,13 @@ found two problems, both fixed:
 - a compaction refused for size was logged as a failed checkpoint. A voter
   renegotiating its connection briefly certifies only 128 MiB, so the refusal
   is now `TCompactionDeferred`. The two runs logged 24 such deferrals.
+
+Under netem (2026-12-03, `--netem --large-image 300 --seconds 60`, the
+scheduled `netem-large-image` entry's seeds 2100001, 2150001, 2200001): all
+three pass after the receive budget was judged by route
+(docs/large-snapshot-design.md). n3 caught up from 310.4, 304.3 and
+302.3 MiB in 9.5, 3.5 and 5.0 s; 3983 to 4822 operations. Before that
+change 2200001 failed: compaction stalled at 124 MiB with n3 down.
 
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks
