@@ -2870,7 +2870,8 @@ TMessageHolder<TMessage> NormalizeSnapshotTransferRange(TMessageHolder<TMessage>
     const auto count = uint64_t(range->Len - sizeof(TInstallSnapshotRangeRequest));
     if (range->ManifestVersion != TSnapshotTransferManifest::CurrentVersion ||
         range->Reserved != 0 ||
-        (range->Flags & ~TInstallSnapshotRangeRequest::JointElectionFenceLeader) ||
+        (range->Flags & ~(TInstallSnapshotRangeRequest::JointElectionFenceLeader |
+            TInstallSnapshotRangeRequest::Windowed)) ||
         range->MetadataBytes == 0 || range->PayloadBytes > TSnapshot::MaxStreamedBytes - 4 ||
         range->MetadataBytes > TSnapshot::MaxStreamedBytes - 4 - range->PayloadBytes)
         return {};
@@ -3055,7 +3056,8 @@ bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer)
             request->SnapshotIndex > 0 && request->SnapshotIndex <= maxIndex &&
             request->SnapshotTerm > 0 && request->SnapshotTerm <= header->Term &&
             !(request->Done & ~(TInstallSnapshotRequest::DoneFlag |
-                TInstallSnapshotRequest::JointElectionFenceLeader)) &&
+                TInstallSnapshotRequest::JointElectionFenceLeader |
+                (manifestTransfer ? TInstallSnapshotRequest::Windowed : 0u))) &&
             (request->SnapshotIndex <= VolatileState->CommitIndex ||
                 request->SnapshotTerm >= State->LogTerm(VolatileState->CommitIndex)) &&
             (request->SnapshotIndex > VolatileState->CommitIndex || request->SnapshotIndex < State->SnapshotIndex ||
@@ -3663,6 +3665,11 @@ void TRaft::SendSnapshotOrProbe(uint32_t nodeId, INode& node) {
     if (PeerAcceptsSnapshot(nodeId)) {
         if (auto snapshot = CreateInstallSnapshot(nodeId)) {
             (void)node.TrySend(std::move(snapshot));
+            // Fill the window. A transport that refuses a range loses it like
+            // the network would; the receiver's gap reply recovers it.
+            const auto rpc = VolatileState->SnapshotRpcs.find(nodeId);
+            if (rpc != VolatileState->SnapshotRpcs.end() && rpc->second.Windowed)
+                while (auto next = CreateInstallSnapshot(nodeId)) (void)node.TrySend(std::move(next));
             return;
         }
         // Nothing to send this round: the budget is exhausted or a chunk awaits
@@ -4997,6 +5004,12 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
         rpc = TVolatileState::TSnapshotRpc{snapshot, std::move(encoding)};
         rpc.Manifest = PrepareSnapshotTransferManifest(*snapshot, *rpc.Encoding);
         rpc.LastProgress = LastRaftTime;
+        const auto peerNode = Nodes.find(nodeId);
+        const auto* windowPeer = peerNode == Nodes.end() || !peerNode->second ? nullptr :
+            dynamic_cast<const ISnapshotTransferResumeNode*>(peerNode->second.get());
+        rpc.Windowed = LogLimits.SnapshotTransferWindow > 1 && windowPeer &&
+            peerNode->second->SupportsSnapshotTransferManifest() &&
+            windowPeer->SupportsSnapshotTransferWindow();
         VolatileState->PendingAppendRpcs[nodeId].clear();
     }
     // Pin one immutable image until this peer finishes. Periodic compaction
@@ -5023,25 +5036,40 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
     }
     VolatileState->OversizedSnapshotIndex.erase(nodeId);
     if (rpc.Offset >= totalBytes) return {};
+    const bool windowed = rpc.Windowed && useManifestProtocol;
+    uint64_t sendOffset = rpc.Offset;
+    if (windowed) {
+        // No acknowledgement for a whole RPC timeout: ranges were lost or the
+        // receiver restarted. Resend from the acknowledged offset; replies to
+        // the abandoned ranges no longer match and are ignored.
+        if (!rpc.InFlight.empty() && LastRaftTime >= rpc.LastSend &&
+                LastRaftTime - rpc.LastSend >= LogLimits.RpcTimeout) {
+            rpc.InFlight.clear();
+            rpc.SentEnd = rpc.Offset;
+        }
+        if (rpc.InFlight.size() >= LogLimits.SnapshotTransferWindow) return {};
+        sendOffset = std::max(rpc.SentEnd, rpc.Offset);
+        if (sendOffset >= totalBytes) return {};
+    }
     const auto metadataBytes = uint64_t(rpc.Manifest.Metadata.size());
     const auto payloadEnd = metadataBytes + rpc.Manifest.PayloadBytes;
     auto phase = TInstallSnapshotRangeRequest::EPhase::Metadata;
-    uint64_t phaseOffset = rpc.Offset;
+    uint64_t phaseOffset = sendOffset;
     uint64_t count = 0;
     if (useManifestProtocol) {
-        if (rpc.Offset < metadataBytes) {
+        if (sendOffset < metadataBytes) {
             phase = TInstallSnapshotRangeRequest::EPhase::Metadata;
-            phaseOffset = rpc.Offset;
+            phaseOffset = sendOffset;
             count = std::min<uint64_t>(TInstallSnapshotRangeRequest::MaxChunkBytes,
                 metadataBytes - phaseOffset);
-        } else if (rpc.Offset < payloadEnd) {
+        } else if (sendOffset < payloadEnd) {
             phase = TInstallSnapshotRangeRequest::EPhase::Payload;
-            phaseOffset = rpc.Offset - metadataBytes;
+            phaseOffset = sendOffset - metadataBytes;
             count = std::min<uint64_t>(TInstallSnapshotRangeRequest::MaxChunkBytes,
                 rpc.Manifest.PayloadBytes - phaseOffset);
         } else {
             phase = TInstallSnapshotRangeRequest::EPhase::Checksum;
-            phaseOffset = rpc.Offset - payloadEnd;
+            phaseOffset = sendOffset - payloadEnd;
             count = std::min<uint64_t>(TInstallSnapshotRangeRequest::MaxChunkBytes, 4 - phaseOffset);
         }
     } else {
@@ -5059,8 +5087,17 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
     // consumes it, otherwise traffic faster than the RTT invalidates every ACK.
     // Snapshot ACKs never confirm read barriers, so reuse cannot confirm a read
     // that arrived after the first transmission.
-    if (!rpc.Seqno) rpc.Seqno = NextSeqno();
-    rpc.SentEnd = rpc.Offset + count;
+    uint64_t seqno = 0;
+    if (windowed) {
+        seqno = NextSeqno();
+        rpc.SentEnd = sendOffset + count;
+        rpc.InFlight.push_back({seqno, sendOffset, rpc.SentEnd});
+        rpc.LastSend = LastRaftTime;
+    } else {
+        if (!rpc.Seqno) rpc.Seqno = NextSeqno();
+        seqno = rpc.Seqno;
+        rpc.SentEnd = rpc.Offset + count;
+    }
     // A receiver that still has a joint entry pending accepts snapshots only
     // from fence-marked leaders, even after this leader has finalized it and
     // compacted to an image from before it (randomized simulation, seed 880).
@@ -5092,14 +5129,15 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
                 (void)requestReservation;
             });
         request->Src = Id; request->Dst = nodeId; request->Term = State->CurrentTerm;
-        request->Seqno = rpc.Seqno;
+        request->Seqno = seqno;
         request->SnapshotIndex = snapshot->Index; request->SnapshotTerm = snapshot->Term;
         request->MetadataBytes = metadataBytes; request->PayloadBytes = rpc.Manifest.PayloadBytes;
         request->Offset = phaseOffset; request->LeaderId = Id;
         request->Phase = uint32_t(phase);
         request->ManifestVersion = rpc.Manifest.Version;
-        request->Flags = jointElectionFenceLeader
-            ? TInstallSnapshotRangeRequest::JointElectionFenceLeader : 0u;
+        request->Flags = (jointElectionFenceLeader
+            ? TInstallSnapshotRangeRequest::JointElectionFenceLeader : 0u) |
+            (windowed ? TInstallSnapshotRangeRequest::Windowed : 0u);
         request->Checksum = rpc.Manifest.Checksum;
         if (phase == TInstallSnapshotRangeRequest::EPhase::Metadata) {
             memcpy(request->Data, rpc.Manifest.Metadata.data() + size_t(phaseOffset), size_t(count));
@@ -5144,17 +5182,34 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
     auto found = VolatileState->SnapshotRpcs.find(response->Src);
     if (found == VolatileState->SnapshotRpcs.end()) return;
     auto& rpc = found->second;
-    if (!rpc.Seqno || response->Seqno != rpc.Seqno || response->SnapshotIndex != rpc.Snapshot->Index) return;
+    // A rejected transfer keeps an empty entry until it is rebuilt.
+    if (!rpc.Snapshot || response->SnapshotIndex != rpc.Snapshot->Index) return;
     const auto totalBytes = SnapshotEncodingSize(*rpc.Encoding);
     const auto peer = Nodes.find(response->Src);
     const auto* resumePeer = peer == Nodes.end() ? nullptr :
         dynamic_cast<const ISnapshotTransferResumeNode*>(peer->second.get());
     const bool supportsResume = resumePeer && resumePeer->SupportsSnapshotTransferResume();
-    if (response->Success && ((response->Installed && response->NextOffset != totalBytes) ||
-        (!response->Installed && (response->NextOffset < rpc.SentEnd ||
-            (!supportsResume && response->NextOffset != rpc.SentEnd) ||
-            response->NextOffset >= totalBytes))))
-        return;
+    // A windowed reply answers one of the ranges in flight. It either covers
+    // that range (progress) or reports a smaller received offset (a range
+    // before it was lost), in which case the leader resends from there.
+    std::optional<TVolatileState::TSnapshotRpc::TWindowRange> windowRange;
+    if (rpc.Windowed) {
+        const auto range = std::find_if(rpc.InFlight.begin(), rpc.InFlight.end(),
+            [&](const auto& sent) { return sent.Seqno == response->Seqno; });
+        if (range == rpc.InFlight.end()) return;
+        windowRange = *range;
+        if (response->Success && ((response->Installed && response->NextOffset != totalBytes) ||
+            (!response->Installed && (response->NextOffset >= totalBytes ||
+                (!supportsResume && response->NextOffset > rpc.SentEnd)))))
+            return;
+    } else {
+        if (!rpc.Seqno || response->Seqno != rpc.Seqno) return;
+        if (response->Success && ((response->Installed && response->NextOffset != totalBytes) ||
+            (!response->Installed && (response->NextOffset < rpc.SentEnd ||
+                (!supportsResume && response->NextOffset != rpc.SentEnd) ||
+                response->NextOffset >= totalBytes))))
+            return;
+    }
     RecordLeadershipResponse(now, response->Src);
     if (!response->Success) {
         // Rebuild the transfer after the capability probe. The peer may have
@@ -5179,6 +5234,29 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         VolatileState->SnapshotRpcs.erase(found);
         // Snapshot completion is not a fresh-read acknowledgement. AppendEntries
         // must still establish the next read barrier and replicate the suffix.
+    } else if (windowRange) {
+        if (response->NextOffset >= windowRange->End) {
+            if (response->NextOffset > rpc.Offset) {
+                rpc.Offset = response->NextOffset;
+                rpc.LastProgress = now;
+            }
+            while (!rpc.InFlight.empty() && rpc.InFlight.front().End <= rpc.Offset)
+                rpc.InFlight.pop_front();
+            // A resumed receiver may already hold more than was sent.
+            if (rpc.SentEnd < rpc.Offset) {
+                rpc.InFlight.clear();
+                rpc.SentEnd = rpc.Offset;
+            }
+        } else {
+            // Resend everything after what the receiver holds. A gap reply
+            // overtaken by later acknowledgements never moves Offset back.
+            if (response->NextOffset > rpc.Offset) {
+                rpc.Offset = response->NextOffset;
+                rpc.LastProgress = now;
+            }
+            rpc.SentEnd = rpc.Offset;
+            rpc.InFlight.clear();
+        }
     } else {
         // Only a successful chunk ACK advances the transfer's idle deadline.
         rpc.LastProgress = now;
@@ -5478,7 +5556,13 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
     const auto count = request->Len - sizeof(TInstallSnapshotRequest);
     auto& receivedBytes = IncomingSnapshot->ReceivedBytes;
     const bool advanced = request->Offset == receivedBytes;
-    if (request->Offset > receivedBytes) { reply(false, false, 0); return; }
+    if (request->Offset > receivedBytes) {
+        // With several ranges in flight a gap means one was lost: report the
+        // received offset so the leader resends from there.
+        if (request->Done & TInstallSnapshotRequest::Windowed) reply(true, false, receivedBytes);
+        else reply(false, false, 0);
+        return;
+    }
     std::string_view receivedImage;
     if (incoming.Transfer) {
         const auto& identity = *incoming.Transfer;

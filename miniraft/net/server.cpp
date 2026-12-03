@@ -72,7 +72,8 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                     ? request->Features & (TPeerCapabilitiesRequest::ExtendedForwarding |
                         TPeerCapabilitiesRequest::SessionizedForwarding |
                         TPeerCapabilitiesRequest::SnapshotTransferManifest |
-                        TPeerCapabilitiesRequest::SnapshotTransferResume) : 0;
+                        TPeerCapabilitiesRequest::SnapshotTransferResume |
+                        TPeerCapabilitiesRequest::SnapshotTransferWindow) : 0;
                 if (compatible && Raft->SupportsDurableSnapshotTransferResume() &&
                     (request->Features & TPeerCapabilitiesRequest::SnapshotTransferDurableResume))
                     response->Features |= TPeerCapabilitiesRequest::SnapshotTransferDurableResume;

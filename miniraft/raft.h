@@ -46,6 +46,7 @@ struct ISnapshotTransferResumeNode {
     virtual ~ISnapshotTransferResumeNode() = default;
     virtual bool SupportsSnapshotTransferResume() const = 0;
     virtual bool SupportsDurableSnapshotTransferResume() const { return false; }
+    virtual bool SupportsSnapshotTransferWindow() const { return false; }
 };
 
 // Immutable, range-readable application snapshot data. A source must remain
@@ -574,6 +575,13 @@ struct TVolatileState {
         // Seqno identifies the outstanding chunk across retries; zero means
         // its reply was consumed and the next send needs a fresh identity.
         uint64_t Offset = 0, Seqno = 0, SentEnd = 0;
+        // Windowed transfers: Offset is the receiver's acknowledged offset,
+        // SentEnd the end of the newest range sent, and each range in flight
+        // has its own Seqno.
+        struct TWindowRange { uint64_t Seqno = 0, Offset = 0, End = 0; };
+        bool Windowed = false;
+        std::deque<TWindowRange> InFlight;
+        ITimeSource::Time LastSend{};
         // Lack of forward progress releases this pin so stalled peers cannot
         // retain old snapshot generations indefinitely.
         std::optional<ITimeSource::Time> LastProgress;
@@ -797,6 +805,9 @@ public:
         // a crash the transfer resumes from the last synced batch. 0 syncs
         // every range.
         uint64_t SnapshotStagingSyncBytes = 4 << 20;
+        // Manifest ranges (64 KiB each) a leader keeps in flight to a peer that
+        // advertises SnapshotTransferWindow; 1 sends one range per round trip.
+        uint32_t SnapshotTransferWindow = 32;
         // Optional process root for accounted transport buffers and snapshot
         // heap. Without one, Raft reuses the snapshot budget's root or the
         // process default. Pass this same root to TRaftServer when overriding

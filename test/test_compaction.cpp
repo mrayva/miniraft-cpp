@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <random>
 #include <sstream>
 #include <unordered_map>
 #ifdef __linux__
@@ -40,7 +41,7 @@ template<class F> void Reject(F action) {
 }
 struct TEndpoint : INode, ISnapshotTransferResumeNode {
     std::function<void(TMessageHolder<TMessage>)> SendTo;
-    bool ManifestTransfer = false, TransferResume = false;
+    bool ManifestTransfer = false, TransferResume = false, TransferWindow = false;
     explicit TEndpoint(std::function<void(TMessageHolder<TMessage>)> send,
             bool manifestTransfer = false, bool transferResume = false)
         : SendTo(std::move(send)), ManifestTransfer(manifestTransfer), TransferResume(transferResume) {}
@@ -48,6 +49,7 @@ struct TEndpoint : INode, ISnapshotTransferResumeNode {
     void Drain() override {}
     bool SupportsSnapshotTransferManifest() const override { return ManifestTransfer; }
     bool SupportsSnapshotTransferResume() const override { return TransferResume; }
+    bool SupportsSnapshotTransferWindow() const override { return TransferWindow; }
 };
 TMessageHolder<TWriteKv> Command(const std::string& key, const std::string& value) {
     auto message = NewHoldedMessage<TWriteKv>(sizeof(TWriteKv) + key.size() + value.size());
@@ -2005,6 +2007,7 @@ struct TCluster {
     bool ManifestTransfer = false;
     bool AsymmetricManifest = false;
     bool SnapshotTransferResume = false;
+    bool SnapshotTransferWindow = false;
     uint64_t MaxSnapshotImageBytes = TSnapshot::MaxBytes;
     std::string SnapshotStagingDirectory;
     uint64_t CompactionCertificateMaxTermAge = 8;
@@ -2024,9 +2027,11 @@ struct TCluster {
         TNodeDict peers;
         for (uint32_t dst = 1; dst <= NodeCount; ++dst) if (dst != id) {
             const bool manifestTransfer = AsymmetricManifest ? dst == 1 : ManifestTransfer;
-            peers[dst] = std::make_shared<TEndpoint>(
+            auto endpoint = std::make_shared<TEndpoint>(
                 [this](auto message) { Packets.push_back(std::move(message)); }, manifestTransfer,
                 SnapshotTransferResume);
+            endpoint->TransferWindow = SnapshotTransferWindow;
+            peers[dst] = std::move(endpoint);
         }
         Processors[id - 1].reset();
         TRaft::TLogLimits limits;
@@ -2718,6 +2723,88 @@ void test_simultaneous_startup_candidates_use_distinct_election_deadlines(void**
     cluster.Nodes[first - 1]->ProcessTimeout(cluster.Now); cluster.Drain();
     cluster.Nodes[first - 1]->ProcessTimeout(cluster.Now);
     assert_int_equal(cluster.Nodes[first - 1]->CurrentStateName(), EState::LEADER);
+}
+void test_windowed_snapshot_transfer_survives_loss_duplication_and_reordering(void**) {
+    // Seed 0 loses the whole first window, so no reply reports a gap and
+    // only the RPC timeout can restart it. Seed 1 loses one range inside the
+    // first window: the receiver must report its offset rather than reject the
+    // transfer. Other seeds drop, duplicate and reorder at random; a lost
+    // first range there legitimately makes the receiver reject the ranges
+    // after it (it has no transfer yet), which restarts the transfer.
+    for (uint32_t seed = 0; seed <= 24; ++seed) {
+        TCluster cluster({}, 3, true);
+        cluster.SnapshotTransferWindow = true;
+        for (uint32_t id = 1; id <= 3; ++id) cluster.Restart(id);
+        cluster.Elect(1);
+        cluster.Pump(1);
+        cluster.Isolated = {3};
+        std::map<std::string, std::string> values;
+        for (unsigned key = 0; key < 20; ++key) {
+            const auto name = "k" + std::to_string(key);
+            values[name] = std::string(60000, char('a' + key));
+            cluster.Write(1, name, values[name]);
+        }
+        cluster.Nodes[0]->Compact();
+        cluster.Packets.clear();
+        cluster.Isolated.clear();
+
+        std::mt19937 random(seed);
+        auto chance = [&](unsigned percent) { return random() % 100 < percent; };
+        uint64_t windowedRanges = 0, maxInFlight = 0, rejections = 0;
+        bool installed = false, droppedFirstWindow = false;
+        uint64_t rangesSeen = 0;
+        unsigned step = 0;
+        for (; step < 4000 && !installed; ++step) {
+            cluster.Now += std::chrono::milliseconds(20);
+            cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+            if (const auto rpc = cluster.Nodes[0]->GetVolatileState()->SnapshotRpcs.find(3);
+                    rpc != cluster.Nodes[0]->GetVolatileState()->SnapshotRpcs.end())
+                maxInFlight = std::max<uint64_t>(maxInFlight, rpc->second.InFlight.size());
+            // Deliver this step's traffic with losses, duplicates and a
+            // shuffled order, in both directions.
+            std::vector<TMessageHolder<TMessage>> batch(cluster.Packets.begin(), cluster.Packets.end());
+            cluster.Packets.clear();
+            const bool dropAll = seed == 0 && !droppedFirstWindow && std::any_of(batch.begin(), batch.end(),
+                [](const auto& message) {
+                    return message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST);
+                });
+            droppedFirstWindow |= dropAll;
+            if (seed > 1) std::shuffle(batch.begin(), batch.end(), random);
+            for (auto& message : batch) {
+                const auto header = message.Cast<TMessageEx>();
+                bool dropOne = false;
+                if (header->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST)) {
+                    assert_true(message.Cast<TInstallSnapshotRangeRequest>()->Flags &
+                        TInstallSnapshotRangeRequest::Windowed);
+                    ++windowedRanges;
+                    dropOne = seed == 1 && ++rangesSeen == 2;
+                }
+                if (header->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE) &&
+                        !message.Cast<TInstallSnapshotResponse>()->Success)
+                    ++rejections;
+                if (dropAll || dropOne || (seed > 1 && chance(10))) continue;
+                cluster.Deliver(message, seed > 1 && chance(5));
+                if (header->Dst == 1) cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+            }
+            for (auto& processor : cluster.Processors) {
+                processor->ProcessCommitted();
+                processor->ProcessWaiting();
+            }
+            installed = cluster.Apps[2]->LastAppliedIndex >= cluster.Nodes[0]->GetState()->SnapshotIndex;
+        }
+        assert_true(installed);
+        // A lost range inside a transfer is answered with the received
+        // offset, never by rejecting the transfer (which would restart it
+        // from zero after a capability probe).
+        if (seed <= 1) assert_int_equal(rejections, 0);
+        // The lost window is resent after the RPC timeout, well before the
+        // idle expiry would discard and restart the whole transfer.
+        if (seed == 0)
+            assert_true(step * std::chrono::milliseconds(20) < TRaft::TLogLimits{}.SnapshotTransferIdle);
+        assert_true(maxInFlight > 1);
+        assert_true(windowedRanges > 0);
+        for (const auto& [key, value] : values) assert_true(Read(*cluster.Apps[2], key) == value);
+    }
 }
 void test_partial_transfer_restart_and_delayed_ack_are_safe(void**) {
     TCluster cluster; cluster.Prepare();
@@ -7155,6 +7242,7 @@ int main() {
         cmocka_unit_test(test_compaction_lagging_follower_installs_snapshot_then_tail),
         cmocka_unit_test(test_outgoing_snapshot_chunk_holds_heap_budget_lease),
         cmocka_unit_test(test_simultaneous_startup_candidates_use_distinct_election_deadlines),
+        cmocka_unit_test(test_windowed_snapshot_transfer_survives_loss_duplication_and_reordering),
         cmocka_unit_test(test_partial_transfer_restart_and_delayed_ack_are_safe),
         cmocka_unit_test(test_snapshot_partial_ack_cannot_skip_unsent_bytes),
         cmocka_unit_test(test_snapshot_sender_accepts_negotiated_retained_prefix_after_cursor_reset),

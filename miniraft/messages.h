@@ -214,6 +214,7 @@ struct TInstallSnapshotRequest: public TMessageEx {
     static constexpr uint32_t MaxChunkBytes = 64 * 1024;
     static constexpr uint32_t JointElectionFenceLeader = 1u << 31;
     static constexpr uint32_t DoneFlag = 1u;
+    static constexpr uint32_t Windowed = 1u << 1;
     uint64_t SnapshotIndex = 0, SnapshotTerm = 0, TotalBytes = 0, Offset = 0;
     uint32_t LeaderId = 0, Done = 0;
     char Data[0];
@@ -227,6 +228,8 @@ struct TInstallSnapshotRangeRequest: public TMessageEx {
     static constexpr EMessageType MessageType = EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST;
     static constexpr uint32_t MaxChunkBytes = TInstallSnapshotRequest::MaxChunkBytes;
     static constexpr uint32_t JointElectionFenceLeader = TInstallSnapshotRequest::JointElectionFenceLeader;
+    // Sent by a leader with several ranges in flight; see SnapshotTransferWindow.
+    static constexpr uint32_t Windowed = TInstallSnapshotRequest::Windowed;
     enum class EPhase : uint32_t { Metadata = 1, Payload = 2, Checksum = 3 };
     uint64_t SnapshotIndex = 0, SnapshotTerm = 0;
     uint64_t MetadataBytes = 0, PayloadBytes = 0, Offset = 0;
@@ -421,6 +424,10 @@ struct TPeerCapabilitiesRequest: public TMessage {
     // Receiver has a configured Linux staging directory and persists partial
     // manifest transfers across its own process restart.
     static constexpr uint64_t SnapshotTransferDurableResume = uint64_t(1) << 4;
+    // Receiver accepts several manifest ranges in flight: it answers a range
+    // beyond its received offset (one lost in transit) with that offset
+    // instead of rejecting the transfer, when the range is marked Windowed.
+    static constexpr uint64_t SnapshotTransferWindow = uint64_t(1) << 5;
     uint32_t MinVersion = CurrentVersion;
     uint32_t MaxVersion = CurrentVersion;
     uint64_t Features = 0;

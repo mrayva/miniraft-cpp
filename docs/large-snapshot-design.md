@@ -175,8 +175,9 @@ phases below test explicitly.
    installer, and the sidecar copy or generation hash. Exit:
    worker stalls independent of image size in the phase 1 benchmark.
 3. **Windowed transfer (C).** Syncs batched per few MiB instead of per
-   64 KiB range (done, see "Phase 3 progress"), then a capability bit and
-   receiver out-of-order staging for several ranges in flight. Exit: 0 ms RTT
+   64 KiB range, and a capability bit with several ranges in flight (both
+   done, see "Phase 3 progress"); the receiver still takes ranges in order
+   and reports a gap instead of staging out of order. Exit: 0 ms RTT
    throughput near the disk's
    sequential write rate, and 50 ms RTT within a factor of two of the link
    bandwidth.
@@ -400,6 +401,50 @@ A LAN transfer is now about 15 times faster, and the receiver spends about
 11 ms per MiB. With any real RTT the stop-and-wait sender is the limit: 64 KiB
 per round trip is 6.5 MB/s at 10 ms and 1.3 MB/s at 50 ms. That is what the
 windowed sender must remove.
+
+**Windowed sender (2026-12-03).** Peers negotiate `SnapshotTransferWindow`
+(capability bit 5 of the connection probe). To such a peer the leader keeps up
+to `TLogLimits::SnapshotTransferWindow` manifest ranges in flight (32 by
+default, 2 MiB), each with its own sequence number and marked `Windowed`. The
+receiver still accepts ranges only in order. For a windowed range beyond its
+received offset (an earlier one was lost or reordered) it answers success with
+that offset instead of rejecting the transfer, and the leader resends from it.
+A reply that covers its range advances the acknowledged offset, and stale
+replies never move it back. With no acknowledgement for an RPC timeout the
+leader resends from the acknowledged offset; this covers a lost tail, which
+no later range reveals. A receiver with no transfer yet still rejects a range
+past offset zero, which restarts the transfer as before.
+
+On the node transport, windowed ranges use their own outbound queue class:
+first in, first out, up to 64 messages. Before this, every Raft queue class
+kept only its newest message, which is right for stop-and-wait but would have
+dropped all but the last range of a window.
+
+`test_windowed_snapshot_transfer_survives_loss_duplication_and_reordering`
+runs 25 seeded transfers with random loss, duplication and reordering in both
+directions, and two deterministic cases:
+- a range lost inside the first window must cause no rejection (this fails if
+  the receiver rejects gaps);
+- a whole lost window must be resent before the transfer would idle out (this
+  fails without the timeout resend).
+
+The real-network smoke tests (`test_install_snapshot_cli`, `test_learner_cli`)
+negotiate the window. The benchmark's `--window` option models a pipelined
+transfer as max(P, N * RTT / W) + RTT:
+
+| Storage | Image MiB | MB/s at 0 / 10 / 50 ms, window 32 | Stop-and-wait |
+| --- | ---: | ---: | ---: |
+| sidecar | 32 | 81 / 79 / 39 | 79 / 6.0 / 1.3 |
+| sidecar | 128 | 95 / 94 / 41 | 93 / 6.1 / 1.3 |
+| sidecar | 255 | 96 / 96 / 42 | 95 / 6.1 / 1.3 |
+| generation | 32 | 69 / 67 / 39 | 64 / 5.9 / 1.3 |
+| generation | 128 | 76 / 75 / 41 | 74 / 6.0 / 1.3 |
+
+At 10 ms RTT the transfer is now limited by processing; at 50 ms by the
+window: 32 x 64 KiB per round trip is about 42 MB/s. A larger window (or
+larger ranges) would raise the WAN figure, bounded by the snapshot-heap
+budget charged for frames in flight. Range requests stayed at the minimum
+(no resends), and peak anonymous memory rose from 2 to 4 MiB.
 
 ## Verification plan
 

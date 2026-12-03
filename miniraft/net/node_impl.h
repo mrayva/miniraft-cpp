@@ -2,8 +2,14 @@
 
 // Template definitions kept visible for alternative socket implementations.
 template<typename TSocket>
-typename TNode<TSocket>::EQueueClass TNode<TSocket>::QueueClassFor(uint32_t type) {
-    switch (EMessageType(type)) {
+typename TNode<TSocket>::EQueueClass TNode<TSocket>::QueueClassFor(
+        const TMessageHolder<TMessage>& message) {
+    if (message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST) &&
+        message->Len >= sizeof(TInstallSnapshotRangeRequest) &&
+        (reinterpret_cast<const TInstallSnapshotRangeRequest*>(message.Mes)->Flags &
+            TInstallSnapshotRangeRequest::Windowed))
+        return EQueueClass::SnapshotWindow;
+    switch (EMessageType(message->Type)) {
     case EMessageType::REQUEST_VOTE_REQUEST:
     case EMessageType::PRE_VOTE_REQUEST: return EQueueClass::Vote;
     case EMessageType::APPEND_ENTRIES_REQUEST:
@@ -39,12 +45,14 @@ void TNode<TSocket>::RecountPendingMessages() {
 
 template<typename TSocket>
 void TNode<TSocket>::RecountPendingMessagesLocked() {
-    size_t dataMessages = 0, raftMessages = 0;
+    size_t dataMessages = 0, raftMessages = 0, windowMessages = 0;
     uint64_t dataBytes = 0, raftBytes = 0;
     for (const auto& message : Messages) {
         uint64_t bytes = 0;
         if (!TryGetMessageTreeBytes(message, bytes)) throw std::logic_error("Outbound message size overflow");
-        if (QueueClassFor(message->Type) == EQueueClass::Client) {
+        const auto queueClass = QueueClassFor(message);
+        if (queueClass == EQueueClass::SnapshotWindow) ++windowMessages;
+        if (queueClass == EQueueClass::Client) {
             if (dataMessages == SIZE_MAX || bytes > UINT64_MAX - dataBytes)
                 throw std::logic_error("Outbound data queue accounting overflow");
             ++dataMessages;
@@ -64,6 +72,7 @@ void TNode<TSocket>::RecountPendingMessagesLocked() {
         throw std::logic_error("Recount exceeds aggregate outbound queue budget");
     PendingDataMessages = dataMessages;
     PendingRaftMessages = raftMessages;
+    PendingWindowMessages = windowMessages;
     PendingDataBytes = dataBytes;
     PendingRaftBytes = raftBytes;
 }
@@ -78,18 +87,21 @@ void TNode<TSocket>::CompletePendingMessage(EQueueClass queueClass, uint64_t byt
     auto& count = queueClass == EQueueClass::Client ? PendingDataMessages : PendingRaftMessages;
     auto& totalBytes = queueClass == EQueueClass::Client ? PendingDataBytes : PendingRaftBytes;
     if (!count || totalBytes < bytes) throw std::logic_error("Outbound queue accounting underflow");
+    if (queueClass == EQueueClass::SnapshotWindow && !PendingWindowMessages)
+        throw std::logic_error("Outbound window queue accounting underflow");
     const auto& budget = QueueBudget;
     if (budget && !budget->TryReplace(PendingMessageCountLocked(), PendingMessageBytesLocked(),
             PendingMessageCountLocked() - 1, PendingMessageBytesLocked() - bytes))
         throw std::logic_error("Completion exceeds aggregate outbound queue budget");
     --count;
     totalBytes -= bytes;
+    if (queueClass == EQueueClass::SnapshotWindow) --PendingWindowMessages;
 }
 
 template<typename TSocket>
 void TNode<TSocket>::Send(TMessageHolder<TMessage> message) {
     if (Retired || ReplyOverflow) return;
-    const auto queueClass = message ? QueueClassFor(message->Type) : EQueueClass::Client;
+    const auto queueClass = message ? QueueClassFor(message) : EQueueClass::Client;
     if (TrySend(std::move(message)) || Retired) return;
     // A reply that cannot be queued is lost, so close an accepted connection to
     // tell its client. Throwing would interrupt the caller's other requests.
@@ -107,15 +119,19 @@ bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
     if (Retired || ReplyOverflow) return false;
     ValidateMessageTree(message);
 
-    const auto queueClass = QueueClassFor(message->Type);
+    const auto queueClass = QueueClassFor(message);
     uint64_t bytes = 0;
     if (!TryGetMessageTreeBytes(message, bytes)) return false;
 
     size_t replacedMessages = 0;
     uint64_t replacedBytes = 0;
-    if (queueClass != EQueueClass::Client) {
+    if (queueClass == EQueueClass::SnapshotWindow) {
+        if (PendingWindowMessages >= MaxQueuedWindowMessages ||
+            PendingRaftBytes > MaxQueuedRaftBytes || bytes > MaxQueuedRaftBytes - PendingRaftBytes)
+            return false;
+    } else if (queueClass != EQueueClass::Client) {
         for (const auto& queued : Messages) {
-            if (QueueClassFor(queued->Type) != queueClass) continue;
+            if (QueueClassFor(queued) != queueClass) continue;
             uint64_t oldBytes = 0;
             if (!TryGetMessageTreeBytes(queued, oldBytes) || oldBytes > UINT64_MAX - replacedBytes)
                 return false;
@@ -124,7 +140,8 @@ bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
         }
         if (replacedMessages > PendingRaftMessages || replacedBytes > PendingRaftBytes)
             throw std::logic_error("Outbound queue accounting mismatch");
-        const auto remainingMessages = PendingRaftMessages - replacedMessages;
+        // Windowed ranges have their own bound and do not crowd out votes.
+        const auto remainingMessages = PendingRaftMessages - PendingWindowMessages - replacedMessages;
         const auto remainingBytes = PendingRaftBytes - replacedBytes;
         if (remainingMessages >= MaxQueuedRaftMessages ||
             remainingBytes > MaxQueuedRaftBytes || bytes > MaxQueuedRaftBytes - remainingBytes)
@@ -159,9 +176,13 @@ bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
             throw;
         }
     }
-    if (queueClass != EQueueClass::Client) {
+    if (queueClass == EQueueClass::SnapshotWindow) {
+        ++PendingRaftMessages;
+        ++PendingWindowMessages;
+        PendingRaftBytes += bytes;
+    } else if (queueClass != EQueueClass::Client) {
         for (size_t i = 0; i + 1 < Messages.size();) {
-            if (QueueClassFor(Messages[i]->Type) == queueClass)
+            if (QueueClassFor(Messages[i]) == queueClass)
                 Messages.erase(Messages.begin() + i);
             else
                 ++i;
@@ -212,7 +233,7 @@ void TNode<TSocket>::Retire() {
             throw std::logic_error("Failed to release retired node's aggregate outbound queue usage");
     Retired = true;
     Messages.clear();
-    PendingDataMessages = PendingRaftMessages = 0;
+    PendingDataMessages = PendingRaftMessages = PendingWindowMessages = 0;
     PendingDataBytes = PendingRaftBytes = 0;
     ShutdownSocket();
 }
@@ -245,7 +266,7 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoDrain() {
                 Messages.clear();
             }
             for (auto&& m : tosend) {
-                const auto queueClass = QueueClassFor(m->Type);
+                const auto queueClass = QueueClassFor(m);
                 uint64_t bytes = 0;
                 if (!TryGetMessageTreeBytes(m, bytes)) throw std::logic_error("Outbound message size overflow");
                 co_await TMessageWriter(Socket).Write(std::move(m));
@@ -341,7 +362,8 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
                         TPeerCapabilitiesRequest::SessionizedForwarding |
                         TPeerCapabilitiesRequest::SnapshotTransferManifest |
                         TPeerCapabilitiesRequest::SnapshotTransferResume |
-                        TPeerCapabilitiesRequest::SnapshotTransferDurableResume;
+                        TPeerCapabilitiesRequest::SnapshotTransferDurableResume |
+                        TPeerCapabilitiesRequest::SnapshotTransferWindow;
                     probe->ConnectionId = ConnectionGeneration;
                     co_await TMessageWriter(Socket).Write(std::move(probe));
                 }

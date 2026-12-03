@@ -15,9 +15,11 @@
 // --storage generation: the RSM publishes immutable generations and the store
 //   keeps only metadata, with the RSM's resolver.
 //
-// Transfer time at an RTT is modelled as the measured processing time plus one
-// RTT per range request, which is exact for the current stop-and-wait sender;
-// the run itself has no network delay. Images are written just before the run
+// Transfer time at an RTT is modelled from the measured processing time P and
+// the N range requests. With --window 1 (stop-and-wait) it is P + N * RTT,
+// exact for that sender. With a window of W ranges (the default, 32) ranges are
+// pipelined, so it is max(P, N * RTT / W) + RTT: a round trip carries W ranges
+// and processing overlaps the network. The run itself has no network delay. Images are written just before the run
 // and so are read from the page cache.
 
 #include "../../test/large_snapshot_rsm.h"
@@ -78,6 +80,8 @@ private:
 using NLargeSnapshot::TLargeSnapshotRsm;
 using TClock = std::chrono::steady_clock;
 
+uint32_t TransferWindow = TRaft::TLogLimits{}.SnapshotTransferWindow;
+
 struct TEndpoint final : INode, ISnapshotTransferResumeNode {
     std::function<void(TMessageHolder<TMessage>)> SendTo;
     explicit TEndpoint(std::function<void(TMessageHolder<TMessage>)> send) : SendTo(std::move(send)) { }
@@ -85,6 +89,7 @@ struct TEndpoint final : INode, ISnapshotTransferResumeNode {
     void Drain() override { }
     bool SupportsSnapshotTransferManifest() const override { return true; }
     bool SupportsSnapshotTransferResume() const override { return true; }
+    bool SupportsSnapshotTransferWindow() const override { return TransferWindow > 1; }
 };
 
 TMessageHolder<TWriteKv> Command(const std::string& key, const std::string& value) {
@@ -140,6 +145,7 @@ public:
             // The default staging quota is process-wide; separate processes
             // would each have their own.
             limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>();
+            limits.SnapshotTransferWindow = TransferWindow;
             auto raft = std::make_shared<TRaft>(state, id, peers, std::vector<uint32_t>{}, limits);
             Apps.push_back(app);
             Nodes.push_back(raft);
@@ -300,10 +306,11 @@ int main(int argc, char** argv) {
         else if (arg == "--sizes-mib") sizes = value();
         else if (arg == "--storage") storage = value();
         else if (arg == "--rtt-ms") rtts = value();
+        else if (arg == "--window") TransferWindow = uint32_t(std::stoul(value()));
         else {
             std::cerr << "usage: " << argv[0]
                       << " [--workdir DIR] [--sizes-mib 32,64,128,255] [--storage sidecar,generation]"
-                         " [--rtt-ms 0,10,50]\n";
+                         " [--rtt-ms 0,10,50] [--window 32]\n";
             return 2;
         }
     }
@@ -339,7 +346,10 @@ int main(int argc, char** argv) {
                         double(processingNs) / 1e9);
                     std::string out(line, size_t(n));
                     for (auto rtt : rttList) {
-                        const double seconds = double(processingNs) / 1e9 + double(r.RangeRequests) * double(rtt) / 1e3;
+                        const double processing = double(processingNs) / 1e9;
+                        const double network = double(r.RangeRequests) * double(rtt) / 1e3;
+                        const double seconds = TransferWindow <= 1 ? processing + network
+                            : std::max(processing, network / TransferWindow) + double(rtt) / 1e3;
                         snprintf(line, sizeof(line), " | %.1f", double(r.ImageBytes) / 1e6 / seconds);
                         out += line;
                     }

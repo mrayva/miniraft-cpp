@@ -675,6 +675,7 @@ public:
     // Four pending control messages; queued retries are coalesced by traffic
     // class. AppendEntries and snapshot chunks share the replication class.
     static constexpr size_t MaxQueuedRaftMessages = 4;
+    static constexpr size_t MaxQueuedWindowMessages = 64;
     static constexpr uint64_t MaxQueuedRaftBytes = 64 * 1024 * 1024 + 4096;
 
     TNode(const std::function<TSocket(const NNet::TAddress&)> factory, const std::string& name, NNet::TAddress address, const std::shared_ptr<ITimeSource>& ts)
@@ -770,6 +771,10 @@ public:
         return Connected && !CapabilityNegotiating &&
             (PeerFeatures & TPeerCapabilitiesRequest::SnapshotTransferDurableResume);
     }
+    bool SupportsSnapshotTransferWindow() const override {
+        return Connected && !CapabilityNegotiating &&
+            (PeerFeatures & TPeerCapabilitiesRequest::SnapshotTransferWindow);
+    }
     bool IsCapabilityNegotiating() const { return CapabilityNegotiating; }
     // Lets the server judge an inbound connection by its socket (for example
     // its remote address or TLS certificate).
@@ -827,7 +832,8 @@ public:
                 TPeerCapabilitiesRequest::SessionizedForwarding |
                 TPeerCapabilitiesRequest::SnapshotTransferManifest |
                 TPeerCapabilitiesRequest::SnapshotTransferResume |
-                TPeerCapabilitiesRequest::SnapshotTransferDurableResume)))
+                TPeerCapabilitiesRequest::SnapshotTransferDurableResume |
+                TPeerCapabilitiesRequest::SnapshotTransferWindow)))
             return false;
         PeerFeatures = response->Version == TPeerCapabilitiesRequest::CurrentVersion
             ? response->Features : 0;
@@ -851,8 +857,13 @@ public:
     }
 
 private:
-    enum class EQueueClass : uint8_t { Client, Vote, Replication, TimeoutNow, ConfigurationBarrier };
-    static EQueueClass QueueClassFor(uint32_t type);
+    // Raft classes keep only their newest message, except SnapshotWindow:
+    // windowed snapshot ranges are all delivered, in order, up to
+    // MaxQueuedWindowMessages.
+    enum class EQueueClass : uint8_t {
+        Client, Vote, Replication, TimeoutNow, ConfigurationBarrier, SnapshotWindow
+    };
+    static EQueueClass QueueClassFor(const TMessageHolder<TMessage>& message);
     static bool TryGetMessageTreeBytes(const TMessageHolder<TMessage>& message, uint64_t& bytes);
     size_t PendingMessageCountLocked() const { return PendingDataMessages + PendingRaftMessages; }
     uint64_t PendingMessageBytesLocked() const { return PendingDataBytes + PendingRaftBytes; }
@@ -940,6 +951,8 @@ private:
     mutable std::mutex QueueMutex;
     // Includes messages in Messages and in the active writer batch.
     size_t PendingDataMessages = 0, PendingRaftMessages = 0;
+    // Of PendingRaftMessages, the windowed snapshot ranges.
+    size_t PendingWindowMessages = 0;
     uint64_t PendingDataBytes = 0, PendingRaftBytes = 0;
     // Keep the budget alive with its retained queue memory; otherwise an
     // external peer node could outlive its server and escape the process cap.

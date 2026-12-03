@@ -188,8 +188,12 @@ in 64 KiB units. A peer without the negotiation bit is treated as a 64 MiB
 receiver; peers without manifest-transfer support cannot receive images above
 128 MiB.
 
-Leaders use stop-and-wait chunks when NextIndex is at or below their compacted
-boundary. Offset and RPC context survive retries within the leadership term;
+Leaders send chunks when NextIndex is at or below their compacted boundary:
+one at a time, or, to a peer that advertises the `SnapshotTransferWindow`
+capability on the manifest transfer, up to `SnapshotTransferWindow` ranges in
+flight (32 by default). A windowed receiver answers a range beyond its
+received offset with that offset, and the leader resends from there; with no
+acknowledgement for an RPC timeout it resends from the acknowledged offset. Offset and RPC context survive retries within the leadership term;
 delayed/duplicate responses cannot confirm another image. Followers hold one
 bounded partial image, validate duplicate bytes, reject gaps and bind assembly
 to leader, term, index, boundary term and total length. A restarted follower asks
