@@ -1493,7 +1493,19 @@ logs:
   logged than checkpoints.
 - **Worst cases are now the capture:** up to 7.3 s, while the disk is
   contended.
-- **Not measured yet:** append latency around checkpoints.
+- **Write latency, `--netem --large-image 300 --latency`:** same seeds,
+  acknowledged writes only.
+
+  | Seed | Synchronous p50 / p99 / max | Asynchronous p50 / p99 / max | Writes of 1 s or more |
+  | --- | --- | --- | --- |
+  | 2100001 | 53 / 1,397 / 1,896 ms | 77 / 317 / 1,362 ms | 39 vs 5 |
+  | 2100002 | 79 / 752 / 1,972 ms | 84 / 1,172 / 1,803 ms | 9 vs 16 |
+  | 2100003 | 68 / 1,575 / 1,983 ms | 88 / 1,043 / 1,660 ms | 17 vs 12 |
+
+  No consistent effect. Netem's delays, losses and partitions dominate the
+  tail: the synchronous install is only about 40 ms at the median without
+  LazyFS. Measuring checkpoint stalls needs either latency sampled near
+  each checkpoint or a run without netem.
 
 The option stays off by default. CI does not run it yet.
 

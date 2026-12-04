@@ -1696,6 +1696,13 @@ async def run(args):
     ok = not bad and not cluster.crashes and not sanitizer and not checkpoint_failures and \
         membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
+    if args.latency:
+        writes = sorted(op.ret - op.call for op in ops if op.kind == "w" and op.status == "ok")
+        if writes:
+            at = lambda q: writes[min(len(writes) - 1, int(q * len(writes)))] * 1000
+            log(f"write latency over {len(writes)} acknowledged writes: p50 {at(0.5):.0f} ms, "
+                f"p90 {at(0.9):.0f} ms, p99 {at(0.99):.0f} ms, max {writes[-1] * 1000:.0f} ms; "
+                f"{sum(w >= 0.25 for w in writes)} at 250 ms or more, {sum(w >= 1 for w in writes)} at 1 s or more")
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -1721,6 +1728,8 @@ def main():
                              "(the default is an I/O thread)")
     parser.add_argument("--async-storage", action="store_true",
                         help="the default; accepted for older command lines")
+    parser.add_argument("--latency", action="store_true",
+                        help="report the latency of acknowledged writes")
     parser.add_argument("--async-compaction", action="store_true",
                         help="servers write a checkpoint's snapshot files in the background "
                              "and switch to them with a later publication")
