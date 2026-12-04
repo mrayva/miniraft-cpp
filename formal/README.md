@@ -98,6 +98,51 @@ distinct states at depth 22. The nightly Linearizability workflow's
 `tlc-durability` job runs both durability configurations and requires the
 `win` mutant's violation.
 
+## Durable snapshots
+
+With both `Snapshots` and `Durability`, the snapshot index is durable state
+too (`dSnap`). This models the asynchronous compaction design
+([docs/large-snapshot-design.md](../docs/large-snapshot-design.md)):
+- `Compact` changes only memory.
+- `Persist` writes the snapshot index with everything else, like the
+  publication that switches the manifest.
+- `Crash` restores the durable snapshot index and the durable log, with the
+  commit index at the durable snapshot, which recovery knows is committed.
+
+Gate `install` makes an installed snapshot durable at once, with the
+receiver's whole state, as miniraft's synchronous installation does. The
+two flags were previously exclusive (`ASSUME Durability => ~Snapshots`).
+
+```sh
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 12 \
+  -metadir ~/.cache/miniraft-tlc/dursnap \
+  -config formal/JointConsensusDurableSnapshots.cfg formal/JointConsensus.tla
+```
+
+| Configuration | Servers, changes | Bounds | Distinct states | Depth | Time (12 workers) |
+| --- | --- | --- | --- | --- | --- |
+| `JointConsensusDurableSnapshots.cfg` | 3; {1,2,3} to {1,2} | 3 terms, 3 entries | 316,786,451 | 44 | 50 min |
+
+No invariant is violated, `SnapshotsCommitted` included. Checks of the
+extension (2026-12-04):
+- **Unchanged without snapshots.** `JointConsensusDurable.cfg` still has
+  9,255,711 distinct states at depth 37, since `dSnap` stays 0.
+- **Without the `install` gate** (3 terms, 2 entries), the check passes
+  over 13,777,195 states. A follower whose installed snapshot lags on disk
+  is safe for Raft itself, because commits count only durable copies. The
+  design keeps follower installs synchronous for the application's sake:
+  an application that persists its own progress must not get ahead of the
+  store. That is outside this model.
+- **A crash that keeps the in-memory snapshot index** (3 terms, 2 entries)
+  violates `TypeOK` in 14 steps. s3 compacts entry 1 before that entry is
+  durable, crashes, and comes back with a snapshot and commit index of 1
+  over an empty log. Recovery must take the snapshot from disk.
+  This is a well-formedness violation rather than a Raft safety one: the
+  model's crash keeps nothing else that could make it unsafe.
+
+The full configuration is too large for the nightly `tlc-durability` job
+(four cores), which still runs only the configurations without snapshots.
+
 Large runs keep their state queue on disk; point `-metadir` at a disk with tens
 of gigabytes free (the snapshot run used about 15 GB), not a memory-backed
 `/tmp`.

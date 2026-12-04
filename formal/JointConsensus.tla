@@ -22,6 +22,12 @@
 (* self-vote durable), "grant" (a vote counts only once durable), "append"  *)
 (* (commits count durable copies only, the leader's own included) and "win" *)
 (* (a candidate wins only with its term and self-vote durable).            *)
+(* With both, the snapshot index is durable state too: Compact changes      *)
+(* only memory, as asynchronous compaction does (docs/large-snapshot-       *)
+(* design.md), Persist writes it with the rest and Crash restores it, with  *)
+(* the commit index at the durable snapshot. Gate "install" makes an        *)
+(* installed snapshot durable at once, with the receiver's whole state, as  *)
+(* miniraft's synchronous snapshot installation does.                      *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -36,15 +42,15 @@ CONSTANTS
     Gates,        \* With Durability: the durability gates that are enforced.
     Nil
 
-ASSUME Durability => ~Snapshots
-ASSUME Gates \subseteq {"vote", "grant", "append", "win"}
+ASSUME Gates \subseteq {"vote", "grant", "append", "win", "install"}
 
 VARIABLES currentTerm, votedFor, role, log, commitIndex, votesGranted,
           committed,  \* History: every entry ever committed, by index.
           snapIndex,  \* Entries 1..snapIndex[i] form server i's snapshot.
-          dTerm, dVote, dLog  \* With Durability: what survives a crash.
+          dTerm, dVote, dLog, \* With Durability: what survives a crash.
+          dSnap               \* With Durability and Snapshots: the durable snapIndex.
 
-durable == <<dTerm, dVote, dLog>>
+durable == <<dTerm, dVote, dLog, dSnap>>
 vars == <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, snapIndex, durable>>
 
 \* Entries: [term, kind \in {"data", "joint", "stable"}, old, new].
@@ -81,10 +87,13 @@ Init ==
     /\ dTerm = [i \in Server |-> 1]
     /\ dVote = [i \in Server |-> Nil]
     /\ dLog = [i \in Server |-> <<>>]
+    /\ dSnap = [i \in Server |-> 0]
 
 Gated(g) == Durability /\ g \in Gates
 \* The server's term and vote are on disk.
 ElectionDurable(i) == dTerm[i] = currentTerm[i] /\ dVote[i] = votedFor[i]
+\* Everything of server i's is on disk.
+AllDurable(i) == ElectionDurable(i) /\ dLog[i] = log[i] /\ dSnap[i] = snapIndex[i]
 \* The log a commit may count for server j: its durable one when gated.
 CountedLog(j) == IF Gated("append") THEN dLog[j] ELSE log[j]
 
@@ -119,6 +128,7 @@ RequestVote(i, j) ==
              THEN /\ dTerm' = [dTerm EXCEPT ![j] = currentTerm[i]]
                   /\ dVote' = [dVote EXCEPT ![j] = i]
                   /\ dLog' = [dLog EXCEPT ![j] = log[j]]
+                  /\ dSnap' = [dSnap EXCEPT ![j] = snapIndex[j]]
              ELSE UNCHANGED durable
     /\ UNCHANGED <<log, commitIndex, committed, snapIndex>>
 
@@ -228,30 +238,39 @@ InstallSnapshot(i, j) ==
     /\ currentTerm' = [currentTerm EXCEPT ![j] = currentTerm[i]]
     /\ role' = [role EXCEPT ![j] = "follower"]
     /\ votedFor' = [votedFor EXCEPT ![j] = IF currentTerm[j] < currentTerm[i] THEN Nil ELSE @]
-    /\ UNCHANGED <<votesGranted, committed, durable>>
+    \* A gated install publishes the receiver's whole state before it returns.
+    /\ IF Gated("install")
+       THEN /\ dTerm' = [dTerm EXCEPT ![j] = currentTerm'[j]]
+            /\ dVote' = [dVote EXCEPT ![j] = votedFor'[j]]
+            /\ dLog' = [dLog EXCEPT ![j] = log'[j]]
+            /\ dSnap' = [dSnap EXCEPT ![j] = snapIndex'[j]]
+       ELSE UNCHANGED durable
+    /\ UNCHANGED <<votesGranted, committed>>
 
 \* Everything server i has changed in memory reaches disk at once, as one
 \* coalesced publication does.
 Persist(i) ==
     /\ Durability
-    /\ ~(ElectionDurable(i) /\ dLog[i] = log[i])
+    /\ ~AllDurable(i)
     /\ dTerm' = [dTerm EXCEPT ![i] = currentTerm[i]]
     /\ dVote' = [dVote EXCEPT ![i] = votedFor[i]]
     /\ dLog' = [dLog EXCEPT ![i] = log[i]]
+    /\ dSnap' = [dSnap EXCEPT ![i] = snapIndex[i]]
     /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, snapIndex>>
 
 \* Server i crashes with publications outstanding and restarts from disk as
-\* a follower that knows of no commits.
+\* a follower that knows only its durable snapshot is committed.
 Crash(i) ==
     /\ Durability
-    /\ ~(ElectionDurable(i) /\ dLog[i] = log[i])
+    /\ ~AllDurable(i)
     /\ currentTerm' = [currentTerm EXCEPT ![i] = dTerm[i]]
     /\ votedFor' = [votedFor EXCEPT ![i] = dVote[i]]
     /\ log' = [log EXCEPT ![i] = dLog[i]]
     /\ role' = [role EXCEPT ![i] = "follower"]
-    /\ commitIndex' = [commitIndex EXCEPT ![i] = 0]
+    /\ commitIndex' = [commitIndex EXCEPT ![i] = dSnap[i]]
+    /\ snapIndex' = [snapIndex EXCEPT ![i] = dSnap[i]]
     /\ votesGranted' = [votesGranted EXCEPT ![i] = {}]
-    /\ UNCHANGED <<committed, snapIndex, durable>>
+    /\ UNCHANGED <<committed, durable>>
 
 Next ==
     \/ \E i \in Server : Timeout(i) \/ BecomeLeader(i) \/ ClientRequest(i) \/ Finalize(i)
