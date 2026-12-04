@@ -265,9 +265,26 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
     // Compaction waits while voters have not all acknowledged the committed
     // configuration and snapshot support; log only when that starts and ends.
     bool deferred = false;
+    // --async-compaction: the checkpoint whose files are being written, and
+    // when it was compacted.
+    uint64_t pendingIndex = 0;
+    auto pendingSince = std::chrono::steady_clock::now();
     while (true) {
         co_await poller.Sleep(std::chrono::seconds(1));
         try {
+            if (pendingIndex) {
+                // A store idle since the compaction switches only when asked.
+                const bool switched = server.WithSerializedRaft([&](TRaft&) {
+                    durable->PublishPendingSnapshot();
+                    return !durable->HasPendingCompaction();
+                });
+                if (switched) {
+                    std::cerr << "Checkpoint " << pendingIndex << " published in the background after "
+                              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - pendingSince).count() << " ms\n";
+                    pendingIndex = 0;
+                }
+            }
             // Capture on the Raft worker: network I/O and timers continue,
             // though Raft callbacks wait for it.
             auto snapshot = co_await server.RunSerializedRaftTask([&](TRaft& raft) -> std::shared_ptr<const TSnapshot> {
@@ -298,6 +315,10 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
                 co_await poller.Sleep(std::chrono::milliseconds(20));
             exported.get();
             saved = snapshot->Index;
+            if (durable && server.WithSerializedRaft([&](TRaft&) { return durable->HasPendingCompaction(); })) {
+                pendingIndex = snapshot->Index;
+                pendingSince = exportBegan;
+            }
             if (timings.Index == snapshot->Index) {
                 const auto ms = [](auto duration) {
                     return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
@@ -555,7 +576,7 @@ static void ReloadPeerConfig(const std::string& path, uint32_t localId,
 void usage(const char* prog) {
     std::cerr << prog << " --client|--server --id myid "
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
-        "[--persist|--durable [--sync-storage]] [--snapshots entries] "
+        "[--persist|--durable [--sync-storage|--async-compaction]] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
@@ -729,6 +750,7 @@ int main(int argc, char** argv) {
     // --durable publishes on an I/O thread unless --sync-storage is given
     // (docs/storage-off-event-loop-design.md).
     std::optional<bool> asyncStorage;
+    bool asyncCompaction = false;
     bool idempotent = false;
     std::string peerConfig;
     std::string membershipFile;
@@ -787,6 +809,8 @@ int main(int argc, char** argv) {
                 std::cerr << "--async-storage and --sync-storage are exclusive\n"; return 1;
             }
             asyncStorage = async;
+        } else if (!strcmp(argv[i], "--async-compaction")) {
+            asyncCompaction = true;
         } else if (!strcmp(argv[i], "--idempotent")) {
             idempotent = true;
         } else if (!strcmp(argv[i], "--client-state")) {
@@ -874,6 +898,9 @@ int main(int argc, char** argv) {
     if (asyncStorage && (!server || !durable)) {
         std::cerr << (*asyncStorage ? "--async-storage" : "--sync-storage")
                   << " requires --server --durable\n"; return 1;
+    }
+    if (asyncCompaction && (!server || !durable || !asyncStorage.value_or(true))) {
+        std::cerr << "--async-compaction requires --server --durable without --sync-storage\n"; return 1;
     }
     if (!membershipFile.empty() && (!server || !durable)) {
         std::cerr << "--membership-file requires --server --durable\n"; return 1;
@@ -1002,7 +1029,8 @@ int main(int argc, char** argv) {
             // linked into the state directory rather than copied and hashed.
             if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
                 TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
-                    .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty()});
+                    .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
+                    .AsyncCompaction = asyncCompaction});
             else state = std::make_shared<TDiskState>("state", myHost.Id);
         }
         // A server that was down while a voter was removed may restart with a

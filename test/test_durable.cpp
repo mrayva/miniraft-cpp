@@ -1269,6 +1269,62 @@ void test_follower_persists_commit_before_ack_and_recovers_it(void**) {
     assert_int_equal(recovered.LastLogIndex, 1);
 }
 
+TDurableState::TOptions AsyncCompactionOptions(bool manual);
+// TOptions::AsyncCompaction through Raft: CompactShared returns before the
+// snapshot files are written, and a one-voter leader's next entry commits
+// once its own publication is durable, without phase 1.
+void test_leader_commits_during_async_compaction(void**) {
+    TFiles files;
+    const auto options = AsyncCompactionOptions(true);
+    {
+        auto state = std::make_shared<TDurableState>(files.Name, 1, options);
+        state->CurrentTerm = 1;
+        state->BindVoters({1});
+        while (state->ExecuteQueuedPublication()) { }
+        auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+        auto rsm = std::make_shared<TDurableControlRsm>();
+        rsm->State.Epoch = 1;
+        TRequestProcessor processor(raft, rsm, {});
+        raft->Become(EState::LEADER);
+        const auto append = [&](const std::string& data) {
+            (void)raft->Append(Entry(1, data));
+        };
+        const auto settle = [&] {
+            while (state->ExecuteQueuedPublication()) { }
+            raft->ReleaseDurableMessages();
+            processor.ProcessCommitted();
+        };
+        settle();
+        for (const auto* data : {"one", "two", "three"}) append(data);
+        settle();
+        const auto base = state->CommitIndex;
+        assert_true(base >= 3);
+        assert_int_equal(rsm->LastAppliedIndex, base);
+
+        const auto snapshot = raft->CompactShared();
+        assert_int_equal(snapshot->Index, base);
+        assert_int_equal(state->SnapshotIndex, base);
+        assert_true(state->HasPendingCompaction());
+
+        append("four");
+        assert_int_equal(state->CommitIndex, base);  // Not durable yet.
+        settle();
+        assert_int_equal(state->CommitIndex, base + 1);
+        assert_int_equal(rsm->LastAppliedIndex, base + 1);
+        assert_true(state->HasPendingCompaction());  // Phase 1 has not run.
+
+        assert_true(state->ExecutePendingCompactionFiles());
+        append("five");
+        assert_false(state->HasPendingCompaction());
+        settle();
+        assert_int_equal(state->CommitIndex, base + 2);
+    }
+    TDurableState recovered(files.Name, 1);
+    assert_true(recovered.SnapshotIndex >= 3);
+    assert_true(Data(recovered, recovered.LastLogIndex) == "five");
+    assert_true(Data(recovered, recovered.LastLogIndex - 1) == "four");
+}
+
 void test_follower_batches_durable_append_before_ack(void**) {
     TFiles files;
     std::vector<std::string> events;
@@ -3123,6 +3179,7 @@ int main() {
         cmocka_unit_test(test_acknowledged_updates_survive_immediate_exit),
         cmocka_unit_test(test_follower_persists_commit_before_ack_and_recovers_it),
         cmocka_unit_test(test_follower_batches_durable_append_before_ack),
+        cmocka_unit_test(test_leader_commits_during_async_compaction),
         cmocka_unit_test(test_durable_append_rejects_invalid_terms_before_mutation),
         cmocka_unit_test(test_in_memory_state_rejects_invalid_terms_before_mutation),
         cmocka_unit_test(test_follower_replaces_durable_suffix_in_one_publish),

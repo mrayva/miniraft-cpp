@@ -1463,10 +1463,39 @@ application uses it yet.** `TDurableState::TOptions::AsyncCompaction`
   is already due.
 
 The unit tests (item 1 below) are in `test/test_durable.cpp`
-(`test_async_compaction_*`). Still to do: the Raft test (item 2), the kv
-option and its harness runs (item 4), and calling `PublishPendingSnapshot()`
-from the application, since an idle store otherwise keeps the old files
-until its next write.
+(`test_async_compaction_*`). The Raft test (item 2) is
+`test_leader_commits_during_async_compaction` there: a follower cannot
+compact without the leader's configuration barrier, so it uses a one-voter
+leader. After `CompactShared`, its next entry commits once that entry's own
+publication is durable, before phase 1 runs.
+
+`examples/kv` takes `--async-compaction`, and the harness passes it on with
+the same flag. The checkpoint loop calls `PublishPendingSnapshot()` every
+second while a compaction is pending, and logs "published in the
+background after N ms" when the switch lands.
+
+**Harness, 2026-12-04:** `--power-loss --large-image 300`, seeds
+2100001-2100003, each with and without `--async-compaction`. All six runs
+are linearizable. Figures are per-checkpoint medians from the servers'
+logs:
+
+| Arm | Checkpoints | Raft worker | Capture | Install |
+| --- | --- | --- | --- | --- |
+| Synchronous (baseline) | 25 / 29 / 26 | 2,714 / 769 / 2,520 ms | 366 / 242 / 355 ms | 1,468 / 545 / 1,757 ms |
+| `--async-compaction` | 27 / 26 / 28 | 213 / 227 / 295 ms | 211 / 226 / 294 ms | 0 / 0 / 0 ms (max 8) |
+
+- **Install leaves the Raft worker.** It drops from 0.5-1.8 s, under
+  LazyFS, to 0-8 ms, so the worker figure is now the capture, as item 4
+  expected.
+- **Background publication.** Files and switch took 3.0-5.0 s at the
+  median and 11 s at most. Some compactions are switched by a write or by
+  the next compaction before the idle tick sees them, so fewer switches are
+  logged than checkpoints.
+- **Worst cases are now the capture:** up to 7.3 s, while the disk is
+  contended.
+- **Not measured yet:** append latency around checkpoints.
+
+The option stays off by default. CI does not run it yet.
 
 The design as decided before the code:
 
