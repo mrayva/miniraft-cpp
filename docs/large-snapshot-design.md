@@ -1688,6 +1688,26 @@ entries pass.
   runner these show directly whether captures wait on the CPU or the
   disk.
 
+**CI, 2026-12-04 (run 47372544185, commit 65dba11):** both entries pass.
+
+| Entry | Capture median / max | Install median / max | CPU busy (average) | I/O wait average / max | Lowest available memory |
+| --- | --- | --- | --- | --- | --- |
+| `large-image-sync-compaction` | 2,902 / 6,029 ms | 632 / 1,884 ms | 21% | 48% / 87% | 5,731 MiB |
+| `large-image` (async) | 2,930 / 6,221 ms | 0 / 1 ms | 17% | 47% / 97% | 5,963 MiB |
+
+- **Capture on CI is disk-bound, in both modes.** The runners have 4
+  CPUs, not 2. No second reached 95% busy, while I/O wait averaged 47-48%
+  and peaked at 87-97%.
+- **The gap between the modes was variation between runners.** This time
+  the synchronous capture was as slow as the asynchronous one: 2.9 s at
+  the median in both.
+- **What asynchronous compaction does on CI:** install leaves the Raft
+  worker, 0-1 ms against 0.6-1.6 s at the median. Capture is unaffected
+  by the mode. It costs whatever writing a 300 MiB staging file costs on
+  the runner's disk.
+- **Locally the disk is fast,** so capture takes about 0.2 s. That is why
+  local runs never showed it.
+
 Library default: off. kv turns it on with asynchronous storage, and the
 nightly `large-image-sync-compaction` entry keeps the synchronous path
 covered.
