@@ -1660,6 +1660,203 @@ void test_async_publication_manual_execution(void**) {
     assert_true(Data(reopened, 5) == "4");
 }
 
+// TOptions::AsyncCompaction (docs/large-snapshot-design.md). A store with a
+// published snapshot at 2/2 and entries 3..6 of term 3, all durable.
+TDurableState::TOptions AsyncCompactionOptions(bool manual) {
+    auto options = AdoptingOptions();
+    options.AsyncPublication = true;
+    options.ManualExecution = manual;
+    options.AsyncCompaction = true;
+    return options;
+}
+void PrepareCompactionStore(TFiles& files, const TDurableState::TOptions& options) {
+    files.Seed();
+    TDurableState state(files.Name, 1, options);
+    state.InstallSnapshot(StagedSnapshot(files.Directory, 2, 2, PayloadPattern(40000, 1)));
+    for (int i = 3; i <= 6; ++i) state.Append(Entry(3, "entry " + std::to_string(i)));
+    state.CommitIndex = 6;
+    state.Commit();
+    if (options.ManualExecution) while (state.ExecuteQueuedPublication()) { }
+    else state.WaitDurable();
+}
+std::shared_ptr<const TSnapshot> LocalCompaction(TFiles& files, uint64_t index, unsigned seed) {
+    return std::make_shared<const TSnapshot>(StagedSnapshot(files.Directory, index, 3, PayloadPattern(40000, seed)));
+}
+// What a crash now would recover, from a copy of the directory.
+template <typename TCheck>
+void RecoverCopy(TFiles& files, TCheck check) {
+    const auto copy = files.Directory.string() + ".copy";
+    fs::remove_all(copy);
+    fs::copy(files.Directory, copy, fs::copy_options::recursive);
+    {
+        TDurableState recovered((fs::path(copy) / fs::path(files.Name).filename()).string(), 1);
+        check(recovered);
+    }
+    fs::remove_all(copy);
+}
+void CheckFullLog(TDurableState& state, uint64_t last) {
+    assert_int_equal(state.LastLogIndex, last);
+    for (uint64_t i = std::max<uint64_t>(state.SnapshotIndex + 1, 3); i <= std::min<uint64_t>(last, 6); ++i)
+        assert_true(Data(state, i) == "entry " + std::to_string(i));
+}
+
+// Phase 1 writes nothing the manifest names: the current view has the new
+// snapshot at once, appends complete their tickets without waiting for the
+// files, and the next publication after they are written switches to them.
+void test_async_compaction_switches_with_next_publication(void**) {
+    TFiles files;
+    const auto options = AsyncCompactionOptions(true);
+    PrepareCompactionStore(files, options);
+    const auto base = files.Image().string();
+    {
+        TDurableState state(files.Name, 1, options);
+        state.InstallLocalCompaction(LocalCompaction(files, 4, 2));
+        assert_true(state.HasPendingCompaction());
+        assert_int_equal(state.SnapshotIndex, 4);
+        assert_int_equal(state.GetSnapshot()->Index, 4);
+        assert_int_equal(state.LastLogIndex, 6);
+        assert_int_equal(state.DurableIndex(), 6);
+        assert_false(fs::exists(base + ".snapshot.4.3"));
+        state.Append(Entry(3, "seven"));
+        assert_true(state.ExecuteQueuedPublication());
+        assert_false(state.ExecuteQueuedPublication());
+        assert_int_equal(state.DurableIndex(), 7);
+        assert_int_equal(state.DurableTicket(), state.MutationTicket());
+        RecoverCopy(files, [](TDurableState& recovered) {
+            assert_int_equal(recovered.SnapshotIndex, 2);
+            CheckFullLog(recovered, 7);
+            assert_true(Data(recovered, 7) == "seven");
+        });
+        assert_true(state.ExecutePendingCompactionFiles());
+        assert_false(state.ExecutePendingCompactionFiles());
+        assert_true(fs::exists(base + ".snapshot.4.3"));
+        assert_true(fs::exists(base + ".payload.4.3"));
+        assert_true(state.HasPendingCompaction());
+        // Written but not switched: a crash recovers the previous snapshot.
+        RecoverCopy(files, [](TDurableState& recovered) {
+            assert_int_equal(recovered.SnapshotIndex, 2);
+            CheckFullLog(recovered, 7);
+        });
+        state.Append(Entry(3, "eight"));
+        assert_false(state.HasPendingCompaction());
+        while (state.ExecuteQueuedPublication()) { }
+        assert_int_equal(state.DurableIndex(), 8);
+        assert_false(fs::exists(base + ".snapshot.2.2"));
+        assert_false(fs::exists(base + ".payload.2.2"));
+        state.Append(Entry(3, "nine"));
+        while (state.ExecuteQueuedPublication()) { }
+    }
+    TDurableState recovered(files.Name, 1);
+    assert_int_equal(recovered.SnapshotIndex, 4);
+    assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+    CheckFullLog(recovered, 9);
+    assert_true(Data(recovered, 8) == "eight");
+    assert_true(Data(recovered, 9) == "nine");
+}
+
+// The switch also comes with PublishPendingSnapshot() on an idle store, and
+// first with a second compaction, a suffix replacement, a received snapshot
+// or the destructor.
+void test_async_compaction_completes_before_other_changes(void**) {
+    enum class EWay { Publish, Second, Suffix, Received, Destructor };
+    for (const auto way : {EWay::Publish, EWay::Second, EWay::Suffix, EWay::Received, EWay::Destructor}) {
+        TFiles files;
+        const bool manual = way != EWay::Destructor;
+        const auto options = AsyncCompactionOptions(manual);
+        PrepareCompactionStore(files, options);
+        uint64_t snapshot = 4, last = 6;
+        {
+            TDurableState state(files.Name, 1, options);
+            state.InstallLocalCompaction(LocalCompaction(files, 4, 2));
+            assert_true(state.HasPendingCompaction());
+            if (way == EWay::Publish) {
+                state.PublishPendingSnapshot();  // Files not written yet: nothing to switch.
+                assert_true(state.HasPendingCompaction());
+                assert_true(state.ExecutePendingCompactionFiles());
+                state.PublishPendingSnapshot();
+                assert_false(state.HasPendingCompaction());
+            } else if (way == EWay::Second) {
+                state.InstallLocalCompaction(LocalCompaction(files, 5, 3));
+                assert_true(state.HasPendingCompaction());
+                assert_int_equal(state.SnapshotIndex, 5);
+                RecoverCopy(files, [](TDurableState&) {});
+                while (state.ExecuteQueuedPublication()) { }
+                RecoverCopy(files, [](TDurableState& recovered) {
+                    assert_int_equal(recovered.SnapshotIndex, 4);
+                    assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+                    CheckFullLog(recovered, 6);
+                });
+                assert_true(state.ExecutePendingCompactionFiles());
+                state.PublishPendingSnapshot();
+                snapshot = 5;
+            } else if (way == EWay::Suffix) {
+                state.Append(Entry(3, "seven"));  // A plain append leaves it pending.
+                assert_true(state.HasPendingCompaction());
+                state.ReplaceSuffixAndAppendBatch(7, {Entry(3, "replaced")}, 6);
+                assert_false(state.HasPendingCompaction());
+                assert_true(Data(state, 7) == "replaced");
+                last = 7;
+            } else if (way == EWay::Received) {
+                state.InstallSnapshot(StagedSnapshot(files.Directory, 6, 3, PayloadPattern(40000, 4)));
+                assert_false(state.HasPendingCompaction());
+                snapshot = 6;
+            }
+            if (manual) while (state.ExecuteQueuedPublication()) { }
+        }
+        TDurableState recovered(files.Name, 1);
+        assert_int_equal(recovered.SnapshotIndex, snapshot);
+        CheckFullLog(recovered, last);
+        if (way == EWay::Suffix) assert_true(Data(recovered, 7) == "replaced");
+        if (way == EWay::Received)
+            assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 4));
+        else if (snapshot == 4)
+            assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+    }
+}
+
+// A crash at every stage of phase 1 and of the switch, with an append in
+// flight, recovers one of the two snapshots with the full log.
+void test_async_compaction_crash_recovers_either_snapshot(void**) {
+    bool sawOld = false, sawNew = false;
+    for (int crashAt = 1;; ++crashAt) {
+        TFiles files;
+        const auto options = AsyncCompactionOptions(false);
+        PrepareCompactionStore(files, options);
+        const auto child = fork();
+        assert_true(child >= 0);
+        if (child == 0) {
+            std::atomic<int> seen{0};
+            auto state = std::make_unique<TDurableState>(files.Name, 1, options, [&](TDurableState::EStage) {
+                if (++seen == crashAt) _exit(0);
+            });
+            state->InstallLocalCompaction(LocalCompaction(files, 4, 2));
+            state->Append(Entry(3, "seven"));
+            state->WaitDurable();
+            state.reset();  // The destructor completes the compaction.
+            _exit(75);
+        }
+        int status = 0;
+        assert_int_equal(waitpid(child, &status, 0), child);
+        assert_true(WIFEXITED(status));
+        TDurableState recovered(files.Name, 1);
+        assert_true(recovered.SnapshotIndex == 2 || recovered.SnapshotIndex == 4);
+        (recovered.SnapshotIndex == 2 ? sawOld : sawNew) = true;
+        assert_true(recovered.LastLogIndex == 6 || recovered.LastLogIndex == 7);
+        CheckFullLog(recovered, recovered.LastLogIndex);
+        if (recovered.SnapshotIndex == 4)
+            assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+        if (WEXITSTATUS(status) == 75) {
+            assert_int_equal(recovered.SnapshotIndex, 4);
+            assert_int_equal(recovered.LastLogIndex, 7);
+            assert_true(crashAt > 10);
+            break;
+        }
+        assert_int_equal(WEXITSTATUS(status), 0);
+        assert_true(crashAt < 200);
+    }
+    assert_true(sawOld && sawNew);
+}
+
 void test_live_publication_failure_is_fatal(void**) {
     TFiles files;
     files.Seed();
@@ -2937,6 +3134,9 @@ int main() {
         cmocka_unit_test(test_async_publication_coalesces_queued_appends),
         cmocka_unit_test(test_async_publication_coalesced_crash_recovers),
         cmocka_unit_test(test_async_publication_manual_execution),
+        cmocka_unit_test(test_async_compaction_switches_with_next_publication),
+        cmocka_unit_test(test_async_compaction_completes_before_other_changes),
+        cmocka_unit_test(test_async_compaction_crash_recovers_either_snapshot),
         cmocka_unit_test(test_v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish),
         cmocka_unit_test(test_v4_inline_snapshot_recovers_and_upgrades_to_sidecar),
         cmocka_unit_test(test_v5_sidecar_is_bound_on_next_manifest_publication),

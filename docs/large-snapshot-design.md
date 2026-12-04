@@ -1443,7 +1443,32 @@ membership mode. That needs a 64 GiB synthetic image in
 
 ## Design: asynchronous compaction publication (2026-12-03)
 
-Not implemented. This section decides the design before any code.
+**Status (2026-12-04): the store side is implemented, opt-in, and no
+application uses it yet.** `TDurableState::TOptions::AsyncCompaction`
+(with `AsyncPublication`) routes a `CompactShared` install, marked by
+`TRaftInstallSnapshotPermit::LocalCompaction()`, to
+`InstallLocalCompaction`:
+- The current view takes the snapshot at once.
+- A writer thread writes the payload and sidecar, with no ticket.
+- Manifests keep naming the published snapshot, its certificate and its
+  generation reference. Their log count still includes the compacted
+  entries, which the old generation holds.
+- The first publication after the files are written carries the switch,
+  as a new log generation of the retained suffix.
+  `PublishPendingSnapshot()` makes one on an idle store.
+- A second compaction, a received snapshot, a suffix replacement and the
+  destructor each wait for the files and switch first.
+- The store falls back to the synchronous path for a compaction that
+  carries an application generation reference, and when a full log rewrite
+  is already due.
+
+The unit tests (item 1 below) are in `test/test_durable.cpp`
+(`test_async_compaction_*`). Still to do: the Raft test (item 2), the kv
+option and its harness runs (item 4), and calling `PublishPendingSnapshot()`
+from the application, since an idle store otherwise keeps the old files
+until its next write.
+
+The design as decided before the code:
 
 **Goal.** In asynchronous mode, a local compaction should cost the Raft
 worker only its capture. Today `TRaft::CompactShared` waits for the

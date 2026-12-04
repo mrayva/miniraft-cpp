@@ -160,6 +160,12 @@ struct IState: TStateFields {
         InstallRaftSnapshot(std::move(snapshot), permit, std::move(generation));
     }
     virtual std::optional<TSnapshotCompactionCertificate> GetSnapshotCompactionCertificate() const { return {}; }
+    // A store that publishes local compactions in the background
+    // (docs/large-snapshot-design.md) switches its manifest to a compaction
+    // whose files are ready when the next mutation publishes; this publishes
+    // that switch now. Call it on the thread that mutates the store, after a
+    // completion callback.
+    virtual void PublishPendingSnapshot() {}
     virtual bool SupportsVoterBinding() const { return false; }
     // True when this backend recovered a persistent image without a stored
     // voter identity; Raft must obtain proof before serving this state.
@@ -195,10 +201,15 @@ public:
             const TSnapshot& snapshot) const {
         return VerifiedSnapshot == &snapshot && VerifiedReference && *VerifiedReference == reference;
     }
+    // The snapshot is this node's own compaction of entries it already holds,
+    // not an image received from a leader: the replicated state is unchanged,
+    // so a store may publish it in the background.
+    bool LocalCompaction() const { return Local; }
 private:
     TRaftInstallSnapshotPermit() = default;
     const TSnapshot* VerifiedSnapshot = nullptr;
     std::optional<TApplicationSnapshotGenerationReference> VerifiedReference;
+    bool Local = false;
     friend class TRaft;
 };
 

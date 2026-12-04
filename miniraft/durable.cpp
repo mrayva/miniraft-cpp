@@ -416,6 +416,14 @@ struct TDurableState::TPublication {
     bool RemovalOnly = false;
     // WriteSnapshotFiles already ran (asynchronous mode, before the drain).
     bool SnapshotFilesWritten = false;
+    // TOptions::AsyncCompaction. Switch: this publication moves the manifest
+    // to a pending compaction whose files are written. DroppedEntries: while
+    // one is pending, the entries its snapshot covers that the manifest
+    // still counts (LogCount includes them; the in-memory log does not).
+    bool Switch = false;
+    size_t DroppedEntries = 0;
+    // A new log generation that replaces a suffix (not a switch alone).
+    bool ReplacesSuffix = false;
 };
 #endif
 
@@ -438,6 +446,22 @@ struct TDurableState::TImpl {
     uint64_t PublishedPayloadBytes = 0;
     uint32_t PublishedPayloadChecksum = 0;
     bool AdoptPayload = false, CopyPayload = false;
+    // TOptions::AsyncCompaction: a local compaction whose manifest switch is
+    // not yet prepared. Manifests name Published*; the in-memory state
+    // (Snapshot, SnapshotIndex, Log) is already the compaction's.
+    bool AsyncCompaction = false;
+    struct TPendingCompaction {
+        std::shared_ptr<const TSnapshot> PublishedSnapshot;
+        uint64_t PublishedIndex = 0, PublishedTerm = 0;
+        std::optional<TSnapshotCompactionCertificate> PublishedCertificate;
+        std::optional<TApplicationSnapshotGenerationReference> PublishedGenerationReference;
+        size_t DroppedEntries = 0;
+        std::exception_ptr Error;
+        TPublication Files;
+        std::thread Writer;
+        std::atomic<bool> Ready{false};
+    };
+    std::unique_ptr<TPendingCompaction> Pending;
     // The snapshot changed without moving its boundary.
     bool ReplaceSnapshotImage = false;
     // Original trusted voter set; configuration snapshots can carry a later
@@ -468,8 +492,8 @@ struct TDurableState::TImpl {
     std::multiset<std::string> PendingRemovals;
     // Set while a snapshot publication runs; only that thread's stages count
     // (the publisher thread may stage queued publications meanwhile).
-    std::thread::id TimingThread;
-    bool TimeStages = false;
+    std::atomic<std::thread::id> TimingThread;
+    std::atomic<bool> TimeStages{false};
     std::chrono::steady_clock::time_point StageMark;
     TSnapshotPublicationTimings Timings;
     void Stage(EStage stage) {
@@ -835,6 +859,9 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, TOptions opti
 #ifdef __linux__
     Impl->AdoptPayload = options.AdoptSnapshotPayload;
     Impl->CopyPayload = options.CopySnapshotPayload;
+    if (options.AsyncCompaction && !options.AsyncPublication)
+        throw std::invalid_argument("AsyncCompaction requires AsyncPublication");
+    Impl->AsyncCompaction = options.AsyncCompaction;
     if (!options.AsyncPublication) return;
     if (!options.MaxQueuedBytes || !options.MaxQueuedPublications)
         throw std::invalid_argument("Durable publication queue limits must be positive");
@@ -851,6 +878,12 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, TOptions opti
 TDurableState::~TDurableState()
 {
 #ifdef __linux__
+    // A pending compaction is finished and switched, then drained below.
+    // With ManualExecution it is abandoned, as a crash would.
+    if (Impl && Impl->Pending && !Impl->Manual) {
+        try { CompletePendingCompaction(); } catch (...) { std::terminate(); }
+    }
+    if (Impl && Impl->Pending && Impl->Pending->Writer.joinable()) Impl->Pending->Writer.join();
     if (Impl && Impl->Publisher.joinable()) {
         {
             std::lock_guard lock(Impl->QueueMutex);
@@ -1037,7 +1070,18 @@ void TDurableState::Publish()
 #ifndef __linux__
     throw std::runtime_error("TDurableState currently requires Linux");
 #else
+    // A new log generation while a compaction is pending also carries its
+    // switch: both describe the in-memory log, which no longer holds the
+    // compacted entries.
+    if (Impl->Pending && Impl->ForceLogGeneration) {
+        try { WaitPendingCompactionFiles(); }
+        catch (...) { Impl->Pending.reset(); throw; }
+    }
     auto publication = PreparePublication();
+    if (publication.Switch) {
+        if (Impl->Pending->Writer.joinable()) Impl->Pending->Writer.join();
+        Impl->Pending.reset();
+    }
     if (!Impl->Async) {
         ExecutePublication(publication);
         ApplyPublication(publication);
@@ -1095,7 +1139,7 @@ void TDurableState::Publish()
         if (onDurable) onDurable(publication.Ticket);
         return;
     }
-    if (publication.RewriteLog) {
+    if (publication.RewriteLog && publication.ReplacesSuffix) {
         // A new log generation (a suffix replacement): entries reported
         // durable may be among those replaced. Drain the queue, so no earlier
         // publication can raise the durable index again, then count nothing
@@ -1146,8 +1190,15 @@ TDurableState::TPublication TDurableState::PreparePublication() const
     // Rechecking the whole suffix here would make each normal append linear in
     // the log length.
     TPublication publication;
+    // A pending compaction (TOptions::AsyncCompaction): manifests name the
+    // published snapshot until its files are ready, then this publication
+    // switches to them.
+    const auto* pending = Impl->Pending.get();
+    const bool switching = pending && pending->Ready.load();
     publication.PreviousSnapshotFile = Impl->PublishedSnapshotFile;
-    if (Impl->Snapshot) {
+    if (pending) {
+        publication.SnapshotFile = Impl->PublishedSnapshotFile;
+    } else if (Impl->Snapshot) {
         const auto primary = SnapshotImageName(Impl->File, SnapshotIndex, SnapshotTerm);
         const auto alternate = primary + std::string(AlternateSuffix);
         publication.SnapshotFile = primary;
@@ -1165,7 +1216,19 @@ TDurableState::TPublication TDurableState::PreparePublication() const
     publication.PayloadFile = Impl->PublishedPayloadFile;
     publication.PayloadBytes = Impl->PublishedPayloadBytes;
     publication.PayloadChecksum = Impl->PublishedPayloadChecksum;
-    if (Impl->Snapshot && publication.SnapshotFile != publication.PreviousSnapshotFile) {
+    if (switching) {
+        const auto& files = pending->Files;
+        publication.Switch = true;
+        publication.SnapshotFile = files.SnapshotFile;
+        publication.ImageBytes = files.ImageBytes;
+        publication.ImageDigest = files.ImageDigest;
+        publication.PayloadFile = files.PayloadFile;
+        publication.PayloadBytes = files.PayloadBytes;
+        publication.PayloadChecksum = files.PayloadChecksum;
+    } else if (pending) {
+        publication.DroppedEntries = pending->DroppedEntries;
+    }
+    if (!pending && Impl->Snapshot && publication.SnapshotFile != publication.PreviousSnapshotFile) {
         publication.WriteSnapshot = true;
         publication.Snapshot = Impl->Snapshot;
         publication.PayloadFile.clear();
@@ -1201,7 +1264,10 @@ TDurableState::TPublication TDurableState::PreparePublication() const
     publication.LogGeneration = Impl->LogGeneration;
     publication.LogBytes = Impl->LogBytes;
     publication.LogChecksumState = Impl->LogChecksumState;
-    publication.RewriteLog = Impl->ForceLogGeneration || !publication.LogGeneration;
+    publication.ReplacesSuffix = Impl->ForceLogGeneration || !publication.LogGeneration;
+    // The switch writes the retained suffix into a new generation, so the
+    // compacted entries leave the log files with the previous snapshot.
+    publication.RewriteLog = publication.ReplacesSuffix || switching;
     if (publication.RewriteLog) {
         if (publication.LogGeneration == UINT64_MAX)
             throw std::overflow_error("Durable log generation exhausted");
@@ -1246,13 +1312,16 @@ TDurableState::TPublication TDurableState::PreparePublication() const
 
     publication.CurrentTerm = CurrentTerm;
     publication.VotedFor = VotedFor;
-    publication.LogCount = Impl->Log.size();
+    publication.LogCount = Impl->Log.size() + publication.DroppedEntries;
     publication.CommitIndex = CommitIndex;
     publication.Voters = Impl->Voters;
-    publication.SnapshotIndex = SnapshotIndex;
-    publication.SnapshotTerm = SnapshotTerm;
-    publication.GenerationReference = Impl->SnapshotGenerationReference;
-    AppendSnapshotCompactionCertificate(publication.Certificate, Impl->SnapshotCertificate);
+    const bool publishedView = pending && !switching;
+    publication.SnapshotIndex = publishedView ? pending->PublishedIndex : SnapshotIndex;
+    publication.SnapshotTerm = publishedView ? pending->PublishedTerm : SnapshotTerm;
+    publication.GenerationReference = publishedView
+        ? pending->PublishedGenerationReference : Impl->SnapshotGenerationReference;
+    AppendSnapshotCompactionCertificate(publication.Certificate,
+        publishedView ? pending->PublishedCertificate : Impl->SnapshotCertificate);
     return publication;
 }
 
@@ -1513,7 +1582,7 @@ void TDurableState::ApplyCounters(const TPublication& publication)
     Impl->LogBytes = publication.LogBytes;
     Impl->LogChecksum = ~publication.LogChecksumState;
     Impl->LogChecksumState = publication.LogChecksumState;
-    Impl->PublishedLogCount = publication.LogCount;
+    Impl->PublishedLogCount = publication.LogCount - publication.DroppedEntries;
     Impl->ForceLogGeneration = false;
 }
 
@@ -1692,6 +1761,10 @@ void TDurableState::InstallRaftSnapshot(std::shared_ptr<const TSnapshot> snapsho
     if (!snapshot) throw std::invalid_argument("Missing Raft snapshot");
     if (generation && !permit.VerifiedGeneration(*generation, *snapshot))
         ValidateApplicationSnapshotGenerationReference(*generation, *snapshot);
+    if (permit.LocalCompaction() && !generation) {
+        InstallLocalCompaction(std::move(snapshot), std::move(certificate));
+        return;
+    }
     if (certificate) ValidateSnapshotCompactionCertificate(*certificate, snapshot->Index, snapshot->Term);
     ValidateSnapshot(*snapshot);
     InstallValidatedSnapshot(std::move(snapshot), std::move(generation), std::move(certificate));
@@ -1740,6 +1813,16 @@ void TDurableState::InstallSnapshotImpl(std::shared_ptr<const TSnapshot> saved,
 void TDurableState::InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> saved,
         std::optional<TApplicationSnapshotGenerationReference> generation,
         std::optional<TSnapshotCompactionCertificate> certificate) {
+    // Anything but a local compaction publishes a pending one first: its
+    // switch must not carry another snapshot's state.
+    if (Impl->Pending) CompletePendingCompaction();
+    ApplyValidatedSnapshot(std::move(saved), std::move(generation), std::move(certificate));
+    Commit(); // Atomically publishes hard state, snapshot and the selected suffix.
+}
+
+void TDurableState::ApplyValidatedSnapshot(std::shared_ptr<const TSnapshot> saved,
+        std::optional<TApplicationSnapshotGenerationReference> generation,
+        std::optional<TSnapshotCompactionCertificate> certificate) {
     if (!SnapshotCompatibleWithVoterBinding(*saved, Impl->Voters))
         throw std::invalid_argument("Snapshot is incompatible with the persisted voter binding");
     if (saved->Index <= SnapshotIndex || saved->Term < SnapshotTerm || saved->Term > CurrentTerm)
@@ -1760,7 +1843,116 @@ void TDurableState::InstallValidatedSnapshot(std::shared_ptr<const TSnapshot> sa
     LastLogIndex = SnapshotIndex + Impl->Log.size();
     LastLogTerm = Impl->Log.empty() ? SnapshotTerm : Impl->Log.back()->Term;
     CommitIndex = std::max(CommitIndex, SnapshotIndex);
-    Commit(); // Atomically publishes hard state, snapshot and the selected suffix.
+}
+
+void TDurableState::InstallLocalCompaction(std::shared_ptr<const TSnapshot> saved,
+        std::optional<TSnapshotCompactionCertificate> certificate) {
+    if (!saved) throw std::invalid_argument("Missing Raft snapshot");
+    if (certificate) ValidateSnapshotCompactionCertificate(*certificate, saved->Index, saved->Term);
+    ValidateSnapshot(*saved);
+#ifdef __linux__
+    if (Impl->Pending) CompletePendingCompaction();
+    // Background publication needs a compaction of retained, already
+    // prepared entries, files of new names, and no full log rewrite due.
+    const bool retained = saved->Index > SnapshotIndex && saved->Index <= LastLogIndex &&
+        LogTerm(saved->Index) == saved->Term && saved->Index - SnapshotIndex <= Impl->PublishedLogCount;
+    bool async = Impl->AsyncCompaction && retained && !Impl->ForceLogGeneration;
+    TPublication files;
+    if (async) {
+        files.SnapshotFile = SnapshotImageName(Impl->File, saved->Index, saved->Term);
+        if (files.SnapshotFile == Impl->PublishedSnapshotFile) async = false;
+    }
+    if (async) {
+        std::lock_guard lock(Impl->QueueMutex);
+        async = !Impl->PendingRemovals.contains(files.SnapshotFile);
+    }
+    if (!async) {
+        InstallValidatedSnapshot(std::move(saved), {}, std::move(certificate));
+        return;
+    }
+    auto pending = std::make_unique<TImpl::TPendingCompaction>();
+    pending->PublishedSnapshot = Impl->Snapshot;
+    pending->PublishedIndex = SnapshotIndex;
+    pending->PublishedTerm = SnapshotTerm;
+    pending->PublishedCertificate = Impl->SnapshotCertificate;
+    pending->PublishedGenerationReference = Impl->SnapshotGenerationReference;
+    pending->DroppedEntries = size_t(saved->Index - SnapshotIndex);
+    ApplyValidatedSnapshot(saved, {}, std::move(certificate));
+    // The published log generation still holds the compacted entries.
+    Impl->ForceLogGeneration = false;
+    Impl->PublishedLogCount -= pending->DroppedEntries;
+    files.WriteSnapshot = true;
+    files.SnapshotIndex = saved->Index;
+    files.Snapshot = saved;
+    const auto& source = saved->DataSource;
+    const auto* payloadFile = dynamic_cast<const ISnapshotDataFile*>(source.get());
+    const auto* payloadChecksum = dynamic_cast<const ISnapshotDataChecksum*>(source.get());
+    if (Impl->AdoptPayload && payloadFile && payloadChecksum && source->Size() > 0) {
+        files.PayloadSource = source;
+        files.PayloadFile = PayloadNameFor(Impl->File, files.SnapshotFile);
+        files.PayloadBytes = source->Size();
+        files.PayloadChecksum = payloadChecksum->PayloadChecksum();
+        files.Snapshot = std::make_shared<const TSnapshot>(SnapshotMetadataOnly(*saved));
+    }
+    pending->Files = std::move(files);
+    Impl->Pending = std::move(pending);
+    if (!Impl->Manual) {
+        auto* job = Impl->Pending.get();
+        job->Writer = std::thread([this, job] {
+            try { WriteSnapshotFiles(job->Files); }
+            catch (...) { job->Error = std::current_exception(); }
+            job->Ready = true;
+        });
+    }
+#else
+    InstallValidatedSnapshot(std::move(saved), {}, std::move(certificate));
+#endif
+}
+
+bool TDurableState::HasPendingCompaction() const {
+#ifdef __linux__
+    return bool(Impl->Pending);
+#else
+    return false;
+#endif
+}
+
+#ifdef __linux__
+void TDurableState::WaitPendingCompactionFiles() {
+    auto& pending = *Impl->Pending;
+    if (pending.Writer.joinable()) pending.Writer.join();
+    else if (!pending.Ready) {
+        try { WriteSnapshotFiles(pending.Files); }
+        catch (...) { pending.Error = std::current_exception(); }
+        pending.Ready = true;
+    }
+    if (pending.Error) std::rethrow_exception(pending.Error);
+}
+
+void TDurableState::CompletePendingCompaction() {
+    WaitPendingCompactionFiles();
+    Commit();  // Folds the switch in.
+}
+#else
+void TDurableState::WaitPendingCompactionFiles() {}
+void TDurableState::CompletePendingCompaction() {}
+#endif
+
+bool TDurableState::ExecutePendingCompactionFiles() {
+#ifdef __linux__
+    if (!Impl->Manual) throw std::logic_error("ExecutePendingCompactionFiles needs TOptions::ManualExecution");
+    if (!Impl->Pending || Impl->Pending->Ready) return false;
+    WaitPendingCompactionFiles();
+    return true;
+#else
+    return false;
+#endif
+}
+
+void TDurableState::PublishPendingSnapshot() {
+#ifdef __linux__
+    if (Impl->Pending && Impl->Pending->Ready) Commit();
+#endif
 }
 
 std::vector<uint32_t> TDurableState::GetBoundVoters() const { return Impl->Voters; }
@@ -1998,6 +2190,9 @@ bool TDurableState::CanBindVotersFromTrustedHistory(const std::vector<uint32_t>&
 void TDurableState::BindVotersFromTrustedHistory(const std::vector<uint32_t>& voters,
         uint64_t commitIndex, const TConfigurationHistory& history) {
     ValidateTrustedLegacyVoterHistory(voters, commitIndex, &history);
+#ifdef __linux__
+    if (Impl->Pending) CompletePendingCompaction();
+#endif
     auto enriched = SnapshotWithTrustedConfigurationHistory(*Impl->Snapshot, voters, history);
     Impl->Snapshot = std::make_shared<const TSnapshot>(std::move(enriched));
     Impl->ReplaceSnapshotImage = true;

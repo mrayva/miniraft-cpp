@@ -112,6 +112,13 @@ public:
         // Copy an adoptable payload instead of linking it: for tests, and
         // forced anyway when the source is on another filesystem.
         bool CopySnapshotPayload = false;
+        // With AsyncPublication: publish local compactions in two phases
+        // (docs/large-snapshot-design.md). The payload and sidecar are
+        // written in the background with no ticket while manifests keep
+        // naming the previous snapshot; the next publication after they are
+        // ready switches to the new one. Compactions with an application
+        // generation reference, and received snapshots, stay synchronous.
+        bool AsyncCompaction = false;
     };
     TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook = {},
         TApplicationSnapshotGenerationResolver generationResolver = {});
@@ -124,6 +131,18 @@ public:
     uint64_t PreparedIndex() const override;
     // Blocks until every queued publication is durable.
     void WaitDurable();
+    // A local compaction (TOptions::AsyncCompaction): the current view takes
+    // the snapshot at once, and its files are written in the background.
+    // Without the option, the same as installing it. Raft calls it for a
+    // permit marked LocalCompaction().
+    void InstallLocalCompaction(std::shared_ptr<const TSnapshot> snapshot,
+        std::optional<TSnapshotCompactionCertificate> certificate = {});
+    // A compaction whose switch is not yet prepared.
+    bool HasPendingCompaction() const;
+    void PublishPendingSnapshot() override;
+    // TOptions::ManualExecution: write a pending compaction's files on the
+    // caller's thread. False when there is none, or they are written.
+    bool ExecutePendingCompactionFiles();
     // Publications queued or being written (for tests and diagnostics).
     size_t PendingPublications() const;
     // Writes the I/O thread has made; consecutive queued publications that
@@ -229,6 +248,13 @@ private:
     // queued publication, so asynchronous mode writes them before draining
     // the queue; the directory sync before the manifest covers them.
     void WriteSnapshotFiles(TPublication& publication) const;
+    // Wait until a pending compaction's files are written (or write them,
+    // with ManualExecution), then prepare its switch.
+    void WaitPendingCompactionFiles();
+    void CompletePendingCompaction();
+    void ApplyValidatedSnapshot(std::shared_ptr<const TSnapshot> saved,
+        std::optional<TApplicationSnapshotGenerationReference> generation,
+        std::optional<TSnapshotCompactionCertificate> certificate);
     void BeginSnapshotTimings(const TPublication& publication) const;
     void WriteSnapshotPayload(const TPublication& publication) const;
     void ApplyPublication(const TPublication& publication);

@@ -5046,6 +5046,7 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     TRaftInstallSnapshotPermit permit;
     permit.VerifiedSnapshot = snapshot.get();
     permit.VerifiedReference = std::move(verifiedReference);
+    permit.Local = true;
     State->InstallRaftSnapshot(snapshot, permit, std::move(generationReference), std::move(certificate));
     if (stagedApplicationGeneration) stagedApplicationGeneration->Activate();
     RebuildUncommittedLogUsage();
