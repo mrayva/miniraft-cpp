@@ -1747,6 +1747,24 @@ the image in memory instead:
   `test_retainable_source_under_budget_skips_staging` covers capture,
   switch, recovery and the over-budget fallback.
 
+**CI, 2026-12-04 (run 47380404107, commit 9a73877):** both entries pass.
+
+| Entry | Capture median / max | Raft worker median / max | Install median / max | I/O wait average / max |
+| --- | --- | --- | --- | --- |
+| `large-image` (async, held capture) | 0 / 1 ms | 102 / 143 ms | 0 / 0 ms | 39% / 99% |
+| `large-image-sync-compaction` (staged) | 2,986 / 7,492 ms | 3,834 / 10,040 ms | 650 / 2,965 ms | 44% / 98% |
+
+- **Capture left the Raft worker.** It took 2,930 / 6,221 ms in run
+  47372544185 and now takes 0 / 1 ms. What remains on the worker, about
+  0.1 s, is the payload checksum. It reads memory, so it costs on CI what
+  it costs locally.
+- **The disk write moved to the compaction writer thread.** 13 of 27
+  checkpoints were still unpublished when their export finished. They were
+  published a median of 3.8 s, and at most 11.3 s, after export began.
+- **The synchronous entry is unchanged,** at 3.0 s median capture, because
+  kv keeps captures in memory only with asynchronous compaction. Its Raft
+  worker median is 37 times the asynchronous entry's.
+
 The design as decided before the code:
 
 **Goal.** In asynchronous mode, a local compaction should cost the Raft
