@@ -1117,6 +1117,22 @@ async def network_shaper(cluster, stats, deadline, rng, log):
     shape_links(cluster)
 
 
+async def sample_memory(memory):
+    """Lowest MemAvailable and highest swap use, in KiB, sampled every
+    second: LazyFS keeps unsynced data in each server's cache."""
+    while True:
+        fields = {}
+        with open("/proc/meminfo") as handle:
+            for line in handle:
+                name, value = line.split(":", 1)
+                fields[name] = int(value.split()[0])
+        available = fields.get("MemAvailable", 0)
+        swap = fields.get("SwapTotal", 0) - fields.get("SwapFree", 0)
+        memory["available"] = min(memory.get("available", available), available)
+        memory["swap"] = max(memory.get("swap", swap), swap)
+        await asyncio.sleep(1)
+
+
 async def nemesis(cluster, stats, deadline, rng, log):
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(2, 4))
@@ -1319,6 +1335,8 @@ async def run(args):
         cluster.start(i)
     await asyncio.sleep(2)  # First election.
     log(f"servers up in {workdir} (monotonic {started:.3f})")
+    memory = {}
+    sampler = asyncio.create_task(sample_memory(memory)) if os.path.exists("/proc/meminfo") else None
     if cluster.clock_rates:
         log("clock rates: " + ", ".join(f"n{i} x{rate}" for i, rate in sorted(cluster.clock_rates.items())))
         cluster.check_faketime()
@@ -1707,18 +1725,21 @@ async def run(args):
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
     # Checkpoint costs from every server log, so a passing run's own output
     # carries them (CI keeps server logs only when a job fails).
-    worker, install, background = [], [], []
+    worker, capture, install, background = [], [], [], []
     for i in sorted(cluster.ports):
         text = open(os.path.join(workdir, f"n{i}", "server.log"), errors="replace").read()
-        for total, spent in re.findall(r"Raft worker (\d+) ms \(.*?install (\d+)\)", text):
+        for total, captured, spent in re.findall(
+                r"Raft worker (\d+) ms \(.*?capture (\d+),.*?install (\d+)\)", text):
             worker.append(int(total))
+            capture.append(int(captured))
             install.append(int(spent))
         background += [int(m) for m in re.findall(r"published in the background after (\d+) ms", text)]
     if worker:
         def spread(values):
             values = sorted(values)
             return f"median {values[len(values) // 2]} ms, max {values[-1]} ms"
-        log(f"checkpoints: {len(worker)}, Raft worker {spread(worker)}, install {spread(install)}; "
+        log(f"checkpoints: {len(worker)}, Raft worker {spread(worker)}, capture {spread(capture)}, "
+            f"install {spread(install)}; "
             f"{len(background)} still unpublished when their export finished" +
             (f" (published {spread(background)} after export began)" if background else ""))
     if args.latency:
@@ -1746,6 +1767,11 @@ async def run(args):
             log(f"write latency near {len(began)} checkpoint starts (2 s either side) " + summary(
                 "near", [op.ret - op.call for op in acknowledged if near(op)]) + "; " + summary(
                 "elsewhere", [op.ret - op.call for op in acknowledged if not near(op)]))
+    if sampler:
+        sampler.cancel()
+        if memory:
+            log(f"memory: lowest available {memory['available'] / 2**10:.0f} MiB, "
+                f"most swap used {memory['swap'] / 2**10:.0f} MiB")
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
         shutil.rmtree(workdir, ignore_errors=True)

@@ -1608,6 +1608,29 @@ that case.
     state back behind a newer checkpoint store and checks that startup
     skips the checkpoint.
 
+**CI, 2026-12-04 (run 47362756628, commit ea92f95):** kv's checkpoint
+loop now reaches Raft state through `RunSerializedRaftTask` on the Raft
+worker, not `WithSerializedRaft` on the poller thread. Both entries again
+had n3 leading after the warm-up, so n4 lagged.
+
+| Entry | Seed | Checkpoints | Raft worker median / max | Install median / max | Lagging server caught up | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `large-image-sync-compaction` | 55541 | 22 | 2,019 / 7,017 ms | 776 / 3,427 ms | 2.5 s (257 MiB) | PASS |
+| `large-image` (async) | 45541 | 21 | 2,966 / 5,067 ms | 0 / 0 ms | 12.2 s (306 MiB) | PASS |
+
+- **The asynchronous entry passed** after failing in the two runs before.
+  One pass does not prove the poller stall was the cause.
+- **The asynchronous capture is still slow on CI:** a median of 3 s,
+  against about 0.2 s locally under LazyFS.
+- **Not from overlapping writes.** In the two failed runs' server logs, 42
+  of 47 captures began with no background publication pending, and still
+  took 1.2-9 s. The five that overlapped were not slower.
+- **Next measurements:** the harness's checkpoint summary now reports
+  capture times directly. A second line gives the runner's lowest
+  available memory and highest swap use during the run. LazyFS keeps
+  unsynced data in a 2 GiB cache per server, and asynchronous publication
+  leaves more data unsynced at once.
+
 Library default: off. kv turns it on with asynchronous storage, and the
 nightly `large-image-sync-compaction` entry keeps the synchronous path
 covered.
