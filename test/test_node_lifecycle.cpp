@@ -1,5 +1,6 @@
 #include <miniraft/net/server.h>
 #include <cerrno>
+#include <csignal>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -735,6 +736,63 @@ void test_connect_readiness_reports_socket_error(void**) {
     assert_int_equal(result.Error, std::make_error_code(std::errc::connection_refused).value());
     ::close(reserved);
 }
+// A write that fails on a reset connection, before the poller has woken the
+// response reader blocked on the same socket, must not replace the socket
+// under that reader: closing a descriptor does not resume its waiters, so the
+// reader would never run again and the peer's replies would go unread.
+void test_write_failure_does_not_strand_the_response_reader(void**) {
+    const auto previousPipe = ::signal(SIGPIPE, SIG_IGN);
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert_true(listener >= 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert_int_equal(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    assert_int_equal(::listen(listener, 4), 0);
+    socklen_t addressSize = sizeof(address);
+    assert_int_equal(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &addressSize), 0);
+
+    NNet::TPoll poller;
+    const auto pump = [&] {
+        poller.Poll();
+        poller.WakeupReadyHandles();
+    };
+    const NNet::TAddress peer(reinterpret_cast<sockaddr*>(&address), addressSize);
+    auto node = std::make_shared<TNode<NNet::TSocket>>(
+        [&poller](const NNet::TAddress& target) { return NNet::TSocket(target, poller); },
+        "peer", peer, std::make_shared<TTimeSource>());
+    node->Drain();  // Connects and sends a capability probe.
+    for (size_t step = 0; step < 100 && !node->IsConnected(); ++step) pump();
+    assert_true(node->IsConnected());
+    const int accepted = ::accept(listener, nullptr, nullptr);
+    assert_true(accepted >= 0);
+    auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
+    response->Version = TPeerCapabilitiesRequest::CurrentVersion;
+    response->ConnectionId = node->GetConnectionGeneration();
+    assert_true(node->CompleteCapabilityNegotiation(response, node->GetConnectionGeneration()));
+
+    node->MarkResponseReaderStarted();
+    bool readerStopped = false;
+    WaitForSocketShutdown(node, readerStopped);
+    assert_false(readerStopped);
+
+    // Reset the connection, then fail a write before the poller runs.
+    linger reset{1, 0};
+    assert_int_equal(::setsockopt(accepted, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+    ::close(accepted);
+    node->Send(NewHoldedMessage<TCommandRequest>());
+    node->Drain();
+
+    for (size_t step = 0; step < 100 && !readerStopped; ++step) pump();
+    assert_true(readerStopped);
+    node->Retire();
+    for (size_t step = 0; step < 10 && !node->RetirementComplete(); ++step) {
+        pump();
+        node->Drain();
+    }
+    ::close(listener);
+    ::signal(SIGPIPE, previousPipe);
+}
 void test_tls_handshake_obeys_connect_deadline(void**) {
     TPoller poller;
     auto clientContext = NNet::TSslContext::Client();
@@ -993,6 +1051,7 @@ int main() {
 #ifdef __linux__
         cmocka_unit_test(test_socket_shutdown_wakes_a_real_pending_read),
         cmocka_unit_test(test_connect_readiness_reports_socket_error),
+        cmocka_unit_test(test_write_failure_does_not_strand_the_response_reader),
         cmocka_unit_test(test_tls_handshake_obeys_connect_deadline),
         cmocka_unit_test(test_tls_handshake_write_obeys_connect_deadline),
         cmocka_unit_test(test_tls_move_assignment_releases_replaced_ssl_session),

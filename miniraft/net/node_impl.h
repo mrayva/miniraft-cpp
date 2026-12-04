@@ -276,7 +276,20 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoDrain() {
     } catch (const std::exception& ex) {
         std::cout << "Error on write: " << ex.what() << "\n";
         RecountPendingMessages();
-        if (!Retired) Connect();
+        if (!Retired) {
+            if (Connected && ResponseReaderActive) {
+                // The response reader may be suspended reading this socket.
+                // Reconnecting here would replace the socket under it, and
+                // closing a descriptor does not resume its waiters (coroio's
+                // RemoveEvent): the reader would never run again, and this
+                // peer's responses, probe replies included, would go unread
+                // for the life of the process. Shut the socket down instead:
+                // the reader's read fails, and its recovery reconnects.
+                ShutdownSocket();
+            } else {
+                Connect();
+            }
+        }
     }
     co_return;
 }
@@ -353,7 +366,14 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
                 const bool skipProbe = SkipNextCapabilityProbe;
                 SkipNextCapabilityProbe = false;
                 LegacyFallback = skipProbe;
-                if (skipProbe) LegacyFallbackStarted = TimeSource->Now();
+                if (skipProbe) {
+                    LegacyFallbackStarted = TimeSource->Now();
+                    LegacyFallbackSince = std::chrono::steady_clock::now();
+                    std::cout << "Connection " << ConnectionGeneration << " to " << Name
+                        << " skips its capability probe (legacy fallback"
+                        << (KnownProbingPeer(LegacyFallbackStarted) ? ", known peer" : ", unknown peer")
+                        << "), at " << MonotonicMs() << " ms monotonic\n";
+                }
                 if (!skipProbe) {
                     CapabilityNegotiating = true;
                     CapabilityNegotiationStarted = TimeSource->Now();
@@ -366,6 +386,9 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
                         TPeerCapabilitiesRequest::SnapshotTransferWindow |
                         TPeerCapabilitiesRequest::SnapshotTransferLarge;
                     probe->ConnectionId = ConnectionGeneration;
+                    ProbeSentAt = std::chrono::steady_clock::now();
+                    std::cout << "Capability probe to " << Name << " sent on connection "
+                        << ConnectionGeneration << ", at " << MonotonicMs(ProbeSentAt) << " ms monotonic\n";
                     co_await TMessageWriter(Socket).Write(std::move(probe));
                 }
             }

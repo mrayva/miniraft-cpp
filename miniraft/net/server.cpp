@@ -81,6 +81,9 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                     (request->Features & TPeerCapabilitiesRequest::SnapshotTransferLarge))
                     response->Features |= TPeerCapabilitiesRequest::SnapshotTransferLarge;
                 response->ConnectionId = request->ConnectionId;
+                std::cout << "Answered capability probe for connection " << request->ConnectionId
+                    << ", at " << std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count() << " ms monotonic\n";
                 client->Send(std::move(response));
                 handledCapabilities = true;
             }

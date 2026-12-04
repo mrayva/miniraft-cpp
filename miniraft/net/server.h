@@ -801,6 +801,13 @@ public:
         return now >= since && now - since < KnownPeerProbeMemory;
     }
     static constexpr auto KnownPeerProbeMemory = std::chrono::seconds(60);
+    static long long MonotonicMs(std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now()) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
+    }
+    static long long ElapsedMs(std::chrono::steady_clock::time_point since) {
+        return since == std::chrono::steady_clock::time_point{} ? -1
+            : MonotonicMs() - MonotonicMs(since);
+    }
     bool IsCapabilityNegotiating() const { return CapabilityNegotiating; }
     // Lets the server judge an inbound connection by its socket (for example
     // its remote address or TLS certificate).
@@ -836,6 +843,9 @@ public:
             // old peer, and the connection would otherwise stay without
             // sessionized forwarding for its whole life. Shut it down: its reader
             // fails, and the reconnect probes again.
+            std::cout << "Legacy fallback to " << Name << " on connection " << ConnectionGeneration
+                << " ended after " << ElapsedMs(LegacyFallbackSince) << " ms; reconnecting to probe, at "
+                << MonotonicMs() << " ms monotonic\n";
             LegacyFallback = false;
             ShutdownSocket();
             return false;
@@ -845,10 +855,13 @@ public:
             return false;
 
         TimedOutCapabilityGeneration = ConnectionGeneration;
+        std::cout << "Capability probe to " << Name << " timed out on connection " << ConnectionGeneration
+            << " after " << ElapsedMs(ProbeSentAt) << " ms (" << (Connected ? "connected" : "not connected")
+            << "), at " << MonotonicMs() << " ms monotonic\n";
         // A live connection whose peer ignores the probe: it may be an old
         // binary, so its legacy fallback gets the full timeout again.
         if (Connected) PeerAnsweredProbe = false;
-        FailCapabilityNegotiation(ConnectionGeneration);
+        FailCapabilityNegotiation(ConnectionGeneration, false);
         // A probe write can also be suspended. Interrupt that writer so the
         // connector can retry without a probe; a completed connection can keep
         // carrying ordinary Raft traffic while its response reader waits.
@@ -874,6 +887,9 @@ public:
             return false;
         PeerFeatures = response->Version == TPeerCapabilitiesRequest::CurrentVersion
             ? response->Features : 0;
+        std::cout << "Capability probe to " << Name << " answered on connection " << generation
+            << " after " << ElapsedMs(ProbeSentAt) << " ms" << (lateNegotiation ? " (after its timeout)" : "")
+            << ", at " << MonotonicMs() << " ms monotonic\n";
         PeerAnsweredProbe = true;
         ProbeFailingSince = NoProbeFailure;
         CapabilityNegotiating = false;
@@ -883,8 +899,11 @@ public:
         DropUnsupportedForwardingMessages();
         return true;
     }
-    void FailCapabilityNegotiation(uint64_t generation) {
+    void FailCapabilityNegotiation(uint64_t generation, bool logFailure = true) {
         if (!CapabilityNegotiating || generation != ConnectionGeneration) return;
+        if (logFailure)
+            std::cout << "Capability probe to " << Name << " failed with connection " << generation
+                << " after " << ElapsedMs(ProbeSentAt) << " ms, at " << MonotonicMs() << " ms monotonic\n";
         if (PeerAnsweredProbe && ProbeFailingSince == NoProbeFailure)
             ProbeFailingSince = TimeSource->Now().time_since_epoch().count();
         PeerFeatures = 0;
@@ -981,6 +1000,11 @@ private:
     std::atomic<bool> LegacyFallback = false;
     ITimeSource::Time LegacyFallbackStarted{};
     ITimeSource::Time CapabilityNegotiationStarted{};
+    // Diagnostics: when the current probe was sent, and when the current
+    // legacy-fallback connection began, on the host's monotonic clock, which
+    // the peers' logs share.
+    std::chrono::steady_clock::time_point ProbeSentAt{};
+    std::chrono::steady_clock::time_point LegacyFallbackSince{};
     uint64_t TimedOutCapabilityGeneration = 0;
     std::atomic<uint64_t> PeerFeatures = 0;
     bool ResponseReaderActive = false;
