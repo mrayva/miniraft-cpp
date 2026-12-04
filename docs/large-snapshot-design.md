@@ -1835,6 +1835,56 @@ was staged: 188-287 ms, a median of 201 ms as before held capture. A
 60 s LazyFS power-loss run with the same budget passed, at a median of
 208 ms and a max of 626 ms.
 
+CI runs the fallback nightly as `large-image-staged` (`--snapshot-heap-mib
+256`). The harness's second checkpoint line covers images above 256 MiB
+alone: on CI the preload takes 20-60 s, so most checkpoints are of smaller
+images, which are still held.
+
+| Run | Entry | Captures above 256 MiB | Capture median / max | I/O wait average |
+| --- | --- | --- | --- | --- |
+| 47396404994 | `large-image-staged` | 12 | 6,121 / 7,793 ms | 50% |
+| 47396404994 | `large-image-sync-compaction` | 15 | 789 / 2,252 ms | 23% |
+| 47412334010 | `large-image-staged` | 13 | 2,495 / 7,343 ms | 44% |
+| 47412334010 | `large-image-sync-compaction` | 10 | 4,563 / 5,538 ms | 51% |
+| 47412334010 | `large-image` (held) | 14 | 1 / 10 ms | 15% |
+
+- **Staging costs about the same in both modes.** The order of the two
+  staged entries flipped between runs, following each runner's I/O wait.
+- **A local check confirms it under the same disk.** With writes limited to
+  50 MB/s (a `systemd-run` scope with `IOWriteBandwidthMax` on the work
+  directory's disk), staged captures took a median of 284 ms with
+  asynchronous compaction and 327 ms with synchronous compaction. The
+  synchronous entry's Raft worker median was 18.5 s, almost all install.
+
+**A stranded response reader (fixed 2026-12-04, commit 1a39949).** The
+first throttled staged run failed: the lagging server never received the
+large image. Leaders logged that it accepted only 134,217,728 bytes, the
+cap for a connection without manifest support.
+- **What happened.** On the last leader, the legacy-fallback connection
+  to the lagging server expired and was shut down. The writer failed on
+  it ("Broken pipe") before the response reader saw the shutdown, and
+  reconnected at once. That replaced the socket under the reader.
+- **Why the reader never woke.** coroio does not resume a coroutine
+  waiting on a descriptor that is closed (`RemoveEvent`). The reader
+  stayed suspended and still counted as active, so none replaced it.
+- **The effect.** The lagging server answered the next probe 1 ms after
+  it was sent; the leader never read the reply. Every later probe timed
+  out on the live connection, the peer stayed legacy-only, and its
+  AppendEntries replies went unread too (match index 0).
+- **The fix.** A write failure on a live connection with an active reader
+  shuts the socket down instead; the reader's read fails and its recovery
+  reconnects. `test_write_failure_does_not_strand_the_response_reader`
+  fails without the fix and passes with it.
+- **Scope.** Any peer connection can hit this, not only large images: it
+  needs a write to fail before the reader notices the same broken
+  connection. The throttled disk made that timing likely.
+- **New logging.** The transport now logs each capability probe (sent,
+  answered, timed out, failed, skipped for legacy fallback, fallback
+  ended, answered by the peer) with monotonic timestamps that the peers'
+  logs share. That located the stall.
+- **Checks.** The throttled staged run passed after the fix, and all 27
+  jobs of CI run 47412334010 passed.
+
 The design as decided before the code:
 
 **Goal.** In asynchronous mode, a local compaction should cost the Raft
