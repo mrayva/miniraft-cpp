@@ -1803,6 +1803,30 @@ large-image entries pass.
   why the synchronous entry stays in the nightly run (once per night) as
   coverage of the library default, not as a latency baseline.
 
+**Memory on CI, 2026-12-04 (run 47387947634, commit f32ab60):** all three
+large-image entries pass. The harness now reports each server's peak RSS
+(`VmHWM`) across its restarts.
+
+| Entry | Peak RSS per server (MiB) | Highest | Sum | Lowest available |
+| --- | --- | --- | --- | --- |
+| `large-image` (async, held capture) | n1 612, n2 1,213, n3 1,212, n4 1,212, n5 644 | 1,213 | 4,893 | 5,865 MiB |
+| `large-image-sync-compaction` (staged) | n1 1,304, n2 656, n3 656, n4 1,044, n5 849 | 1,304 | 4,509 | 5,936 MiB |
+| `netem-large-image` (async, held capture) | n1 679, n2 681, n3 1,349, n4 863, n5 679 | 1,349 | 4,251 | 12,263 MiB |
+
+- **The held image does not raise the per-server peak.** The highest
+  server peaks at 1.2-1.35 GiB in every entry, about one image above the
+  map. The synchronous entry reaches the same level when a server
+  installs a received image.
+- **It adds about one image to the cluster total.** The asynchronous
+  power-loss entry's five servers used about 380 MiB more than the
+  synchronous entry's. That is within the variation between runs: the
+  netem entry, also asynchronous, used less than both.
+- **The image is held only until its payload is written.** That took a
+  median of 1.2 s and at most 5.4 s after export began (16.1 s under
+  netem), and the peaks did not grow with it.
+- **The runner keeps headroom:** at least 5.9 GiB available and no swap
+  in either power-loss entry, with LazyFS caching unsynced data.
+
 The design as decided before the code:
 
 **Goal.** In asynchronous mode, a local compaction should cost the Raft
