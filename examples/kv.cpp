@@ -268,6 +268,9 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
     // --async-compaction: the checkpoint whose files are being written, and
     // when it was compacted.
     uint64_t pendingIndex = 0;
+    // When the last compaction began, on the monotonic clock, so a harness
+    // can line client latency up with it.
+    auto compactBegan = std::chrono::steady_clock::now();
     auto pendingSince = std::chrono::steady_clock::now();
     while (true) {
         co_await poller.Sleep(std::chrono::seconds(1));
@@ -298,6 +301,7 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
                         : "Checkpoint resumed\n");
                 }
                 if (!ready) return {};
+                compactBegan = std::chrono::steady_clock::now();
                 return raft.CompactShared();
             });
             if (!snapshot) continue;
@@ -329,7 +333,9 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
                           << ", validate " << (trustLocalImages ? std::string("skipped")
                                  : std::to_string(ms(timings.Validate)))
                           << ", install " << ms(timings.Install)
-                          << "), export " << ms(std::chrono::steady_clock::now() - exportBegan) << " ms\n";
+                          << "), export " << ms(std::chrono::steady_clock::now() - exportBegan) << " ms, began at "
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 compactBegan.time_since_epoch()).count() << " ms monotonic\n";
                 if (storage.Index == snapshot->Index) {
                     // Where install went: durable storage's stages, in order.
                     static constexpr std::pair<TDurableState::EStage, const char*> stages[] = {

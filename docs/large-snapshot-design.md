@@ -1506,6 +1506,31 @@ logs:
   tail: the synchronous install is only about 40 ms at the median without
   LazyFS. Measuring checkpoint stalls needs either latency sampled near
   each checkpoint or a run without netem.
+- **Write latency near checkpoints, `--large-image 300 --latency`
+  without netem:**
+  - **How "near" is decided:** kv logs when each compaction began, on the
+    monotonic clock. The harness counts a write as near if it was called
+    within 2 s of any server's checkpoint start, and compares those writes
+    with the rest.
+
+  | Seed | Near: writes, p99, at 1 s or more (sync / async) | Elsewhere: p99, at 1 s or more (sync / async) |
+  | --- | --- | --- |
+  | 2100001 | 305, 1,321 ms, 17 / 216, 1,148 ms, 3 | 378 ms, 3 / 1,469 ms, 27 |
+  | 2100002 | 112, 1,342 ms, 8 / 89, 431 ms, 0 | 855 ms, 12 / 950 ms, 13 |
+  | 2100003 | 212, 1,293 ms, 27 / 77, 1,688 ms, 3 | 180 ms, 2 / 175 ms, 5 |
+
+  - **Writes of 1 s or more near a checkpoint fall from 52 of 629 (8.3%)
+    to 6 of 382 (1.6%).** The synchronous arm's p90 near checkpoints
+    reaches 1,178 ms on seed 2100003. Its median install is only about
+    40 ms, so the stall is the cluster checkpointing together, not one
+    node's install.
+  - **Away from checkpoints the arms are alike,** except on seed 2100001,
+    where the asynchronous run has 27 slow writes elsewhere. These are
+    the harness's faults (restarts and the large-image catch-up), not
+    checkpoints.
+  - **Fewer writes land near a checkpoint with async compaction,** since
+    fewer stall there. So the split is indicative, not a controlled
+    experiment.
 
 The option stays off by default. CI does not run it yet.
 

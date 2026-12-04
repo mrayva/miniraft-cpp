@@ -115,6 +115,7 @@ still commit) may or may not take effect; failed reads are discarded.
 import argparse
 import atexit
 import asyncio
+import bisect
 import os
 import random
 import glob
@@ -1697,12 +1698,30 @@ async def run(args):
         membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
     if args.latency:
-        writes = sorted(op.ret - op.call for op in ops if op.kind == "w" and op.status == "ok")
-        if writes:
+        # kv logs when each compaction began, on the monotonic clock this
+        # process shares: a write called within 2 s of one counts as near it.
+        began = sorted(int(m) / 1000 for i in cluster.ports for m in re.findall(
+            r"began at (\d+) ms monotonic",
+            open(os.path.join(workdir, f"n{i}", "server.log"), errors="replace").read()))
+
+        def near(op):
+            index = bisect.bisect_left(began, op.call - 2)
+            return index < len(began) and began[index] <= op.call + 2
+
+        def summary(name, writes):
+            writes = sorted(writes)
+            if not writes:
+                return f"{name}: none"
             at = lambda q: writes[min(len(writes) - 1, int(q * len(writes)))] * 1000
-            log(f"write latency over {len(writes)} acknowledged writes: p50 {at(0.5):.0f} ms, "
-                f"p90 {at(0.9):.0f} ms, p99 {at(0.99):.0f} ms, max {writes[-1] * 1000:.0f} ms; "
-                f"{sum(w >= 0.25 for w in writes)} at 250 ms or more, {sum(w >= 1 for w in writes)} at 1 s or more")
+            return (f"{name}: {len(writes)} writes, p50 {at(0.5):.0f} ms, p90 {at(0.9):.0f} ms, "
+                    f"p99 {at(0.99):.0f} ms, max {writes[-1] * 1000:.0f} ms, "
+                    f"{sum(w >= 0.25 for w in writes)} at 250 ms or more, {sum(w >= 1 for w in writes)} at 1 s or more")
+        acknowledged = [op for op in ops if op.kind == "w" and op.status == "ok"]
+        log("write latency " + summary("all", [op.ret - op.call for op in acknowledged]))
+        if began:
+            log(f"write latency near {len(began)} checkpoint starts (2 s either side) " + summary(
+                "near", [op.ret - op.call for op in acknowledged if near(op)]) + "; " + summary(
+                "elsewhere", [op.ret - op.call for op in acknowledged if not near(op)]))
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
         shutil.rmtree(workdir, ignore_errors=True)
