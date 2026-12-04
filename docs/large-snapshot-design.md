@@ -1647,14 +1647,46 @@ n3 led after the warm-up in both, so n4 lagged.
   seed 45541, the five LazyFS processes peaked at about 12 GiB of RSS in
   both modes, and the kv servers at 3.3-4.0 GiB. That is the whole of a
   16 GiB runner.
-- **So the slow capture is memory pressure, not the asynchronous design.**
-  The staging file that capture writes is off the LazyFS mount, but it
-  competes for the page cache with everything else on the runner.
+- **The hypothesis then: the slow capture is memory pressure.** The
+  staging file that capture writes is off the LazyFS mount, but it
+  competes for the page cache with everything else on the runner. The next
+  run refuted it (below).
 - **Fix: a 1 GiB cache per server in large-image mode.** Peak LazyFS RSS
   halves to about 6.3 GiB in both modes. Seeds 45541 (asynchronous and
   `--sync-compaction`), 2100001 and 2150001 pass, each lagging server
   catching up in 2.0-3.0 s. Local capture times are unchanged, at
   186-191 ms median.
+
+**CI, 2026-12-04 (run 47369732597, commit e02efe6, 1 GiB caches):** both
+entries pass.
+
+| Entry | Capture median / max | Install median / max | Lowest available memory | Most swap used | Lagging server caught up |
+| --- | --- | --- | --- | --- | --- |
+| `large-image-sync-compaction` | 682 / 1,740 ms | 1,194 / 2,719 ms | 6,189 MiB | 1 MiB | 3.5 s |
+| `large-image` (async) | 3,006 / 4,968 ms | 0 / 1 ms | 6,008 MiB | 0 MiB | 7.0 s |
+
+- **The runners now keep about 6 GiB free.**
+- **The asynchronous capture is not faster.** Memory pressure was not its
+  cause, so the earlier conclusion was wrong. Asynchronously capture
+  stays 4-5 times slower than synchronously on CI. Locally the two are
+  the same.
+- **Remaining candidate: CPU.** A GitHub runner has 2 vCPUs for five
+  servers and five LazyFS daemons. With background compaction, one
+  server's capture can run while other servers' background writers copy
+  their 300 MiB payloads from staging into LazyFS (FUSE, without
+  `O_TMPFILE`, so a copy rather than a link). Synchronously those copies
+  happen inside each server's install, while that server's Raft worker is
+  blocked. This is not measured yet.
+- **The CPU count alone does not reproduce it.** Locally, with LazyFS and
+  seed 45541, the whole harness was pinned to two CPUs with
+  `taskset -c 0,1`. Capture was 262 ms at the median asynchronously and
+  209 ms synchronously, not four to five times slower. The remaining
+  difference from CI is the disk.
+- **New measurement:** the harness now also reports each run's CPU: the
+  average busy share, the seconds at 95% busy or more, the average and
+  highest I/O-wait share, and the highest 1-minute load. On a 2-vCPU
+  runner these show directly whether captures wait on the CPU or the
+  disk.
 
 Library default: off. kv turns it on with asynchronous storage, and the
 nightly `large-image-sync-compaction` entry keeps the synchronous path

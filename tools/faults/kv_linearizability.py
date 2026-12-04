@@ -1117,9 +1117,21 @@ async def network_shaper(cluster, stats, deadline, rng, log):
     shape_links(cluster)
 
 
+def cpu_times():
+    """The aggregate /proc/stat line: (busy, iowait, total) jiffies. Busy
+    counts user, nice, system, irq, softirq and steal."""
+    with open("/proc/stat") as handle:
+        fields = [int(value) for value in handle.readline().split()[1:]]
+    fields += [0] * (8 - len(fields))
+    user, nice, system, idle, iowait, irq, softirq, steal = fields[:8]
+    return user + nice + system + irq + softirq + steal, iowait, sum(fields[:8])
+
+
 async def sample_memory(memory):
     """Lowest MemAvailable and highest swap use, in KiB, sampled every
-    second: LazyFS keeps unsynced data in each server's cache."""
+    second: LazyFS keeps unsynced data in each server's cache. Also the
+    CPU: each second's busy and I/O-wait shares and the 1-minute load."""
+    previous = cpu_times()
     while True:
         fields = {}
         with open("/proc/meminfo") as handle:
@@ -1130,6 +1142,15 @@ async def sample_memory(memory):
         swap = fields.get("SwapTotal", 0) - fields.get("SwapFree", 0)
         memory["available"] = min(memory.get("available", available), available)
         memory["swap"] = max(memory.get("swap", swap), swap)
+        current = cpu_times()
+        total = current[2] - previous[2]
+        if total > 0:
+            memory.setdefault("busy", []).append((current[0] - previous[0]) / total)
+            memory.setdefault("iowait", []).append((current[1] - previous[1]) / total)
+        previous = current
+        with open("/proc/loadavg") as handle:
+            load = float(handle.read().split()[0])
+        memory["load"] = max(memory.get("load", load), load)
         await asyncio.sleep(1)
 
 
@@ -1772,6 +1793,12 @@ async def run(args):
         if memory:
             log(f"memory: lowest available {memory['available'] / 2**10:.0f} MiB, "
                 f"most swap used {memory['swap'] / 2**10:.0f} MiB")
+        if memory.get("busy"):
+            busy, iowait = memory["busy"], memory["iowait"]
+            log(f"cpu: {os.cpu_count()} CPUs, busy {100 * sum(busy) / len(busy):.0f}% on average, "
+                f"{sum(b >= 0.95 for b in busy)} of {len(busy)} seconds at 95% or more, "
+                f"I/O wait {100 * sum(iowait) / len(iowait):.0f}% on average and "
+                f"{100 * max(iowait):.0f}% at most, 1-minute load at most {memory['load']:.1f}")
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
         shutil.rmtree(workdir, ignore_errors=True)
