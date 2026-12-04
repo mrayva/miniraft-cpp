@@ -1127,12 +1127,30 @@ def cpu_times():
     return user + nice + system + irq + softirq + steal, iowait, sum(fields[:8])
 
 
-async def sample_memory(memory):
+def peak_rss(pid):
+    """A process's peak resident set (VmHWM) in KiB, or None once it is gone."""
+    try:
+        with open(f"/proc/{pid}/status") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+async def sample_memory(memory, cluster):
     """Lowest MemAvailable and highest swap use, in KiB, sampled every
-    second: LazyFS keeps unsynced data in each server's cache. Also the
-    CPU: each second's busy and I/O-wait shares and the 1-minute load."""
+    second: LazyFS keeps unsynced data in each server's cache. Also each
+    server's peak RSS across its restarts (VmHWM, so peaks between samples
+    count while the process lives), the CPU: each second's busy and I/O-wait
+    shares and the 1-minute load."""
     previous = cpu_times()
     while True:
+        servers = memory.setdefault("server_rss", {})
+        for i, proc in list(cluster.procs.items()):
+            if proc.poll() is None and (peak := peak_rss(proc.pid)) is not None:
+                servers[i] = max(servers.get(i, 0), peak)
         fields = {}
         with open("/proc/meminfo") as handle:
             for line in handle:
@@ -1357,7 +1375,7 @@ async def run(args):
     await asyncio.sleep(2)  # First election.
     log(f"servers up in {workdir} (monotonic {started:.3f})")
     memory = {}
-    sampler = asyncio.create_task(sample_memory(memory)) if os.path.exists("/proc/meminfo") else None
+    sampler = asyncio.create_task(sample_memory(memory, cluster)) if os.path.exists("/proc/meminfo") else None
     if cluster.clock_rates:
         log("clock rates: " + ", ".join(f"n{i} x{rate}" for i, rate in sorted(cluster.clock_rates.items())))
         cluster.check_faketime()
@@ -1791,8 +1809,11 @@ async def run(args):
     if sampler:
         sampler.cancel()
         if memory:
+            servers = memory.get("server_rss", {})
+            peaks = (", kv peak RSS " + ", ".join(
+                f"n{i} {servers[i] / 2**10:.0f}" for i in sorted(servers)) + " MiB") if servers else ""
             log(f"memory: lowest available {memory['available'] / 2**10:.0f} MiB, "
-                f"most swap used {memory['swap'] / 2**10:.0f} MiB")
+                f"most swap used {memory['swap'] / 2**10:.0f} MiB{peaks}")
         if memory.get("busy"):
             busy, iowait = memory["busy"], memory["iowait"]
             log(f"cpu: {os.cpu_count()} CPUs, busy {100 * sum(busy) / len(busy):.0f}% on average, "

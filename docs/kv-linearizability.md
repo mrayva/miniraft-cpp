@@ -481,6 +481,11 @@ export finished. CI uploads server logs only when a job fails, so this line
 carries the numbers for a passing run. Both nightly large-image entries also
 pass `--latency`.
 
+On Linux a `memory:` line follows: the lowest available memory, the most swap
+used, and each server's peak RSS across its restarts (`VmHWM`, sampled every
+second while the process lives). A `cpu:` line gives the busy and I/O-wait
+shares and the highest 1-minute load.
+
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks
 are transfers that started on a connection in legacy fallback. After a failed
