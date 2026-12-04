@@ -404,6 +404,43 @@ struct TUnchargedLargeSourceSnapshotApplication : TLargeSourceSnapshotApplicatio
         return std::make_shared<TUnchargedGeneratedSnapshotDataSource>(Bytes);
     }
 };
+struct TRetainableGeneratedSnapshotDataSource : TGeneratedSnapshotDataSource,
+        ISnapshotSourceRetainable {
+    using TGeneratedSnapshotDataSource::TGeneratedSnapshotDataSource;
+};
+struct TRetainableLargeSourceSnapshotApplication : TLargeSourceSnapshotApplication {
+    std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t) const override {
+        return std::make_shared<TRetainableGeneratedSnapshotDataSource>(Bytes);
+    }
+};
+// The frozen source reads exactly SaveSnapshot's bytes, in ranges that cross
+// entry boundaries, and keeps them after the map changes.
+void test_kv_frozen_snapshot_source_matches_encoding(void**) {
+    TStreamingKv kv;
+    assert_false(bool(kv.OpenSnapshotSource(0)));
+    kv.EnableRetainedSnapshotSources();
+    const std::string binaryKey("a\0", 2), binaryValue("\0v", 2);
+    kv.Write(kv.Prepare(Command("z", "last")), 1);
+    kv.Write(kv.Prepare(Command(binaryKey, binaryValue)), 2);
+    kv.Write(kv.Prepare(Command("m", std::string(300, 'x'))), 3);
+    const auto expected = kv.SaveSnapshot();
+    const auto source = kv.OpenSnapshotSource(3);
+    assert_non_null(dynamic_cast<const ISnapshotSourceRetainable*>(source.get()));
+    kv.Write(kv.Prepare(Command("m", "changed")), 4);
+    kv.Write(kv.Prepare(Command("n", "new")), 5);
+    assert_int_equal(source->Size(), expected.size());
+    for (size_t step : {1, 3, 7, 64, 1000}) {
+        std::string read;
+        for (uint64_t offset = 0; offset < source->Size();) {
+            std::string part(step, '\0');
+            const auto count = source->Read(offset, std::span<char>(part.data(), part.size()));
+            assert_true(count > 0);
+            read.append(part.data(), count);
+            offset += count;
+        }
+        assert_true(read == expected);
+    }
+}
 void test_kv_snapshot_precomputes_size_without_changing_encoding(void**) {
     TKv source;
     const std::string binaryKey("a\0", 2), binaryValue("\0v", 2);
@@ -1769,6 +1806,103 @@ void test_unmetered_range_source_is_retained_without_staging(void**) {
     assert_int_equal(heapBudget->UsedBytes(), 0);
     assert_int_equal(stagingBudget->UsedBytes(), 0);
     assert_true(std::filesystem::is_empty(createdDirectory));
+}
+// A retainable source that the heap budget covers stays in memory, charged to
+// that budget, and writes no staging file. Async compaction then writes its
+// payload file off the Raft worker; at the switch the snapshot reads from that
+// file and the memory charge goes. Over budget, capture stages as before.
+void test_retainable_source_under_budget_skips_staging(void**) {
+#ifdef __linux__
+    char directoryTemplate[] = "/tmp/miniraft-retained-capture-XXXXXX";
+    auto* createdDirectory = mkdtemp(directoryTemplate);
+    assert_non_null(createdDirectory);
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{createdDirectory};
+    const std::filesystem::path directory = createdDirectory;
+    std::filesystem::create_directories(directory / "staging");
+    std::filesystem::create_directories(directory / "raft");
+
+    TDurableState::TOptions options;
+    options.AsyncPublication = true;
+    options.ManualExecution = true;
+    options.AsyncCompaction = true;
+    options.AdoptSnapshotPayload = true;
+    auto state = std::make_shared<TDurableState>((directory / "raft" / "state").string(), 1, options);
+    auto entry = NewHoldedMessage<TLogEntry>();
+    entry->Term = 1;
+    state->Append(entry);
+    state->CommitIndex = 1;
+    state->Commit();
+    while (state->ExecuteQueuedPublication()) { }
+
+    auto heapBudget = std::make_shared<TSnapshotInstallBudget>(40);
+    auto stagingBudget = std::make_shared<TSnapshotInstallBudget>(1);
+    TRaft::TLogLimits limits;
+    limits.SnapshotInstallBudget = heapBudget;
+    limits.SnapshotStagingBudget = stagingBudget;
+    limits.SnapshotStagingDirectory = (directory / "staging").string();
+    limits.SnapshotStagingNamespace = "test-compaction";
+    auto app = std::make_shared<TRetainableLargeSourceSnapshotApplication>();
+    app->Bytes = 40;
+    app->LastAppliedIndex = 1;
+    {
+        auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{},
+            std::vector<uint32_t>{}, limits);
+        TRequestProcessor processor(raft, app, {});
+        {
+            const auto snapshot = raft->CompactShared();
+            assert_true(bool(snapshot->DataSource));
+            assert_true(snapshot->MaterializeData() == std::string(40, 's'));
+            assert_non_null(dynamic_cast<const ISnapshotDataHeldCapture*>(snapshot->DataSource.get()));
+        }
+        assert_true(std::filesystem::is_empty(directory / "staging"));
+        assert_int_equal(stagingBudget->UsedBytes(), 0);
+        assert_int_equal(heapBudget->UsedBytes(), 40);
+        assert_true(state->HasPendingCompaction());
+
+        assert_true(state->ExecutePendingCompactionFiles());
+        state->Append(NewHoldedMessage<TLogEntry>());
+        while (state->ExecuteQueuedPublication()) { }
+        assert_false(state->HasPendingCompaction());
+        const auto switched = state->GetSnapshot();
+        assert_null(dynamic_cast<const ISnapshotDataHeldCapture*>(switched->DataSource.get()));
+        assert_non_null(dynamic_cast<const ISnapshotDataFile*>(switched->DataSource.get()));
+        assert_true(switched->MaterializeData() == std::string(40, 's'));
+        assert_int_equal(heapBudget->UsedBytes(), 0);
+    }
+    // Recovery reads the payload file the writer thread wrote.
+    state.reset();
+    TDurableState recovered((directory / "raft" / "state").string(), 1);
+    assert_int_equal(recovered.SnapshotIndex, 1);
+    assert_true(recovered.GetSnapshot()->MaterializeData() == std::string(40, 's'));
+
+    // A heap budget that cannot hold the image: the capture is staged.
+    auto stagedState = std::make_shared<TState>();
+    auto stagedEntry = NewHoldedMessage<TLogEntry>();
+    stagedEntry->Term = 1;
+    stagedState->Append(stagedEntry);
+    stagedState->CommitIndex = 1;
+    auto smallHeapBudget = std::make_shared<TSnapshotInstallBudget>(39);
+    auto largeStagingBudget = std::make_shared<TSnapshotInstallBudget>(40);
+    limits.SnapshotInstallBudget = smallHeapBudget;
+    limits.SnapshotStagingBudget = largeStagingBudget;
+    auto stagedApp = std::make_shared<TRetainableLargeSourceSnapshotApplication>();
+    stagedApp->Bytes = 40;
+    stagedApp->LastAppliedIndex = 1;
+    auto raft = std::make_shared<TRaft>(stagedState, 1, TNodeDict{},
+        std::vector<uint32_t>{}, limits);
+    TRequestProcessor processor(raft, stagedApp, {});
+    const auto staged = raft->CompactShared();
+    assert_null(dynamic_cast<const ISnapshotDataHeldCapture*>(staged->DataSource.get()));
+    assert_true(staged->MaterializeData() == std::string(40, 's'));
+    assert_int_equal(smallHeapBudget->UsedBytes(), 0);
+    assert_int_equal(largeStagingBudget->UsedBytes(), 40);
+#endif
 }
 void test_legacy_bounded_snapshot_uses_disk_staging_quota(void**) {
     char directoryTemplate[] = "/tmp/miniraft-legacy-capture-XXXXXX";
@@ -7887,6 +8021,7 @@ void test_generated_voter_outages_across_elections_with_certificates(void**) {
 
 int main() {
     const CMUnitTest tests[] = {
+        cmocka_unit_test(test_kv_frozen_snapshot_source_matches_encoding),
         cmocka_unit_test(test_kv_snapshot_precomputes_size_without_changing_encoding),
         cmocka_unit_test(test_example_kv_streaming_install_validates_before_atomic_publish),
         cmocka_unit_test(test_snapshot_capture_preflights_application_size_bound),
@@ -8016,6 +8151,7 @@ int main() {
         cmocka_unit_test(test_remote_application_snapshot_generation_crash_boundaries),
         cmocka_unit_test(test_range_snapshot_source_uses_disk_staging_quota),
         cmocka_unit_test(test_unmetered_range_source_is_retained_without_staging),
+        cmocka_unit_test(test_retainable_source_under_budget_skips_staging),
         cmocka_unit_test(test_legacy_bounded_snapshot_uses_disk_staging_quota),
         cmocka_unit_test(test_legacy_unbounded_snapshot_uses_disk_staging_quota),
         cmocka_unit_test(test_file_staging_failure_releases_snapshot_reservation),

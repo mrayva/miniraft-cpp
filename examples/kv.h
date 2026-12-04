@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <unordered_map>
 #include <string>
 
@@ -19,8 +20,12 @@ public:
     bool SupportsApplicationSnapshotInstall() const override { return true; }
 
 protected:
-    using TEntries = std::unordered_map<std::string, std::string>;
+    // Values are immutable and shared: a write replaces the pointer, so a
+    // frozen snapshot image keeps the values it was captured with.
+    using TValue = std::shared_ptr<const std::string>;
+    using TEntries = std::unordered_map<std::string, TValue>;
     void InstallSnapshotEntries(TEntries&& entries, uint64_t index);
+    const TEntries& Entries() const { return H; }
 
 private:
     TEntries H;
@@ -29,11 +34,18 @@ private:
 // Range-based installer variant for deployments that enable disk-staged
 // InstallSnapshot. It validates into a temporary map, then swaps it in after
 // Raft has durably published the snapshot.
-class TStreamingKv final : public TKv, public IStreamingSnapshotInstallRsm {
+class TStreamingKv final : public TKv, public IStreamingSnapshotInstallRsm, public IStreamingSnapshotRsm {
 public:
     std::unique_ptr<IStagedSnapshotInstallation> PrepareSnapshotInstallation(
         const TSnapshotDataSource& source, uint64_t index) override;
+    // With retained snapshot sources on, a capture gets a frozen image that
+    // shares the map's immutable values: capture then costs a sort of the
+    // keys, not a write of the image (ISnapshotSourceRetainable). Off, it
+    // returns null and capture uses WriteSnapshot.
+    std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t index) const override;
+    void EnableRetainedSnapshotSources() { RetainedSnapshotSources = true; }
 
 private:
     struct TInstallation;
+    bool RetainedSnapshotSources = false;
 };

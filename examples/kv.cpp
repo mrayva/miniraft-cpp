@@ -1042,6 +1042,24 @@ int main(int argc, char** argv) {
         std::shared_ptr<IRsm> rsm = idempotent
             ? std::static_pointer_cast<IRsm>(std::make_shared<TIdempotentKvRsm>())
             : std::static_pointer_cast<IRsm>(std::make_shared<TStreamingKv>());
+        // Large images with background compaction: a capture keeps a frozen
+        // image in memory, charged to the snapshot heap budget, rather than
+        // writing it to staging on the Raft worker; durable storage writes
+        // its payload file in the background and then reads from that file.
+        const bool asyncCompactionOn = durable && asyncStorage.value_or(true) && asyncCompaction.value_or(true);
+        if (logLimits.MaxLargeSnapshotImageBytes && asyncCompactionOn && !idempotent) {
+            std::static_pointer_cast<TStreamingKv>(rsm)->EnableRetainedSnapshotSources();
+            // Room for one image at the full limit, on top of the default
+            // process limits; without it a capture falls back to staging.
+            if (!logLimits.ProcessMemoryBudget) {
+                TProcessMemoryBudgetLimits limits;
+                limits.MaxSnapshotHeapBytes = logLimits.MaxLargeSnapshotImageBytes;
+                limits.MaxBytes += logLimits.MaxLargeSnapshotImageBytes;
+                logLimits.ProcessMemoryBudget = std::make_shared<TProcessMemoryBudget>(limits);
+            }
+            logLimits.SnapshotInstallBudget = std::make_shared<TSnapshotInstallBudget>(
+                logLimits.MaxLargeSnapshotImageBytes, logLimits.ProcessMemoryBudget);
+        }
         std::shared_ptr<IState> state = std::make_shared<TState>();
         if (persist) {
             // With a staging directory, captured snapshot payloads are
@@ -1049,7 +1067,7 @@ int main(int argc, char** argv) {
             if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
                 TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
                     .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
-                    .AsyncCompaction = asyncStorage.value_or(true) && asyncCompaction.value_or(true)});
+                    .AsyncCompaction = asyncCompactionOn});
             else state = std::make_shared<TDiskState>("state", myHost.Id);
         }
         // A server that was down while a voter was removed may restart with a
@@ -1106,7 +1124,9 @@ int main(int argc, char** argv) {
 #endif
         socket.Bind();
         socket.Listen();
-        TRaftServer server(loop.Poller(), std::move(socket), raft, rsm, nodes, timeSource);
+        // Raft's process memory budget: kv's own in large-image mode.
+        TRaftServer server(loop.Poller(), std::move(socket), raft, rsm, nodes, timeSource,
+            {}, {}, {}, {}, {}, {}, raft->ProcessMemoryBudget());
         if (membershipAdmin) {
             // Addresses in membership targets are "ip:port".
             server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {

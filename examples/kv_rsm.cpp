@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstring>
 #include <vector>
 #include <miniraft/snapshot_codec.h>
 
@@ -51,7 +52,7 @@ private:
     uint64_t Position = 0;
 };
 
-std::unordered_map<std::string, std::string> DecodeKvSnapshotSource(
+std::unordered_map<std::string, std::shared_ptr<const std::string>> DecodeKvSnapshotSource(
         const TSnapshotDataSource& source, uint64_t index, uint64_t currentIndex) {
     if (!index || index > uint64_t(INT64_MAX) || index < currentIndex ||
         source.Size() > TSnapshot::MaxLargeBytes || source.Size() < 16)
@@ -64,7 +65,7 @@ std::unordered_map<std::string, std::string> DecodeKvSnapshotSource(
     if (count > (source.Size() - 16) / 8)
         throw std::runtime_error("Invalid KV snapshot count");
 
-    std::unordered_map<std::string, std::string> candidate;
+    std::unordered_map<std::string, std::shared_ptr<const std::string>> candidate;
     std::string previous;
     for (uint64_t i = 0; i < count; ++i) {
         const auto keyLength = reader.Take(4), valueLength = reader.Take(4);
@@ -75,7 +76,7 @@ std::unordered_map<std::string, std::string> DecodeKvSnapshotSource(
         if (!valueLength || (i && key <= previous))
             throw std::runtime_error("Invalid KV snapshot order/value");
         previous = key;
-        candidate.emplace(std::move(key), std::move(value));
+        candidate.emplace(std::move(key), std::make_shared<const std::string>(std::move(value)));
     }
     if (reader.Offset() != source.Size())
         throw std::runtime_error("Trailing KV snapshot bytes");
@@ -100,9 +101,9 @@ TMessageHolder<TMessage> TKv::Read(TMessageHolder<TCommandRequest> message, uint
     if (readKv->KeySize == 0) {
         std::string data;
         for (auto& [k, v] : H) {
-            if (k.size() + v.size() + 4 > TMessageLimits{}.MaxFrameBytes - sizeof(TCommandResponse) - data.size())
+            if (k.size() + v->size() + 4 > TMessageLimits{}.MaxFrameBytes - sizeof(TCommandResponse) - data.size())
                 throw TMessageError("KV list response exceeds frame limit");
-            data += k + " = " + v + "\n";
+            data += k + " = " + *v + "\n";
         }
         auto res = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + data.size());
         memcpy(res->Data, data.data(), data.size());
@@ -116,9 +117,10 @@ TMessageHolder<TMessage> TKv::Read(TMessageHolder<TCommandRequest> message, uint
             res->Index = index;
             return res;
         } else {
-            auto res = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse)+it->second.size());
+            const auto& value = *it->second;
+            auto res = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse)+value.size());
             res->Index = index;
-            memcpy(res->Data, it->second.data(), it->second.size());
+            memcpy(res->Data, value.data(), value.size());
             return res;
         }
     }
@@ -134,7 +136,7 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
         // value is built before the map is touched.
         if (entry.ValSize) {
             std::string_view v(data + entry.KeySize, entry.ValSize);
-            H[std::string(k)] = std::string(v);
+            H[std::string(k)] = std::make_shared<const std::string>(v);
         } else {
             H.erase(std::string(k));
         }
@@ -162,11 +164,11 @@ std::optional<uint64_t> TKv::SnapshotSizeUpperBound() const {
         encodedSize += amount;
     };
     for (const auto& [key, value] : H) {
-        if (key.size() > UINT16_MAX || value.size() > UINT16_MAX)
+        if (key.size() > UINT16_MAX || value->size() > UINT16_MAX)
             throw std::runtime_error("KV snapshot field too large");
         account(8); // key and value lengths
         account(key.size());
-        account(value.size());
+        account(value->size());
     }
     return encodedSize;
 }
@@ -187,7 +189,7 @@ std::string TKv::SaveSnapshot() const {
     Append(bytes, "MRKV0001");
     Put(bytes, H.size(), 8);
     for (auto key : keys) {
-        const auto& value = H.at(std::string(key));
+        const auto& value = *H.at(std::string(key));
         Put(bytes, key.size(), 4);
         Put(bytes, value.size(), 4);
         Append(bytes, key);
@@ -201,7 +203,7 @@ void TKv::WriteSnapshot(uint64_t index, ISnapshotSink& sink) const {
     if (index != LastAppliedIndex) throw std::logic_error("KV snapshot writer index mismatch");
     (void)SnapshotSizeUpperBound();
 
-    using TEntry = std::unordered_map<std::string, std::string>::value_type;
+    using TEntry = TEntries::value_type;
     std::vector<const TEntry*> entries;
     entries.reserve(H.size());
     for (const auto& entry : H) entries.push_back(&entry);
@@ -216,12 +218,90 @@ void TKv::WriteSnapshot(uint64_t index, ISnapshotSink& sink) const {
         std::array<char, 8> lengths{};
         for (unsigned i = 0; i < 4; ++i) {
             lengths[i] = char(entry->first.size() >> (8 * i));
-            lengths[4 + i] = char(entry->second.size() >> (8 * i));
+            lengths[4 + i] = char(entry->second->size() >> (8 * i));
         }
         sink.Write(lengths);
         sink.Write(std::span<const char>(entry->first.data(), entry->first.size()));
-        sink.Write(std::span<const char>(entry->second.data(), entry->second.size()));
+        sink.Write(std::span<const char>(entry->second->data(), entry->second->size()));
     }
+}
+
+namespace {
+// A frozen KV image in the MRKV0001 encoding: the sorted keys and the values
+// they had at capture. Values are shared with the live map and never change
+// (a write replaces the map's pointer), so the image stays fixed while the
+// map moves on.
+class TFrozenKvSource final : public ISnapshotSource, public ISnapshotSourceHeapUsage,
+        public ISnapshotSourceRetainable {
+public:
+    using TEntry = std::pair<std::string, std::shared_ptr<const std::string>>;
+
+    explicit TFrozenKvSource(std::vector<TEntry> entries)
+        : Entries(std::move(entries)) {
+        Header = "MRKV0001";
+        NSnapshotCodec::Put(Header, Entries.size(), 8);
+        Starts.reserve(Entries.size());
+        uint64_t offset = Header.size();
+        for (const auto& [key, value] : Entries) {
+            Starts.push_back(offset);
+            offset += 8 + key.size() + value->size();
+        }
+        Total = offset;
+    }
+
+    uint64_t Size() const override { return Total; }
+    // An upper bound for as long as the image lives: every value it shares
+    // may be overwritten in the map, leaving the image its only holder.
+    uint64_t HeapBytes() const override { return Total; }
+
+    size_t Read(uint64_t offset, std::span<char> destination) const override {
+        if (offset >= Total || destination.empty()) return 0;
+        size_t written = 0;
+        const auto copy = [&](std::string_view part, uint64_t partStart) {
+            const auto position = offset + written;
+            if (written == destination.size() || position >= partStart + part.size()) return;
+            const auto begin = size_t(position - partStart);
+            const auto count = std::min(destination.size() - written, part.size() - begin);
+            memcpy(destination.data() + written, part.data() + begin, count);
+            written += count;
+        };
+        copy(Header, 0);
+        // The entry holding the next byte to copy, then the ones after it.
+        auto i = size_t(std::upper_bound(Starts.begin(), Starts.end(), offset + written) - Starts.begin());
+        if (i) --i;
+        for (; i < Entries.size() && written < destination.size(); ++i) {
+            const auto& [key, value] = Entries[i];
+            std::array<char, 8> lengths{};
+            for (unsigned b = 0; b < 4; ++b) {
+                lengths[b] = char(key.size() >> (8 * b));
+                lengths[4 + b] = char(value->size() >> (8 * b));
+            }
+            copy(std::string_view(lengths.data(), lengths.size()), Starts[i]);
+            copy(key, Starts[i] + 8);
+            copy(*value, Starts[i] + 8 + key.size());
+        }
+        return written;
+    }
+
+private:
+    std::vector<TEntry> Entries;
+    std::vector<uint64_t> Starts;
+    std::string Header;
+    uint64_t Total = 0;
+};
+}
+
+std::shared_ptr<const ISnapshotSource> TStreamingKv::OpenSnapshotSource(uint64_t index) const {
+    if (!RetainedSnapshotSources) return {};
+    if (index != LastAppliedIndex) throw std::logic_error("KV snapshot source index mismatch");
+    (void)SnapshotSizeUpperBound();  // Checks the field limits.
+    std::vector<TFrozenKvSource::TEntry> entries;
+    entries.reserve(Entries().size());
+    for (const auto& [key, value] : Entries()) entries.emplace_back(key, value);
+    std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.first < rhs.first;
+    });
+    return std::make_shared<TFrozenKvSource>(std::move(entries));
 }
 
 void TKv::LoadSnapshot(std::string_view bytes, uint64_t index) {
@@ -232,7 +312,7 @@ void TKv::LoadSnapshot(std::string_view bytes, uint64_t index) {
     if (reader.Read(8) != "MRKV0001") throw std::runtime_error("Unknown KV snapshot format");
     const auto count = reader.Take(8);
     if (count > reader.Input.size() / 8) throw std::runtime_error("Invalid KV snapshot count");
-    std::unordered_map<std::string, std::string> candidate;
+    TEntries candidate;
     std::string_view previous;
     for (uint64_t i = 0; i < count; ++i) {
         const auto keyLength = reader.Take(4), valueLength = reader.Take(4);
@@ -240,7 +320,7 @@ void TKv::LoadSnapshot(std::string_view bytes, uint64_t index) {
             throw std::runtime_error("KV snapshot field exceeds application limits");
         const auto key = reader.Read(keyLength), value = reader.Read(valueLength);
         if (!valueLength || (i && key <= previous)) throw std::runtime_error("Invalid KV snapshot order/value");
-        candidate.emplace(std::string(key), std::string(value));
+        candidate.emplace(std::string(key), std::make_shared<const std::string>(value));
         previous = key;
     }
     if (!reader.Input.empty()) throw std::runtime_error("Trailing KV snapshot bytes");

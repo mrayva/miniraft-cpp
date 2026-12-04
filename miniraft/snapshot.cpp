@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include <mutex>
 #include "snapshot_codec.h"
 #include "raft.h"
 #include <algorithm>
@@ -474,7 +475,7 @@ private:
     size_t SizeBytes = 0;
 };
 #endif
-class TApplicationSnapshotSource final : public TSnapshotDataSource, public ISnapshotDataHeapUsage {
+class TApplicationSnapshotSource : public TSnapshotDataSource, public ISnapshotDataHeapUsage {
 public:
     TApplicationSnapshotSource(std::shared_ptr<const ISnapshotSource> source, uint64_t size)
         : Source(std::move(source)), SizeBytes(size) {
@@ -500,6 +501,42 @@ public:
 private:
     std::shared_ptr<const ISnapshotSource> Source;
     uint64_t SizeBytes = 0;
+};
+
+// A retainable application source that capture kept in memory rather than
+// staging (ISnapshotSourceRetainable).
+// The CRC-32 is computed once, on first use (encoding the snapshot), and
+// remembered, so a durable store can verify its payload copy against it.
+class THeldApplicationSnapshotSource final : public TApplicationSnapshotSource,
+        public ISnapshotDataHeldCapture, public ISnapshotDataChecksum {
+public:
+    using TApplicationSnapshotSource::TApplicationSnapshotSource;
+
+    uint32_t PayloadChecksum() const override {
+        std::call_once(ChecksumOnce, [this] {
+            NSnapshotCodec::TChecksum checksum;
+            std::vector<char> buffer(size_t(1) << 20);
+            for (uint64_t offset = 0; offset < Size();) {
+                const auto count = size_t(std::min<uint64_t>(buffer.size(), Size() - offset));
+                size_t copied = 0;
+                while (copied < count) {
+                    const auto read = Read(offset + copied,
+                        std::span<char>(buffer.data() + copied, count - copied));
+                    if (!read || read > count - copied)
+                        throw std::runtime_error("Application snapshot source returned an invalid read length");
+                    copied += read;
+                }
+                checksum.Update(reinterpret_cast<const uint8_t*>(buffer.data()), count);
+                offset += count;
+            }
+            Checksum = checksum.Finish();
+        });
+        return Checksum;
+    }
+
+private:
+    mutable std::once_flag ChecksumOnce;
+    mutable uint32_t Checksum = 0;
 };
 
 class TSnapshotCaptureFile final : public TSnapshotDataSource, public ISnapshotDataHeapUsage,
@@ -1317,7 +1354,20 @@ TSnapshot CaptureSnapshot(const TRaft& raft, const IRsm& rsm,
         // quota. Sources that may hold heap are still moved to disk.
         const auto heapUsage = dynamic_cast<const ISnapshotSourceHeapUsage*>(source.get());
         const bool unmetered = heapUsage && heapUsage->HeapBytes() == 0;
-        if (!stagingDirectory.empty() && !unmetered) {
+        // A retainable source the heap budget can cover stays in memory: the
+        // staging copy would put a full write on the Raft worker, and a
+        // durable store writes the payload in the background instead.
+        std::shared_ptr<THeldApplicationSnapshotSource> heldSource;
+        if (!stagingDirectory.empty() && !unmetered && heapBudget &&
+                dynamic_cast<const ISnapshotSourceRetainable*>(source.get())) {
+            heldSource = std::make_shared<THeldApplicationSnapshotSource>(source, dataBytes);
+            const auto heldBytes = heldSource->HeapBytes();
+            if (heldBytes) reservation = heapBudget->TryReserveLease(heldBytes);
+            if (heldBytes && !reservation) heldSource.reset();
+        }
+        if (heldSource) {
+            // Read when the payload is written or sent.
+        } else if (!stagingDirectory.empty() && !unmetered) {
             if (!stagingBudget)
                 stagingBudget = TSnapshotInstallBudget::DefaultStagingBudget();
             stagedSource = std::make_shared<TSnapshotCaptureFile>(std::string(stagingDirectory));
@@ -1326,7 +1376,7 @@ TSnapshot CaptureSnapshot(const TRaft& raft, const IRsm& rsm,
             reserveCaptureBytes(retainedSource->HeapBytes());
         }
         std::array<char, 64 * 1024> buffer{};
-        for (uint64_t offset = 0; offset < dataBytes;) {
+        for (uint64_t offset = 0; !heldSource && offset < dataBytes;) {
             const auto count = size_t(std::min<uint64_t>(buffer.size(), dataBytes - offset));
             size_t copied = 0;
             while (copied < count) {
@@ -1343,7 +1393,8 @@ TSnapshot CaptureSnapshot(const TRaft& raft, const IRsm& rsm,
         }
         if (source->Size() != dataBytes)
             throw std::logic_error("Application snapshot source changed size during capture");
-        if (stagedSource) snapshot.DataSource = std::move(stagedSource);
+        if (heldSource) snapshot.DataSource = std::move(heldSource);
+        else if (stagedSource) snapshot.DataSource = std::move(stagedSource);
         else snapshot.DataSource = std::move(retainedSource);
     } else if (writerRsm || (!stagingDirectory.empty() && idempotentRsm)) {
         if (!stagingDirectory.empty() && !stagingBudget)

@@ -1065,6 +1065,27 @@ bool TDurableState::ExecuteQueuedPublication()
 #endif
 
 
+#ifdef __linux__
+// Once a capture held in memory has been written to its payload file, serve
+// the snapshot from that file, as recovery would: the memory, and its charge
+// on the snapshot heap budget, go when no transfer or export still holds it.
+void TDurableState::ServeHeldCaptureFromPayloadFile(const TPublication& files)
+{
+    const auto& source = files.PayloadSource;
+    if (!source || !dynamic_cast<const ISnapshotDataHeldCapture*>(source.get()) ||
+            !Impl->Snapshot || Impl->Snapshot->DataSource != source)
+        return;
+    const int fd = openat(Impl->Directory.Value, files.PayloadFile.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    Require(fd >= 0, "open written snapshot payload");
+    auto payload = std::make_shared<TPayloadFileSource>(fd, files.PayloadChecksum);
+    if (payload->Size() != files.PayloadBytes)
+        throw std::runtime_error("Written snapshot payload length does not match its publication");
+    auto snapshot = SnapshotMetadataOnly(*Impl->Snapshot);
+    snapshot.DataSource = std::move(payload);
+    Impl->Snapshot = std::make_shared<const TSnapshot>(std::move(snapshot));
+}
+#endif
+
 void TDurableState::Publish()
 {
 #ifndef __linux__
@@ -1080,6 +1101,7 @@ void TDurableState::Publish()
     auto publication = PreparePublication();
     if (publication.Switch) {
         if (Impl->Pending->Writer.joinable()) Impl->Pending->Writer.join();
+        ServeHeldCaptureFromPayloadFile(Impl->Pending->Files);
         Impl->Pending.reset();
     }
     if (!Impl->Async) {
@@ -1237,8 +1259,9 @@ TDurableState::TPublication TDurableState::PreparePublication() const
         const auto& source = Impl->Snapshot->DataSource;
         const auto* payloadFile = dynamic_cast<const ISnapshotDataFile*>(source.get());
         const auto* payloadChecksum = dynamic_cast<const ISnapshotDataChecksum*>(source.get());
-        if (Impl->AdoptPayload && !Impl->SnapshotGenerationReference && payloadFile && payloadChecksum &&
-                source->Size() > 0) {
+        const bool held = dynamic_cast<const ISnapshotDataHeldCapture*>(source.get());
+        if (Impl->AdoptPayload && !Impl->SnapshotGenerationReference && (payloadFile || held) &&
+                payloadChecksum && source->Size() > 0) {
             // The payload keeps a file of its own; the sidecar holds metadata.
             publication.PayloadSource = source;
             publication.PayloadFile = PayloadNameFor(Impl->File, publication.SnapshotFile);
@@ -1334,13 +1357,15 @@ void TDurableState::WriteSnapshotPayload(const TPublication& publication) const
 {
     const auto& source = *publication.PayloadSource;
     const auto* file = dynamic_cast<const ISnapshotDataFile*>(&source);
-    if (!file || source.Size() != publication.PayloadBytes)
+    const bool held = dynamic_cast<const ISnapshotDataHeldCapture*>(&source);
+    if ((!file && !held) || source.Size() != publication.PayloadBytes)
         throw std::logic_error("Snapshot payload source changed before publication");
     const auto temp = publication.PayloadFile + ".tmp";
     if (unlinkat(Impl->Directory.Value, temp.c_str(), 0) < 0)
         Require(errno == ENOENT, "remove stale snapshot payload temp");
     bool linked = false;
-    if (!Impl->CopyPayload) {
+    // A capture held in memory has no file to link: it is copied.
+    if (file && !Impl->CopyPayload) {
         Sync(file->FileDescriptor());
         const auto path = "/proc/self/fd/" + std::to_string(file->FileDescriptor());
         linked = linkat(AT_FDCWD, path.c_str(), Impl->Directory.Value, temp.c_str(), AT_SYMLINK_FOLLOW) == 0;
@@ -1887,7 +1912,10 @@ void TDurableState::InstallLocalCompaction(std::shared_ptr<const TSnapshot> save
     const auto& source = saved->DataSource;
     const auto* payloadFile = dynamic_cast<const ISnapshotDataFile*>(source.get());
     const auto* payloadChecksum = dynamic_cast<const ISnapshotDataChecksum*>(source.get());
-    if (Impl->AdoptPayload && payloadFile && payloadChecksum && source->Size() > 0) {
+    // A capture held in memory (ISnapshotDataHeldCapture) is written to its
+    // payload file by the writer thread below, off the Raft worker.
+    const bool held = dynamic_cast<const ISnapshotDataHeldCapture*>(source.get());
+    if (Impl->AdoptPayload && (payloadFile || held) && payloadChecksum && source->Size() > 0) {
         files.PayloadSource = source;
         files.PayloadFile = PayloadNameFor(Impl->File, files.SnapshotFile);
         files.PayloadBytes = source->Size();

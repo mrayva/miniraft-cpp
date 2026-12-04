@@ -1712,6 +1712,41 @@ Library default: off. kv turns it on with asynchronous storage, and the
 nightly `large-image-sync-compaction` entry keeps the synchronous path
 covered.
 
+**Capture held in memory (2026-12-04).** The staging write was the one
+size-proportional cost left on the Raft worker, so capture can now keep
+the image in memory instead:
+- **The application opts in** by marking its `ISnapshotSource` as
+  `ISnapshotSourceRetainable`, an immutable source that is cheap to keep.
+- **The heap budget decides.** In staging mode `CaptureSnapshot` tries to
+  reserve the source's `HeapBytes()` on the snapshot heap budget without
+  throwing. On success it keeps the source, marked
+  `ISnapshotDataHeldCapture`, and writes no staging file. Otherwise it
+  stages as before.
+- **Durable storage writes the payload.** With `AdoptSnapshotPayload`, a
+  held capture is adopted like a staged file, but copied rather than
+  linked. With `AsyncCompaction` the copy runs on the compaction writer
+  thread. At the switch the store serves the snapshot from the written
+  payload file, as recovery would, and the memory and its charge go once
+  no transfer or export still holds the old source. Synchronous
+  compaction writes it on the worker and keeps the source until the next
+  snapshot.
+- **The checksum is computed once,** on the worker when the snapshot is
+  encoded. It is a memory read, about 0.1 s for 300 MiB locally, against a
+  file write that took 2.9 s on CI.
+- **kv** shares immutable values between its map and the image
+  (`shared_ptr<const string>`), so `TStreamingKv::OpenSnapshotSource`
+  costs a sort of the keys. It enables this in large-image mode with
+  asynchronous compaction, and sizes the heap budget (and the process
+  budget it draws on) to one image at `MaxLargeSnapshotImageBytes`. The
+  image's `HeapBytes()` is its full size: every value it shares may be
+  overwritten in the map, leaving the image as its only holder.
+- **Locally,** the 300 MiB large-image run's capture fell from a median of
+  201 ms to 0 ms. The Raft worker's total fell from 202 ms to about
+  100 ms, which is now the checksum. Under LazyFS power loss, kv's peak
+  RSS was 3.5 GiB, against 3.1 GiB in synchronous mode.
+  `test_retainable_source_under_budget_skips_staging` covers capture,
+  switch, recovery and the over-budget fallback.
+
 The design as decided before the code:
 
 **Goal.** In asynchronous mode, a local compaction should cost the Raft

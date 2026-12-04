@@ -76,6 +76,17 @@ struct ISnapshotSourceHeapUsage {
     virtual uint64_t HeapBytes() const = 0;
 };
 
+// Optional contract for an immutable source that is cheap to keep alive, for
+// example one that shares immutable values with the live application state.
+// When capture would otherwise copy it into a staging file (large-image mode),
+// it keeps the source in memory instead, charged to the snapshot heap budget
+// for HeapBytes() (Size() if unmarked), provided the budget admits it. A
+// durable store adopting payloads then writes it to a payload file off the
+// Raft worker (TDurableState::TOptions::AsyncCompaction) and releases it.
+struct ISnapshotSourceRetainable {
+    virtual ~ISnapshotSourceRetainable() = default;
+};
+
 // Optional application contract for range-readable snapshot capture. Keeping
 // this separate from IRsm preserves the existing application's virtual ABI.
 struct IStreamingSnapshotRsm {

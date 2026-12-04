@@ -57,6 +57,15 @@ struct ISnapshotDataFile {
     virtual int FileDescriptor() const = 0;
 };
 
+// Marks a captured payload that capture kept in memory, under a heap
+// reservation, instead of writing it to a staging file
+// (ISnapshotSourceRetainable). Its checksum is not known in advance. A durable
+// store adopting payloads writes it to a payload file of its own and then
+// reads the snapshot from that file, which releases the memory.
+struct ISnapshotDataHeldCapture {
+    virtual ~ISnapshotDataHeldCapture() = default;
+};
+
 // Application-owned immutable snapshot object. The ID is opaque to Raft and
 // must remain resolvable until Raft retires the referencing snapshot. Its
 // index, size and digest bind the object to one exact application checkpoint.
