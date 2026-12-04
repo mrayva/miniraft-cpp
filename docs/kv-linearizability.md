@@ -490,6 +490,15 @@ memory, under a heap budget of one image, until its payload file is written.
 on the Raft worker: about 0.2 s locally against 0 ms held, while smaller
 early checkpoints are still held.
 
+A `capability probes:` line follows from the same logs: how many capability
+probes were answered, how long after sending the replies were read (median and
+maximum), how many probes timed out on a live connection, and how many
+connections skipped their probe for legacy fallback. A probe that fails with
+its connection, as it does whenever the peer is down behind its proxy, makes
+the next connection skip its probe, so legacy fallbacks are common in fault
+runs. Timeouts point at a stalled reader or peer. Since commit 60e6eb5 replies
+are read within about 10 ms.
+
 On Linux a `memory:` line follows: the lowest available memory, the most swap
 used, and each server's peak RSS across its restarts (`VmHWM`, sampled every
 second while the process lives). A `cpu:` line gives the busy and I/O-wait

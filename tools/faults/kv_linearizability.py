@@ -1795,6 +1795,19 @@ async def run(args):
             log(f"checkpoints above 256 MiB: {len(large_worker)}" + (
                 f", Raft worker {spread(large_worker)}, capture {spread(large_capture)}"
                 if large_worker else ""))
+    # Capability probes from every server log: how long replies took to be
+    # read, and how many probes timed out or were skipped for legacy fallback.
+    answered, probe_timeouts, legacy = [], 0, 0
+    for i in sorted(cluster.ports):
+        text = open(os.path.join(workdir, f"n{i}", "server.log"), errors="replace").read()
+        answered += [int(m) for m in re.findall(r"Capability probe to \S+ answered on connection \d+ after (\d+) ms", text)]
+        probe_timeouts += len(re.findall(r"Capability probe to \S+ timed out on connection", text))
+        legacy += len(re.findall(r"skips its capability probe \(legacy fallback", text))
+    if answered or probe_timeouts:
+        ordered = sorted(answered)
+        log(f"capability probes: {len(answered)} answered" +
+            (f", read median {ordered[len(ordered) // 2]} ms, max {ordered[-1]} ms after sending" if ordered else "") +
+            f"; {probe_timeouts} timed out, {legacy} connections in legacy fallback")
     if args.latency:
         # kv logs when each compaction began, on the monotonic clock this
         # process shares: a write called within 2 s of one counts as near it.
