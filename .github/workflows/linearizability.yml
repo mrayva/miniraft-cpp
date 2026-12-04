@@ -206,9 +206,12 @@ jobs:
         # 12 GiB of the runner's 16 GiB.
         # large-image-sync-compaction (once per night) is the same with
         # checkpoints published synchronously, as before background
-        # compaction became the default. Both large-image entries report
-        # write latency around checkpoints (--latency).
-        storage: [async, sync, large-snapshot, large-image, large-image-sync-compaction]
+        # compaction became the default. large-image-staged (once per night)
+        # lowers the servers' heap budget for checkpoint images held in
+        # memory below the image size, so every full-size capture falls back
+        # to a staging file. The large-image entries report write latency
+        # around checkpoints (--latency).
+        storage: [async, sync, large-snapshot, large-image, large-image-sync-compaction, large-image-staged]
         exclude:
           - storage: sync
             repeat: 2
@@ -226,6 +229,10 @@ jobs:
             repeat: 2
           - storage: large-image-sync-compaction
             repeat: 3
+          - storage: large-image-staged
+            repeat: 2
+          - storage: large-image-staged
+            repeat: 3
         include:
           - storage: async
             flags: --torn-writes
@@ -242,6 +249,9 @@ jobs:
           - storage: large-image-sync-compaction
             flags: --large-image 300 --sync-compaction --latency
             offset: 55000
+          - storage: large-image-staged
+            flags: --large-image 300 --snapshot-heap-mib 256 --latency
+            offset: 65000
     env:
       LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
     steps:
