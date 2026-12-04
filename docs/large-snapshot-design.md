@@ -1781,6 +1781,28 @@ held capture now defers it:
 - **Locally,** the Raft worker's median per checkpoint fell from about
   100 ms to 1 ms, max 4 ms under LazyFS power loss.
 
+**CI, 2026-12-04 (run 47385890714, commit fc2a013):** all three
+large-image entries pass.
+
+| Entry | Raft worker median / max | Capture median / max | Install median / max | I/O wait average |
+| --- | --- | --- | --- | --- |
+| `large-image` (async) | 2 / 6 ms | 0 / 3 ms | 0 / 5 ms | 38% |
+| `netem-large-image` (async) | 1 / 4 ms | 0 / 2 ms | 0 / 2 ms | 55% |
+| `large-image-sync-compaction` | 6,320 / 23,799 ms | 3,671 / 16,666 ms | 941 / 7,132 ms | 54% |
+
+- **No size-proportional work is left on the Raft worker** with
+  asynchronous compaction. Its median was 102 ms in run 47380404107 and
+  about 3 s before held capture. The disk work moved to the writer thread:
+  in the netem entry, 14 of 27 checkpoints were published after their
+  export finished, at most 13.1 s after export began.
+- **The synchronous path stalls the worker for as long as the disk
+  takes.** This runner's disk was busier than in run 47380404107 (54%
+  against 44% I/O wait), and capture went from 3.0 s to 3.7 s at the
+  median. The worst checkpoint held the worker for 23.8 s, and the entry
+  still passed. That is why kv defaults to asynchronous compaction, and
+  why the synchronous entry stays in the nightly run (once per night) as
+  coverage of the library default, not as a latency baseline.
+
 The design as decided before the code:
 
 **Goal.** In asynchronous mode, a local compaction should cost the Raft
