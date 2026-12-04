@@ -150,6 +150,11 @@ def main():
                     time.sleep(0.02)
                 else:
                     raise AssertionError("checkpoint was not published")
+                # Checkpoints publish in the background by default: the store
+                # switches to the compaction a moment after the export.
+                end = time.monotonic() + 8
+                while time.monotonic() < end and snapshot_boundary(root / "state.durable.1") < index:
+                    time.sleep(0.02)
                 assert snapshot_boundary(root / "state.durable.1") >= index, "compacted durable image was not published"
                 stop(process)
                 process, endpoint = launch(periodic=False)

@@ -297,7 +297,7 @@ class Cluster:
         self.lazyfs = lazyfs
         self.torn_writes = False
         self.sync_storage = False  # Servers publish synchronously (--sync-storage).
-        self.async_compaction = False  # Compactions publish in the background (--async-compaction).
+        self.sync_compaction = False  # Checkpoints publish synchronously (--sync-compaction).
         self.snapshot_window = None  # --snapshot-transfer-window for every server.
         self.large_image = False  # Large-image mode (--large-image).
         self.election_timeout_ms = 300
@@ -343,7 +343,7 @@ class Cluster:
                 else ["--membership-file", self.membership_file])
         return [self.binary, "--server", "--id", str(i), *nodes, "--durable",
                 *(["--sync-storage"] if self.sync_storage else []),
-                *(["--async-compaction"] if self.async_compaction else []),
+                *(["--sync-compaction"] if self.sync_compaction else []),
                 *(["--snapshot-transfer-window", str(self.snapshot_window)] if self.snapshot_window else []),
                 *(["--snapshot-staging-dir", self.staging_dir(i), "--snapshot-staging-namespace", "kv",
                    "--large-snapshot-image-bytes", str(2**30)] if self.large_image else []),
@@ -1290,7 +1290,7 @@ async def run(args):
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
     cluster.torn_writes = args.torn_writes
     cluster.sync_storage = args.sync_storage
-    cluster.async_compaction = args.async_compaction
+    cluster.sync_compaction = args.sync_compaction
     cluster.snapshot_window = args.snapshot_transfer_window
     cluster.large_image = bool(args.large_image)
     # Compaction holds the Raft worker while it captures: seconds for a
@@ -1749,9 +1749,12 @@ def main():
                         help="the default; accepted for older command lines")
     parser.add_argument("--latency", action="store_true",
                         help="report the latency of acknowledged writes")
+    parser.add_argument("--sync-compaction", action="store_true",
+                        help="servers publish checkpoints synchronously, on the Raft worker (the "
+                             "default with asynchronous storage writes a checkpoint's files in the "
+                             "background and switches to them with a later publication)")
     parser.add_argument("--async-compaction", action="store_true",
-                        help="servers write a checkpoint's snapshot files in the background "
-                             "and switch to them with a later publication")
+                        help="the default; accepted for older command lines")
     parser.add_argument("--snapshot-transfer-window", type=int,
                         help="snapshot ranges a leader keeps in flight (1 is stop-and-wait; "
                              "the server default is 128)")

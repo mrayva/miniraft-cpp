@@ -582,7 +582,7 @@ static void ReloadPeerConfig(const std::string& path, uint32_t localId,
 void usage(const char* prog) {
     std::cerr << prog << " --client|--server --id myid "
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
-        "[--persist|--durable [--sync-storage|--async-compaction]] [--snapshots entries] "
+        "[--persist|--durable [--sync-storage|--sync-compaction]] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
@@ -756,7 +756,9 @@ int main(int argc, char** argv) {
     // --durable publishes on an I/O thread unless --sync-storage is given
     // (docs/storage-off-event-loop-design.md).
     std::optional<bool> asyncStorage;
-    bool asyncCompaction = false;
+    // Checkpoints publish in the background with asynchronous storage
+    // unless --sync-compaction is given (docs/large-snapshot-design.md).
+    std::optional<bool> asyncCompaction;
     bool idempotent = false;
     std::string peerConfig;
     std::string membershipFile;
@@ -815,8 +817,12 @@ int main(int argc, char** argv) {
                 std::cerr << "--async-storage and --sync-storage are exclusive\n"; return 1;
             }
             asyncStorage = async;
-        } else if (!strcmp(argv[i], "--async-compaction")) {
-            asyncCompaction = true;
+        } else if (!strcmp(argv[i], "--async-compaction") || !strcmp(argv[i], "--sync-compaction")) {
+            const bool async = !strcmp(argv[i], "--async-compaction");
+            if (asyncCompaction && *asyncCompaction != async) {
+                std::cerr << "--async-compaction and --sync-compaction are exclusive\n"; return 1;
+            }
+            asyncCompaction = async;
         } else if (!strcmp(argv[i], "--idempotent")) {
             idempotent = true;
         } else if (!strcmp(argv[i], "--client-state")) {
@@ -905,8 +911,12 @@ int main(int argc, char** argv) {
         std::cerr << (*asyncStorage ? "--async-storage" : "--sync-storage")
                   << " requires --server --durable\n"; return 1;
     }
-    if (asyncCompaction && (!server || !durable || !asyncStorage.value_or(true))) {
-        std::cerr << "--async-compaction requires --server --durable without --sync-storage\n"; return 1;
+    if (asyncCompaction && (!server || !durable)) {
+        std::cerr << (*asyncCompaction ? "--async-compaction" : "--sync-compaction")
+                  << " requires --server --durable\n"; return 1;
+    }
+    if (asyncCompaction.value_or(false) && !asyncStorage.value_or(true)) {
+        std::cerr << "--async-compaction requires asynchronous storage (not --sync-storage)\n"; return 1;
     }
     if (!membershipFile.empty() && (!server || !durable)) {
         std::cerr << "--membership-file requires --server --durable\n"; return 1;
@@ -1036,7 +1046,7 @@ int main(int argc, char** argv) {
             if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
                 TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
                     .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
-                    .AsyncCompaction = asyncCompaction});
+                    .AsyncCompaction = asyncStorage.value_or(true) && asyncCompaction.value_or(true)});
             else state = std::make_shared<TDiskState>("state", myHost.Id);
         }
         // A server that was down while a voter was removed may restart with a

@@ -3,7 +3,9 @@
 `tools/faults/kv_linearizability.py` complements the [Maelstrom
 checks](maelstrom.md) with real processes: five durable `kv` servers on
 localhost (`--durable --snapshots 50 --election-timeout-ms 300`, publishing on an
-I/O thread unless the harness's `--sync-storage` is given), ten concurrent
+I/O thread unless the harness's `--sync-storage` is given, and then writing
+each checkpoint's snapshot files in the background unless `--sync-compaction`
+is given), ten concurrent
 clients, and a nemesis that
 
 - kills one or two servers with SIGKILL and restarts them from disk,
@@ -461,6 +463,16 @@ change 2200001 failed: compaction stalled at 124 MiB with n3 down. Once kv expor
 thread of its own, the same seeds also passed with `--election-timeout-ms
 300`. Seed 2100001 then reached term 16, against 9 without
 `--large-image`: the capture still holds Raft.
+
+Since 2026-12-04, kv publishes checkpoints in the background by default
+with asynchronous storage: `TDurableState::TOptions::AsyncCompaction`
+(docs/large-snapshot-design.md). `--sync-compaction` restores the
+synchronous install. The nightly power-loss entry
+`large-image-sync-compaction` keeps that path covered. With a 300 MiB
+image, a checkpoint's install drops off the Raft worker: 0 ms against
+0.5-1.8 s under LazyFS. Writes of 1 s or more within 2 s of a checkpoint
+fall from 52 of 629 to 6 of 382 (`--latency`, which reports write latency
+near checkpoints and elsewhere).
 
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks
