@@ -801,6 +801,8 @@ public:
         return now >= since && now - since < KnownPeerProbeMemory;
     }
     static constexpr auto KnownPeerProbeMemory = std::chrono::seconds(60);
+    // When the current outbound connection completed (DoConnect).
+    std::chrono::steady_clock::time_point GetConnectedAt() const { return ConnectedAt; }
     static long long MonotonicMs(std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now()) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
     }
@@ -1004,6 +1006,7 @@ private:
     // legacy-fallback connection began, on the host's monotonic clock, which
     // the peers' logs share.
     std::chrono::steady_clock::time_point ProbeSentAt{};
+    std::chrono::steady_clock::time_point ConnectedAt{};
     std::chrono::steady_clock::time_point LegacyFallbackSince{};
     uint64_t TimedOutCapabilityGeneration = 0;
     std::atomic<uint64_t> PeerFeatures = 0;

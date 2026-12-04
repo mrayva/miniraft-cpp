@@ -393,6 +393,7 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
                 }
             }
             std::cout << "Connected " << Name << "\n";
+            ConnectedAt = std::chrono::steady_clock::now();
             Connected = true;
         } catch (const std::exception& ex) {
             if (CapabilityNegotiating) FailCapabilityNegotiation(ConnectionGeneration);

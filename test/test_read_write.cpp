@@ -1,4 +1,6 @@
 #include <chrono>
+#include <cstring>
+#include <csignal>
 #include <atomic>
 #include <condition_variable>
 #include <coroutine>
@@ -25,6 +27,8 @@
 #include <coroio/all.hpp>
 #ifdef __linux__
 #include <sys/resource.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../coroio/tests/server.crt"
@@ -440,6 +444,123 @@ void test_server_tick_task_survives_a_failed_tick(void**) {
     assert_true(stopped);
     assert_true(commits >= 2);
 }
+
+#ifdef __linux__
+// A peer's response reader reads a replacement connection as soon as it is up
+// when the failed connection was long-lived: its capability probe reply is
+// processed within milliseconds, not after the reader's one-second backoff.
+// A connection that fails within a second still costs the full second, so a
+// peer that accepts and closes cannot make the reader spin.
+void test_reader_reads_a_replacement_connection_at_once(void**) {
+    using namespace std::chrono_literals;
+    const auto previousPipe = ::signal(SIGPIPE, SIG_IGN);
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+    listener.Bind();
+    listener.Listen();
+
+    // Peer 2 is played by hand: a non-blocking listener that answers each
+    // capability probe and ignores every other frame.
+    const int peerListener = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    assert_true(peerListener >= 0);
+    sockaddr_in peerAddress{};
+    peerAddress.sin_family = AF_INET;
+    peerAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert_int_equal(::bind(peerListener, reinterpret_cast<sockaddr*>(&peerAddress), sizeof(peerAddress)), 0);
+    assert_int_equal(::listen(peerListener, 8), 0);
+    socklen_t peerAddressSize = sizeof(peerAddress);
+    assert_int_equal(::getsockname(peerListener, reinterpret_cast<sockaddr*>(&peerAddress), &peerAddressSize), 0);
+
+    auto timeSource = std::make_shared<TTimeSource>();
+    auto peer = std::make_shared<TNode<NNet::TSocket>>(
+        [&loop](const NNet::TAddress& address) { return NNet::TSocket(address, loop.Poller()); },
+        "2", NNet::TAddress(reinterpret_cast<sockaddr*>(&peerAddress), peerAddressSize), timeSource);
+    TNodeDict nodes{{2, peer}};
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, nodes);
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
+        std::make_shared<TDummyRsm>(), nodes, timeSource);
+    server.Serve();
+
+    int connection = -1;
+    std::string received;
+    std::chrono::steady_clock::time_point answeredAt{};
+    const auto step = [&] {
+        loop.Step();
+        if (connection < 0) {
+            connection = ::accept4(peerListener, nullptr, nullptr, SOCK_NONBLOCK);
+            received.clear();
+        }
+        if (connection < 0) return;
+        char buffer[4096];
+        ssize_t bytes;
+        while ((bytes = ::read(connection, buffer, sizeof(buffer))) > 0) received.append(buffer, size_t(bytes));
+        while (received.size() >= sizeof(TMessage)) {
+            TMessage header;
+            memcpy(&header, received.data(), sizeof(header));
+            if (received.size() < header.Len) break;
+            if (header.Type == uint32_t(EMessageType::PEER_CAPABILITIES_REQUEST)) {
+                TPeerCapabilitiesRequest request;
+                memcpy(&request, received.data(), sizeof(request));
+                auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
+                response->Features = request.Features & (TPeerCapabilitiesRequest::ExtendedForwarding |
+                    TPeerCapabilitiesRequest::SessionizedForwarding |
+                    TPeerCapabilitiesRequest::SnapshotTransferManifest);
+                response->ConnectionId = request.ConnectionId;
+                assert_int_equal(::write(connection, response.Mes, response->Len), ssize_t(response->Len));
+                answeredAt = std::chrono::steady_clock::now();
+            }
+            received.erase(0, header.Len);
+        }
+    };
+    const auto negotiated = [&](uint64_t after) {
+        return peer->IsConnected() && !peer->IsCapabilityNegotiating() &&
+            peer->GetConnectionGeneration() > after && peer->SupportsSnapshotTransferManifest();
+    };
+    // Runs until a connection newer than `after` has negotiated; returns how
+    // long after the fake peer's answer that took.
+    const auto negotiateAfter = [&](uint64_t after) {
+        answeredAt = {};
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!negotiated(after) && std::chrono::steady_clock::now() < deadline) step();
+        assert_true(negotiated(after));
+        assert_true(answeredAt != std::chrono::steady_clock::time_point{});
+        return std::chrono::steady_clock::now() - answeredAt;
+    };
+    const auto resetConnection = [&] {
+        linger reset{1, 0};
+        assert_int_equal(::setsockopt(connection, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+        ::close(connection);
+        connection = -1;
+    };
+
+    negotiateAfter(0);
+    // A long-lived connection fails: the replacement's reply is read at once.
+    const auto longLived = peer->GetConnectionGeneration();
+    const auto hold = std::chrono::steady_clock::now() + 1200ms;
+    while (std::chrono::steady_clock::now() < hold) step();
+    resetConnection();
+    const auto afterLongLived = negotiateAfter(longLived);
+
+    // The replacement fails at once: the reader waits out its second.
+    const auto shortLived = peer->GetConnectionGeneration();
+    resetConnection();
+    const auto afterShortLived = negotiateAfter(shortLived);
+
+    bool stopped = false;
+    StopServerAndMark(server, stopped);
+    const auto stopDeadline = std::chrono::steady_clock::now() + 3s;
+    while (!stopped && std::chrono::steady_clock::now() < stopDeadline) step();
+    if (connection >= 0) ::close(connection);
+    ::close(peerListener);
+    ::signal(SIGPIPE, previousPipe);
+    // Checked once the server has stopped, so a failure cannot leave it
+    // running into the next test.
+    assert_true(stopped);
+    assert_true(afterLongLived < 100ms);
+    assert_true(afterShortLived >= 800ms);
+}
+#endif
 
 #ifdef __linux__
 // accept() can fail transiently, for example when descriptors run out. The
@@ -2470,6 +2591,7 @@ int main() {
         cmocka_unit_test(test_server_stops_with_pipelined_requests_queued),
 #endif
 #ifdef __linux__
+        cmocka_unit_test(test_reader_reads_a_replacement_connection_at_once),
         cmocka_unit_test(test_server_keeps_accepting_after_accept_failure),
         cmocka_unit_test(test_server_grants_snapshot_capabilities_only_when_supported),
 #endif

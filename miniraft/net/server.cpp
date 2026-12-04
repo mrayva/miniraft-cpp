@@ -508,6 +508,7 @@ NNet::TVoidTask TRaftServer<TSocket>::OutboundServe(std::shared_ptr<TNode<TSocke
         bool error = false;
         const bool wasConnected = node->IsConnected();
         const auto generation = node->GetConnectionGeneration();
+        const auto connectedAt = node->GetConnectedAt();
         try {
             if (!node->IsConnected()) {
                 throw std::runtime_error("Not connected");
@@ -561,7 +562,22 @@ NNet::TVoidTask TRaftServer<TSocket>::OutboundServe(std::shared_ptr<TNode<TSocke
             } catch (const std::exception& ex) {
                 std::cerr << "Peer reconnect: " << ex.what() << "\n";
             }
-            co_await Poller.Sleep(std::chrono::milliseconds(1000));
+            // Wait up to a second, but read the next connection as soon as it
+            // is up when this one lasted at least that long: its capability
+            // probe reply would otherwise wait unread. A connection that
+            // failed sooner (a proxy that accepts and closes for a down
+            // server) waits the full second, so failures cannot spin.
+            const auto now = std::chrono::steady_clock::now();
+            const auto retryAt = now + std::chrono::milliseconds(1000);
+            const bool wakeOnReconnect = !wasConnected ||
+                now - connectedAt >= std::chrono::milliseconds(1000);
+            if (!wakeOnReconnect) {
+                co_await Poller.Sleep(std::chrono::milliseconds(1000));
+            } else {
+                while (!node->IsRetired() && std::chrono::steady_clock::now() < retryAt &&
+                        !(node->IsConnected() && (!wasConnected || node->GetConnectionGeneration() != generation)))
+                    co_await Poller.Sleep(std::chrono::milliseconds(10));
+            }
             try {
                 if (!node->IsRetired()) DrainNodes();
             } catch (const std::exception& ex) {
