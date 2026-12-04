@@ -57,10 +57,11 @@ reports the InstallSnapshot traffic the proxies forwarded.
 --large-image MIB runs the servers in large-image mode (1 GiB limit, a staging
 directory each, compaction every 1000 entries) and, before the workload,
 writes MIB of 60 KB filler values to distinct keys outside the checked
-history; n3 is down for all but the first 63 MiB, which let the leader mint
-a compaction certificate holding n3's large limit. Servers use a 3 s election
+history; n3 (n4 if n3 leads after the warm-up) is down for all but the first
+63 MiB, which let the leader mint a compaction certificate holding its large
+limit. Servers use a 3 s election
 timeout in this mode, since a large compaction blocks the Raft worker for
-seconds. n3 then restarts and must catch up from a snapshot
+seconds. That server then restarts and must catch up from a snapshot
 image of about MIB over the proxies; the run fails if no complete transfer
 of an image above 256 MiB is seen within 300 s. MIB must exceed 256.
 
@@ -1323,19 +1324,26 @@ async def run(args):
         cluster.check_faketime()
     large_transfer_seconds = None
     if args.large_image:
-        # n3 misses most of the preload; the leader compacts past it
-        # meanwhile, so it must catch up from the large image. While n3 is
-        # down the leader compacts on a compaction certificate, which holds
-        # each voter's limit when it was minted: the first one, minted at
-        # startup, can hold n3's 128 MiB limit from before its connection
-        # negotiated manifests. So first write 1100 values with every server
-        # up: the leader compacts at 1000 and mints a certificate with n3's
-        # large-image limit.
+        # A lagging server (n3, or n4 when n3 leads) misses most of the
+        # preload; the leader compacts past it meanwhile, so it must catch up
+        # from the large image. While it is down the leader compacts on a
+        # compaction certificate, which holds each voter's limit when it was
+        # minted: the first one, minted at startup, can hold its 128 MiB
+        # limit from before its connection negotiated manifests. So first
+        # write 1100 values with every server up: the leader compacts at 1000
+        # and mints a certificate with its large-image limit.
         began = time.monotonic()
         warmup = 1100 * 60000
         await preload(cluster, warmup, log)
         await asyncio.sleep(3)  # The new certificate commits.
-        cluster.kill(3)
+        # The lagging server is n3 unless n3 leads: killing the leader would
+        # add an election and a new leader's first certificate to the
+        # catch-up, which is not what this mode measures.
+        leader = cluster.leader()
+        lagger = 3 if leader != 3 else next(i for i in (4, 5, 2, 1) if i in cluster.ports)
+        if lagger != 3:
+            log(f"n3 leads after the warm-up; n{lagger} lags instead")
+        cluster.kill(lagger)
         loaded = warmup + await preload(cluster, args.large_image * 2**20 - warmup, log, first_key=1100)
         # n3 receives the leader's newest snapshot, whose size depends on
         # when the 1000-entry compactions ran. Keep writing until the
@@ -1349,18 +1357,18 @@ async def run(args):
             next_key += 200
             await asyncio.sleep(1.5)  # kv checks for compaction every second.
         log(f"preload: {loaded / 2**20:.0f} MiB in {time.monotonic() - began:.1f} s, "
-            f"n3 down after the first {warmup / 2**20:.0f} MiB; "
+            f"n{lagger} down after the first {warmup / 2**20:.0f} MiB; "
             f"leader snapshot {snapshot / 2**20:.1f} MiB")
         began = time.monotonic()
         # Other followers may have received large images during the preload;
-        # count only transfers to n3 from here on.
-        before = LARGE_COMPLETED_TO.get(cluster.ports[3], 0)
-        cluster.start(3)
-        while LARGE_COMPLETED_TO.get(cluster.ports[3], 0) == before and time.monotonic() - began < 300:
+        # count only transfers to the lagging server from here on.
+        before = LARGE_COMPLETED_TO.get(cluster.ports[lagger], 0)
+        cluster.start(lagger)
+        while LARGE_COMPLETED_TO.get(cluster.ports[lagger], 0) == before and time.monotonic() - began < 300:
             await asyncio.sleep(0.5)
-        if LARGE_COMPLETED_TO.get(cluster.ports[3], 0) > before:
+        if LARGE_COMPLETED_TO.get(cluster.ports[lagger], 0) > before:
             large_transfer_seconds = time.monotonic() - began
-            log(f"large image: n3 received an image of about {snapshot / 2**20:.1f} MiB "
+            log(f"large image: n{lagger} received an image of about {snapshot / 2**20:.1f} MiB "
                 f"in {large_transfer_seconds:.1f} s after restarting")
         else:
             log(f"large image: no complete transfer above 256 MiB within 300 s "
