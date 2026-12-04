@@ -205,7 +205,8 @@ jobs:
         # 2 GiB cache per server, about 10 GiB of the runner's 16 GiB.
         # large-image-sync-compaction (once per night) is the same with
         # checkpoints published synchronously, as before background
-        # compaction became the default.
+        # compaction became the default. Both large-image entries report
+        # write latency around checkpoints (--latency).
         storage: [async, sync, large-snapshot, large-image, large-image-sync-compaction]
         exclude:
           - storage: sync
@@ -235,10 +236,10 @@ jobs:
             flags: --value-bytes 60000
             offset: 35000
           - storage: large-image
-            flags: --large-image 300
+            flags: --large-image 300 --latency
             offset: 45000
           - storage: large-image-sync-compaction
-            flags: --large-image 300 --sync-compaction
+            flags: --large-image 300 --sync-compaction --latency
             offset: 55000
     env:
       LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977

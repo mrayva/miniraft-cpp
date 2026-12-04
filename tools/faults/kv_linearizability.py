@@ -1697,6 +1697,22 @@ async def run(args):
     ok = not bad and not cluster.crashes and not sanitizer and not checkpoint_failures and \
         membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
+    # Checkpoint costs from every server log, so a passing run's own output
+    # carries them (CI keeps server logs only when a job fails).
+    worker, install, background = [], [], []
+    for i in sorted(cluster.ports):
+        text = open(os.path.join(workdir, f"n{i}", "server.log"), errors="replace").read()
+        for total, spent in re.findall(r"Raft worker (\d+) ms \(.*?install (\d+)\)", text):
+            worker.append(int(total))
+            install.append(int(spent))
+        background += [int(m) for m in re.findall(r"published in the background after (\d+) ms", text)]
+    if worker:
+        def spread(values):
+            values = sorted(values)
+            return f"median {values[len(values) // 2]} ms, max {values[-1]} ms"
+        log(f"checkpoints: {len(worker)}, Raft worker {spread(worker)}, install {spread(install)}; "
+            f"{len(background)} still unpublished when their export finished" +
+            (f" (published {spread(background)} after export began)" if background else ""))
     if args.latency:
         # kv logs when each compaction began, on the monotonic clock this
         # process shares: a write called within 2 s of one counts as near it.

@@ -474,6 +474,13 @@ image, a checkpoint's install drops off the Raft worker: 0 ms against
 fall from 52 of 629 to 6 of 382 (`--latency`, which reports write latency
 near checkpoints and elsewhere).
 
+Every run that checkpoints ends with a summary of the checkpoints in its
+server logs. It gives the count, the median and maximum Raft worker and
+install times, and how many checkpoints were still unpublished when their
+export finished. CI uploads server logs only when a job fails, so this line
+carries the numbers for a passing run. Both nightly large-image entries also
+pass `--latency`.
+
 Every run reports the InstallSnapshot traffic its proxies forwarded: manifest
 ranges, how many of them were windowed, legacy chunks and bytes. Legacy chunks
 are transfers that started on a connection in legacy fallback. After a failed
