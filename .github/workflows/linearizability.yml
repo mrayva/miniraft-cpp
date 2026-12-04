@@ -203,7 +203,9 @@ jobs:
         # night) runs large-image mode with a 300 MiB snapshot: restarts
         # recover MRFTD010 stores from adopted payload files. LazyFS gets a
         # 2 GiB cache per server, about 10 GiB of the runner's 16 GiB.
-        storage: [async, sync, large-snapshot, large-image]
+        # large-image-async-compaction (once per night) is the same with
+        # checkpoint snapshot files written in the background.
+        storage: [async, sync, large-snapshot, large-image, large-image-async-compaction]
         exclude:
           - storage: sync
             repeat: 2
@@ -216,6 +218,10 @@ jobs:
           - storage: large-image
             repeat: 2
           - storage: large-image
+            repeat: 3
+          - storage: large-image-async-compaction
+            repeat: 2
+          - storage: large-image-async-compaction
             repeat: 3
         include:
           - storage: async
@@ -230,6 +236,9 @@ jobs:
           - storage: large-image
             flags: --large-image 300
             offset: 45000
+          - storage: large-image-async-compaction
+            flags: --large-image 300 --async-compaction
+            offset: 55000
     env:
       LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
     steps:
