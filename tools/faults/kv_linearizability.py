@@ -407,7 +407,7 @@ fifo_path="{fifo}"
 [cache]
 apply_eviction=false
 [cache.simple]
-custom_size="{"2048mb" if self.large_image else "512mb"}"
+custom_size="{"1024mb" if self.large_image else "512mb"}"
 blocks_per_page=1
 [filesystem]
 log_all_operations=false

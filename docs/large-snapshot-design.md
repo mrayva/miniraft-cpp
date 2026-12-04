@@ -1212,7 +1212,7 @@ reports it.
 - **Nightly power-loss entry.** The `kv-faults-power-loss` matrix gains a
   `large-image` entry (`--large-image 300`, seed offset 45000, once per
   night). Five 2 GiB LazyFS caches take about 10 GiB of the runner's
-  16 GiB.
+  16 GiB. (Reduced to 1 GiB on 2026-12-04; see below.)
 - **Startup check of the staging directory.** kv and sql check
   `--snapshot-staging-dir` at startup with
   `TRaft::TLogLimits::SnapshotStagingDirectoryProblem`: it must exist, be a
@@ -1630,6 +1630,31 @@ had n3 leading after the warm-up, so n4 lagged.
   available memory and highest swap use during the run. LazyFS keeps
   unsynced data in a 2 GiB cache per server, and asynchronous publication
   leaves more data unsynced at once.
+
+**CI, 2026-12-04 (run 47366324304, commit 10f7c4b):** both entries pass.
+n3 led after the warm-up in both, so n4 lagged.
+
+| Entry | Capture median / max | Install median / max | Lowest available memory | Most swap used |
+| --- | --- | --- | --- | --- |
+| `large-image-sync-compaction` | 526 / 1,738 ms | 1,623 / 9,749 ms | 1,396 MiB | 3,072 MiB |
+| `large-image` (async) | 1,825 / 5,392 ms | 0 / 1 ms | 197 MiB | 0 MiB |
+
+- **Both runners were out of memory headroom.** The asynchronous one got
+  down to 197 MiB available, apparently without swap. The synchronous one
+  kept 1.4 GiB free by swapping 3 GiB.
+- **The LazyFS caches are the bulk of it.** Without eviction
+  (`apply_eviction=false`), each cache fills to its cap. Locally, with
+  seed 45541, the five LazyFS processes peaked at about 12 GiB of RSS in
+  both modes, and the kv servers at 3.3-4.0 GiB. That is the whole of a
+  16 GiB runner.
+- **So the slow capture is memory pressure, not the asynchronous design.**
+  The staging file that capture writes is off the LazyFS mount, but it
+  competes for the page cache with everything else on the runner.
+- **Fix: a 1 GiB cache per server in large-image mode.** Peak LazyFS RSS
+  halves to about 6.3 GiB in both modes. Seeds 45541 (asynchronous and
+  `--sync-compaction`), 2100001 and 2150001 pass, each lagging server
+  catching up in 2.0-3.0 s. Local capture times are unchanged, at
+  186-191 ms median.
 
 Library default: off. kv turns it on with asynchronous storage, and the
 nightly `large-image-sync-compaction` entry keeps the synchronous path
