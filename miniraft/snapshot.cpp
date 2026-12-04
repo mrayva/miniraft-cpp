@@ -505,15 +505,28 @@ private:
 
 // A retainable application source that capture kept in memory rather than
 // staging (ISnapshotSourceRetainable).
-// The CRC-32 is computed once, on first use (encoding the snapshot), and
-// remembered, so a durable store can verify its payload copy against it.
+// The CRC-32 is remembered once known: recorded by the durable store that
+// copied the payload, or computed on first use.
 class THeldApplicationSnapshotSource final : public TApplicationSnapshotSource,
         public ISnapshotDataHeldCapture, public ISnapshotDataChecksum {
 public:
     using TApplicationSnapshotSource::TApplicationSnapshotSource;
 
+    std::optional<uint32_t> KnownPayloadChecksum() const override {
+        std::lock_guard lock(ChecksumMutex);
+        return Checksum;
+    }
+
+    void RecordPayloadChecksum(uint32_t checksum) const override {
+        std::lock_guard lock(ChecksumMutex);
+        if (Checksum && *Checksum != checksum)
+            throw std::runtime_error("Held snapshot payload changed its checksum");
+        Checksum = checksum;
+    }
+
     uint32_t PayloadChecksum() const override {
-        std::call_once(ChecksumOnce, [this] {
+        if (const auto known = KnownPayloadChecksum()) return *known;
+        const auto computed = [this] {
             NSnapshotCodec::TChecksum checksum;
             std::vector<char> buffer(size_t(1) << 20);
             for (uint64_t offset = 0; offset < Size();) {
@@ -529,14 +542,15 @@ public:
                 checksum.Update(reinterpret_cast<const uint8_t*>(buffer.data()), count);
                 offset += count;
             }
-            Checksum = checksum.Finish();
-        });
-        return Checksum;
+            return checksum.Finish();
+        }();
+        RecordPayloadChecksum(computed);
+        return computed;
     }
 
 private:
-    mutable std::once_flag ChecksumOnce;
-    mutable uint32_t Checksum = 0;
+    mutable std::mutex ChecksumMutex;
+    mutable std::optional<uint32_t> Checksum;
 };
 
 class TSnapshotCaptureFile final : public TSnapshotDataSource, public ISnapshotDataHeapUsage,

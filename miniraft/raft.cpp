@@ -5011,7 +5011,15 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
         LogLimits.SnapshotStagingDirectory, LocalSnapshotImageLimit());
     lap(timings.Capture);
     auto snapshot = std::make_shared<const TSnapshot>(std::move(captured));
-    const auto encoding = EncodeLocalSnapshot(snapshot);
+    // A capture held in memory has no checksum yet: durable storage computes
+    // it as it writes the payload, off this worker with asynchronous
+    // compaction. Its size does not depend on the checksum, so a placeholder
+    // serves the limit check, and a transfer encodes the image when it starts.
+    const auto* held = dynamic_cast<const ISnapshotDataHeldCapture*>(snapshot->DataSource.get());
+    const bool deferChecksum = held && !held->KnownPayloadChecksum();
+    const auto encoding = deferChecksum
+        ? PrepareSnapshotEncoding(*snapshot, TSnapshot::MaxConfigurationTransitions, true, 0)
+        : EncodeLocalSnapshot(snapshot);
     lap(timings.Encode);
     // A wait, not an error: voters' limits rise again once they reconnect and
     // renegotiate (a peer briefly without manifest support certifies only
@@ -5062,12 +5070,13 @@ std::shared_ptr<const TSnapshot> TRaft::CompactShared() {
     // otherwise-retained metadata for the old local snapshot, and keep the
     // default encoding just computed so a transfer can start without
     // reading the image again.
-    EncodedSnapshot = encoding;
+    if (deferChecksum) EncodedSnapshot.reset();
+    else EncodedSnapshot = encoding;
     EncodedSnapshotExtendedHistory.reset();
     EncodedSnapshotLegacyHistory.reset();
     EncodedSnapshotLineage.reset();
     EncodedSnapshotBaseFormat.reset();
-    EncodedSnapshotIndex = snapshot->Index;
+    EncodedSnapshotIndex = deferChecksum ? 0 : snapshot->Index;
     EncodedSnapshotExtendedHistoryIndex = 0;
     EncodedSnapshotLegacyHistoryIndex = 0;
     EncodedSnapshotLineageIndex = 0;

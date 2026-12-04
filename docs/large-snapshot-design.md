@@ -1765,6 +1765,22 @@ the image in memory instead:
   kv keeps captures in memory only with asynchronous compaction. Its Raft
   worker median is 37 times the asynchronous entry's.
 
+**The checksum leaves the worker too (2026-12-04).** The worker's
+remaining 0.1 s was the payload CRC, computed to encode the snapshot. A
+held capture now defers it:
+- **Compaction** sizes the encoding with a placeholder checksum. The size
+  does not depend on it. It caches no transfer encoding, so a transfer
+  that starts before the payload is written encodes the image then, and
+  computes the checksum on the worker only in that case.
+- **The writer thread** computes the CRC as it copies the payload and
+  records it in the pending publication's manifest fields and on the
+  source (`ISnapshotDataHeldCapture::RecordPayloadChecksum`). If a
+  transfer computed it first, the copy must match.
+- **Synchronous compaction** still computes it when the publication is
+  prepared, on the worker.
+- **Locally,** the Raft worker's median per checkpoint fell from about
+  100 ms to 1 ms, max 4 ms under LazyFS power loss.
+
 The design as decided before the code:
 
 **Goal.** In asynchronous mode, a local compaction should cost the Raft

@@ -60,10 +60,17 @@ struct ISnapshotDataFile {
 // Marks a captured payload that capture kept in memory, under a heap
 // reservation, instead of writing it to a staging file
 // (ISnapshotSourceRetainable). Its checksum is not known in advance. A durable
-// store adopting payloads writes it to a payload file of its own and then
-// reads the snapshot from that file, which releases the memory.
+// store adopting payloads writes it to a payload file of its own, off the Raft
+// worker with asynchronous compaction, computing the checksum as it copies,
+// and then reads the snapshot from that file, which releases the memory.
+// ISnapshotDataChecksum::PayloadChecksum() reads the whole source unless the
+// checksum is already known.
 struct ISnapshotDataHeldCapture {
     virtual ~ISnapshotDataHeldCapture() = default;
+    virtual std::optional<uint32_t> KnownPayloadChecksum() const = 0;
+    // A checksum computed by whoever read the whole source. The first one
+    // recorded stands; a different later one throws.
+    virtual void RecordPayloadChecksum(uint32_t checksum) const = 0;
 };
 
 // Application-owned immutable snapshot object. The ID is opaque to Raft and

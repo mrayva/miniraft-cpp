@@ -256,7 +256,7 @@ private:
         std::optional<TApplicationSnapshotGenerationReference> generation,
         std::optional<TSnapshotCompactionCertificate> certificate);
     void BeginSnapshotTimings(const TPublication& publication) const;
-    void WriteSnapshotPayload(const TPublication& publication) const;
+    void WriteSnapshotPayload(TPublication& publication) const;
     void ServeHeldCaptureFromPayloadFile(const TPublication& files);
     void ApplyPublication(const TPublication& publication);
     // ApplyPublication's two halves: the published counters, which advance as

@@ -1854,18 +1854,26 @@ void test_retainable_source_under_budget_skips_staging(void**) {
         auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{},
             std::vector<uint32_t>{}, limits);
         TRequestProcessor processor(raft, app, {});
+        std::shared_ptr<const TSnapshotDataSource> heldSource;
         {
             const auto snapshot = raft->CompactShared();
             assert_true(bool(snapshot->DataSource));
-            assert_true(snapshot->MaterializeData() == std::string(40, 's'));
-            assert_non_null(dynamic_cast<const ISnapshotDataHeldCapture*>(snapshot->DataSource.get()));
+            heldSource = snapshot->DataSource;
         }
+        const auto* held = dynamic_cast<const ISnapshotDataHeldCapture*>(heldSource.get());
+        assert_non_null(held);
+        // Compaction left the checksum to the payload writer.
+        assert_false(held->KnownPayloadChecksum().has_value());
         assert_true(std::filesystem::is_empty(directory / "staging"));
         assert_int_equal(stagingBudget->UsedBytes(), 0);
         assert_int_equal(heapBudget->UsedBytes(), 40);
         assert_true(state->HasPendingCompaction());
 
         assert_true(state->ExecutePendingCompactionFiles());
+        TSnapshot expected;
+        expected.Data = std::string(40, 's');
+        assert_true(held->KnownPayloadChecksum() == SnapshotPayloadChecksum(expected));
+        heldSource.reset();
         state->Append(NewHoldedMessage<TLogEntry>());
         while (state->ExecuteQueuedPublication()) { }
         assert_false(state->HasPendingCompaction());

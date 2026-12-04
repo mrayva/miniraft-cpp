@@ -1353,11 +1353,11 @@ TDurableState::TPublication TDurableState::PreparePublication() const
 // and its checksum computed as it was. A source on another filesystem, or
 // TOptions::CopySnapshotPayload, is copied, and the copy is checked against
 // that checksum.
-void TDurableState::WriteSnapshotPayload(const TPublication& publication) const
+void TDurableState::WriteSnapshotPayload(TPublication& publication) const
 {
     const auto& source = *publication.PayloadSource;
     const auto* file = dynamic_cast<const ISnapshotDataFile*>(&source);
-    const bool held = dynamic_cast<const ISnapshotDataHeldCapture*>(&source);
+    const auto* held = dynamic_cast<const ISnapshotDataHeldCapture*>(&source);
     if ((!file && !held) || source.Size() != publication.PayloadBytes)
         throw std::logic_error("Snapshot payload source changed before publication");
     const auto temp = publication.PayloadFile + ".tmp";
@@ -1390,8 +1390,14 @@ void TDurableState::WriteSnapshotPayload(const TPublication& publication) const
             WriteAll(copy.Value, chunk.data(), count);
             offset += count;
         }
-        if (checksum.Finish() != publication.PayloadChecksum)
+        const auto copiedChecksum = checksum.Finish();
+        if (held) {
+            // Known if a transfer computed it first; then the copy must match.
+            held->RecordPayloadChecksum(copiedChecksum);
+            publication.PayloadChecksum = copiedChecksum;
+        } else if (copiedChecksum != publication.PayloadChecksum) {
             throw std::runtime_error("Snapshot payload does not match its checksum");
+        }
         Sync(copy.Value);
     }
     struct stat info;
@@ -1919,7 +1925,8 @@ void TDurableState::InstallLocalCompaction(std::shared_ptr<const TSnapshot> save
         files.PayloadSource = source;
         files.PayloadFile = PayloadNameFor(Impl->File, files.SnapshotFile);
         files.PayloadBytes = source->Size();
-        files.PayloadChecksum = payloadChecksum->PayloadChecksum();
+        // A held capture's checksum is computed as the writer thread copies it.
+        if (!held) files.PayloadChecksum = payloadChecksum->PayloadChecksum();
         files.Snapshot = std::make_shared<const TSnapshot>(SnapshotMetadataOnly(*saved));
     }
     pending->Files = std::move(files);
