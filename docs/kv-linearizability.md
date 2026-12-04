@@ -479,7 +479,9 @@ server logs. It gives the count, the median and maximum Raft worker and
 install times, and how many checkpoints were still unpublished when their
 export finished. CI uploads server logs only when a job fails, so this line
 carries the numbers for a passing run. Both nightly large-image entries also
-pass `--latency`.
+pass `--latency`. In large-image mode a second line repeats the Raft worker and
+capture times for checkpoints of images above 256 MiB alone: on CI the preload
+is slow enough that most checkpoints are of smaller images.
 
 With asynchronous compaction, large-image servers keep a checkpoint image in
 memory, under a heap budget of one image, until its payload file is written.

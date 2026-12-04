@@ -1769,13 +1769,19 @@ async def run(args):
     # Checkpoint costs from every server log, so a passing run's own output
     # carries them (CI keeps server logs only when a job fails).
     worker, capture, install, background = [], [], [], []
+    # Checkpoints of images above 256 MiB, apart: in large-image mode the
+    # preload's smaller ones can outnumber them (on CI's slower disk, most).
+    large_worker, large_capture = [], []
     for i in sorted(cluster.ports):
         text = open(os.path.join(workdir, f"n{i}", "server.log"), errors="replace").read()
-        for total, captured, spent in re.findall(
-                r"Raft worker (\d+) ms \(.*?capture (\d+),.*?install (\d+)\)", text):
+        for size, total, captured, spent in re.findall(
+                r"Checkpoint \d+: (\d+) MiB, Raft worker (\d+) ms \(.*?capture (\d+),.*?install (\d+)\)", text):
             worker.append(int(total))
             capture.append(int(captured))
             install.append(int(spent))
+            if int(size) > 256:
+                large_worker.append(int(total))
+                large_capture.append(int(captured))
         background += [int(m) for m in re.findall(r"published in the background after (\d+) ms", text)]
     if worker:
         def spread(values):
@@ -1785,6 +1791,10 @@ async def run(args):
             f"install {spread(install)}; "
             f"{len(background)} still unpublished when their export finished" +
             (f" (published {spread(background)} after export began)" if background else ""))
+        if cluster.large_image:
+            log(f"checkpoints above 256 MiB: {len(large_worker)}" + (
+                f", Raft worker {spread(large_worker)}, capture {spread(large_capture)}"
+                if large_worker else ""))
     if args.latency:
         # kv logs when each compaction began, on the monotonic clock this
         # process shares: a write called within 2 s of one counts as near it.
