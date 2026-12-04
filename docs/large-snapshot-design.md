@@ -1565,6 +1565,49 @@ checkpoint summary line:
   Dec 4 scheduled run, on 18a4e21 with seed 45511, passed with a 2.5 s
   transfer.
 
+**CI, 2026-12-04 (run 47354470906, commit 5e96f96):** the harness now
+stops n4 instead of n3 when n3 leads after the warm-up. Both entries hit
+that case.
+
+| Entry | Seed | Checkpoints | Raft worker median / max | Install median / max | Near-checkpoint writes of 1 s or more | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `large-image-sync-compaction` | 55531 | 23 | 1,933 / 16,551 ms | 1,061 / 3,893 ms | 11 of 747 | PASS (n4 caught up in 3.0 s) |
+| `large-image` (async) | 45531 | 22 | 3,513 / 9,432 ms | 0 / 1 ms | 0 of 60 | FAIL (liveness) |
+
+- **Leader loss was not the cause.** With the leader kept up, the
+  asynchronous run failed the same way again.
+- **What the logs show:** from n4's restart onward, the leader logged
+  "Snapshot at index 4342 is 260228342 bytes, more than peer 4 accepts
+  (134217728 bytes)". It also deferred its own checkpoints on "limit
+  134217728 from voter 4 (this term)". That limit is the legacy cap for a
+  connection without the manifest protocol, not n4's own limit. n4's links
+  churned with resets for minutes, and it caught up only after a new
+  leader was elected.
+- **Local reproduction:** freezing the harness's proxies for 70 s, so every
+  live peer link stalls past the 5 s capability-probe timeout, gives the
+  same signature and the same failure. Holding the lagging server down
+  for 70 s with links running does not: it caught up in 7.5 s.
+- **So the failure needs links to stall for more than 5 s.** After that,
+  the leader keeps a restarted peer on the legacy path for minutes. On CI
+  the stall source is not identified yet. Candidates:
+  - **kv's checkpoint loop:** it calls `WithSerializedRaft` on the poller
+    thread, which waits for the Raft worker. Asynchronous captures there
+    take 3-9 s.
+  - **LazyFS stalls,** which would pause a whole server.
+- **A restart crash, in `kv-faults (netem-large-snapshot, 2)`, seed
+  1950531.** n2 was killed and aborted on restart with "Snapshot is
+  outside the committed retained configuration history".
+  - **Cause:** kv exports a checkpoint to its own store before durable
+    storage switches to it in the background. After a crash, the store can
+    therefore be ahead of the commit index durable storage recovers.
+    Synchronously the switch came first, so under `--durable` kv never
+    restored from its store.
+  - **Fix:** kv now skips such a checkpoint at startup and rebuilds from
+    durable state.
+  - **Regression test:** `test/smoke_kv_checkpoints.py` rolls durable
+    state back behind a newer checkpoint store and checks that startup
+    skips the checkpoint.
+
 Library default: off. kv turns it on with asynchronous storage, and the
 nightly `large-image-sync-compaction` entry keeps the synchronous path
 covered.

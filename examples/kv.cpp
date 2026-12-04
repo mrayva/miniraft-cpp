@@ -1075,7 +1075,15 @@ int main(int argc, char** argv) {
         if (snapshotInterval) {
             snapshots = std::make_shared<TSnapshotStore>("state", myHost.Id);
             if (auto snapshot = snapshots->Load()) {
-                if (snapshot->Index > state->SnapshotIndex) {
+                // With background compaction a checkpoint is exported before
+                // durable storage switches to it, so after a crash it can be
+                // ahead of the commit index durable storage recovered. It is
+                // only a shortcut: skip it and rebuild from durable state.
+                const auto commitIndex = raft->GetVolatileState()->CommitIndex;
+                if (snapshot->Index > state->SnapshotIndex && snapshot->Index > commitIndex) {
+                    std::cerr << "Checkpoint " << snapshot->Index << " is ahead of the recovered commit index "
+                              << commitIndex << "; recovering from durable state instead\n";
+                } else if (snapshot->Index > state->SnapshotIndex) {
                     RestoreSnapshot(*snapshot, *raft, *rsm);
                     savedSnapshot = snapshot->Index;
                 }

@@ -1,6 +1,7 @@
 """Real CLI restart smoke test; deterministic fault schedules live in test_snapshots."""
 import pathlib
 import resource
+import shutil
 import socket
 import struct
 import subprocess
@@ -65,6 +66,80 @@ def snapshot_boundary(path):
     if not length:
         return 0
     return struct.unpack("<Q", data[length_offset + 16:length_offset + 24])[0]
+
+
+def checkpoint_ahead_of_durable_state(binary):
+    """A checkpoint is exported before durable storage switches to it in the
+    background, so after a crash the store can be ahead of the commit index
+    durable storage recovers. Roll durable state back behind a newer store:
+    startup must skip the checkpoint and serve durable state."""
+    with tempfile.TemporaryDirectory(prefix="miniraft-checkpoint-ahead-") as directory:
+        root = pathlib.Path(directory)
+        endpoint = port()
+        args = [binary, "--server", "--id", "1", "--node", f"127.0.0.1:{endpoint}:1", "--durable"]
+        process = None
+        with (root / "output.log").open("w+") as log:
+            def run(extra):
+                child = subprocess.Popen(args + extra, cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
+                end = time.monotonic() + 8
+                while time.monotonic() < end:
+                    assert child.poll() is None, "server exited during startup"
+                    try:
+                        sock = socket.create_connection(("127.0.0.1", endpoint), timeout=2)
+                        sock.settimeout(5)
+                        return child, sock
+                    except ConnectionRefusedError:
+                        time.sleep(0.02)
+                raise AssertionError("server did not listen")
+
+            def stop(child, sock):
+                sock.close()
+                child.terminate()
+                child.wait(timeout=5)
+
+            try:
+                process, sock = run([])
+                for key in range(5):
+                    request(sock, b"early%d" % key, b"durable")
+                stop(process, sock)
+                saved = root / "saved"
+                saved.mkdir()
+                for path in root.glob("state.durable.1*"):
+                    shutil.copy2(path, saved / path.name)
+                process, sock = run(["--snapshots", "1"])
+                for key in range(30):
+                    index, _ = request(sock, b"late%d" % key, b"checkpointed")
+                image = root / "state.snapshot.1"
+                end = time.monotonic() + 8
+                while time.monotonic() < end and not (
+                        image.exists() and struct.unpack("<Q", image.read_bytes()[8:16])[0] >= index):
+                    time.sleep(0.02)
+                exported = struct.unpack("<Q", image.read_bytes()[8:16])[0]
+                assert exported >= index, "checkpoint was not exported"
+                stop(process, sock)
+                for path in root.glob("state.durable.1*"):
+                    path.unlink()
+                for path in saved.iterdir():
+                    shutil.copy2(path, root / path.name)
+                process, sock = run(["--snapshots", "1"])
+                _, value = request(sock, b"early0")
+                assert value == b"durable", value
+                stop(process, sock)
+                log.flush()
+                log.seek(0)
+                output = log.read()
+                assert f"Checkpoint {exported} is ahead of the recovered commit index" in output, output
+                assert "ERROR: AddressSanitizer" not in output and "runtime error:" not in output, output
+                print("KV checkpoint CLI: a checkpoint ahead of durable state is skipped at startup")
+            except Exception:
+                log.flush()
+                log.seek(0)
+                print(log.read(), file=sys.stderr)
+                raise
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
 
 
 def main():
@@ -185,6 +260,7 @@ def main():
                 if process is not None and process.poll() is None:
                     process.kill()
                     process.wait(timeout=5)
+    checkpoint_ahead_of_durable_state(binary)
 
 
 if __name__ == "__main__":
