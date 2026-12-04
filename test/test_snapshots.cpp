@@ -259,6 +259,26 @@ void test_joint_snapshot_codec_roundtrip_and_corruption(void**) {
         Reject([&] { DecodeSnapshot(std::string_view(encoded).substr(0, i)); });
     }
 }
+void test_history_snapshot_without_lineage_roundtrips(void**) {
+    // Found by fuzz_snapshot_decode: a stable image with one configuration
+    // transition but all-zero lineage. Every history format carries the
+    // lineage fields; the encoder once left them out when the lineage was
+    // empty, so its own output failed to decode.
+    const std::string hex = "4d52465453303036140000000000000004000000000000000100000002000000"
+        "0000000008000000000000000400000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000100000001000000020000000000000002000000000000000600000000000000"
+        "0300000000000000080000000000000004000000000000000200000001000000010000000200000001000000"
+        "323100000000";
+    std::string image;
+    for (size_t i = 0; i < hex.size(); i += 2) image.push_back(char(std::stoul(hex.substr(i, 2), nullptr, 16)));
+    FixChecksum(image);
+    const auto snapshot = DecodeSnapshot(image);
+    assert_int_equal(snapshot.ConfigurationTransitions.size(), 1);
+    assert_false(snapshot.HasConfigurationLineage());
+    const auto encoded = EncodeSnapshot(snapshot);
+    assert_true(encoded.substr(0, 8) == "MRFTS006");
+    assert_true(DecodeSnapshot(encoded) == snapshot);
+}
 void test_stable_configuration_snapshot_codec_and_runtime_guards(void**) {
     auto snapshot = Sample(); snapshot.StableConfiguration = true;
     snapshot.ConfigurationIndex = 1; snapshot.ConfigurationTerm = 1;
@@ -1313,6 +1333,7 @@ int main() {
         cmocka_unit_test(test_snapshot_encoding_ranges_match_complete_wire_image),
         cmocka_unit_test(test_snapshot_transfer_manifest_separates_metadata_and_payload),
         cmocka_unit_test(test_joint_snapshot_codec_roundtrip_and_corruption),
+        cmocka_unit_test(test_history_snapshot_without_lineage_roundtrips),
         cmocka_unit_test(test_stable_configuration_snapshot_codec_and_runtime_guards),
         cmocka_unit_test(test_transition_lineage_snapshot_codecs_and_stable_identity_guard),
         cmocka_unit_test(test_joint_snapshot_metadata_rejects_invalid_boundaries_and_voters),

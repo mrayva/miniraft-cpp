@@ -1532,7 +1532,42 @@ logs:
     fewer stall there. So the split is indicative, not a controlled
     experiment.
 
-The option stays off by default. CI does not run it yet.
+**CI, 2026-12-04 (run 47346412148, commit 5dfbec4):** one nightly-style
+run of each power-loss large-image entry, `--large-image 300 --latency`,
+on a GitHub runner under LazyFS. The figures come from the harness's
+checkpoint summary line:
+
+| Entry | Seed | Checkpoints | Raft worker median / max | Install median / max | Near-checkpoint writes of 1 s or more | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `large-image-sync-compaction` | 55521 | 22 | 1,773 / 7,375 ms | 1,339 / 5,300 ms | 5 of 582 | PASS |
+| `large-image` (async) | 45521 | 25 | 2,196 / 6,020 ms | 0 / 7 ms | 7 of 747 | FAIL (liveness) |
+
+- **Install leaves the Raft worker in CI too:** 1.3 s at the median
+  synchronously, under 10 ms asynchronously. This matches the local
+  table.
+- **The asynchronous worker figure is all capture: 1.2-6.0 s.** That is
+  five to ten times the local 211-294 ms. Synchronously the capture is
+  about 0.4 s at the median (worker minus install). The likely cause is
+  the previous checkpoint's writer thread and kv's export competing with
+  the capture for the runner's two vCPUs and the FUSE disk. This is not
+  proven.
+- **19 of 25 asynchronous checkpoints were still unpublished when their
+  export finished.** They published 5.2 s after the export began at the
+  median, and 13.5 s at most. Locally 11 of 37 were, at 2.3 s.
+- **The asynchronous run failed the large-image gate.** No transfer above
+  256 MiB reached n3 within 300 s of its restart (the largest seen was
+  193 MiB). Every key was still linearizable. n3 was the leader during
+  the warm-up, so the preload's `kill(3)` removed the leader. After
+  restarting, n3 spent minutes in connection churn (broken pipes, resets)
+  before installing an image at index 5445. Leaders later deferred
+  checkpoints on voter 3's 128 MiB limit, from the compaction certificate
+  and from the current term. The same seed passed locally in 3.0 s. The
+  Dec 4 scheduled run, on 18a4e21 with seed 45511, passed with a 2.5 s
+  transfer.
+
+Library default: off. kv turns it on with asynchronous storage, and the
+nightly `large-image-sync-compaction` entry keeps the synchronous path
+covered.
 
 The design as decided before the code:
 

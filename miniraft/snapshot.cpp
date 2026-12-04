@@ -323,6 +323,9 @@ std::string EncodeSnapshotMetadata(const TSnapshot& snapshot, size_t maxConfigur
         ? std::min(snapshot.ConfigurationTransitions.size(), maxConfigurationTransitions) : 0;
     const auto firstTransition = snapshot.ConfigurationTransitions.size() - transitionCount;
     const bool hasLineage = includeMembershipHistory && snapshot.HasConfigurationLineage();
+    // Every history format carries the lineage fields, so an image with
+    // transitions but no lineage writes them as zeros.
+    const bool writesLineage = hasLineage || transitionCount;
     const bool hasStablePredecessor = includeMembershipHistory && snapshot.HasStablePredecessor();
     const bool extendedHistory = transitionCount >
         TSnapshot::MaxLegacyConfigurationTransitions;
@@ -350,11 +353,11 @@ std::string EncodeSnapshotMetadata(const TSnapshot& snapshot, size_t maxConfigur
     if (snapshot.HasConfigurationMetadata()) {
         addSize(8 + 8);
         if (!snapshot.StableConfiguration) addSize(4);
-        if (hasLineage) addSize(8 + 8 + 8 + 8 + 4);
+        if (writesLineage) addSize(8 + 8 + 8 + 8 + 4);
     }
     addArraySize(snapshot.Voters.size(), 4);
     addArraySize(snapshot.JointVoters.size(), 4);
-    if (hasLineage) addArraySize(snapshot.PreviousVoters.size(), 4);
+    if (writesLineage) addArraySize(snapshot.PreviousVoters.size(), 4);
     if (transitionCount) {
         addSize(4);
         for (size_t i = firstTransition; i < snapshot.ConfigurationTransitions.size(); ++i) {
@@ -383,7 +386,7 @@ std::string EncodeSnapshotMetadata(const TSnapshot& snapshot, size_t maxConfigur
         Put(out, snapshot.ConfigurationIndex, 8);
         Put(out, snapshot.ConfigurationTerm, 8);
         if (!snapshot.StableConfiguration) Put(out, snapshot.JointVoters.size(), 4);
-        if (hasLineage) {
+        if (writesLineage) {
             Put(out, snapshot.PreviousConfigurationIndex, 8);
             Put(out, snapshot.PreviousConfigurationTerm, 8);
             Put(out, snapshot.PreviousJointIndex, 8);
@@ -393,7 +396,7 @@ std::string EncodeSnapshotMetadata(const TSnapshot& snapshot, size_t maxConfigur
     }
     for (auto voter : snapshot.Voters) Put(out, voter, 4);
     for (auto voter : snapshot.JointVoters) Put(out, voter, 4);
-    if (hasLineage)
+    if (writesLineage)
         for (auto voter : snapshot.PreviousVoters) Put(out, voter, 4);
     if (transitionCount) {
         Put(out, transitionCount, 4);
