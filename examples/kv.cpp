@@ -762,6 +762,9 @@ int main(int argc, char** argv) {
     // Checkpoints publish in the background with asynchronous storage
     // unless --sync-compaction is given (docs/large-snapshot-design.md).
     std::optional<bool> asyncCompaction;
+    // Heap budget for captures held in memory (large-image mode with
+    // asynchronous compaction); default one image at the full limit.
+    std::optional<uint64_t> snapshotHeapBytes;
     bool idempotent = false;
     std::string peerConfig;
     std::string membershipFile;
@@ -848,6 +851,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             logLimits.MaxLargeSnapshotImageBytes = bytes; ++i;
+        } else if (!strcmp(argv[i], "--snapshot-heap-bytes")) {
+            char* end = nullptr;
+            const auto bytes = i + 1 < argc ? strtoull(argv[i + 1], &end, 10) : 0;
+            if (i + 1 >= argc || end == argv[i + 1] || *end || !bytes || bytes > TSnapshot::MaxLargeBytes) {
+                std::cerr << "--snapshot-heap-bytes requires a size from 1 to " << TSnapshot::MaxLargeBytes << "\n";
+                return 1;
+            }
+            snapshotHeapBytes = bytes; ++i;
         } else if (!strcmp(argv[i], "--snapshot-transfer-window")) {
             char* end = nullptr;
             const auto window = i + 1 < argc ? strtoul(argv[i + 1], &end, 10) : 0;
@@ -1050,15 +1061,21 @@ int main(int argc, char** argv) {
         if (logLimits.MaxLargeSnapshotImageBytes && asyncCompactionOn && !idempotent) {
             std::static_pointer_cast<TStreamingKv>(rsm)->EnableRetainedSnapshotSources();
             // Room for one image at the full limit, on top of the default
-            // process limits; without it a capture falls back to staging.
+            // process limits; a capture the budget cannot hold falls back to
+            // staging (--snapshot-heap-bytes lowers it).
+            const auto heapBytes = snapshotHeapBytes.value_or(logLimits.MaxLargeSnapshotImageBytes);
             if (!logLimits.ProcessMemoryBudget) {
                 TProcessMemoryBudgetLimits limits;
-                limits.MaxSnapshotHeapBytes = logLimits.MaxLargeSnapshotImageBytes;
-                limits.MaxBytes += logLimits.MaxLargeSnapshotImageBytes;
+                limits.MaxSnapshotHeapBytes = std::max(heapBytes, limits.MaxSnapshotHeapBytes);
+                limits.MaxBytes += limits.MaxSnapshotHeapBytes;
                 logLimits.ProcessMemoryBudget = std::make_shared<TProcessMemoryBudget>(limits);
             }
             logLimits.SnapshotInstallBudget = std::make_shared<TSnapshotInstallBudget>(
-                logLimits.MaxLargeSnapshotImageBytes, logLimits.ProcessMemoryBudget);
+                heapBytes, logLimits.ProcessMemoryBudget);
+        } else if (snapshotHeapBytes) {
+            std::cerr << "--snapshot-heap-bytes requires --large-snapshot-image-bytes with asynchronous "
+                "compaction, and not --idempotent\n";
+            return 1;
         }
         std::shared_ptr<IState> state = std::make_shared<TState>();
         if (persist) {

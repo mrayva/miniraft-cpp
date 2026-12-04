@@ -1827,6 +1827,14 @@ large-image entries pass. The harness now reports each server's peak RSS
 - **The runner keeps headroom:** at least 5.9 GiB available and no swap
   in either power-loss entry, with LazyFS caching unsynced data.
 
+**The fallback under budget pressure (2026-12-04).** kv's
+`--snapshot-heap-bytes` (the harness's `--snapshot-heap-mib`) lowers the
+held-capture budget. Locally, at 256 MiB with 300 MiB images, the 62 and
+136 MiB checkpoints were still held (0 ms capture). Every full-size one
+was staged: 188-287 ms, a median of 201 ms as before held capture. A
+60 s LazyFS power-loss run with the same budget passed, at a median of
+208 ms and a max of 626 ms.
+
 The design as decided before the code:
 
 **Goal.** In asynchronous mode, a local compaction should cost the Raft

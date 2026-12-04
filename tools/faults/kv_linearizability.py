@@ -301,6 +301,7 @@ class Cluster:
         self.sync_compaction = False  # Checkpoints publish synchronously (--sync-compaction).
         self.snapshot_window = None  # --snapshot-transfer-window for every server.
         self.large_image = False  # Large-image mode (--large-image).
+        self.snapshot_heap_mib = None  # Servers' held-capture heap budget (--snapshot-heap-mib).
         self.election_timeout_ms = 300
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
@@ -348,6 +349,8 @@ class Cluster:
                 *(["--snapshot-transfer-window", str(self.snapshot_window)] if self.snapshot_window else []),
                 *(["--snapshot-staging-dir", self.staging_dir(i), "--snapshot-staging-namespace", "kv",
                    "--large-snapshot-image-bytes", str(2**30)] if self.large_image else []),
+                *(["--snapshot-heap-bytes", str(self.snapshot_heap_mib * 2**20)]
+                  if self.snapshot_heap_mib else []),
                 # Torn writes target the current log file, which each
                 # compaction replaces; compact less often so it stays current.
                 # A large image is captured in seconds; compact rarely.
@@ -1349,6 +1352,7 @@ async def run(args):
     cluster.sync_compaction = args.sync_compaction
     cluster.snapshot_window = args.snapshot_transfer_window
     cluster.large_image = bool(args.large_image)
+    cluster.snapshot_heap_mib = args.snapshot_heap_mib
     # Compaction holds the Raft worker while it captures: seconds for a
     # 300 MiB image. At 300 ms every large compaction could cost an election,
     # and each election ages the compaction certificate that lets the leader
@@ -1862,6 +1866,10 @@ def main():
     parser.add_argument("--large-image", type=int, default=0, metavar="MIB",
                         help="large-image mode: preload this many MiB (above 256) with n3 down, "
                              "then require n3 to catch up from that image; not with --idempotent")
+    parser.add_argument("--snapshot-heap-mib", type=int, default=0, metavar="MIB",
+                        help="with --large-image and asynchronous compaction: the servers' heap "
+                             "budget for checkpoint images held in memory (default one image at "
+                             "the 1 GiB limit); below the image size every capture is staged")
     parser.add_argument("--election-timeout-ms", type=int, default=0, metavar="MS",
                         help="servers' election timeout (default 300, or 3000 with --large-image)")
     parser.add_argument("--power-loss", action="store_true")
@@ -1880,6 +1888,10 @@ def main():
     if args.large_image and (args.idempotent or args.large_image <= 256 or args.large_image > 900):
         raise SystemExit("--large-image takes 257..900 MiB (the servers' limit is 1 GiB) "
                          "and cannot be combined with --idempotent")
+    if args.snapshot_heap_mib and (not args.large_image or args.sync_compaction or args.sync_storage
+                                   or not 0 < args.snapshot_heap_mib <= 1024):
+        raise SystemExit("--snapshot-heap-mib takes 1..1024 and needs --large-image with "
+                         "asynchronous compaction and storage")
     if args.netem:
         if args.power_loss:
             raise SystemExit("--netem cannot be combined with --power-loss (FUSE mounts)")

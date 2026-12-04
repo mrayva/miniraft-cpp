@@ -481,6 +481,13 @@ export finished. CI uploads server logs only when a job fails, so this line
 carries the numbers for a passing run. Both nightly large-image entries also
 pass `--latency`.
 
+With asynchronous compaction, large-image servers keep a checkpoint image in
+memory, under a heap budget of one image, until its payload file is written.
+`--snapshot-heap-mib N` lowers that budget (kv's `--snapshot-heap-bytes`). At
+256, below the image size, every 300 MiB capture falls back to a staging file
+on the Raft worker: about 0.2 s locally against 0 ms held, while smaller
+early checkpoints are still held.
+
 On Linux a `memory:` line follows: the lowest available memory, the most swap
 used, and each server's peak RSS across its restarts (`VmHWM`, sampled every
 second while the process lives). A `cpu:` line gives the busy and I/O-wait
