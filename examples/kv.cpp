@@ -277,7 +277,10 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
         try {
             if (pendingIndex) {
                 // A store idle since the compaction switches only when asked.
-                const bool switched = server.WithSerializedRaft([&](TRaft&) {
+                // On the Raft worker, like every call here: waiting for it on
+                // the poller would stall network I/O, capability probes
+                // included, behind a long capture.
+                const bool switched = co_await server.RunSerializedRaftTask([&](TRaft&) {
                     durable->PublishPendingSnapshot();
                     return !durable->HasPendingCompaction();
                 });
@@ -309,7 +312,7 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
             // Raft waits for a large image to be written and synced. The
             // snapshot is immutable and its sources are safe to read
             // concurrently; this loop runs one export at a time.
-            const auto [timings, storage] = server.WithSerializedRaft([&](TRaft& raft) {
+            const auto [timings, storage] = co_await server.RunSerializedRaftTask([&](TRaft& raft) {
                 return std::make_pair(raft.LastCompactionTimings(), durable
                     ? durable->LastSnapshotPublicationTimings() : TDurableState::TSnapshotPublicationTimings{});
             });
@@ -319,7 +322,7 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
                 co_await poller.Sleep(std::chrono::milliseconds(20));
             exported.get();
             saved = snapshot->Index;
-            if (durable && server.WithSerializedRaft([&](TRaft&) { return durable->HasPendingCompaction(); })) {
+            if (durable && co_await server.RunSerializedRaftTask([&](TRaft&) { return durable->HasPendingCompaction(); })) {
                 pendingIndex = snapshot->Index;
                 pendingSince = exportBegan;
             }
