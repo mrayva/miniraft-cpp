@@ -600,6 +600,9 @@ void test_server_keeps_accepting_after_accept_failure(void**) {
     const int lowestFree = ::dup(0);
     assert_true(lowestFree >= 0);
     ::close(lowestFree);
+    // A sanitizer build prints a harmless "CHECK failed ... pipe(fds)" line
+    // while descriptors are exhausted: UBSan's vptr check probes memory with
+    // a pipe when the accept loop catches the error. The test still passes.
     rlimit exhausted = limit;
     exhausted.rlim_cur = lowestFree;
     assert_int_equal(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
