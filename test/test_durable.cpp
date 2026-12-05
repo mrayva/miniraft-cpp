@@ -1913,6 +1913,46 @@ void test_async_compaction_crash_recovers_either_snapshot(void**) {
     assert_true(sawOld && sawNew);
 }
 
+// A log record that recovery rejects is named in the error, with the
+// manifest it was checked against: after a power loss in the fault harness
+// the files may be gone before anyone can look at them.
+void test_invalid_log_record_error_names_record_and_manifest(void**) {
+    TFiles files;
+    {
+        TDurableState state(files.Name, 1);
+        state.CurrentTerm = 3;
+        for (int i = 1; i <= 3; ++i) state.Append(Entry(3, "entry " + std::to_string(i)));
+        state.Commit();
+    }
+    fs::path logFile;
+    for (const auto& entry : fs::directory_iterator(files.Directory)) {
+        const auto name = entry.path().filename().string();
+        if (name.find(".log.") != std::string::npos && !name.ends_with(".tmp")) logFile = entry.path();
+    }
+    assert_false(logFile.empty());
+    {
+        // The second record's term (header 20 bytes, then term, flags and
+        // length before each record's data) becomes 9, past the current term.
+        std::fstream log(logFile, std::ios::in | std::ios::out | std::ios::binary);
+        const auto secondRecord = 20 + (20 + std::string("entry 1").size());
+        log.seekp(std::streamoff(secondRecord));
+        const char term[8] = {9, 0, 0, 0, 0, 0, 0, 0};
+        log.write(term, sizeof(term));
+        assert_true(bool(log));
+    }
+    try {
+        TDurableState recovered(files.Name, 1);
+        fail_msg("recovery accepted a log record of a future term");
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        for (const char* part : {"Invalid durable log entry: record 2 of 3 (index 2)", "term 9",
+                "previous term 3", "current term 3", "snapshot 0/0", "log generation "}) {
+            if (message.find(part) == std::string::npos)
+                fail_msg("missing \"%s\" in: %s", part, message.c_str());
+        }
+    }
+}
+
 void test_live_publication_failure_is_fatal(void**) {
     TFiles files;
     files.Seed();
@@ -3199,6 +3239,7 @@ int main() {
         cmocka_unit_test(test_v5_sidecar_is_bound_on_next_manifest_publication),
         cmocka_unit_test(test_v8_manifest_recovers_without_certificate_and_upgrades),
         cmocka_unit_test(test_durable_manifest_rejects_valid_snapshot_with_wrong_payload),
+        cmocka_unit_test(test_invalid_log_record_error_names_record_and_manifest),
         cmocka_unit_test(test_live_publication_failure_is_fatal),
         cmocka_unit_test(test_mid_payload_failure_is_fatal_and_preserves_image),
         cmocka_unit_test(test_write_error_is_fatal_and_preserves_image),

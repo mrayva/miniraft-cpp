@@ -770,8 +770,20 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
             const auto flags = Take(logBytes, logPosition, 8);
             const auto length = Take(logBytes, logPosition, 4);
             if (length > logBytes.size() - logPosition || length > UINT32_MAX - sizeof(TLogEntry) ||
-                !term || term < LastLogTerm || term > CurrentTerm)
-                throw std::runtime_error("Invalid durable log entry");
+                !term || term < LastLogTerm || term > CurrentTerm) {
+                // Name the record and the manifest it was checked against:
+                // after a power loss the files may be gone before anyone can
+                // look at them.
+                throw std::runtime_error("Invalid durable log entry: record " + std::to_string(i + 1) +
+                    " of " + std::to_string(count) + " (index " + std::to_string(SnapshotIndex + i + 1) +
+                    ") at byte " + std::to_string(recordStart) + " of " + std::to_string(logBytes.size()) +
+                    ", term " + std::to_string(term) + ", length " + std::to_string(length) +
+                    "; previous term " + std::to_string(LastLogTerm) + ", current term " +
+                    std::to_string(CurrentTerm) + ", snapshot " + std::to_string(SnapshotIndex) + "/" +
+                    std::to_string(SnapshotTerm) + ", " + (externalLog
+                        ? "log generation " + std::to_string(Impl->LogGeneration)
+                        : std::string("inline log")));
+            }
             auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + length);
             entry->Term = term;
             entry->Flags = flags;

@@ -308,7 +308,23 @@ jobs:
           if [ "${{ steps.faults.outcome }}" = failure ]; then
             echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Upload server and LazyFS logs
+      # What each server's storage held when the run ended: the manifest, log
+      # generations and other durable files up to 64 MiB (snapshot payloads
+      # and full images are larger), with a size listing of every file. After
+      # a power loss this is what recovery read, so a server that failed to
+      # recover can be replayed from it.
+      - name: Collect durable files
+        if: failure()
+        run: |
+          for root in "$RUNNER_TEMP"/kv-faults-power-loss/n*/lazyfs-root; do
+            [ -d "$root" ] || continue
+            node=$(basename "$(dirname "$root")")
+            out="$RUNNER_TEMP/kv-faults-power-loss/$node/durable-files"
+            mkdir -p "$out"
+            ls -l --time-style=+%s "$root" > "$out/listing.txt"
+            find "$root" -maxdepth 1 -type f -name 'state.durable.*' -size -64M -exec cp -p {} "$out/" \;
+          done
+      - name: Upload server and LazyFS logs and durable files
         if: failure()
         uses: actions/upload-artifact@v7
         with:
@@ -317,6 +333,7 @@ jobs:
             ${{ runner.temp }}/kv-faults-power-loss/*/server.log
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs*.log
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs.out
+            ${{ runner.temp }}/kv-faults-power-loss/*/durable-files/
           if-no-files-found: ignore
   # The TLA+ model's durability configurations (formal/README.md): every gate
   # enforced passes, and without the sole voter's win gate TLC must find the
