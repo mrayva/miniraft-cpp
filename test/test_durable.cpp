@@ -2084,6 +2084,211 @@ void test_async_compaction_power_loss_keeps_log_recoverable(void**) {
     assert_true(snapshotsSeen.contains(2) && snapshotsSeen.contains(8));
 }
 
+// The same power-loss emulation over random operation sequences: at least
+// four compactions of held captures, mixed with appends, commits, term
+// changes, suffix replacements of uncommitted entries and waits. The unit
+// test runs four seeds; MINIRAFT_POWER_LOSS_SEEDS=N runs N.
+struct TPowerLossOp {
+    enum EKind { OpAppend, OpCommit, OpTerm, OpCompact, OpReplace, OpWait } Kind;
+    uint64_t Index = 0, Term = 0, Commit = 0;
+    std::vector<std::pair<uint64_t, std::string>> Entries;  // term, data
+};
+struct TPowerLossPlan {
+    std::vector<TPowerLossOp> Ops;
+    std::map<uint64_t, std::set<std::pair<uint64_t, std::string>>> Written;  // index -> (term, data)
+    std::set<uint64_t> Snapshots{2};
+};
+TPowerLossPlan MakePowerLossPlan(unsigned seed) {
+    // The store PrepareCompactionStore leaves: snapshot 2/2, entries 3..6 of term 3.
+    TPowerLossPlan plan;
+    uint64_t snapshot = 2, last = 6, commit = 6, term = 3, version = 0;
+    std::map<uint64_t, uint64_t> terms;
+    for (uint64_t i = 3; i <= 6; ++i) {
+        terms[i] = 3;
+        plan.Written[i].insert({3, "entry " + std::to_string(i)});
+    }
+    uint64_t state = seed * 2654435761u + 7;
+    auto next = [&](uint64_t bound) {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return bound ? (state >> 33) % bound : 0;
+    };
+    auto entries = [&](uint64_t first, uint64_t count) {
+        std::vector<std::pair<uint64_t, std::string>> made;
+        for (uint64_t i = first; i < first + count; ++i) {
+            const auto data = std::to_string(i) + "/" + std::to_string(term) + "/" + std::to_string(++version);
+            made.push_back({term, data});
+            plan.Written[i].insert({term, data});
+            terms[i] = term;
+        }
+        return made;
+    };
+    unsigned compactions = 0;
+    for (unsigned step = 0; step < 80 && (step < 24 || compactions < 4); ++step) {
+        TPowerLossOp op;
+        // Past step 24, work toward the fourth compaction: compact when
+        // something committed is past the snapshot, else commit, else append.
+        const bool catchUp = step >= 24;
+        auto roll = next(100);
+        if (catchUp) roll = last > commit ? 55 : 30;
+        const bool forceCompaction = (step % 6 == 5 || catchUp) && commit > snapshot;
+        if (forceCompaction || (roll < 20 && commit > snapshot)) {
+            op.Kind = TPowerLossOp::OpCompact;
+            op.Index = snapshot + 1 + next(commit - snapshot);
+            op.Term = terms[op.Index];
+            snapshot = op.Index;
+            plan.Snapshots.insert(snapshot);
+            ++compactions;
+        } else if (roll < 50) {
+            op.Kind = TPowerLossOp::OpAppend;
+            op.Entries = entries(last + 1, 1 + next(2));
+            last += op.Entries.size();
+        } else if (roll < 65 && last > commit) {
+            op.Kind = TPowerLossOp::OpCommit;
+            commit += 1 + next(last - commit);
+            op.Commit = commit;
+        } else if (roll < 75) {
+            op.Kind = TPowerLossOp::OpTerm;
+            op.Term = ++term;
+        } else if (roll < 88 && last > commit) {
+            op.Kind = TPowerLossOp::OpReplace;
+            op.Index = commit + 1 + next(last - commit);
+            op.Entries = entries(op.Index, 1 + next(2));
+            op.Commit = commit;
+            for (auto i = op.Index + op.Entries.size(); i <= last; ++i) terms.erase(i);
+            last = op.Index + op.Entries.size() - 1;
+        } else {
+            op.Kind = TPowerLossOp::OpWait;
+        }
+        plan.Ops.push_back(std::move(op));
+    }
+    assert_true(compactions >= 4);
+    return plan;
+}
+// Returns how many compactions were left pending, that is, took the
+// asynchronous path rather than installing synchronously.
+unsigned RunPowerLossPlan(TDurableState& state, const TPowerLossPlan& plan) {
+    unsigned pending = 0;
+    for (const auto& op : plan.Ops) {
+        switch (op.Kind) {
+        case TPowerLossOp::OpAppend:
+            for (const auto& [term, data] : op.Entries) state.Append(Entry(term, data));
+            break;
+        case TPowerLossOp::OpCommit:
+            state.CommitIndex = op.Commit;
+            state.Commit();
+            break;
+        case TPowerLossOp::OpTerm:
+            state.CurrentTerm = op.Term;
+            state.Commit();
+            break;
+        case TPowerLossOp::OpCompact: {
+            TSnapshot snapshot{op.Index, op.Term, {1, 2}, {}};
+            snapshot.DataSource = std::make_shared<THeldPayload>(PayloadPattern(4000, unsigned(op.Index)));
+            state.InstallLocalCompaction(std::make_shared<const TSnapshot>(std::move(snapshot)));
+            pending += state.HasPendingCompaction();
+            break;
+        }
+        case TPowerLossOp::OpReplace: {
+            std::vector<TMessageHolder<TLogEntry>> entries;
+            for (const auto& [term, data] : op.Entries) entries.push_back(Entry(term, data));
+            state.ReplaceSuffixAndAppendBatch(op.Index, entries, op.Commit);
+            break;
+        }
+        case TPowerLossOp::OpWait:
+            state.WaitDurable();
+            break;
+        }
+    }
+    state.WaitDurable();
+    return pending;
+}
+void CheckPowerLossRecovery(TDurableState& recovered, const TPowerLossPlan& plan, unsigned seed, int crashAt) {
+    const auto index = recovered.SnapshotIndex;
+    if (!plan.Snapshots.contains(index))
+        fail_msg("seed %u, crash at stage %d: snapshot at %llu", seed, crashAt, (unsigned long long)index);
+    const auto expected = index == 2 ? PayloadPattern(40000, 1) : PayloadPattern(4000, unsigned(index));
+    if (SnapshotPayload(*recovered.GetSnapshot()) != expected)
+        fail_msg("seed %u, crash at stage %d: wrong payload for snapshot %llu", seed, crashAt,
+            (unsigned long long)index);
+    for (uint64_t i = index + 1; i <= recovered.LastLogIndex; ++i) {
+        const std::pair written{recovered.RetainedLogTerm(int64_t(i)), Data(recovered, int64_t(i))};
+        const auto found = plan.Written.find(i);
+        if (found == plan.Written.end() || !found->second.contains(written))
+            fail_msg("seed %u, crash at stage %d: entry %llu is \"%s\" of term %llu, never written",
+                seed, crashAt, (unsigned long long)i, written.second.c_str(), (unsigned long long)written.first);
+    }
+}
+void test_async_compaction_power_loss_random_sequences(void**) {
+    unsigned seeds = 4;
+    if (const char* value = getenv("MINIRAFT_POWER_LOSS_SEEDS")) seeds = unsigned(std::max(1, atoi(value)));
+    for (unsigned seed = 1; seed <= seeds; ++seed) {
+        const auto plan = MakePowerLossPlan(seed);
+        {
+            // Without a crash, most compactions must stay pending, or the
+            // sequence would not test the state the CI failures shared.
+            TFiles files;
+            const auto options = AsyncCompactionOptions(false);
+            PrepareCompactionStore(files, options);
+            TDurableState state(files.Name, 1, options);
+            const auto pending = RunPowerLossPlan(state, plan);
+            if (pending < 2) fail_msg("seed %u: only %u compactions were left pending", seed, pending);
+        }
+        for (int crashAt = 1;; ++crashAt) {
+            TFiles files;
+            const auto options = AsyncCompactionOptions(false);
+            PrepareCompactionStore(files, options);
+            const auto before = FileSizes(files.Directory);
+            const auto syncedFile = files.Directory.string() + ".synced";
+            const auto child = fork();
+            assert_true(child >= 0);
+            if (child == 0) {
+                std::atomic<int> seen{0};
+                RecordSyncs = true;
+                auto crash = [&] {
+                    std::lock_guard lock(SyncedSizesMutex);
+                    std::ofstream out(syncedFile, std::ios::trunc);
+                    for (const auto& [key, size] : SyncedSizes)
+                        out << key.first << ' ' << key.second << ' ' << size << '\n';
+                    out.close();
+                    _exit(0);
+                };
+                try {
+                    auto state = std::make_unique<TDurableState>(files.Name, 1, options,
+                        [&](TDurableState::EStage) { if (++seen == crashAt) crash(); });
+                    RunPowerLossPlan(*state, plan);
+                    state.reset();
+                } catch (const std::exception& error) {
+                    fprintf(stderr, "seed %u: the plan failed before any crash: %s\n", seed, error.what());
+                    _exit(76);
+                }
+                _exit(75);
+            }
+            int status = 0;
+            assert_int_equal(waitpid(child, &status, 0), child);
+            assert_true(WIFEXITED(status));
+            if (WEXITSTATUS(status) == 76) fail_msg("seed %u: the plan is invalid for the store", seed);
+            if (WEXITSTATUS(status) == 0) {
+                std::map<std::pair<dev_t, ino_t>, off_t> synced;
+                std::ifstream in(syncedFile);
+                unsigned long long device, inode;
+                long long size;
+                while (in >> device >> inode >> size) synced[{dev_t(device), ino_t(inode)}] = off_t(size);
+                LosePower(files.Directory, before, synced);
+            }
+            fs::remove(syncedFile);
+            try {
+                TDurableState recovered(files.Name, 1);
+                CheckPowerLossRecovery(recovered, plan, seed, crashAt);
+            } catch (const std::exception& error) {
+                fail_msg("seed %u, crash at stage %d: recovery failed: %s", seed, crashAt, error.what());
+            }
+            if (WEXITSTATUS(status) == 75) break;
+            assert_int_equal(WEXITSTATUS(status), 0);
+            assert_true(crashAt < 2000);
+        }
+    }
+}
+
 // A log record that recovery rejects is named in the error, with the
 // manifest it was checked against: after a power loss in the fault harness
 // the files may be gone before anyone can look at them.
@@ -3411,6 +3616,7 @@ int main() {
         cmocka_unit_test(test_v8_manifest_recovers_without_certificate_and_upgrades),
         cmocka_unit_test(test_durable_manifest_rejects_valid_snapshot_with_wrong_payload),
         cmocka_unit_test(test_async_compaction_power_loss_keeps_log_recoverable),
+        cmocka_unit_test(test_async_compaction_power_loss_random_sequences),
         cmocka_unit_test(test_invalid_log_record_error_names_record_and_manifest),
         cmocka_unit_test(test_live_publication_failure_is_fatal),
         cmocka_unit_test(test_mid_payload_failure_is_fatal_and_preserves_image),
