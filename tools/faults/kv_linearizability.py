@@ -369,13 +369,22 @@ class Cluster:
                 *(["--idempotent"] if self.idempotent else [])]
 
     def leader_snapshot_bytes(self):
-        """Size of the current leader's newest durable snapshot, or 0: its
-        sidecar, plus its payload file when the payload was adopted
-        (TDurableState::TOptions::AdoptSnapshotPayload)."""
+        """Size of the current leader's newest durable snapshot, or 0."""
         leader = self.leader()
-        if leader is None:
-            return 0
-        directory = self.data_dir(leader)
+        return 0 if leader is None else self.snapshot_bytes(leader)
+
+    def smallest_running_snapshot_bytes(self):
+        """The smallest newest durable snapshot among running servers, or 0
+        if none runs. Any of them may lead when a lagging server returns,
+        and catches it up from its own snapshot."""
+        sizes = [self.snapshot_bytes(i) for i, proc in self.procs.items() if proc.poll() is None]
+        return min(sizes) if sizes else 0
+
+    def snapshot_bytes(self, i):
+        """Size of server i's newest durable snapshot, or 0: its sidecar,
+        plus its payload file when the payload was adopted
+        (TDurableState::TOptions::AdoptSnapshotPayload)."""
+        directory = self.data_dir(i)
         newest = {}
         for name in os.listdir(directory):
             for kind in (".snapshot.", ".payload."):
@@ -1416,20 +1425,25 @@ async def run(args):
             log(f"n3 leads after the warm-up; n{lagger} lags instead")
         cluster.kill(lagger)
         loaded = warmup + await preload(cluster, args.large_image * 2**20 - warmup, log, first_key=1100)
-        # n3 receives the leader's newest snapshot, whose size depends on
-        # when the 1000-entry compactions ran. Keep writing until the
-        # leader's own snapshot exceeds 256 MiB.
+        # The lagging server receives its leader's newest snapshot, whose
+        # size depends on when the 1000-entry compactions ran. Keep writing
+        # until every running server's own snapshot exceeds 256 MiB: the
+        # leader can change when the lagging server returns (a synchronous
+        # capture can stall the leader for seconds), and a new leader with a
+        # smaller snapshot sent 251 MiB instead (CI run 47470786457).
         next_key = (loaded + 59999) // 60000
         # At most 1.5 times the target: a leader whose compactions stay
         # deferred would otherwise be pushed past the 1 GiB image limit.
-        while (snapshot := cluster.leader_snapshot_bytes()) <= STREAMED_MAX_BYTES and \
+        while (smallest := cluster.smallest_running_snapshot_bytes()) <= STREAMED_MAX_BYTES and \
                 time.monotonic() - began < 240 and loaded < args.large_image * 2**20 * 3 // 2:
             loaded += await preload(cluster, 200 * 60000, log, first_key=next_key)
             next_key += 200
             await asyncio.sleep(1.5)  # kv checks for compaction every second.
+        snapshot = cluster.leader_snapshot_bytes()
         log(f"preload: {loaded / 2**20:.0f} MiB in {time.monotonic() - began:.1f} s, "
             f"n{lagger} down after the first {warmup / 2**20:.0f} MiB; "
-            f"leader snapshot {snapshot / 2**20:.1f} MiB")
+            f"leader snapshot {snapshot / 2**20:.1f} MiB, smallest on a running server "
+            f"{smallest / 2**20:.1f} MiB")
         began = time.monotonic()
         # Other followers may have received large images during the preload;
         # count only transfers to the lagging server from here on.

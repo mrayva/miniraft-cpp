@@ -442,9 +442,11 @@ Two options make the runs exercise snapshot transfer:
   seconds (`--election-timeout-ms` overrides it). Before the workload it writes MIB of 60 KB values to distinct
   `fill` keys, outside the checked history: the first 63 MiB with every
   server up, so the leader learns n3's large limit, and the rest with n3
-  down, topping up until the leader's snapshot exceeds 256 MiB (at most 1.5
-  times MIB). n3 then restarts behind that snapshot and must catch up from
-  it. The run fails unless the proxies forward, to n3, the checksum range
+  down, topping up until every running server's snapshot exceeds 256 MiB
+  (at most 1.5 times MIB). Whichever server leads when n3 restarts is then
+  ahead of it by an image above 256 MiB, and n3 must catch up from it; the
+  leader can change at that moment, since a synchronous capture can stall it
+  for seconds. The run fails unless the proxies forward, to n3, the checksum range
   of an image above 256 MiB within 300 s, and it reports how long that
   took.
 
