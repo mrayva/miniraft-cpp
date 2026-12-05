@@ -29,6 +29,35 @@
 #include <sys/stat.h>
 extern "C" {
 #include <cmocka.h>
+#include <map>
+#include <sys/syscall.h>
+
+// Power-loss emulation (test_async_compaction_power_loss_keeps_log_recoverable).
+// The store calls fsync and fdatasync; these definitions in the test binary
+// take over those calls from the static library, and while recording note
+// each synced regular file's size by inode before making the real call.
+// After a crash, truncating every file to its last synced size leaves what
+// a power loss would: renames persist (as on LazyFS), unsynced data does not.
+namespace {
+std::atomic<bool> RecordSyncs{false};
+std::mutex SyncedSizesMutex;
+std::map<std::pair<dev_t, ino_t>, off_t> SyncedSizes;
+void RecordSyncedSize(int fd) {
+    if (!RecordSyncs.load()) return;
+    struct stat info;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) return;
+    std::lock_guard lock(SyncedSizesMutex);
+    SyncedSizes[{info.st_dev, info.st_ino}] = info.st_size;
+}
+}
+extern "C" int fsync(int fd) {
+    RecordSyncedSize(fd);
+    return int(syscall(SYS_fsync, fd));
+}
+extern "C" int fdatasync(int fd) {
+    RecordSyncedSize(fd);
+    return int(syscall(SYS_fdatasync, fd));
+}
 }
 
 namespace {
@@ -1913,6 +1942,148 @@ void test_async_compaction_crash_recovers_either_snapshot(void**) {
     assert_true(sawOld && sawNew);
 }
 
+// Twice in CI (run 47463197563, large-image power-loss jobs) a server that lost
+// power with an asynchronous compaction pending failed recovery with "Invalid
+// durable log entry". Crash at every stage of two back-to-back compactions of
+// held captures, with appends, a term change and a suffix replacement between
+// them, then lose every unsynced byte: recovery must load a consistent log.
+class THeldPayload final : public TSnapshotDataSource, public ISnapshotDataChecksum,
+        public ISnapshotDataHeldCapture {
+public:
+    explicit THeldPayload(std::string bytes) : Bytes(std::move(bytes)) { }
+    uint64_t Size() const override { return Bytes.size(); }
+    size_t Read(uint64_t offset, std::span<char> destination) const override {
+        if (offset >= Bytes.size()) return 0;
+        const auto count = std::min<size_t>(destination.size(), Bytes.size() - offset);
+        memcpy(destination.data(), Bytes.data() + offset, count);
+        return count;
+    }
+    uint32_t PayloadChecksum() const override { return Crc32(Bytes); }
+    std::optional<uint32_t> KnownPayloadChecksum() const override {
+        std::lock_guard lock(Mutex);
+        return Checksum;
+    }
+    void RecordPayloadChecksum(uint32_t checksum) const override {
+        std::lock_guard lock(Mutex);
+        if (Checksum && *Checksum != checksum) throw std::logic_error("Conflicting payload checksum");
+        Checksum = checksum;
+    }
+private:
+    std::string Bytes;
+    mutable std::mutex Mutex;
+    mutable std::optional<uint32_t> Checksum;
+};
+std::shared_ptr<const TSnapshot> HeldCompaction(uint64_t index, uint64_t term) {
+    TSnapshot snapshot{index, term, {1, 2}, {}};
+    snapshot.DataSource = std::make_shared<THeldPayload>(PayloadPattern(40000, unsigned(index)));
+    return std::make_shared<const TSnapshot>(std::move(snapshot));
+}
+// Truncate each file to what a power loss keeps: its last synced size, its
+// size before the crashed process started if never synced since, or nothing.
+void LosePower(const fs::path& directory, const std::map<std::pair<dev_t, ino_t>, off_t>& before,
+        const std::map<std::pair<dev_t, ino_t>, off_t>& synced) {
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        struct stat info;
+        if (lstat(entry.path().c_str(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
+        const std::pair key{info.st_dev, info.st_ino};
+        off_t keep = 0;
+        if (auto found = synced.find(key); found != synced.end()) keep = found->second;
+        else if (auto old = before.find(key); old != before.end()) keep = old->second;
+        if (info.st_size > keep) assert_int_equal(truncate(entry.path().c_str(), keep), 0);
+    }
+}
+std::map<std::pair<dev_t, ino_t>, off_t> FileSizes(const fs::path& directory) {
+    std::map<std::pair<dev_t, ino_t>, off_t> sizes;
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        struct stat info;
+        if (lstat(entry.path().c_str(), &info) == 0 && S_ISREG(info.st_mode))
+            sizes[{info.st_dev, info.st_ino}] = info.st_size;
+    }
+    return sizes;
+}
+void test_async_compaction_power_loss_keeps_log_recoverable(void**) {
+    std::set<uint64_t> snapshotsSeen;
+    for (int crashAt = 1;; ++crashAt) {
+        TFiles files;
+        const auto options = AsyncCompactionOptions(false);
+        PrepareCompactionStore(files, options);
+        const auto before = FileSizes(files.Directory);
+        const auto syncedFile = files.Directory.string() + ".synced";
+        const auto child = fork();
+        assert_true(child >= 0);
+        if (child == 0) {
+            std::atomic<int> seen{0};
+            RecordSyncs = true;
+            auto crash = [&] {
+                std::lock_guard lock(SyncedSizesMutex);
+                std::ofstream out(syncedFile, std::ios::trunc);
+                for (const auto& [key, size] : SyncedSizes)
+                    out << key.first << ' ' << key.second << ' ' << size << '\n';
+                out.close();
+                _exit(0);
+            };
+            auto state = std::make_unique<TDurableState>(files.Name, 1, options, [&](TDurableState::EStage) {
+                if (++seen == crashAt) crash();
+            });
+            state->InstallLocalCompaction(HeldCompaction(4, 3));
+            state->Append(Entry(3, "entry 7"));
+            state->CommitIndex = 7;
+            state->Commit();
+            state->CurrentTerm = 4;
+            state->Commit();
+            state->Append(Entry(4, "entry 8"));
+            state->Append(Entry(4, "entry 9"));
+            state->Append(Entry(4, "entry 10"));
+            state->CommitIndex = 9;
+            state->Commit();
+            state->WaitDurable();
+            state->InstallLocalCompaction(HeldCompaction(8, 4));
+            // A new leader replaces the uncommitted entry 10 while the
+            // second compaction is pending.
+            state->ReplaceSuffixAndAppendBatch(10, {Entry(4, "entry 10b"), Entry(4, "entry 11")}, 9);
+            state->WaitDurable();
+            state.reset();  // The destructor completes the compaction.
+            _exit(75);
+        }
+        int status = 0;
+        assert_int_equal(waitpid(child, &status, 0), child);
+        assert_true(WIFEXITED(status));
+        std::map<std::pair<dev_t, ino_t>, off_t> synced;
+        if (WEXITSTATUS(status) == 0) {
+            std::ifstream in(syncedFile);
+            unsigned long long device, inode;
+            long long size;
+            while (in >> device >> inode >> size) synced[{dev_t(device), ino_t(inode)}] = off_t(size);
+            LosePower(files.Directory, before, synced);
+        }
+        fs::remove(syncedFile);
+        try {
+            TDurableState recovered(files.Name, 1);
+            const auto index = recovered.SnapshotIndex;
+            if (index != 2 && index != 4 && index != 8)
+                fail_msg("crash at stage %d: snapshot at %llu", crashAt, (unsigned long long)index);
+            snapshotsSeen.insert(index);
+            if (SnapshotPayload(*recovered.GetSnapshot()) != PayloadPattern(40000, index == 2 ? 1 : unsigned(index)))
+                fail_msg("crash at stage %d: wrong payload for snapshot %llu", crashAt, (unsigned long long)index);
+            for (uint64_t i = index + 1; i <= recovered.LastLogIndex; ++i) {
+                const auto data = Data(recovered, int64_t(i));
+                const auto term = recovered.RetainedLogTerm(int64_t(i));
+                const bool ok = i == 10 ? (data == "entry 10" || data == "entry 10b") && term == 4 :
+                    data == "entry " + std::to_string(i) && term == (i <= 7 ? 3u : 4u);
+                if (!ok)
+                    fail_msg("crash at stage %d: entry %llu is \"%s\" of term %llu", crashAt,
+                        (unsigned long long)i, data.c_str(), (unsigned long long)term);
+            }
+        } catch (const std::exception& error) {
+            fail_msg("crash at stage %d: recovery failed: %s", crashAt, error.what());
+        }
+        if (WEXITSTATUS(status) == 75) break;
+        assert_int_equal(WEXITSTATUS(status), 0);
+        assert_true(crashAt < 400);
+    }
+    assert_true(snapshotsSeen.contains(2) && snapshotsSeen.contains(8));
+}
+
 // A log record that recovery rejects is named in the error, with the
 // manifest it was checked against: after a power loss in the fault harness
 // the files may be gone before anyone can look at them.
@@ -3239,6 +3410,7 @@ int main() {
         cmocka_unit_test(test_v5_sidecar_is_bound_on_next_manifest_publication),
         cmocka_unit_test(test_v8_manifest_recovers_without_certificate_and_upgrades),
         cmocka_unit_test(test_durable_manifest_rejects_valid_snapshot_with_wrong_payload),
+        cmocka_unit_test(test_async_compaction_power_loss_keeps_log_recoverable),
         cmocka_unit_test(test_invalid_log_record_error_names_record_and_manifest),
         cmocka_unit_test(test_live_publication_failure_is_fatal),
         cmocka_unit_test(test_mid_payload_failure_is_fatal_and_preserves_image),
