@@ -36,3 +36,7 @@ build/**
 *.exe
 *.out
 *.app
+
+# TLC counterexample traces and Python caches
+/formal/*_TTrace_*
+__pycache__/
