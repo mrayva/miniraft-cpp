@@ -2088,7 +2088,8 @@ void test_async_compaction_power_loss_keeps_log_recoverable(void**) {
 // four compactions of held captures, mixed with appends, commits, term
 // changes, suffix replacements of uncommitted entries, received snapshots
 // (staged payloads, as a follower installs them) and waits. The unit
-// test runs four seeds; MINIRAFT_POWER_LOSS_SEEDS=N runs N.
+// test runs four seeds; MINIRAFT_POWER_LOSS_SEEDS=N runs N, starting at
+// MINIRAFT_POWER_LOSS_FIRST_SEED (default 1).
 struct TPowerLossOp {
     enum EKind { OpAppend, OpCommit, OpTerm, OpCompact, OpReplace, OpReceive, OpWait } Kind;
     uint64_t Index = 0, Term = 0, Commit = 0;
@@ -2252,8 +2253,10 @@ void CheckPowerLossRecovery(TDurableState& recovered, const TPowerLossPlan& plan
 void test_async_compaction_power_loss_random_sequences(void**) {
     unsigned seeds = 4;
     if (const char* value = getenv("MINIRAFT_POWER_LOSS_SEEDS")) seeds = unsigned(std::max(1, atoi(value)));
+    unsigned first = 1;
+    if (const char* value = getenv("MINIRAFT_POWER_LOSS_FIRST_SEED")) first = unsigned(std::max(1, atoi(value)));
     unsigned receives = 0;
-    for (unsigned seed = 1; seed <= seeds; ++seed) {
+    for (unsigned seed = first; seed < first + seeds; ++seed) {
         const auto plan = MakePowerLossPlan(seed);
         for (const auto& op : plan.Ops)
             receives += op.Kind == TPowerLossOp::OpReceive;
