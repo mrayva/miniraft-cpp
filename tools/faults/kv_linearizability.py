@@ -186,6 +186,10 @@ SNAPSHOT_TRAFFIC = {"chunks": 0, "ranges": 0, "windowed": 0, "bytes": 0,
                     "largest_image": 0, "large_completed": 0}
 # Checksum ranges of images above 256 MiB, by the receiving server's port.
 LARGE_COMPLETED_TO = {}
+# Per proxied link (sender id, receiver id): legacy InstallSnapshot chunks,
+# and windowed or plain ranges sent after the link's first legacy chunk.
+LEGACY_CHUNKS_BY_LINK = {}
+RANGES_AFTER_LEGACY = {}
 RANGE_SIZES_OFFSET = 48  # MetadataBytes, PayloadBytes (uint64 each).
 RANGE_PHASE_OFFSET = 76
 RANGE_PHASE_CHECKSUM = 3
@@ -195,8 +199,9 @@ STREAMED_MAX_BYTES = 256 * 2**20  # TSnapshot::MaxStreamedBytes.
 class FrameCounter:
     """Counts InstallSnapshot frames in one direction of a proxied stream."""
 
-    def __init__(self, target_port=None):
+    def __init__(self, target_port=None, link=None):
         self.target_port = target_port
+        self.link = link  # (sender id, receiver id)
         self.buffer = bytearray()
         self.skip = 0
         self.broken = False
@@ -228,9 +233,13 @@ class FrameCounter:
                 SNAPSHOT_TRAFFIC["ranges"] += 1
                 SNAPSHOT_TRAFFIC["bytes"] += length
                 SNAPSHOT_TRAFFIC["windowed"] += bool(flags & RANGE_WINDOWED)
+                if self.link in LEGACY_CHUNKS_BY_LINK:
+                    RANGES_AFTER_LEGACY[self.link] = RANGES_AFTER_LEGACY.get(self.link, 0) + 1
             elif kind == INSTALL_SNAPSHOT_REQUEST:
                 SNAPSHOT_TRAFFIC["chunks"] += 1
                 SNAPSHOT_TRAFFIC["bytes"] += length
+                if self.link:
+                    LEGACY_CHUNKS_BY_LINK[self.link] = LEGACY_CHUNKS_BY_LINK.get(self.link, 0) + 1
             if length <= len(self.buffer):
                 del self.buffer[:length]
             else:
@@ -242,9 +251,10 @@ class FrameCounter:
 class Link:
     """A one-way TCP proxy from one server to a peer's listening port."""
 
-    def __init__(self, target_port):
+    def __init__(self, target_port, link=None):
         self.port = None  # Assigned by the kernel when the proxy starts.
         self.target_port = target_port
+        self.link = link  # (sender id, receiver id)
         self.cut = False
         self.pairs = set()
         self.server = None
@@ -281,7 +291,7 @@ class Link:
                 for w in pair:
                     w.close()
 
-        await asyncio.gather(pipe(reader, up_writer, FrameCounter(self.target_port)), pipe(up_reader, writer))
+        await asyncio.gather(pipe(reader, up_writer, FrameCounter(self.target_port, self.link)), pipe(up_reader, writer))
         self.pairs.discard(pair)
 
     def set_cut(self, cut):
@@ -324,7 +334,7 @@ class Cluster:
         self.binary = binary
         self.workdir = workdir
         self.ports = server_ports(seed)
-        self.links = {(i, j): Link(self.ports[j])
+        self.links = {(i, j): Link(self.ports[j], (i, j))
                       for i in self.ports for j in self.ports if i != j}
         self.procs = {}
         self.expected_down = set()
@@ -1652,6 +1662,13 @@ async def run(args):
     log(f"ops ok={stats.ok} info={stats.info} fail={stats.fail}; faults {stats.faults}")
     log("snapshot traffic between servers: {ranges} ranges ({windowed} windowed), {chunks} legacy chunks, "
         "{mib:.1f} MiB".format(mib=SNAPSHOT_TRAFFIC["bytes"] / 2**20, **SNAPSHOT_TRAFFIC))
+    if LEGACY_CHUNKS_BY_LINK:
+        # A transfer started over a connection in legacy fallback (its
+        # capability probe failed) sends legacy chunks; ranges afterwards on
+        # the same link mean a later connection negotiated them.
+        log("legacy snapshot chunks by link: " + ", ".join(
+            f"n{i}->n{j} {count}, then {RANGES_AFTER_LEGACY.get((i, j), 0)} ranges"
+            for (i, j), count in sorted(LEGACY_CHUNKS_BY_LINK.items())))
     if args.large_image:
         log("large images: {large_completed} complete transfers above 256 MiB, largest image "
             "{mib:.1f} MiB".format(mib=SNAPSHOT_TRAFFIC["largest_image"] / 2**20, **SNAPSHOT_TRAFFIC))

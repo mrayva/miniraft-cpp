@@ -518,7 +518,11 @@ connection, and it is reprobed after 0.5 s. Behind the harness's proxies a
 probe fails whenever the peer is down: the proxy accepts the connection and
 then closes it. The remaining legacy chunks come from probes that timed out
 on live connections, that is, from paused servers (see "Transfer format
-across reconnects" in `docs/large-snapshot-design.md`).
+across reconnects" in `docs/large-snapshot-design.md`). When any were sent, a
+`legacy snapshot chunks by link:` line names each sender and receiver, such as
+`n4->n2 1, then 12 ranges`. Ranges after the first legacy chunk on a link
+mean a later connection negotiated them; a link with none kept the legacy
+format, or its receiver needed nothing more.
 
 Results (2026-12-03, 60 s, `--value-bytes 60000`), each seed at window 32 and
 at window 1. All passed with no crashes:
