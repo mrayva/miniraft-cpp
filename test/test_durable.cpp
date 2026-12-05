@@ -2086,18 +2086,22 @@ void test_async_compaction_power_loss_keeps_log_recoverable(void**) {
 
 // The same power-loss emulation over random operation sequences: at least
 // four compactions of held captures, mixed with appends, commits, term
-// changes, suffix replacements of uncommitted entries and waits. The unit
+// changes, suffix replacements of uncommitted entries, received snapshots
+// (staged payloads, as a follower installs them) and waits. The unit
 // test runs four seeds; MINIRAFT_POWER_LOSS_SEEDS=N runs N.
 struct TPowerLossOp {
-    enum EKind { OpAppend, OpCommit, OpTerm, OpCompact, OpReplace, OpWait } Kind;
+    enum EKind { OpAppend, OpCommit, OpTerm, OpCompact, OpReplace, OpReceive, OpWait } Kind;
     uint64_t Index = 0, Term = 0, Commit = 0;
     std::vector<std::pair<uint64_t, std::string>> Entries;  // term, data
 };
 struct TPowerLossPlan {
     std::vector<TPowerLossOp> Ops;
     std::map<uint64_t, std::set<std::pair<uint64_t, std::string>>> Written;  // index -> (term, data)
-    std::set<uint64_t> Snapshots{2};
+    // Snapshot index -> its payload's size and pattern seed.
+    std::map<uint64_t, std::pair<size_t, unsigned>> Snapshots{{2, {40000, 1}}};
 };
+// Received snapshots' payloads differ from compactions' at the same index.
+constexpr unsigned ReceivedPayloadSeed = 100000;
 TPowerLossPlan MakePowerLossPlan(unsigned seed) {
     // The store PrepareCompactionStore leaves: snapshot 2/2, entries 3..6 of term 3.
     TPowerLossPlan plan;
@@ -2136,7 +2140,7 @@ TPowerLossPlan MakePowerLossPlan(unsigned seed) {
             op.Index = snapshot + 1 + next(commit - snapshot);
             op.Term = terms[op.Index];
             snapshot = op.Index;
-            plan.Snapshots.insert(snapshot);
+            plan.Snapshots[snapshot] = {4000, unsigned(snapshot)};
             ++compactions;
         } else if (roll < 50) {
             op.Kind = TPowerLossOp::OpAppend;
@@ -2149,6 +2153,29 @@ TPowerLossPlan MakePowerLossPlan(unsigned seed) {
         } else if (roll < 75) {
             op.Kind = TPowerLossOp::OpTerm;
             op.Term = ++term;
+        } else if (roll < 95 && roll >= 88) {
+            // A received snapshot: past the log (which it replaces), or at an
+            // uncommitted entry, matching its term (the log after it stays)
+            // or not (the log goes).
+            op.Kind = TPowerLossOp::OpReceive;
+            const auto variant = last > commit ? next(3) : 0;
+            if (variant == 0) {
+                op.Index = last + 1 + next(3);
+                op.Term = term;
+            } else {
+                op.Index = commit + 1 + next(last - commit);
+                op.Term = variant == 1 || terms[op.Index] == term ? terms[op.Index] : term;
+            }
+            const bool keepsLog = op.Index <= last && terms[op.Index] == op.Term;
+            if (!keepsLog) {
+                terms.erase(terms.upper_bound(snapshot), terms.end());
+                last = op.Index;
+            }
+            for (auto i = terms.begin(); i != terms.end();)
+                i = i->first <= op.Index ? terms.erase(i) : std::next(i);
+            snapshot = op.Index;
+            commit = std::max(commit, snapshot);
+            plan.Snapshots[snapshot] = {4000, unsigned(snapshot) + ReceivedPayloadSeed};
         } else if (roll < 88 && last > commit) {
             op.Kind = TPowerLossOp::OpReplace;
             op.Index = commit + 1 + next(last - commit);
@@ -2166,7 +2193,7 @@ TPowerLossPlan MakePowerLossPlan(unsigned seed) {
 }
 // Returns how many compactions were left pending, that is, took the
 // asynchronous path rather than installing synchronously.
-unsigned RunPowerLossPlan(TDurableState& state, const TPowerLossPlan& plan) {
+unsigned RunPowerLossPlan(TDurableState& state, const TPowerLossPlan& plan, const fs::path& Directory) {
     unsigned pending = 0;
     for (const auto& op : plan.Ops) {
         switch (op.Kind) {
@@ -2194,6 +2221,10 @@ unsigned RunPowerLossPlan(TDurableState& state, const TPowerLossPlan& plan) {
             state.ReplaceSuffixAndAppendBatch(op.Index, entries, op.Commit);
             break;
         }
+        case TPowerLossOp::OpReceive:
+            state.InstallSnapshot(StagedSnapshot(Directory, op.Index, op.Term,
+                PayloadPattern(4000, unsigned(op.Index) + ReceivedPayloadSeed)));
+            break;
         case TPowerLossOp::OpWait:
             state.WaitDurable();
             break;
@@ -2204,10 +2235,10 @@ unsigned RunPowerLossPlan(TDurableState& state, const TPowerLossPlan& plan) {
 }
 void CheckPowerLossRecovery(TDurableState& recovered, const TPowerLossPlan& plan, unsigned seed, int crashAt) {
     const auto index = recovered.SnapshotIndex;
-    if (!plan.Snapshots.contains(index))
+    const auto made = plan.Snapshots.find(index);
+    if (made == plan.Snapshots.end())
         fail_msg("seed %u, crash at stage %d: snapshot at %llu", seed, crashAt, (unsigned long long)index);
-    const auto expected = index == 2 ? PayloadPattern(40000, 1) : PayloadPattern(4000, unsigned(index));
-    if (SnapshotPayload(*recovered.GetSnapshot()) != expected)
+    if (SnapshotPayload(*recovered.GetSnapshot()) != PayloadPattern(made->second.first, made->second.second))
         fail_msg("seed %u, crash at stage %d: wrong payload for snapshot %llu", seed, crashAt,
             (unsigned long long)index);
     for (uint64_t i = index + 1; i <= recovered.LastLogIndex; ++i) {
@@ -2221,8 +2252,11 @@ void CheckPowerLossRecovery(TDurableState& recovered, const TPowerLossPlan& plan
 void test_async_compaction_power_loss_random_sequences(void**) {
     unsigned seeds = 4;
     if (const char* value = getenv("MINIRAFT_POWER_LOSS_SEEDS")) seeds = unsigned(std::max(1, atoi(value)));
+    unsigned receives = 0;
     for (unsigned seed = 1; seed <= seeds; ++seed) {
         const auto plan = MakePowerLossPlan(seed);
+        for (const auto& op : plan.Ops)
+            receives += op.Kind == TPowerLossOp::OpReceive;
         {
             // Without a crash, most compactions must stay pending, or the
             // sequence would not test the state the CI failures shared.
@@ -2230,7 +2264,7 @@ void test_async_compaction_power_loss_random_sequences(void**) {
             const auto options = AsyncCompactionOptions(false);
             PrepareCompactionStore(files, options);
             TDurableState state(files.Name, 1, options);
-            const auto pending = RunPowerLossPlan(state, plan);
+            const auto pending = RunPowerLossPlan(state, plan, files.Directory);
             if (pending < 2) fail_msg("seed %u: only %u compactions were left pending", seed, pending);
         }
         for (int crashAt = 1;; ++crashAt) {
@@ -2255,7 +2289,7 @@ void test_async_compaction_power_loss_random_sequences(void**) {
                 try {
                     auto state = std::make_unique<TDurableState>(files.Name, 1, options,
                         [&](TDurableState::EStage) { if (++seen == crashAt) crash(); });
-                    RunPowerLossPlan(*state, plan);
+                    RunPowerLossPlan(*state, plan, files.Directory);
                     state.reset();
                 } catch (const std::exception& error) {
                     fprintf(stderr, "seed %u: the plan failed before any crash: %s\n", seed, error.what());
@@ -2287,6 +2321,7 @@ void test_async_compaction_power_loss_random_sequences(void**) {
             assert_true(crashAt < 2000);
         }
     }
+    if (!receives) fail_msg("no seed generated a received snapshot");
 }
 
 // A log record that recovery rejects is named in the error, with the
