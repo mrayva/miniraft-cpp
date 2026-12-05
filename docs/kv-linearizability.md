@@ -45,7 +45,12 @@ is the run number followed by the attempt; each mode adds its own offset
 for clock-drift, 1300000 for netem, 1500000 for membership-long). The nightly
 run repeats every one of these configurations three times, and repeat N adds
 (N-1)*50000 to the seed; a manual run takes a `repeats` input (1-3, default 1).
-A `seed` input replays a given base seed. Each job writes its mode, repeat,
+A `seed` input replays a given base seed. One mode, `membership-replay`, ignores
+the base seed and runs `--membership` with seed 700651 in every repeat: n4 then
+leads from outside the configuration a lagging n5 has committed, and must catch
+n5 up from a snapshot. n5 once dropped that snapshot's payload ranges without
+answering, and never caught up. The failure depended on timing, so the repeats
+replay it more than once. Each job writes its mode, repeat,
 seed and result to the run's summary page, with a local command that
 reproduces a failure. A final `report` job lists every job that did not
 succeed, with the seed it printed, in one table on the same page

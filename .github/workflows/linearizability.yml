@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Base fault schedule seed for kv-faults (default the run number; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000, sync-storage 1700000; repeat N adds (N-1)*50000)
+        description: Base fault schedule seed for kv-faults (default the run number; membership-replay always runs seed 700651; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000, sync-storage 1700000; repeat N adds (N-1)*50000)
         default: ""
       repeats:
         description: Runs of each kv-faults and power-loss configuration, with different seeds (1-3; the nightly schedule runs 3)
@@ -59,11 +59,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [default, idempotent, membership, clock-skew, clock-drift, netem, netem-large-snapshot, netem-large-image, membership-long, sync-storage]
+        mode: [default, idempotent, membership, membership-replay, clock-skew, clock-drift, netem, netem-large-snapshot, netem-large-image, membership-long, sync-storage]
         # Repeat each mode with a different seed to find rare failures.
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
         # Each entry matches a mode and adds its flags and seed offset to
-        # every repeat of it.
+        # every repeat of it. An entry with fixed_seed runs that seed in every
+        # repeat instead, whatever the run's base seed.
         include:
           - mode: default
             flags: ""
@@ -74,6 +75,15 @@ jobs:
           - mode: membership
             flags: --membership
             offset: 700000
+          # n4 is removed and added back while n5 lags, so n4 leads from
+          # outside n5's committed configuration and must catch it up from a
+          # snapshot. Its payload ranges were once dropped unanswered there,
+          # and n5 never caught up (fixed in cf45665). The failure depends on
+          # timing: about one run in six on two CPUs before the fix.
+          - mode: membership-replay
+            flags: --membership
+            offset: 0
+            fixed_seed: 700651
           - mode: clock-skew
             flags: --clock-skew
             offset: 900000
@@ -130,8 +140,13 @@ jobs:
         env:
           BASE_SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
           SECONDS_LIMIT: ${{ inputs.time_limit || matrix.seconds || '60' }}
+          FIXED_SEED: ${{ matrix.fixed_seed }}
         run: |
-          SEED=$((BASE_SEED + ${{ matrix.offset }} + (${{ matrix.repeat }} - 1) * 50000))
+          if [ -n "$FIXED_SEED" ]; then
+            SEED=$FIXED_SEED
+          else
+            SEED=$((BASE_SEED + ${{ matrix.offset }} + (${{ matrix.repeat }} - 1) * 50000))
+          fi
           echo "SEED=$SEED" >> "$GITHUB_ENV"
           echo "SECONDS_LIMIT=$SECONDS_LIMIT" >> "$GITHUB_ENV"
           echo "fault schedule seed: $SEED (${{ matrix.mode }}, repeat ${{ matrix.repeat }})"
