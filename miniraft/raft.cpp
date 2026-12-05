@@ -3197,6 +3197,14 @@ bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer)
             // establish leader contact.
             if (header->Term > State->CurrentTerm && request->Offset != 0 && !matchingIncomingSnapshot)
                 return false;
+            // A continuation carries no metadata of its own: probing a payload
+            // or checksum range's bytes as an image header rejected it, and
+            // the dropped, unanswered range was resent forever while this node
+            // never caught up from a leader outside its stale configuration
+            // (kv fault harness, membership, seed 700651). The install path
+            // joins it to an assembly whose complete metadata it probed, and
+            // answers one with no such assembly so the leader restarts.
+            if (request->Offset != 0) return true;
             const auto knownSnapshot = State->GetSnapshot();
             const auto* committedConfiguration = Configuration ? &Configuration->Committed : nullptr;
             const auto* pendingConfiguration = Configuration && Configuration->HasUncommittedConfiguration()
@@ -3211,11 +3219,6 @@ bool TRaft::ValidateRpc(TMessageHolder<TMessage> message, bool manifestTransfer)
                     committedConfiguration, !pendingConfiguration),
                 MayRecoverMembershipFromSnapshot(Id, *State, GetVoterIds(), committedConfiguration),
                 request->LeaderId, Id, FollowsLeader(request->Term, request->LeaderId));
-            // A higher-term continuation can be authenticated only against the
-            // already recognized first chunk. The receiver joins it to the
-            // bounded assembly and probes the combined metadata before contact.
-            if (header->Term > State->CurrentTerm && matchingIncomingSnapshot && request->Offset != 0)
-                return true;
             if (!probe.Complete) {
                 // Large, valid membership histories can exceed one transport
                 // chunk. Let a recognized voter start buffering a supported

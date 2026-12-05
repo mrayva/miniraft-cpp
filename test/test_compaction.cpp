@@ -6740,6 +6740,92 @@ void test_file_staging_and_decode_use_separate_shared_budgets(void**) {
     assert_int_equal(otherStagedReceiver->GetState()->SnapshotIndex, 0);
     assert_true(std::filesystem::is_empty(files.Directory));
 }
+// A follower whose committed configuration predates the leader's arrival
+// (here {1, 2, 3}, leader 4) checks each snapshot request's image metadata
+// in ValidateRpc. Payload and checksum ranges carry none: probing a payload
+// range's bytes as metadata reported an unsupported image and dropped the
+// range unanswered, so the leader resent it until the follower's election
+// timer discarded the transfer, forever (kv fault harness, membership, seed
+// 700651). The follower here recovers its membership from the image.
+void test_snapshot_ranges_install_from_leader_outside_follower_configuration(void**) {
+    TFiles files;
+    const std::vector<uint32_t> original{1, 2, 3};
+    const std::vector<uint32_t> intermediate{2, 3, 4};
+    const std::vector<uint32_t> stableVoters{2, 4, 5};
+    TKv image;
+    image.Write(image.Prepare(Command("membership", "before recovery")), 5);
+    {
+        TDurableState state(files.Name, 2);
+        state.BindVoters(original);
+        state.CurrentTerm = 3;
+        state.Commit();
+        state.InstallSnapshot(TSnapshot{5, 2, original, image.SaveSnapshot()});
+    }
+    // Payload bytes that parse as no snapshot format.
+    image.Write(image.Prepare(Command("payload", std::string(3000, 'p'))), 10);
+    TSnapshot snapshot;
+    snapshot.Index = 10;
+    snapshot.Term = 3;
+    snapshot.Data = image.SaveSnapshot();
+    snapshot.ConfigurationTransitions = {
+        {original, intermediate, 0, 0, 6, 3, 7, 3},
+        {intermediate, stableVoters, 7, 3, 8, 3, 9, 3}};
+    snapshot.PreviousVoters = intermediate;
+    snapshot.PreviousConfigurationIndex = 7;
+    snapshot.PreviousConfigurationTerm = 3;
+    snapshot.PreviousJointIndex = 8;
+    snapshot.PreviousJointTerm = 3;
+    snapshot.Voters = stableVoters;
+    snapshot.StableConfiguration = true;
+    snapshot.ConfigurationIndex = 9;
+    snapshot.ConfigurationTerm = 3;
+    const auto manifest = PrepareSnapshotTransferManifest(snapshot);
+
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> responses;
+    TNodeDict peers;
+    for (uint32_t id : {1, 3, 4, 5})
+        peers.emplace(id, std::make_shared<TEndpoint>([&](auto message) {
+            if (message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE))
+                responses.push_back(message.template Cast<TInstallSnapshotResponse>());
+        }));
+    auto state = std::make_shared<TDurableState>(files.Name, 2);
+    auto app = std::make_shared<TApplication>();
+    auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{4, 5});
+    TRequestProcessor processor(raft, app, peers);
+
+    uint64_t sequence = 1;
+    auto send = [&](TInstallSnapshotRangeRequest::EPhase phase, std::string_view bytes) {
+        for (uint64_t offset = 0; offset < bytes.size();) {
+            const auto count = size_t(std::min<uint64_t>(TInstallSnapshotRangeRequest::MaxChunkBytes,
+                bytes.size() - offset));
+            auto request = RangeChunk(snapshot, manifest, phase, offset,
+                bytes.substr(size_t(offset), count), sequence++);
+            request->Src = 4;
+            request->LeaderId = 4;
+            request->Flags |= TInstallSnapshotRangeRequest::JointElectionFenceLeader |
+                TInstallSnapshotRangeRequest::Windowed;
+            raft->Process({}, request);
+            offset += count;
+        }
+    };
+    send(TInstallSnapshotRangeRequest::EPhase::Metadata, manifest.Metadata);
+    assert_int_equal(responses.size(), size_t(sequence - 1));
+    assert_true(responses.back()->Success);
+    assert_int_equal(responses.back()->NextOffset, manifest.Metadata.size());
+    send(TInstallSnapshotRangeRequest::EPhase::Payload, snapshot.Data);
+    // Every payload range is answered: none is dropped before the receiver.
+    assert_int_equal(responses.size(), size_t(sequence - 1));
+    assert_true(responses.back()->Success);
+    assert_int_equal(responses.back()->NextOffset, manifest.Metadata.size() + manifest.PayloadBytes);
+    std::string checksum(4, '\0');
+    for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
+    send(TInstallSnapshotRangeRequest::EPhase::Checksum, checksum);
+    assert_int_equal(responses.size(), size_t(sequence - 1));
+    assert_true(responses.back()->Success);
+    assert_true(responses.back()->Installed);
+    assert_true(Read(*app, "payload") == std::string(3000, 'p'));
+    assert_int_equal(state->GetSnapshot()->Index, 10);
+}
 void test_durable_stale_snapshot_membership_recovery_survives_restart(void**) {
     for (bool jointSuccessor : {false, true}) {
         TFiles files;
@@ -8066,6 +8152,7 @@ int main() {
         cmocka_unit_test(test_covered_snapshot_metadata_uses_shared_install_budget),
         cmocka_unit_test(test_snapshot_install_accepts_every_small_fixed_chunk_size),
         cmocka_unit_test(test_snapshot_manifest_ranges_install_with_separate_payload_staging),
+        cmocka_unit_test(test_snapshot_ranges_install_from_leader_outside_follower_configuration),
         cmocka_unit_test(test_snapshot_manifest_ranges_reject_gaps_conflicts_and_corruption),
         cmocka_unit_test(test_negotiated_snapshot_manifest_transfer_uses_distinct_wire_phases),
         cmocka_unit_test(test_snapshot_manifest_ranges_use_budgeted_heap_payload_without_file_staging),
