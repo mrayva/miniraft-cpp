@@ -86,17 +86,18 @@ only with TLS support):
 Rationale for a URI SAN: it carries cluster scope, is what current X.509
 guidance prefers over CN, and mirrors SPIFFE-style IDs without depending on it.
 
-### 2. Make authentication explicit
+### 2. Make authentication explicit (done)
 
-Add `TPeerAuthMode` to the server constructor options:
+`EPeerAuthMode`, the last parameter of the `TRaftServer` constructor:
 
-- `Disabled` (today's behavior; allowed only for loopback listeners or when the
-  caller says `AllowUnauthenticatedPeers`, and then logs one warning at start).
-- `Required`: a resolver must be supplied or construction throws. The
-  default for `TOptions`-style construction in the KV and SQL examples when
-  `--tls-*` flags are given.
+- `Disabled` (the default): today's behavior. With no resolver, claimed IDs are
+  trusted.
+- `Required`: the constructor throws `std::invalid_argument` unless a resolver is
+  supplied. `kv --server` passes `Required` whenever its TLS flags are given.
 
-No change to the legacy constructor, to keep the ~350 test sites untouched.
+The legacy constructor form is unchanged, so existing embedders and tests are
+unaffected. Not done: a warning when a server runs `Disabled` on a non-loopback
+listener.
 
 ### 3. Peer-only messages need a peer identity
 
@@ -211,8 +212,8 @@ change.
    the 2026-11-17 review.
 2. Done: the resolver in the library with the policy and its unit tests.
 3. Peer-only message classification and snapshot-sender check (sections 3, 7).
-4. KV server, client and admin flags and the certificate-based admin authorizer:
-   done. Still to do: `TPeerAuthMode` and the SQL flags.
+4. KV server, client and admin flags, the certificate-based admin authorizer and
+   `EPeerAuthMode`: done. Still to do: the SQL flags.
 5. Context reload and CRL (section 6).
 6. Harness run and the operational sequence update.
 

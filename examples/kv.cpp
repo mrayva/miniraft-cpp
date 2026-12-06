@@ -1276,7 +1276,8 @@ int main(int argc, char** argv) {
             socket.Listen();
             // Raft's process memory budget: kv's own in large-image mode.
             TRaftServer server(loop.Poller(), makeListener(std::move(socket)), raft, rsm, nodes, timeSource,
-                {}, {}, {}, resolver, {}, {}, raft->ProcessMemoryBudget());
+                {}, {}, {}, resolver, {}, {}, raft->ProcessMemoryBudget(),
+                tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
             if (membershipAdmin) {
                 // Addresses in membership targets are "ip:port".
                 server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {

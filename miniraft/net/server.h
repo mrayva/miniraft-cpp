@@ -1034,6 +1034,12 @@ private:
     std::shared_ptr<TOutboundQueueBudget> QueueBudget;
 };
 
+// Whether a server may run without authenticating its peers. Required makes the
+// constructor throw unless a peer identity resolver is supplied, so a missing
+// resolver cannot silently leave connections trusted by their claimed IDs.
+// Disabled is the legacy behavior: with no resolver, claimed IDs are trusted.
+enum class EPeerAuthMode { Disabled, Required };
+
 template<typename TSocket>
 class TRaftServer {
 public:
@@ -1059,7 +1065,8 @@ public:
         TPeerIdentityResolver peerIdentityResolver = {},
         std::shared_ptr<TOutboundQueueBudget> processOutboundQueueBudget = {},
         std::shared_ptr<TInboundMessageBudget> processInboundMessageBudget = {},
-        std::shared_ptr<TProcessMemoryBudget> processMemoryBudget = {})
+        std::shared_ptr<TProcessMemoryBudget> processMemoryBudget = {},
+        EPeerAuthMode peerAuthMode = EPeerAuthMode::Disabled)
         : Poller(poller)
         , Socket(std::move(socket))
         , Raft(raft)
@@ -1092,6 +1099,8 @@ public:
         , Completion(CreateCompletion(poller))
         , RaftWorker(RaftAccessMutex, 1024, CompletionSignal())
     {
+        if (peerAuthMode == EPeerAuthMode::Required && !ResolvePeerIdentity)
+            throw std::invalid_argument("Required peer authentication needs a peer identity resolver");
         Raft->EnableGroupCommitByDefault();
         if ((processOutboundQueueBudget &&
                 !processOutboundQueueBudget->BindProcessMemoryBudget(ProcessMemoryBudget)) ||

@@ -1475,6 +1475,30 @@ void test_server_accepts_forwarded_requests_only_from_configured_peers(void**) {
 }
 #endif
 
+void test_required_peer_authentication_needs_a_resolver(void**) {
+    NNet::TLoop<NNet::TPoll> loop;
+    auto timeSource = std::make_shared<TTimeSource>();
+    const auto make = [&](EPeerAuthMode mode, bool withResolver) {
+        NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+        listener.Bind();
+        listener.Listen();
+        auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
+        TRaftServer<NNet::TSocket>::TPeerIdentityResolver resolver;
+        if (withResolver) resolver = [](const NNet::TSocket&) { return std::optional<uint32_t>{2}; };
+        TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft,
+            std::make_shared<TDummyRsm>(), TNodeDict{}, timeSource, {}, {}, {}, resolver, {}, {}, {}, mode);
+    };
+    const auto refused = [&](EPeerAuthMode mode, bool withResolver) {
+        try { make(mode, withResolver); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    assert_true(refused(EPeerAuthMode::Required, false));
+    assert_false(refused(EPeerAuthMode::Required, true));
+    // Disabled is the legacy behavior, with or without a resolver.
+    assert_false(refused(EPeerAuthMode::Disabled, false));
+    assert_false(refused(EPeerAuthMode::Disabled, true));
+}
+
 // Replies for one client can all come due in a single tick, before the poller
 // has drained any of them. An accepted connection must hold a full admission
 // window, and a client beyond its bound must lose its connection rather than
@@ -2706,6 +2730,7 @@ int main() {
         cmocka_unit_test(test_server_stages_and_removes_runtime_learner),
         cmocka_unit_test(test_server_stop_joins_accept_and_timer_tasks),
         cmocka_unit_test(test_server_forwards_successful_membership_operations),
+        cmocka_unit_test(test_required_peer_authentication_needs_a_resolver),
 #ifdef __linux__
         cmocka_unit_test(test_idempotent_client_times_out_and_retries_same_operation),
         cmocka_unit_test(test_server_poller_progresses_while_worker_callback_is_blocked),
