@@ -168,6 +168,8 @@ def main():
         # The CA of the client-only listener: its certificates are no peers'.
         client_ca = Authority(root, "client-ca")
         app_identity = client_ca.issue("app", "DNS:app.example.com")
+        # What the client port presents: a certificate and key of its own.
+        frontend = ca.issue("frontend", "DNS:kv.example.com")
         node_certs = {n: ca.issue(f"node{n}", f"URI:miniraft://{CLUSTER}/node/{n}") for n in (1, 2, 3)}
         # Same CA, other cluster: valid certificate, wrong cluster.
         foreign_node = ca.issue("foreign2", "URI:miniraft://elsewhere/node/2")
@@ -285,6 +287,7 @@ def main():
                          "--tls-cert", str(cert), "--tls-key", str(key),
                          "--tls-ca", str(trust), "--tls-cluster-id", CLUSTER,
                          "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),
+                         "--client-tls-cert", str(frontend[0]), "--client-tls-key", str(frontend[1]),
                          *(["--peers-only-main-port"] if n == 3 else [])],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 client = tls_client(ca.cert, client_identity)
@@ -339,6 +342,17 @@ def main():
                 for n in ports:
                     wait_for(lambda: app_reads(n) == (0, b"green"), 20, f"node {n}'s client listener to answer")
                 assert via_client_port(2, app_identity, lambda sock: call(sock, b"shade", b"teal", cookie=72))[0] == 0
+                # The client port presents its own certificate, not the node's.
+                def presented(port, identity):
+                    return raw_peer_cert(port, identity)
+                def raw_peer_cert(port, identity):
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+                        raw.settimeout(5)
+                        with tls_client(ca.cert, identity).wrap_socket(raw) as sock:
+                            return hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+                frontend_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(frontend[0].read_text())).hexdigest()
+                assert presented(client_ports[1], app_identity) == frontend_fingerprint
+                assert presented(ports[1], client_identity) != frontend_fingerprint
                 # Neither CA is accepted on the other's port, so peer-CA certificates
                 # (including a peer's own) do not reach the client port, and the
                 # client CA's do not reach the peer port.
@@ -378,6 +392,14 @@ def main():
                                          lambda sock: call(sock, b"", flags=16 | EFORWARDED, cookie=75))
                 assert forged[0] != 0, forged
 
+                # The certificate and key go together and need --client-listen.
+                for bad_args in (["--client-tls-cert", str(frontend[0])], ["--client-tls-key", str(frontend[1])],
+                                 ["--client-tls-cert", str(frontend[0]), "--client-tls-key", str(frontend[1])]):
+                    result = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1",
+                                             "--tls-cert", str(node_certs[1][0]), "--tls-key", str(node_certs[1][1]),
+                                             "--tls-ca", str(ca.cert), "--tls-cluster-id", CLUSTER, *bad_args],
+                                            capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+                    assert result.returncode == 1 and "--client-tls-cert" in result.stderr, (bad_args, result)
                 # The options go together and need a TLS server.
                 for bad_args in (["--client-listen", "127.0.0.1:1"], ["--client-tls-ca", str(client_ca.cert)],
                                  ["--client-listen", "nonsense", "--client-tls-ca", str(client_ca.cert)]):

@@ -9,6 +9,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,8 @@ def main():
         # The CA of the client-only listener; its certificates are no peers'.
         client_ca = Authority(root, "client-ca")
         app_identity = client_ca.issue("app", "DNS:app.example.com")
+        # What the client port presents: a certificate and key of its own.
+        frontend = ca.issue("frontend", "DNS:sql.example.com")
         client_ca.write_crl(root / "client-ca-crl.pem")
         crl = root / "crl.pem"
         crl.write_bytes((root / "ca-crl.pem").read_bytes() + (root / "other-ca-crl.pem").read_bytes() +
@@ -90,6 +93,7 @@ def main():
                         [binary, "--server", "--id", str(n), *nodes, "--durable", *own,
                          "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl),
                          "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),
+                         "--client-tls-cert", str(frontend[0]), "--client-tls-key", str(frontend[1]),
                          *(["--peers-only-main-port"] if n == 3 else [])],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
 
@@ -132,6 +136,14 @@ def main():
                 for n in ports:
                     wait_for(lambda: has_row(via_client_port(n, app_identity).stdout), 20,
                              f"node {n}'s client listener to answer")
+                def presented(port, identity):
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+                        raw.settimeout(5)
+                        with tls_client(ca.cert, identity).wrap_socket(raw) as sock:
+                            return hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+                frontend_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(frontend[0].read_text())).hexdigest()
+                assert presented(client_ports[1], app_identity) == frontend_fingerprint
+                assert presented(ports[1], client_identity) != frontend_fingerprint
                 for identity in (client_identity, node_certs[2]):
                     assert not has_row(via_client_port(1, identity).stdout), identity
                 assert not has_row(client(1, "select * from t\n", app_identity).stdout), "client CA on the peer port"

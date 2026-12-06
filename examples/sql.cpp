@@ -100,7 +100,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-crl pem] [--client-listen ip:port --client-tls-ca pem [--peers-only-main-port]]]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-crl pem] [--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port]]]" << "\n";
     exit(0);
 }
 
@@ -121,7 +121,7 @@ int main(int argc, char** argv)
     std::string snapshotStagingNamespace;
     std::optional<uint64_t> certificateMaxTermAge;
     TTlsOptions tlsOptions;
-    std::string clientListen, clientTlsCa;
+    std::string clientListen, clientTlsCa, clientTlsCert, clientTlsKey;
     bool peersOnly = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
@@ -173,8 +173,11 @@ int main(int argc, char** argv)
             certificateMaxTermAge = terms;
         } else if (!strcmp(argv[i], "--peers-only-main-port")) {
             peersOnly = true;
-        } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca")) {
-            std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen : clientTlsCa;
+        } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca") ||
+                   !strcmp(argv[i], "--client-tls-cert") || !strcmp(argv[i], "--client-tls-key")) {
+            std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen
+                : !strcmp(argv[i], "--client-tls-ca") ? clientTlsCa
+                : !strcmp(argv[i], "--client-tls-cert") ? clientTlsCert : clientTlsKey;
             if (i + 1 >= argc || !argv[i + 1][0] || !target.empty()) {
                 std::cerr << argv[i] << " requires one value\n"; return 1;
             }
@@ -196,6 +199,9 @@ int main(int argc, char** argv)
     const bool tls = tlsOptions.Enabled();
     if (clientListen.empty() != clientTlsCa.empty()) {
         std::cerr << "--client-listen and --client-tls-ca go together\n"; return 1;
+    }
+    if (clientTlsCert.empty() != clientTlsKey.empty() || (!clientTlsCert.empty() && clientListen.empty())) {
+        std::cerr << "--client-tls-cert and --client-tls-key go together and need --client-listen\n"; return 1;
     }
     if (peersOnly && clientListen.empty()) {
         std::cerr << "--peers-only-main-port needs --client-listen\n"; return 1;
@@ -364,7 +370,8 @@ int main(int argc, char** argv)
             if (!clientListen.empty()) {
                 // Same certificate and key, a different CA for the clients.
                 clientListenContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsServer(
-                    tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), clientTlsCa.c_str(), log));
+                    (clientTlsCert.empty() ? tlsOptions.Cert : clientTlsCert).c_str(),
+                    (clientTlsKey.empty() ? tlsOptions.Key : clientTlsKey).c_str(), clientTlsCa.c_str(), log));
                 tlsOptions.ApplyCrl(clientListenContext->Ctx);
             }
         } catch (const std::exception& error) {
@@ -391,7 +398,8 @@ int main(int argc, char** argv)
                 std::optional<NNet::TSslContext> freshClientListen;
                 if (clientListenContext) {
                     freshClientListen.emplace(NNet::TSslContext::MutualTlsServer(
-                        tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), clientTlsCa.c_str(), log));
+                        (clientTlsCert.empty() ? tlsOptions.Cert : clientTlsCert).c_str(),
+                        (clientTlsKey.empty() ? tlsOptions.Key : clientTlsKey).c_str(), clientTlsCa.c_str(), log));
                     tlsOptions.ApplyCrl(freshClientListen->Ctx);
                 }
                 std::swap(clientContext->Ctx, freshClient.Ctx);

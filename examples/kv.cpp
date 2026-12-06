@@ -614,7 +614,7 @@ void usage(const char* prog) {
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
         "[--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
-        "[--client-listen ip:port --client-tls-ca pem [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
+        "[--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
         "[--validate-local-snapshots (decode each checkpoint's own image before publishing it)] "
@@ -883,7 +883,7 @@ int main(int argc, char** argv) {
     auto& tlsCert = tlsOptions.Cert;
     auto& tlsKey = tlsOptions.Key;
     auto& tlsCa = tlsOptions.Ca;
-    std::string clientListen, clientTlsCa;
+    std::string clientListen, clientTlsCa, clientTlsCert, clientTlsKey;
     bool peersOnly = false;
     auto& tlsClusterId = tlsOptions.ClusterId;
     auto& tlsIdentity = tlsOptions.Identity;
@@ -908,8 +908,11 @@ int main(int argc, char** argv) {
             if (!tlsError.empty()) { std::cerr << tlsError << "\n"; return 1; }
         } else if (!strcmp(argv[i], "--peers-only-main-port")) {
             peersOnly = true;
-        } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca")) {
-            std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen : clientTlsCa;
+        } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca") ||
+                   !strcmp(argv[i], "--client-tls-cert") || !strcmp(argv[i], "--client-tls-key")) {
+            std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen
+                : !strcmp(argv[i], "--client-tls-ca") ? clientTlsCa
+                : !strcmp(argv[i], "--client-tls-cert") ? clientTlsCert : clientTlsKey;
             if (i + 1 >= argc || !argv[i + 1][0] || !target.empty()) {
                 std::cerr << argv[i] << " requires one value\n"; return 1;
             }
@@ -1158,6 +1161,9 @@ int main(int argc, char** argv) {
     NPeerIdentity::TPolicy tlsPolicy;
     if (clientListen.empty() != clientTlsCa.empty()) {
         std::cerr << "--client-listen and --client-tls-ca go together\n"; return 1;
+    }
+    if (clientTlsCert.empty() != clientTlsKey.empty() || (!clientTlsCert.empty() && clientListen.empty())) {
+        std::cerr << "--client-tls-cert and --client-tls-key go together and need --client-listen\n"; return 1;
     }
     if (peersOnly && clientListen.empty()) {
         std::cerr << "--peers-only-main-port needs --client-listen\n"; return 1;
@@ -1442,7 +1448,8 @@ int main(int argc, char** argv) {
             if (!clientListen.empty()) {
                 // Same certificate and key, a different CA for the clients.
                 clientListenContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsServer(
-                    tlsCert.c_str(), tlsKey.c_str(), clientTlsCa.c_str(), log));
+                    (clientTlsCert.empty() ? tlsCert : clientTlsCert).c_str(),
+                    (clientTlsKey.empty() ? tlsKey : clientTlsKey).c_str(), clientTlsCa.c_str(), log));
                 tlsOptions.ApplyCrl(clientListenContext->Ctx);
             }
         } catch (const std::exception& error) {
@@ -1470,7 +1477,8 @@ int main(int argc, char** argv) {
                 std::optional<NNet::TSslContext> freshClientListen;
                 if (clientListenContext) {
                     freshClientListen.emplace(NNet::TSslContext::MutualTlsServer(
-                        tlsCert.c_str(), tlsKey.c_str(), clientTlsCa.c_str(), log));
+                        (clientTlsCert.empty() ? tlsCert : clientTlsCert).c_str(),
+                        (clientTlsKey.empty() ? tlsKey : clientTlsKey).c_str(), clientTlsCa.c_str(), log));
                     tlsOptions.ApplyCrl(freshClientListen->Ctx);
                 }
                 std::swap(clientContext->Ctx, freshClient.Ctx);
