@@ -76,6 +76,10 @@ def main():
         # test can change them and send SIGHUP.
         node1_ca = root / "node1-ca.pem"
         node1_ca.write_bytes(ca.cert.read_bytes())
+        # Node 1 also reads its own copies of the client port's certificate and key.
+        front_cert, front_key = root / "node1-frontend.crt", root / "node1-frontend.key"
+        shutil.copy(frontend[0], front_cert)
+        shutil.copy(frontend[1], front_key)
         node1_cert, node1_key = root / "node1-identity.crt", root / "node1-identity.key"
         shutil.copy(node_certs[1][0], node1_cert)
         shutil.copy(node_certs[1][1], node1_key)
@@ -93,7 +97,8 @@ def main():
                         [binary, "--server", "--id", str(n), *nodes, "--durable", *own,
                          "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl),
                          "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),
-                         "--client-tls-cert", str(frontend[0]), "--client-tls-key", str(frontend[1]),
+                         "--client-tls-cert", str(front_cert if n == 1 else frontend[0]),
+                         "--client-tls-key", str(front_key if n == 1 else frontend[1]),
                          *(["--peers-only-main-port"] if n == 3 else [])],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
 
@@ -214,6 +219,26 @@ def main():
                 reload_node1("TLS certificates reloaded")
                 # The three startups and two good reloads each reported the expiry.
                 assert log_count("expires soon") == 5, log_count("expires soon")
+                # The client port's files reload too, apart from the peer port's: a
+                # renewed certificate is served on new client connections, a corrupt
+                # key keeps the one in use.
+                def client_port_fingerprint():
+                    return presented(client_ports[1], app_identity)
+                peer_before = served_fingerprint()
+                assert client_port_fingerprint() == frontend_fingerprint
+                renewed_frontend = ca.issue("frontend2", "DNS:sql.example.com")
+                shutil.copy(renewed_frontend[0], front_cert)
+                shutil.copy(renewed_frontend[1], front_key)
+                reload_node1("TLS certificates reloaded")
+                renewed_front_fingerprint = hashlib.sha256(
+                    ssl.PEM_cert_to_DER_cert(renewed_frontend[0].read_text())).hexdigest()
+                assert client_port_fingerprint() == renewed_front_fingerprint
+                assert served_fingerprint() == peer_before
+                front_key.write_text("not a key\n")
+                reload_node1("TLS reload failed, keeping the current certificates")
+                assert client_port_fingerprint() == renewed_front_fingerprint
+                shutil.copy(renewed_frontend[1], front_key)
+                reload_node1("TLS certificates reloaded")
                 # The renewed node still takes part in the cluster.
                 wait_for(lambda: "commitIndex" in client(1, "insert into t values (8)\n").stdout, 20,
                          "an insert through the renewed node")

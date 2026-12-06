@@ -271,6 +271,10 @@ def main():
         shutil.copy(node_certs[1][0], node1_cert)
         shutil.copy(node_certs[1][1], node1_key)
         node_files = {1: (node1_cert, node1_key, node1_ca)}
+        # Node 1 reads its own copies of the client port's certificate and key too.
+        front_cert, front_key = root / "node1-frontend.crt", root / "node1-frontend.key"
+        shutil.copy(frontend[0], front_cert)
+        shutil.copy(frontend[1], front_key)
 
         ports = {n: free_port() for n in (1, 2, 3)}
         client_ports = {n: free_port() for n in (1, 2, 3)}
@@ -287,7 +291,8 @@ def main():
                          "--tls-cert", str(cert), "--tls-key", str(key),
                          "--tls-ca", str(trust), "--tls-cluster-id", CLUSTER,
                          "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),
-                         "--client-tls-cert", str(frontend[0]), "--client-tls-key", str(frontend[1]),
+                         "--client-tls-cert", str(front_cert if n == 1 else frontend[0]),
+                         "--client-tls-key", str(front_key if n == 1 else frontend[1]),
                          *(["--peers-only-main-port"] if n == 3 else [])],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 client = tls_client(ca.cert, client_identity)
@@ -570,6 +575,27 @@ def main():
                 assert call_via(1, b"tint", b"red")
                 for n in ports:
                     wait_for(replicated_key(n, b"tint", b"red"), 20, f"node {n} to replicate after the reload")
+
+                # The client port's own files reload on SIGHUP too, apart from the
+                # peer port's: a renewed frontend certificate is served on new client
+                # connections, a corrupt key keeps the one in use.
+                def client_port_fingerprint():
+                    return raw_peer_cert(client_ports[1], app_identity)
+                peer_before = served_fingerprint()
+                assert client_port_fingerprint() == frontend_fingerprint
+                renewed_frontend = ca.issue("frontend2", "DNS:kv.example.com")
+                shutil.copy(renewed_frontend[0], front_cert)
+                shutil.copy(renewed_frontend[1], front_key)
+                reload_node1("TLS certificates reloaded")
+                renewed_front_fingerprint = hashlib.sha256(
+                    ssl.PEM_cert_to_DER_cert(renewed_frontend[0].read_text())).hexdigest()
+                assert client_port_fingerprint() == renewed_front_fingerprint
+                assert served_fingerprint() == peer_before
+                front_key.write_text("not a key\n")
+                reload_node1("TLS reload failed, keeping the current certificates")
+                assert client_port_fingerprint() == renewed_front_fingerprint
+                shutil.copy(renewed_frontend[1], front_key)
+                reload_node1("TLS certificates reloaded")
 
                 # A revoked client certificate. The nodes loaded an empty list at
                 # start, so node 1 serves it until its list is replaced and it
