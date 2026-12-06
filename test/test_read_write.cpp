@@ -1499,6 +1499,109 @@ void test_required_peer_authentication_needs_a_resolver(void**) {
     assert_false(refused(EPeerAuthMode::Disabled, true));
 }
 
+// The client listener serves client requests only. Each kind of message is sent
+// to the main listener (where a resolver names the sender as configured peer 2)
+// and to the client listener; the reply type, or 0 when the server closed the
+// connection, shows what each one does.
+void test_client_listener_refuses_peer_messages(void**) {
+    using namespace std::chrono_literals;
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    auto timeSource = std::make_shared<TTimeSource>();
+    const auto listen = [&] {
+        NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+        listener.Bind();
+        listener.Listen();
+        sockaddr_in bound{};
+        socklen_t boundSize = sizeof(bound);
+        assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+        return std::make_pair(std::move(listener), NNet::TAddress(reinterpret_cast<sockaddr*>(&bound), boundSize));
+    };
+    auto [mainListener, mainAddress] = listen();
+    auto [clientListener, clientAddress] = listen();
+    // A real node as peer 2, so the server counts it as a configured peer.
+    auto peer = std::make_shared<TNode<NNet::TSocket>>(
+        [&](const NNet::TAddress& peerAddress) { return NNet::TSocket(peerAddress, loop.Poller()); },
+        "configured-peer", NNet::TAddress{"127.0.0.1", 1}, timeSource);
+    TNodeDict peers{{2, peer}};
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, peers);
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(mainListener), raft,
+        std::make_shared<TDummyRsm>(), peers, timeSource, TRequestProcessor::TAdmissionLimits{},
+        TOutboundQueueLimits{}, TInboundMessageBudgetLimits{},
+        [](const NNet::TSocket&) { return std::optional<uint32_t>{2}; });
+    server.SetClientListener(std::move(clientListener));
+    server.Serve();
+
+    const auto replyType = [&](const NNet::TAddress& address, auto makeMessage) {
+        NNet::TSocket client(address, loop.Poller());
+        uint32_t type = 0;
+        auto exchange = [&]() -> NNet::TFuture<void> {
+            try {
+                co_await client.Connect(NNet::TClock::now() + 3s);
+                co_await TMessageWriter(client).Write(makeMessage());
+                auto reply = co_await TMessageReader(client).Read();
+                type = reply ? reply->Type : 0;
+            } catch (const std::exception&) {
+                type = 0;
+            }
+        };
+        auto task = exchange();
+        const auto deadline = NNet::TClock::now() + 3s;
+        while (!task.done() && NNet::TClock::now() < deadline) loop.Step();
+        const bool finished = task.done();
+        client.Close();
+        return finished ? type : 0u;
+    };
+    const auto command = [] {
+        auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(int64_t));
+        request->Flags = TCommandRequest::EStale;
+        request->Cookie = 1;
+        return request;
+    };
+    const auto forwarded = [] {
+        auto request = NewHoldedMessage<TForwardedCommandRequest>(
+            sizeof(TForwardedCommandRequest) + sizeof(int64_t));
+        request->ForwardCookie = (uint64_t{1} << 32) + 1;
+        request->Flags = TCommandRequest::EForwarded | TCommandRequest::EStale;
+        request->ClientCookie = 1;
+        return request;
+    };
+    const auto probe = [] {
+        auto request = NewHoldedMessage<TPeerCapabilitiesRequest>();
+        request->ConnectionId = 1;
+        return request;
+    };
+    const auto preVote = [] {
+        auto request = NewHoldedMessage(
+            TMessageEx{.Src = 2, .Dst = 1, .Term = 0, .Seqno = 1}, TPreVoteRequest{});
+        request->ProspectiveTerm = 1;
+        request->LastLogIndex = 0;
+        request->LastLogTerm = 0;
+        request->CandidateId = 2;
+        request->Padding = 0;
+        return request;
+    };
+    const auto response = [](EMessageType type) { return uint32_t(type); };
+
+    // Client requests are answered on both listeners.
+    assert_int_equal(replyType(mainAddress, command), response(EMessageType::COMMAND_RESPONSE));
+    assert_int_equal(replyType(clientAddress, command), response(EMessageType::COMMAND_RESPONSE));
+    // Peer messages are answered on the main listener and close the client one.
+    assert_int_equal(replyType(mainAddress, forwarded), response(EMessageType::FORWARDED_COMMAND_RESPONSE));
+    assert_int_equal(replyType(clientAddress, forwarded), 0);
+    assert_int_equal(replyType(mainAddress, probe), response(EMessageType::PEER_CAPABILITIES_RESPONSE));
+    assert_int_equal(replyType(clientAddress, probe), 0);
+    // A Raft message is answered to the peer's own endpoint, never on the inbound
+    // connection, so only the closed client connection can be seen here.
+    assert_int_equal(replyType(clientAddress, preVote), 0);
+
+    bool stopped = false;
+    StopServerAndMark(server, stopped);
+    const auto stopDeadline = NNet::TClock::now() + 3s;
+    while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
+    assert_true(stopped);
+}
+
 void test_client_listener_and_peers_only_setup(void**) {
     NNet::TLoop<NNet::TPoll> loop;
     auto timeSource = std::make_shared<TTimeSource>();
@@ -2765,6 +2868,7 @@ int main() {
         cmocka_unit_test(test_server_binds_peer_rpc_source_to_authenticated_identity),
         cmocka_unit_test(test_server_accepts_forwarded_requests_only_from_configured_peers),
         cmocka_unit_test(test_client_listener_and_peers_only_setup),
+        cmocka_unit_test(test_client_listener_refuses_peer_messages),
         cmocka_unit_test(test_server_transitions_membership_and_installs_joint_snapshot_over_socket_transport),
         cmocka_unit_test(test_serving_server_retires_demoted_joint_voter_reader),
 #endif
