@@ -76,10 +76,12 @@ inline std::optional<uint32_t> FromCommonName(const X509* certificate) {
     return ParseNodeId(Text(X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, index))));
 }
 
-inline std::optional<uint32_t> FromSanUri(const X509* certificate, std::string_view clusterId) {
-    std::unique_ptr<GENERAL_NAMES, decltype(&GENERAL_NAMES_free)> names(
-        static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(certificate, NID_subject_alt_name, nullptr, nullptr)),
-        &GENERAL_NAMES_free);
+// The part of the certificate's single miniraft:// URI name after
+// `<cluster>/`, for example `node/2` or `admin/ops`. Two names in our scheme are
+// ambiguous whatever they say, and a name for another cluster is not ours.
+inline std::optional<std::string_view> SanUriPath(const X509* certificate, std::string_view clusterId,
+        std::unique_ptr<GENERAL_NAMES, decltype(&GENERAL_NAMES_free)>& names) {
+    names.reset(static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(certificate, NID_subject_alt_name, nullptr, nullptr)));
     if (!names) return std::nullopt;
     std::optional<std::string_view> candidate;
     for (int i = 0; i < sk_GENERAL_NAME_num(names.get()); ++i) {
@@ -87,19 +89,23 @@ inline std::optional<uint32_t> FromSanUri(const X509* certificate, std::string_v
         if (name->type != GEN_URI) continue;
         const auto uri = Text(name->d.uniformResourceIdentifier);
         if (uri.substr(0, UriScheme.size()) != UriScheme) continue;
-        // Two names in our scheme are ambiguous whatever they say.
         if (candidate) return std::nullopt;
         candidate = uri;
     }
     if (!candidate) return std::nullopt;
-    // miniraft://<cluster>/node/<id>
     auto rest = candidate->substr(UriScheme.size());
     const auto slash = rest.find('/');
     if (slash == std::string_view::npos || rest.substr(0, slash) != clusterId) return std::nullopt;
     rest.remove_prefix(slash + 1);
+    return rest;
+}
+
+inline std::optional<uint32_t> FromSanUri(const X509* certificate, std::string_view clusterId) {
+    std::unique_ptr<GENERAL_NAMES, decltype(&GENERAL_NAMES_free)> names(nullptr, &GENERAL_NAMES_free);
+    const auto path = SanUriPath(certificate, clusterId, names);
     constexpr std::string_view nodePrefix = "node/";
-    if (rest.substr(0, nodePrefix.size()) != nodePrefix) return std::nullopt;
-    return ParseNodeId(rest.substr(nodePrefix.size()));
+    if (!path || path->substr(0, nodePrefix.size()) != nodePrefix) return std::nullopt;
+    return ParseNodeId(path->substr(nodePrefix.size()));
 }
 
 // Throws std::invalid_argument for a policy that can never match, so a
@@ -117,6 +123,22 @@ inline std::optional<uint32_t> ResolveNodeIdFromCertificate(const X509* certific
         return IsValidClusterId(policy.ClusterId) ? FromSanUri(certificate, policy.ClusterId) : std::nullopt;
     }
     return std::nullopt;
+}
+
+// The administrator name in `miniraft://<cluster>/admin/<name>`, for deciding who
+// may change membership. A node certificate has no admin name, and an admin
+// certificate does not resolve to a node ID. The name uses the cluster id's
+// character set.
+inline std::optional<std::string> ResolveAdminNameFromCertificate(const X509* certificate,
+        std::string_view clusterId) {
+    if (!certificate || !IsValidClusterId(clusterId)) return std::nullopt;
+    std::unique_ptr<GENERAL_NAMES, decltype(&GENERAL_NAMES_free)> names(nullptr, &GENERAL_NAMES_free);
+    const auto path = SanUriPath(certificate, clusterId, names);
+    constexpr std::string_view adminPrefix = "admin/";
+    if (!path || path->substr(0, adminPrefix.size()) != adminPrefix) return std::nullopt;
+    const auto name = path->substr(adminPrefix.size());
+    if (!IsValidClusterId(name)) return std::nullopt;
+    return std::string(name);
 }
 
 // A TPeerIdentityResolver for any socket with GetPeerCertificate()

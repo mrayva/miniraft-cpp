@@ -131,6 +131,28 @@ void test_policy_validation_rejects_unusable_cluster_ids(void**) {
     assert_false(ResolveNodeIdFromCertificate(nullptr, TPolicy{ESource::CommonName, {}}).has_value());
 }
 
+void test_admin_names_are_separate_from_node_identities(void**) {
+    const auto name = [](const std::string& altNames, const std::string& cluster = "prod") {
+        const auto certificate = MakeCertificate({}, altNames);
+        return ResolveAdminNameFromCertificate(certificate.get(), cluster);
+    };
+    assert_true(name("URI:miniraft://prod/admin/ops") == std::string("ops"));
+    assert_true(name("DNS:a.example.com,URI:miniraft://prod/admin/a.b_c-1") == std::string("a.b_c-1"));
+    // Another cluster, a node name, two names, and malformed names are not admins.
+    assert_false(name("URI:miniraft://staging/admin/ops").has_value());
+    assert_false(name("URI:miniraft://prod/node/2").has_value());
+    assert_false(name("URI:miniraft://prod/admin/ops,URI:miniraft://prod/node/2").has_value());
+    assert_false(name("URI:miniraft://prod/admin/ops,URI:miniraft://prod/admin/ops").has_value());
+    for (const char* bad : {"URI:miniraft://prod/admin/", "URI:miniraft://prod/admin", "URI:miniraft://prod/admin/a/b",
+            "URI:miniraft://prod/admin/a b", "URI:miniraft://prod/admin/ops?x=1", "URI:miniraft://prod/admins/ops"})
+        assert_false(name(bad).has_value());
+    assert_false(name("").has_value());
+    assert_false(name("URI:miniraft://prod/admin/ops", "").has_value());
+    assert_false(ResolveAdminNameFromCertificate(nullptr, "prod").has_value());
+    // An admin certificate is not a node, and a node certificate is not an admin.
+    assert_false(BySan("URI:miniraft://prod/admin/ops").has_value());
+}
+
 } // namespace
 
 int main() {
@@ -141,6 +163,7 @@ int main() {
         cmocka_unit_test(test_san_policy_rejects_a_different_cluster),
         cmocka_unit_test(test_san_policy_rejects_ambiguous_or_malformed_names),
         cmocka_unit_test(test_policy_validation_rejects_unusable_cluster_ids),
+        cmocka_unit_test(test_admin_names_are_separate_from_node_identities),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

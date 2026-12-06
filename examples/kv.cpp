@@ -71,10 +71,28 @@ void ReportIdempotentReply(const TMessageHolder<TIdempotentCommandResponse>& res
     if (size) std::cout << std::string_view(response->Data, size) << "\n";
 }
 
+// Idempotent writes reconnect through sockets they build themselves, which a
+// TLS socket (it needs a context) cannot do yet. main refuses the combination;
+// this stands in so the client still compiles for TLS sockets.
+struct TUnsupportedIdempotentTransport {
+    struct TState { bool HasPending = false; std::string PendingPayload; };
+    template<typename... TArgs> explicit TUnsupportedIdempotentTransport(TArgs&&...) {}
+    const TState& State() const { static const TState state; return state; }
+    NNet::TFuture<TMessageHolder<TIdempotentCommandResponse>> RetryPending() {
+        throw std::logic_error("Idempotent writes are not supported over TLS");
+        co_return TMessageHolder<TIdempotentCommandResponse>{};
+    }
+    NNet::TFuture<TMessageHolder<TIdempotentCommandResponse>> Write(const std::string&) {
+        throw std::logic_error("Idempotent writes are not supported over TLS");
+        co_return TMessageHolder<TIdempotentCommandResponse>{};
+    }
+};
+
 template<typename TPoller, typename TSocket>
 NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
         NNet::TAddress address, uint32_t flags,
-        std::shared_ptr<TIdempotentClientSession> idempotentClient) {
+        std::shared_ptr<TIdempotentClientSession> idempotentClient,
+        std::function<std::unique_ptr<TSocket>()> makeSocket) {
     using TFileHandle = typename TPoller::TFileHandle;
     TFileHandle input{0, poller}; // stdin
     bool socketConnected = false;
@@ -88,7 +106,8 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                   << error.what() << "\n";
     }
 
-    using TIdempotentTransport = NNet::TIdempotentClient<TPoller, TSocket>;
+    using TIdempotentTransport = std::conditional_t<std::is_same_v<TSocket, typename TPoller::TSocket>,
+        NNet::TIdempotentClient<TPoller, TSocket>, TUnsupportedIdempotentTransport>;
     std::unique_ptr<TIdempotentTransport> idempotentTransport;
     if (idempotentClient) {
         idempotentTransport = std::make_unique<TIdempotentTransport>(
@@ -234,8 +253,8 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                 }
             } else {
                 if (!socketConnected) {
-                    socket = std::make_unique<TSocket>(address, poller);
-                    co_await socket->Connect();
+                    socket = makeSocket();
+                    co_await socket->Connect(NNet::TClock::now() + std::chrono::seconds(2));
                     socketConnected = true;
                 }
                 co_await TMessageWriter(*socket).Write(std::move(req));
@@ -598,7 +617,8 @@ void usage(const char* prog) {
         "[--idempotent [--client-state path]] [--stale] [--consistent] "
         "[--membership-file path (target voter IDs, reread on SIGUSR1) | --membership-admin "
         "(follow replicated membership targets from admin requests) "
-        "[--membership-admin-from ip ...] (clients allowed to send them)]\n";
+        "[--membership-admin-from ip ... | --membership-admin-cert-name name ... (TLS: clients whose "
+        "certificate has the name miniraft://<cluster>/admin/<name>)]\n";
     exit(0);
 }
 
@@ -619,6 +639,12 @@ namespace NAdmin {
 
 struct TReply { uint64_t Index = 0; uint32_t Error = 0; std::string Text; };
 
+// --tls-ca, --tls-cert and --tls-key: mutual TLS with the cluster's CA. The
+// server's certificate is checked against that CA only, not for which node it
+// names, so the CA is the root of trust for who receives admin requests.
+struct TTls { std::string Ca, Cert, Key; bool Enabled() const { return !Ca.empty(); } };
+TTls Tls;
+
 TReply Exchange(const std::string& server, uint32_t flags, const std::string& data, uint32_t cookie) {
     const auto colon = server.rfind(':');
     if (colon == std::string::npos) throw std::invalid_argument("--admin requires ip:port");
@@ -634,16 +660,34 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
     struct TCloser { int Fd; ~TCloser() { ::close(Fd); } } closer{fd};
     if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
         throw std::system_error(errno, std::generic_category(), "connect");
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(nullptr, &SSL_CTX_free);
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl(nullptr, &SSL_free);
+    if (Tls.Enabled()) {
+        context.reset(SSL_CTX_new(TLS_client_method()));
+        if (!context) throw std::runtime_error("cannot create a TLS context");
+        if (SSL_CTX_load_verify_locations(context.get(), Tls.Ca.c_str(), nullptr) != 1)
+            throw std::runtime_error("cannot load --tls-ca");
+        if (SSL_CTX_use_certificate_chain_file(context.get(), Tls.Cert.c_str()) != 1 ||
+            SSL_CTX_use_PrivateKey_file(context.get(), Tls.Key.c_str(), SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_check_private_key(context.get()) != 1)
+            throw std::runtime_error("cannot load --tls-cert and --tls-key");
+        SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
+        ssl.reset(SSL_new(context.get()));
+        if (!ssl || SSL_set_fd(ssl.get(), fd) != 1 || SSL_connect(ssl.get()) != 1)
+            throw std::runtime_error("TLS handshake failed");
+    }
     std::string frame(16, '\0');
     const uint32_t header[4] = {uint32_t(EMessageType::COMMAND_REQUEST), uint32_t(16 + data.size()), flags, cookie};
     memcpy(frame.data(), header, sizeof(header));
     frame += data;
-    if (::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL) != ssize_t(frame.size()))
-        throw std::runtime_error("send failed");
+    const ssize_t sent = ssl ? SSL_write(ssl.get(), frame.data(), int(frame.size()))
+        : ::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL);
+    if (sent != ssize_t(frame.size())) throw std::runtime_error("send failed");
     auto readAll = [&](size_t size) {
         std::string bytes(size, '\0');
         for (size_t done = 0; done < size;) {
-            const auto got = ::recv(fd, bytes.data() + done, size - done, 0);
+            const ssize_t got = ssl ? SSL_read(ssl.get(), bytes.data() + done, int(size - done))
+                : ::recv(fd, bytes.data() + done, size - done, 0);
             if (got <= 0) throw std::runtime_error("connection closed");
             done += size_t(got);
         }
@@ -685,8 +729,26 @@ TStatus ParseStatus(const std::string& report) {
 }
 
 int Run(int argc, char** argv) {
+    // The TLS options can come anywhere after --admin; the rest keeps its order.
+    std::vector<char*> kept{argv[0], argv[1]};
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        std::string* target = option == "--tls-ca" ? &Tls.Ca : option == "--tls-cert" ? &Tls.Cert
+            : option == "--tls-key" ? &Tls.Key : nullptr;
+        if (!target) { kept.push_back(argv[i]); continue; }
+        if (i + 1 >= argc || !argv[i + 1][0] || !target->empty()) {
+            std::cerr << option << " requires one path\n"; return 2;
+        }
+        *target = argv[++i];
+    }
+    if (!Tls.Ca.empty() != !Tls.Cert.empty() || !Tls.Ca.empty() != !Tls.Key.empty()) {
+        std::cerr << "TLS requires --tls-ca, --tls-cert and --tls-key\n"; return 2;
+    }
+    argc = int(kept.size());
+    argv = kept.data();
     if (argc < 4) {
-        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]\n";
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force] "
+                     "[--tls-ca pem --tls-cert pem --tls-key pem]\n";
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
@@ -773,6 +835,9 @@ int main(int argc, char** argv) {
     bool membershipAdmin = false;  // Follow replicated membership targets.
     // Client addresses allowed to send membership requests; none: refused.
     std::vector<std::string> membershipAdminFrom;
+    // With TLS: certificate names (miniraft://<cluster>/admin/<name>) allowed to
+    // send membership requests.
+    std::vector<std::string> membershipAdminCertNames;
     // Mutual TLS for peer and client connections (docs/peer-authentication-design.md).
     std::string tlsCert, tlsKey, tlsCa, tlsClusterId, tlsIdentity;
     TRaft::TLogLimits logLimits;
@@ -804,6 +869,11 @@ int main(int argc, char** argv) {
                 : flag == "--tls-ca" ? &tlsCa : flag == "--tls-cluster-id" ? &tlsClusterId : &tlsIdentity;
             if (!target->empty()) { std::cerr << flag << " given twice\n"; return 1; }
             *target = value;
+        } else if (!strcmp(argv[i], "--membership-admin-cert-name")) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                std::cerr << "--membership-admin-cert-name requires a name\n"; return 1;
+            }
+            membershipAdminCertNames.push_back(argv[++i]);
         } else if (!strcmp(argv[i], "--membership-admin")) {
             membershipAdmin = true;
         } else if (!strcmp(argv[i], "--membership-admin-from")) {
@@ -1042,10 +1112,20 @@ int main(int argc, char** argv) {
     const bool tls = !tlsCert.empty() || !tlsKey.empty() || !tlsCa.empty() ||
         !tlsClusterId.empty() || !tlsIdentity.empty();
     NPeerIdentity::TPolicy tlsPolicy;
+    if (!membershipAdminCertNames.empty() && !tls) {
+        std::cerr << "--membership-admin-cert-name requires TLS\n"; return 1;
+    }
     if (tls) {
-        if (!server) { std::cerr << "--tls-* options require --server\n"; return 1; }
         if (tlsCert.empty() || tlsKey.empty() || tlsCa.empty()) {
             std::cerr << "TLS requires --tls-cert, --tls-key and --tls-ca\n"; return 1;
+        }
+        if (!server) {
+            if (!tlsClusterId.empty() || !tlsIdentity.empty() || !membershipAdminCertNames.empty()) {
+                std::cerr << "--tls-cluster-id, --tls-identity and --membership-admin-cert-name "
+                    "apply to --server only\n";
+                return 1;
+            }
+            if (idempotent) { std::cerr << "--idempotent does not support TLS yet\n"; return 1; }
         }
         if (!tlsIdentity.empty() && tlsIdentity != "san" && tlsIdentity != "cn") {
             std::cerr << "--tls-identity must be san or cn\n"; return 1;
@@ -1056,9 +1136,18 @@ int main(int argc, char** argv) {
         if (tlsPolicy.Source == NPeerIdentity::ESource::CommonName && !tlsClusterId.empty()) {
             std::cerr << "--tls-cluster-id applies to --tls-identity san only\n"; return 1;
         }
-        try { NPeerIdentity::ValidatePolicy(tlsPolicy); }
-        catch (const std::invalid_argument& error) {
-            std::cerr << error.what() << " (--tls-cluster-id)\n"; return 1;
+        if (server) {
+            try { NPeerIdentity::ValidatePolicy(tlsPolicy); }
+            catch (const std::invalid_argument& error) {
+                std::cerr << error.what() << " (--tls-cluster-id)\n"; return 1;
+            }
+            if (!membershipAdminCertNames.empty() && tlsPolicy.Source != NPeerIdentity::ESource::SanUri) {
+                std::cerr << "--membership-admin-cert-name needs the san identity and a cluster id\n"; return 1;
+            }
+            for (const auto& name : membershipAdminCertNames)
+                if (!NPeerIdentity::IsValidClusterId(name)) {
+                    std::cerr << "--membership-admin-cert-name takes letters, digits, '.', '_' and '-'\n"; return 1;
+                }
         }
     }
     using TPoller = NNet::TDefaultPoller;
@@ -1194,9 +1283,18 @@ int main(int argc, char** argv) {
                     return makeEndpoint(THost(address + ":" + std::to_string(id)));
                 });
                 server.SetMembershipTargetFile("state.membership-target." + std::to_string(myHost.Id));
-                if (!membershipAdminFrom.empty()) {
-                    server.SetMembershipAdminAuthorizer([membershipAdminFrom](const auto& socket) {
-                        if constexpr (requires { socket.Addr().ToString(); }) {
+                if (!membershipAdminFrom.empty() || !membershipAdminCertNames.empty()) {
+                    server.SetMembershipAdminAuthorizer([membershipAdminFrom, membershipAdminCertNames,
+                            cluster = tlsPolicy.ClusterId](const auto& socket) {
+                        if constexpr (requires { socket.GetPeerCertificate(); }) {
+                            // TLS: the client's certificate names an administrator.
+                            const auto certificate = socket.GetPeerCertificate();
+                            const auto name = certificate
+                                ? NPeerIdentity::ResolveAdminNameFromCertificate(certificate.get(), cluster)
+                                : std::nullopt;
+                            return name && std::find(membershipAdminCertNames.begin(),
+                                membershipAdminCertNames.end(), *name) != membershipAdminCertNames.end();
+                        } else if constexpr (requires { socket.Addr().ToString(); }) {
                             // ToString() is "address:port" ("[address]:port" for IPv6).
                             auto address = socket.Addr().ToString();
                             address = address.substr(0, address.rfind(':'));
@@ -1265,7 +1363,25 @@ int main(int argc, char** argv) {
             NPeerIdentity::MakeResolver<TTlsSocket>(tlsPolicy));
     } else {
         NNet::TAddress addr{hosts[0].Address, hosts[0].Port};
-        auto socket = std::make_unique<TPoller::TSocket>(addr, loop.Poller());
+        if (tls) {
+            using TTlsSocket = NNet::TRetirableSslSocket<TPoller::TSocket>;
+            std::shared_ptr<NNet::TSslContext> context;
+            try {
+                context = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsClient(
+                    tlsCa.c_str(), tlsCert.c_str(), tlsKey.c_str(),
+                    [](const char* message) { std::cerr << message << "\n"; }));
+            } catch (const std::exception& error) {
+                std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
+            }
+            auto makeSocket = [addr, context, &loop]() {
+                return std::make_unique<TTlsSocket>(TPoller::TSocket(addr, loop.Poller()), *context);
+            };
+            auto h = Client<TPoller, TTlsSocket>(loop.Poller(), makeSocket(), addr, flags, nullptr, makeSocket);
+            while (!h.done()) loop.Step();
+            return 0;
+        }
+        auto makePlainSocket = [addr, &loop]() { return std::make_unique<TPoller::TSocket>(addr, loop.Poller()); };
+        auto socket = makePlainSocket();
 
         std::shared_ptr<TIdempotentClientSession> idempotentClient;
         if (idempotent) {
@@ -1276,8 +1392,8 @@ int main(int argc, char** argv) {
                 idempotentClient->StartSession(1, high, low);
             }
         }
-        auto h = Client(loop.Poller(), std::move(socket), std::move(addr), flags,
-            std::move(idempotentClient));
+        auto h = Client<TPoller, TPoller::TSocket>(loop.Poller(), std::move(socket), std::move(addr), flags,
+            std::move(idempotentClient), makePlainSocket);
         while (!h.done()) {
             loop.Step();
         }

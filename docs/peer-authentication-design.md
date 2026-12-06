@@ -2,7 +2,7 @@
 
 Status: proposed (2026-12-05). Implemented so far: the `EForwarded` fix (gap 4), the
 peer-only classification of forwarding messages (part of section 3), the
-library resolver (section 1), and the KV server flags (section 5, server side).
+library resolver (section 1), and the KV flags (section 5).
 
 ## What exists
 
@@ -135,16 +135,27 @@ through TLS peer connections, and checks the refusals: no client certificate, a
 certificate from another CA, plaintext, and a certificate of another cluster's
 node using the peer protocol.
 
+Also done, in the same test:
+
+- `kv --client` and `kv --admin` take `--tls-ca`, `--tls-cert` and `--tls-key`.
+  The admin client checks the server's certificate against the CA only, not
+  which node it names, so the CA is the root of trust for who receives admin
+  requests. `kv --client --idempotent` refuses TLS, because the idempotent
+  transport builds its own sockets.
+- Membership requests over TLS are authorized by certificate: a server started
+  with `--membership-admin-cert-name <name>` (repeatable; needs the SAN identity)
+  accepts them from clients whose certificate carries the single name
+  `miniraft://<cluster>/admin/<name>`. `NPeerIdentity::ResolveAdminNameFromCertificate`
+  reads it, and a node certificate is not an administrator or the reverse.
+  `--membership-admin-from` still judges by address, which a TLS socket does not
+  expose, so it has no effect under TLS. Status requests stay open to any client
+  of the cluster.
+
 Not done yet:
 
 - The listener serves clients and peers alike, so with TLS on every client
   needs a certificate from the same CA. The separate client-facing listener
   and `--tls-clients` below are still to do.
-- `kv` client mode and `kv --admin` cannot speak TLS yet, so they cannot reach
-  a TLS server.
-- `--membership-admin-from` judges a client by its address, and the TLS socket
-  does not expose one, so with TLS the admin API refuses every client until an
-  authorizer based on the certificate exists.
 - The SQL example has no flags yet.
 
 ### 6. Rotation and revocation
@@ -200,8 +211,8 @@ change.
    the 2026-11-17 review.
 2. Done: the resolver in the library with the policy and its unit tests.
 3. Peer-only message classification and snapshot-sender check (sections 3, 7).
-4. KV server flags: done. Still to do: `TPeerAuthMode`, the SQL flags, client
-   mode and admin over TLS, and a certificate-based admin authorizer.
+4. KV server, client and admin flags and the certificate-based admin authorizer:
+   done. Still to do: `TPeerAuthMode` and the SQL flags.
 5. Context reload and CRL (section 6).
 6. Harness run and the operational sequence update.
 

@@ -130,6 +130,8 @@ def main():
         # Same CA, no node identity at all: an ordinary client.
         client_identity = ca.issue("client", "DNS:client.example.com")
         stranger = other_ca.issue("stranger", "DNS:client.example.com")
+        # Same CA, named as an administrator of this cluster.
+        admin_identity = ca.issue("ops", f"URI:miniraft://{CLUSTER}/admin/ops")
 
         # Misconfiguration fails at startup.
         for bad in (["--tls-cert", "x"], ["--tls-cert", "x", "--tls-key", "y", "--tls-ca", "z"]):
@@ -150,7 +152,9 @@ def main():
                 for n in ports:
                     cert, key = node_certs[n]
                     children[n] = subprocess.Popen(
-                        [binary, "--server", "--id", str(n), *nodes, "--tls-cert", str(cert), "--tls-key", str(key),
+                        [binary, "--server", "--id", str(n), *nodes, "--durable", "--membership-admin",
+                         "--membership-admin-cert-name", "ops",
+                         "--tls-cert", str(cert), "--tls-key", str(key),
                          "--tls-ca", str(ca.cert), "--tls-cluster-id", CLUSTER],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 client = tls_client(ca.cert, client_identity)
@@ -206,6 +210,46 @@ def main():
                         raw.settimeout(5)
                         call(raw, b"colour")
                 assert refused(plaintext), "plaintext was served"
+
+                # kv --client over TLS.
+                def tls_flags(identity):
+                    return ["--tls-ca", str(ca.cert), "--tls-cert", str(identity[0]), "--tls-key", str(identity[1])]
+
+                def kv_client(identity, script):
+                    return subprocess.run(
+                        [binary, "--client", "--id", "1", "--node", f"127.0.0.1:{ports[1]}:1", *tls_flags(identity)],
+                        input=script, capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
+                result = kv_client(client_identity, "set shade blue\nget shade\n")
+                assert "Ok, commitIndex" in result.stdout and "blue" in result.stdout, result
+                # A client without TLS cannot reach a TLS server.
+                plain = subprocess.run([binary, "--client", "--id", "1", "--node", f"127.0.0.1:{ports[1]}:1"],
+                                       input="get shade\n", capture_output=True, text=True, timeout=30,
+                                       cwd=root, preexec_fn=no_core)
+                assert "blue" not in plain.stdout, plain
+                # Client TLS options are validated.
+                bad = subprocess.run([binary, "--client", "--id", "1", "--node", "127.0.0.1:1:1", "--tls-ca", "x"],
+                                     capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+                assert bad.returncode == 1 and "requires --tls-cert" in bad.stderr, bad
+
+                # kv --admin over TLS: only a certificate named as an
+                # administrator may change membership; status stays open to any
+                # client of the cluster.
+                def admin(identity, *args):
+                    return subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", *args, *tls_flags(identity)],
+                                          capture_output=True, text=True, timeout=60, cwd=root, preexec_fn=no_core)
+                status = admin(client_identity, "status")
+                assert status.returncode == 0 and "configuration" in status.stdout, status
+                for identity in (client_identity, node_certs[2]):
+                    refusal = admin(identity, "add", "4", f"127.0.0.1:{free_port()}")
+                    assert refusal.returncode == 1 and "not authorized" in refusal.stderr, refusal
+                accepted = admin(admin_identity, "add", "4", f"127.0.0.1:{free_port()}")
+                assert accepted.returncode == 0 and "accepted target 1 2 3 4" in accepted.stdout, accepted
+                # Admin TLS options are validated, and a plaintext admin client fails.
+                assert subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", "status", "--tls-ca", "x"],
+                                      capture_output=True, text=True, timeout=10).returncode == 2
+                unencrypted = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", "status"],
+                                             capture_output=True, text=True, timeout=30, preexec_fn=no_core)
+                assert unencrypted.returncode != 0, unencrypted
 
                 # The cluster still works after the refusals.
                 assert replicated(3)()
