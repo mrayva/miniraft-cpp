@@ -89,11 +89,17 @@ def main():
                     children[n] = subprocess.Popen(
                         [binary, "--server", "--id", str(n), *nodes, "--durable", *own,
                          "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl),
-                         "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert)],
+                         "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),
+                         *(["--peers-only-main-port"] if n == 3 else [])],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
 
                 def client(n, script, identity=client_identity, tls=True, extra=()):
-                    command = [binary, "--client", "--node", f"127.0.0.1:{ports[n]}:{n}"]
+                    port = ports[n]
+                    if n == 3 and identity is client_identity and tls:
+                        # Node 3 serves peers only on its main port: its clients use the
+                        # client port, with a certificate from the client CA.
+                        port, identity = client_ports[3], app_identity
+                    command = [binary, "--client", "--node", f"127.0.0.1:{port}:{n}"]
                     return subprocess.run(command + (flags(identity) if tls else []) + list(extra), input=script,
                                           capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
 
@@ -129,6 +135,14 @@ def main():
                 for identity in (client_identity, node_certs[2]):
                     assert not has_row(via_client_port(1, identity).stdout), identity
                 assert not has_row(client(1, "select * from t\n", app_identity).stdout), "client CA on the peer port"
+
+                # Node 3 serves peers only on its main port: a client certificate gets
+                # nothing there, while node 3 still replicates as a peer.
+                direct = subprocess.run([binary, "--client", "--node", f"127.0.0.1:{ports[3]}:3",
+                                         *flags(client_identity)], input="select * from t\n",
+                                        capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
+                assert not has_row(direct.stdout), direct
+                assert has_row(client(3, "select * from t\n").stdout)
 
                 # --tls-expect-node: node 1 serves node 1's certificate only.
                 right = client(1, "select * from t\n", client_identity, extra=["--tls-expect-node", "1",

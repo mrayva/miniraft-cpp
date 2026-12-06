@@ -294,4 +294,4 @@ server certificate with the same policy as peers (`--tls-cluster-id`, or
 client-only (no Raft messages, probes or forwarded envelopes; `EForwarded` is never
 trusted; the membership authorizer still applies). `kv` and `sql` `--client-listen` and
 `--client-tls-ca` use it with a TLS context built from the node's own certificate and
-key and the client CA, reloaded on `SIGHUP` and covered by `--tls-crl`. Not done: refusing clients on the peer port.
+key and the client CA, reloaded on `SIGHUP` and covered by `--tls-crl`. `--peers-only-main-port` (library `SetPeersOnlyOnMainListener`) makes the main port refuse any connection whose certificate does not resolve to a node ID on its first message.

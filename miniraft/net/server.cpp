@@ -55,6 +55,8 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                 authenticatedPeerId = (*ResolvePeerIdentity)(client->Sock());
                 peerIdentityResolved = true;
             }
+            if (PeersOnly && !clientOnly && !authenticatedPeerId)
+                throw TMessageError("Connection is not a peer on the peer-only listener");
             if (ResolvePeerIdentity && !clientOnly) {
                 const auto messageType = EMessageType(mes->Type);
                 if (messageType == EMessageType::PEER_CAPABILITIES_REQUEST && !authenticatedPeerId)

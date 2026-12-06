@@ -100,7 +100,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-crl pem] [--client-listen ip:port --client-tls-ca pem]]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-crl pem] [--client-listen ip:port --client-tls-ca pem [--peers-only-main-port]]]" << "\n";
     exit(0);
 }
 
@@ -122,6 +122,7 @@ int main(int argc, char** argv)
     std::optional<uint64_t> certificateMaxTermAge;
     TTlsOptions tlsOptions;
     std::string clientListen, clientTlsCa;
+    bool peersOnly = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
             server = true;
@@ -170,6 +171,8 @@ int main(int argc, char** argv)
                 return 1;
             }
             certificateMaxTermAge = terms;
+        } else if (!strcmp(argv[i], "--peers-only-main-port")) {
+            peersOnly = true;
         } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca")) {
             std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen : clientTlsCa;
             if (i + 1 >= argc || !argv[i + 1][0] || !target.empty()) {
@@ -193,6 +196,9 @@ int main(int argc, char** argv)
     const bool tls = tlsOptions.Enabled();
     if (clientListen.empty() != clientTlsCa.empty()) {
         std::cerr << "--client-listen and --client-tls-ca go together\n"; return 1;
+    }
+    if (peersOnly && clientListen.empty()) {
+        std::cerr << "--peers-only-main-port needs --client-listen\n"; return 1;
     }
     if (!clientListen.empty()) {
         if (!server || !tls) { std::cerr << "--client-listen needs --server and TLS\n"; return 1; }
@@ -317,6 +323,7 @@ int main(int argc, char** argv)
             TRaftServer server(loop.Poller(), makeListener(std::move(socket)), raft, rsm, nodes, timeSource,
                 {}, {}, {}, resolver, {}, {}, {}, tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
             if (clientSocket) server.SetClientListener(makeClientListener(std::move(*clientSocket)));
+            if (peersOnly) server.SetPeersOnlyOnMainListener();
             server.Serve();
             if (snapshotInterval) CompactLoop(loop.Poller(), server, rsm, snapshotInterval, savedSnapshot);
     #ifdef __linux__

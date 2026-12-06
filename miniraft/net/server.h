@@ -1262,6 +1262,14 @@ public:
     // client requests only: Raft messages, capability probes and forwarded
     // requests are refused, and a request's EForwarded flag is never trusted.
     // Set before Serve().
+    // Makes the main listener serve peers only: a connection whose identity the
+    // resolver does not resolve to a node ID is closed on its first message, so
+    // clients must use the client listener. Needs a peer identity resolver.
+    void SetPeersOnlyOnMainListener() {
+        if (Serving) throw std::logic_error("Set peers-only before serving");
+        if (!ResolvePeerIdentity) throw std::invalid_argument("Peers-only needs a peer identity resolver");
+        PeersOnly = true;
+    }
     void SetClientListener(TSocket socket) {
         if (Serving) throw std::logic_error("Set the client listener before serving");
         ClientSocket.emplace(std::move(socket));
@@ -1492,6 +1500,7 @@ private:
     typename TSocket::TPoller& Poller;
     TSocket Socket;
     std::optional<TSocket> ClientSocket;
+    bool PeersOnly = false;
     std::shared_ptr<TRaft> Raft;
     std::shared_ptr<ITimeSource> TimeSource;
     std::shared_ptr<TCachedTimeSource> WorkerTimeSource;

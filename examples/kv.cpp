@@ -614,7 +614,7 @@ void usage(const char* prog) {
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
         "[--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
-        "[--client-listen ip:port --client-tls-ca pem (a client-only listener verified against its own CA)]] "
+        "[--client-listen ip:port --client-tls-ca pem [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
         "[--validate-local-snapshots (decode each checkpoint's own image before publishing it)] "
@@ -884,6 +884,7 @@ int main(int argc, char** argv) {
     auto& tlsKey = tlsOptions.Key;
     auto& tlsCa = tlsOptions.Ca;
     std::string clientListen, clientTlsCa;
+    bool peersOnly = false;
     auto& tlsClusterId = tlsOptions.ClusterId;
     auto& tlsIdentity = tlsOptions.Identity;
     TRaft::TLogLimits logLimits;
@@ -905,6 +906,8 @@ int main(int argc, char** argv) {
             catch (const std::invalid_argument& error) { std::cerr << error.what() << "\n"; return 1; }
         } else if (std::string tlsError; tlsOptions.Take(argc, argv, i, tlsError)) {
             if (!tlsError.empty()) { std::cerr << tlsError << "\n"; return 1; }
+        } else if (!strcmp(argv[i], "--peers-only-main-port")) {
+            peersOnly = true;
         } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca")) {
             std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen : clientTlsCa;
             if (i + 1 >= argc || !argv[i + 1][0] || !target.empty()) {
@@ -1156,6 +1159,9 @@ int main(int argc, char** argv) {
     if (clientListen.empty() != clientTlsCa.empty()) {
         std::cerr << "--client-listen and --client-tls-ca go together\n"; return 1;
     }
+    if (peersOnly && clientListen.empty()) {
+        std::cerr << "--peers-only-main-port needs --client-listen\n"; return 1;
+    }
     if (!clientListen.empty()) {
         if (!server || !tls) { std::cerr << "--client-listen needs --server and TLS\n"; return 1; }
         try { THost{clientListen + ":1"}; }
@@ -1343,6 +1349,7 @@ int main(int argc, char** argv) {
                 {}, {}, {}, resolver, {}, {}, raft->ProcessMemoryBudget(),
                 tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
             if (clientSocket) server.SetClientListener(makeClientListener(std::move(*clientSocket)));
+            if (peersOnly) server.SetPeersOnlyOnMainListener();
             if (membershipAdmin) {
                 // Addresses in membership targets are "ip:port".
                 server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {

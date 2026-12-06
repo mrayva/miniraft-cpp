@@ -1499,6 +1499,33 @@ void test_required_peer_authentication_needs_a_resolver(void**) {
     assert_false(refused(EPeerAuthMode::Disabled, true));
 }
 
+void test_client_listener_and_peers_only_setup(void**) {
+    NNet::TLoop<NNet::TPoll> loop;
+    auto timeSource = std::make_shared<TTimeSource>();
+    const auto listen = [&] {
+        NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+        listener.Bind();
+        listener.Listen();
+        return listener;
+    };
+    const auto makeServer = [&](bool withResolver) {
+        auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
+        TRaftServer<NNet::TSocket>::TPeerIdentityResolver resolver;
+        if (withResolver) resolver = [](const NNet::TSocket&) { return std::optional<uint32_t>{2}; };
+        return std::make_unique<TRaftServer<NNet::TSocket>>(loop.Poller(), listen(), raft,
+            std::make_shared<TDummyRsm>(), TNodeDict{}, timeSource, TRequestProcessor::TAdmissionLimits{},
+            TOutboundQueueLimits{}, TInboundMessageBudgetLimits{}, resolver);
+    };
+    // Peers-only has nothing to tell peers from clients without a resolver.
+    auto without = makeServer(false);
+    bool refused = false;
+    try { without->SetPeersOnlyOnMainListener(); } catch (const std::invalid_argument&) { refused = true; }
+    assert_true(refused);
+    auto with = makeServer(true);
+    with->SetClientListener(listen());
+    with->SetPeersOnlyOnMainListener();
+}
+
 // Replies for one client can all come due in a single tick, before the poller
 // has drained any of them. An accepted connection must hold a full admission
 // window, and a client beyond its bound must lose its connection rather than
@@ -2737,6 +2764,7 @@ int main() {
         cmocka_unit_test(test_serialized_raft_task_keeps_poller_timers_running),
         cmocka_unit_test(test_server_binds_peer_rpc_source_to_authenticated_identity),
         cmocka_unit_test(test_server_accepts_forwarded_requests_only_from_configured_peers),
+        cmocka_unit_test(test_client_listener_and_peers_only_setup),
         cmocka_unit_test(test_server_transitions_membership_and_installs_joint_snapshot_over_socket_transport),
         cmocka_unit_test(test_serving_server_retires_demoted_joint_voter_reader),
 #endif

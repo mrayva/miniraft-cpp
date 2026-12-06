@@ -284,12 +284,20 @@ def main():
                          "--membership-admin-cert-name", "ops", "--tls-crl", str(crl),
                          "--tls-cert", str(cert), "--tls-key", str(key),
                          "--tls-ca", str(trust), "--tls-cluster-id", CLUSTER,
-                         "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert)],
+                         "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),
+                         *(["--peers-only-main-port"] if n == 3 else [])],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 client = tls_client(ca.cert, client_identity)
 
+                app_context = tls_client(ca.cert, app_identity)
+
                 def exchange(n, action, context=client):
-                    with socket.create_connection(("127.0.0.1", ports[n]), timeout=3) as raw:
+                    port = ports[n]
+                    if n == 3 and context is client:
+                        # Node 3 serves peers only on its main port: its clients use the
+                        # client port, with a certificate from the client CA.
+                        port, context = client_ports[3], app_context
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
                         raw.settimeout(5)
                         with context.wrap_socket(raw) as sock:
                             return action(sock)
@@ -351,6 +359,18 @@ def main():
                 assert exchange(1, capability_probe, tls_client(ca.cert, node_certs[2])) == 18
                 assert refused(lambda: via_client_port(1, app_identity, capability_probe)), \
                     "the client listener answered a peer capability probe"
+                # Node 3 serves peers only on its main port. A client certificate is
+                # closed on its first message; a peer's is served; node 3 stays in the
+                # cluster (it replicated the write above, through its peers).
+                def raw_exchange(port, identity, action):
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+                        raw.settimeout(5)
+                        with tls_client(ca.cert, identity).wrap_socket(raw) as sock:
+                            return action(sock)
+                assert refused(lambda: raw_exchange(ports[3], client_identity,
+                                                    lambda sock: call(sock, b"colour", cookie=76)))
+                assert raw_exchange(ports[3], node_certs[2], capability_probe) == 18
+                assert raw_exchange(ports[1], client_identity, lambda sock: call(sock, b"colour", cookie=77))[0] == 0
                 assert refused(lambda: via_client_port(1, app_identity, forwarded_on_client_port)), \
                     "the client listener answered a forwarded request"
                 # A membership request with the forwarded flag is judged like any other.
