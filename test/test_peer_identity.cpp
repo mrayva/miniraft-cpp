@@ -209,6 +209,77 @@ void test_expiry_notice_reports_expired_and_soon_to_expire_certificates(void**) 
     assert_false(SecondsUntilCertificateExpiry(garbage).has_value());
 }
 
+// A signed, empty revocation list whose next update is `seconds` from now.
+std::string PemCrlNextUpdateIn(long seconds) {
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256"),
+        &EVP_PKEY_free);
+    assert_non_null(key.get());
+    std::unique_ptr<X509_CRL, decltype(&X509_CRL_free)> crl(X509_CRL_new(), &X509_CRL_free);
+    assert_non_null(crl.get());
+    X509_CRL_set_version(crl.get(), 1);
+    const auto issuer = MakeCertificate({"test-ca"});
+    X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(issuer.get()));
+    std::unique_ptr<ASN1_TIME, decltype(&ASN1_STRING_free)> last(X509_gmtime_adj(nullptr, -86400L), &ASN1_STRING_free);
+    std::unique_ptr<ASN1_TIME, decltype(&ASN1_STRING_free)> next(X509_gmtime_adj(nullptr, seconds), &ASN1_STRING_free);
+    assert_int_equal(X509_CRL_set1_lastUpdate(crl.get(), last.get()), 1);
+    assert_int_equal(X509_CRL_set1_nextUpdate(crl.get(), next.get()), 1);
+    assert_true(X509_CRL_sign(crl.get(), key.get(), EVP_sha256()) > 0);
+    std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new(BIO_s_mem()), &BIO_free);
+    assert_int_equal(PEM_write_bio_X509_CRL(out.get(), crl.get()), 1);
+    char* data = nullptr;
+    const long size = BIO_get_mem_data(out.get(), &data);
+    return std::string(data, size_t(size));
+}
+
+void test_revocation_lists_load_into_a_context_and_report_their_age(void**) {
+    struct TRemove {
+        std::vector<std::string> Paths;
+        ~TRemove() { for (const auto& path : Paths) std::remove(path.c_str()); }
+    } cleanup;
+    const auto write = [&](const std::string& name, const std::string& contents) {
+        const auto path = (std::filesystem::temp_directory_path() / ("miniraft-crl-" + name + ".pem")).string();
+        cleanup.Paths.push_back(path);
+        std::ofstream(path, std::ios::binary) << contents;
+        return path;
+    };
+    const auto tenDays = write("ten", PemCrlNextUpdateIn(10 * 86400L + 600));
+    const auto twoDays = write("two", PemCrlNextUpdateIn(2 * 86400L + 600));
+    const auto stale = write("stale", PemCrlNextUpdateIn(-3 * 86400L - 600));
+    const auto both = write("both", PemCrlNextUpdateIn(10 * 86400L + 600) + PemCrlNextUpdateIn(2 * 86400L + 600));
+    const auto garbage = write("garbage", "not a revocation list\n");
+
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_method()), &SSL_CTX_free);
+    assert_non_null(context.get());
+    const auto checking = [&] {
+        return X509_VERIFY_PARAM_get_flags(X509_STORE_get0_param(SSL_CTX_get_cert_store(context.get()))) &
+            X509_V_FLAG_CRL_CHECK;
+    };
+    assert_false(checking());
+    LoadCrl(context.get(), tenDays);
+    assert_true(checking());
+    LoadCrl(context.get(), both);  // A file may hold several lists.
+
+    const auto fails = [&](const std::string& path) {
+        std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> other(SSL_CTX_new(TLS_method()), &SSL_CTX_free);
+        try { LoadCrl(other.get(), path); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    assert_true(fails("/nonexistent/crl.pem"));
+    assert_true(fails(garbage));
+    assert_true(fails(write("empty", "")));
+
+    assert_true(CrlNotice(tenDays, 7).empty());
+    assert_true(CrlNotice(tenDays, 14).find("needs replacing soon (next update in 10 days)") != std::string::npos);
+    assert_true(CrlNotice(twoDays, 7).find("next update in 2 days") != std::string::npos);
+    assert_true(CrlNotice(twoDays, 0).empty());
+    assert_true(CrlNotice(stale, 7).find("is out of date (next update was 3 days ago)") != std::string::npos);
+    assert_true(CrlNotice(stale, 0).find("is out of date") != std::string::npos);
+    // The soonest list in a file decides.
+    assert_true(CrlNotice(both, 7).find("next update in 2 days") != std::string::npos);
+    assert_true(CrlNotice("/nonexistent/crl.pem", 7).find("Cannot read") != std::string::npos);
+    assert_true(CrlNotice(garbage, 7).find("Cannot read") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -221,6 +292,7 @@ int main() {
         cmocka_unit_test(test_policy_validation_rejects_unusable_cluster_ids),
         cmocka_unit_test(test_admin_names_are_separate_from_node_identities),
         cmocka_unit_test(test_expiry_notice_reports_expired_and_soon_to_expire_certificates),
+        cmocka_unit_test(test_revocation_lists_load_into_a_context_and_report_their_age),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

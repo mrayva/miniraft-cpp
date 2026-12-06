@@ -180,9 +180,17 @@ Not done yet:
   new connections see them, that a connection opened before the reload survives,
   and that a corrupt key file is rejected. `test_sql_mutual_tls` does the same
   for `sql`, apart from the held connection.
-- Not done: an optional `--tls-crl <file>`, loaded into the verify store with
-  `X509_V_FLAG_CRL_CHECK`. No OCSP: it adds an online dependency to an
-  election path.
+- Revocation (done for `kv` and `sql`): `--tls-crl <pem>` loads the lists into
+  both contexts' verify stores with `X509_V_FLAG_CRL_CHECK`, at start and on
+  `SIGHUP`, so a revoked certificate is refused on new connections. The check is on
+  for every certificate verified, so each CA in the trust file needs a list in the
+  file, and a list past its next update makes every new connection fail; the
+  list's next update is therefore reported like a certificate expiry. A failed
+  reload keeps the previous lists. `test_kv_mutual_tls` revokes a client
+  certificate and checks that a reloaded node refuses it, a node that did not
+  reload still serves it, and a connection opened earlier stays up. No OCSP: it
+  adds an online dependency to an election path. `kv --admin` does not take a
+  list.
 - Expiry warning (done for `kv` and `sql`): at startup, and after each good
   reload, the server reads the leaf certificate's `notAfter` and logs
   "TLS certificate <file> expires soon (in N days)" when it is within
@@ -255,7 +263,7 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 3. Done: peer-only classification of forwarding messages (section 3). The snapshot-sender check (section 7) was withdrawn.
 4. KV server, client and admin flags, the certificate-based admin authorizer and
    `EPeerAuthMode` and the SQL flags: done.
-5. Context reload: done for KV. Expiry warning: done for KV and SQL. Context reload also done for SQL. Still to do: CRL.
+5. Context reload: done for KV. Expiry warning: done for KV and SQL. Context reload also done for SQL. CRL: done for KV and SQL.
 6. Harness run and the operational sequence update.
 
 ## Open questions

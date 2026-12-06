@@ -39,7 +39,8 @@ design, with its open items, is in [peer authentication](peer-authentication-des
 | Required authentication | `EPeerAuthMode::Required`, the last `TRaftServer` constructor argument, makes construction throw unless a resolver is supplied. `kv` and `sql` use it whenever TLS options are given. | The library constructor defaults to `Disabled`, so an embedder must opt in. There is no warning when a server runs unauthenticated on a non-loopback address. |
 | What a peer connection may do | With a resolver, a Raft message's source ID must equal the authenticated ID, a capability probe needs an authenticated ID, and the forwarding messages (`TForwardedCommandRequest`, the session-forwarded pair and their responses) are accepted only from a configured peer. A client cannot skip the membership admin authorizer by setting `EForwarded`, directly or inside a forwarding envelope. | Which configured peer may lead or send a snapshot is a Raft decision under the dissertation's section 4.1 rules, not a transport one, so a configured non-voter's higher-term messages are still followed. Any certificate from the CA may connect as a client. |
 | Membership admin authorization | With TLS, `--membership-admin-cert-name <name>` (repeatable) lets a client whose certificate has the single name `miniraft://<cluster>/admin/<name>` send membership requests. Status requests stay open to any client of the cluster. | Needs the URI identity and a cluster id. `--membership-admin-from` judges by address, which a TLS socket does not expose, so it has no effect under TLS. A node certificate is not an administrator, and an administrator certificate is not a node. |
-| Rotation and expiry | `kv --server` and `sql --server` reload their certificate, key and CA files on `SIGHUP`: it builds both contexts first and replaces them together, so a bad file changes nothing and is logged. New connections use the new files. At startup, and after each reload, they log when the certificate expires within `--tls-expiry-warn-days` (default 7; 0 for no early warning), and always when it has expired. | Connections already established keep the context they started with, so a replaced or revoked certificate stays usable on an open connection until it closes. There is no CRL or OCSP check. The expiry check runs at start and reload, not on a timer. |
+| Revocation | `--tls-crl <pem>` (`kv` and `sql`, servers and `--client`) adds the PEM certificate revocation lists in that file to the TLS contexts and checks the certificates of peers and clients against them. A list is reloaded on `SIGHUP` with the certificates, and its next update is reported like a certificate expiry ("needs replacing soon", or "is out of date"). | Checking is on whenever the option is given: a certificate whose issuer has no list in the file fails, so the file needs a list for every CA in the trust file, including one added during a CA change. A list past its next update makes every new connection fail until it is replaced. Only the leaf is checked, which suits a single-level CA. Revocation reaches new connections only: one already open stays up. No OCSP. `kv --admin` takes no list. |
+| Rotation and expiry | `kv --server` and `sql --server` reload their certificate, key and CA files on `SIGHUP`: it builds both contexts first and replaces them together, so a bad file changes nothing and is logged. New connections use the new files. At startup, and after each reload, they log when the certificate expires within `--tls-expiry-warn-days` (default 7; 0 for no early warning), and always when it has expired. | Connections already established keep the context they started with, so a replaced or revoked certificate stays usable on an open connection until it closes. There is no OCSP check. The expiry check runs at start and reload, not on a timer. |
 
 ## Operational sequence for a voter change
 
@@ -74,6 +75,10 @@ With TLS:
   certificates reloaded" in the log (a failed reload says it kept the old ones).
   Remove the old CA only once no certificate from it is in use. An open
   connection keeps its old certificate until it closes.
+- With `--tls-crl`, add a list for the new CA to the file before trusting it, and
+  keep every list current: an out-of-date list fails all new connections.
+  Revoke a certificate by adding it to its CA's list and sending `SIGHUP` to each
+  node; connections it already holds stay open until they close.
 - To authorize an administrator, give a client a certificate named
   `miniraft://<cluster>/admin/<name>` and start every server with
   `--membership-admin-cert-name <name>`. Run `kv --admin` with the three `--tls-*`
@@ -85,7 +90,7 @@ With TLS:
 
 ## Remaining gaps
 
-- Peer authentication: no CRL or OCSP revocation check, and a replaced
+- Peer authentication: no OCSP, and a replaced or revoked
   certificate stays valid on connections already open; no separate client-facing listener, so clients need certificates from the
   peers' CA; the library defaults to unauthenticated and does not warn about it
   on a non-loopback address; the admin and client tools do not check which node a

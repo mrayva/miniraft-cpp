@@ -2,7 +2,9 @@
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -171,6 +173,63 @@ inline std::string CertificateExpiryNotice(const std::string& pemFile, int warnD
         return "TLS certificate " + pemFile + " has expired (" + days(-*remaining) + " days ago); new connections fail";
     if (warnDays > 0 && *remaining <= int64_t(warnDays) * 86400)
         return "TLS certificate " + pemFile + " expires soon (in " + days(*remaining) + " days)";
+    return {};
+}
+
+// Adds the certificate revocation lists in a PEM file to the context's verify
+// store and turns on checking of the peer certificate against them. With checking
+// on, a certificate whose issuer has no list in the store fails verification, and
+// so does every certificate once a list is past its next update, so the lists
+// must be kept current (see CrlNotice). Throws if the file has no usable list.
+inline void LoadCrl(SSL_CTX* context, const std::string& crlFile) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> file(BIO_new_file(crlFile.c_str(), "r"), &BIO_free);
+    if (!file) throw std::runtime_error("Cannot open the TLS revocation list " + crlFile);
+    X509_STORE* store = SSL_CTX_get_cert_store(context);
+    if (!store) throw std::runtime_error("The TLS context has no certificate store");
+    size_t loaded = 0;
+    while (std::unique_ptr<X509_CRL, decltype(&X509_CRL_free)> crl{
+            PEM_read_bio_X509_CRL(file.get(), nullptr, nullptr, nullptr), &X509_CRL_free}) {
+        if (X509_STORE_add_crl(store, crl.get()) != 1)
+            throw std::runtime_error("Cannot add a revocation list from " + crlFile);
+        ++loaded;
+    }
+    ERR_clear_error();  // The failed read that ended the loop.
+    if (!loaded) throw std::runtime_error("No PEM revocation list in " + crlFile);
+    X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK);
+}
+
+// Seconds until the revocation list in a PEM file passes its next update (negative
+// once it has), or nullopt if it cannot be read or has no next update.
+inline std::optional<int64_t> SecondsUntilCrlNextUpdate(const std::string& crlFile) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> file(BIO_new_file(crlFile.c_str(), "r"), &BIO_free);
+    if (!file) return std::nullopt;
+    std::optional<int64_t> soonest;
+    std::unique_ptr<ASN1_TIME, decltype(&ASN1_STRING_free)> now(ASN1_TIME_set(nullptr, std::time(nullptr)),
+        &ASN1_STRING_free);
+    while (std::unique_ptr<X509_CRL, decltype(&X509_CRL_free)> crl{
+            PEM_read_bio_X509_CRL(file.get(), nullptr, nullptr, nullptr), &X509_CRL_free}) {
+        const ASN1_TIME* next = X509_CRL_get0_nextUpdate(crl.get());
+        int days = 0, seconds = 0;
+        if (!next || !now || !ASN1_TIME_diff(&days, &seconds, now.get(), next)) continue;
+        const int64_t remaining = int64_t(days) * 86400 + seconds;
+        if (!soonest || remaining < *soonest) soonest = remaining;
+    }
+    ERR_clear_error();
+    return soonest;
+}
+
+// A line to log about the revocation list, or an empty string while it stays
+// current for longer than warnDays.
+inline std::string CrlNotice(const std::string& crlFile, int warnDays) {
+    const auto remaining = SecondsUntilCrlNextUpdate(crlFile);
+    if (!remaining) return "Cannot read the next update of TLS revocation list " + crlFile;
+    const auto days = [](int64_t seconds) { return std::to_string(seconds / 86400); };
+    if (*remaining < 0)
+        return "TLS revocation list " + crlFile + " is out of date (next update was " + days(-*remaining) +
+            " days ago); every new connection fails until it is replaced";
+    if (warnDays > 0 && *remaining <= int64_t(warnDays) * 86400)
+        return "TLS revocation list " + crlFile + " needs replacing soon (next update in " +
+            days(*remaining) + " days)";
     return {};
 }
 

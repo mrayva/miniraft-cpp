@@ -44,6 +44,30 @@ class Authority:
             "-keyout", str(root / f"{name}.key"), "-out", str(root / f"{name}.crt"), "-subj", f"/CN={name}",
             "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE")
         self.cert = root / f"{name}.crt"
+        # The state `openssl ca` keeps for revocation lists.
+        self.config = root / f"{name}-ca.cnf"
+        (root / f"{name}.index").write_text("")
+        (root / f"{name}.crlnumber").write_text("01\n")
+        self.config.write_text(f"""[ca]
+default_ca = d
+[d]
+database = {root}/{name}.index
+crlnumber = {root}/{name}.crlnumber
+default_md = sha256
+default_crl_days = 2
+certificate = {self.cert}
+private_key = {root}/{name}.key
+new_certs_dir = {root}
+policy = p
+[p]
+commonName = optional
+""")
+
+    def revoke(self, cert):
+        run("openssl", "ca", "-config", str(self.config), "-revoke", str(cert))
+
+    def write_crl(self, out):
+        run("openssl", "ca", "-config", str(self.config), "-gencrl", "-out", str(out))
 
     def issue(self, name, alt_names, validity=("-days", "2")):
         key, request, cert = (self.root / f"{name}.{ext}" for ext in ("key", "csr", "crt"))
@@ -133,6 +157,18 @@ def main():
         # Same CA, no node identity at all: an ordinary client.
         client_identity = ca.issue("client", "DNS:client.example.com")
         stranger = other_ca.issue("stranger", "DNS:client.example.com")
+        # Same CA, an ordinary client whose certificate is revoked later.
+        revoked_identity = ca.issue("revoked", "DNS:client.example.com")
+        # With list checking on, every CA a node trusts needs a list: a certificate
+        # whose issuer has none fails verification. The test adds the second CA to
+        # node 1's trust bundle later, so the file holds a list for each.
+        crl = root / "crl.pem"
+
+        def write_crls():
+            ca.write_crl(root / "ca-crl.pem")
+            other_ca.write_crl(root / "other-ca-crl.pem")
+            crl.write_bytes((root / "ca-crl.pem").read_bytes() + (root / "other-ca-crl.pem").read_bytes())
+        write_crls()
         # Same CA, named as an administrator of this cluster.
         admin_identity = ca.issue("ops", f"URI:miniraft://{CLUSTER}/admin/ops")
 
@@ -174,6 +210,14 @@ def main():
                                     timeout=10, preexec_fn=no_core)
             assert result.returncode == 1 and "tls-expiry-warn-days" in result.stderr, (bad, result)
 
+        # A revocation list that cannot be loaded stops the server starting.
+        for missing in (["--tls-crl", str(root / "missing.pem")], ["--tls-crl", str(ca.cert)]):
+            result = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1",
+                                     "--tls-cert", str(node_certs[1][0]), "--tls-key", str(node_certs[1][1]),
+                                     "--tls-ca", str(ca.cert), "--tls-cluster-id", CLUSTER, *missing],
+                                    capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+            assert result.returncode == 1 and "Cannot set up TLS" in result.stderr, (missing, result)
+
         # Misconfiguration fails at startup.
         for bad in (["--tls-cert", "x"], ["--tls-cert", "x", "--tls-key", "y", "--tls-ca", "z"]):
             result = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1", *bad],
@@ -204,7 +248,7 @@ def main():
                     cert, key, trust = node_files.get(n, (cert, key, ca.cert))
                     children[n] = subprocess.Popen(
                         [binary, "--server", "--id", str(n), *nodes, "--durable", "--membership-admin",
-                         "--membership-admin-cert-name", "ops",
+                         "--membership-admin-cert-name", "ops", "--tls-crl", str(crl),
                          "--tls-cert", str(cert), "--tls-key", str(key),
                          "--tls-ca", str(trust), "--tls-cluster-id", CLUSTER],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
@@ -362,6 +406,38 @@ def main():
                 assert call_via(1, b"tint", b"red")
                 for n in ports:
                     wait_for(replicated_key(n, b"tint", b"red"), 20, f"node {n} to replicate after the reload")
+
+                # A revoked client certificate. The nodes loaded an empty list at
+                # start, so node 1 serves it until its list is replaced and it
+                # reloads; node 2 never reloads, so it keeps serving it.
+                revoked_client = tls_client(ca.cert, revoked_identity)
+
+                def revoked_served(n):
+                    return exchange(n, lambda sock: call(sock, b"colour", cookie=61), revoked_client)[0] == 0
+                assert revoked_served(1) and revoked_served(2)
+                # The lists are checked and reported like certificate expiry: these
+                # last two days, inside the default warning window.
+                assert log_count("needs replacing soon") >= 3, log_count("needs replacing soon")
+                with socket.create_connection(("127.0.0.1", ports[1]), timeout=3) as raw:
+                    raw.settimeout(5)
+                    with revoked_client.wrap_socket(raw) as held_revoked:
+                        assert call(held_revoked, b"colour", cookie=62)[0] == 0
+                        ca.revoke(revoked_identity[0])
+                        write_crls()
+                        reload_node1("TLS certificates reloaded")
+                        assert refused(lambda: revoked_served(1)), "a revoked certificate was accepted after the reload"
+                        assert revoked_served(2), "node 2 changed its list without a reload"
+                        # Others are unaffected, and a connection from before stays up.
+                        assert exchange(1, lambda sock: call(sock, b"colour", cookie=63))[0] == 0
+                        assert call(held_revoked, b"colour", cookie=64)[0] == 0
+                # A list that cannot be read keeps the one in use.
+                crl.write_text("not a list\n")
+                reload_node1("TLS reload failed, keeping the current certificates")
+                assert refused(lambda: revoked_served(1)), "the revocation list was dropped by a failed reload"
+                write_crls()
+                reload_node1("TLS certificates reloaded")
+                assert refused(lambda: revoked_served(1))
+                assert exchange(1, lambda sock: call(sock, b"colour", cookie=65))[0] == 0
 
                 # The cluster still works after the refusals.
                 assert replicated(3)()

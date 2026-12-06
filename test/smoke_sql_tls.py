@@ -27,6 +27,14 @@ def main():
         node_certs = {n: ca.issue(f"node{n}", f"URI:miniraft://{CLUSTER}/node/{n}") for n in (1, 2, 3)}
         client_identity = ca.issue("client", "DNS:client.example.com")
         stranger = other_ca.issue("stranger", "DNS:client.example.com")
+        # A client certificate that is revoked before the servers start. With list
+        # checking on, each CA a node trusts needs a list in the file.
+        revoked_identity = ca.issue("revoked", "DNS:client.example.com")
+        ca.revoke(revoked_identity[0])
+        ca.write_crl(root / "ca-crl.pem")
+        other_ca.write_crl(root / "other-ca-crl.pem")
+        crl = root / "crl.pem"
+        crl.write_bytes((root / "ca-crl.pem").read_bytes() + (root / "other-ca-crl.pem").read_bytes())
 
         def flags(identity):
             return ["--tls-ca", str(ca.cert), "--tls-cert", str(identity[0]), "--tls-key", str(identity[1])]
@@ -56,7 +64,7 @@ def main():
                         if n == 1 else flags(node_certs[n])
                     children[n] = subprocess.Popen(
                         [binary, "--server", "--id", str(n), *nodes, "--durable", *own,
-                         "--tls-cluster-id", CLUSTER],
+                         "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl)],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
 
                 def client(n, script, identity=client_identity, tls=True):
@@ -84,6 +92,11 @@ def main():
                 # plaintext: no service.
                 assert not has_row(client(1, "select * from t\n", tls=False).stdout)
                 assert not has_row(client(1, "select * from t\n", stranger).stdout)
+                # A revoked certificate gets nothing, on any node; the same client
+                # with a valid certificate does.
+                for n in ports:
+                    assert not has_row(client(n, "select * from t\n", revoked_identity).stdout), n
+                assert "needs replacing soon" in (root / "output.log").read_text()
                 for n, child in children.items():
                     assert child.poll() is None, f"node {n} exited"
                 # The test certificates last two days, inside the default warning window.

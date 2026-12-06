@@ -14,6 +14,8 @@
 // node IDs.
 struct TTlsOptions {
     std::string Cert, Key, Ca, ClusterId, Identity;
+    // PEM certificate revocation lists to check peers' certificates against.
+    std::string Crl;
     // Log a warning when the certificate expires within this many days (0: never
     // warn early; an expired certificate is always reported).
     int ExpiryWarnDays = 7;
@@ -21,7 +23,7 @@ struct TTlsOptions {
 
     bool Enabled() const {
         return !Cert.empty() || !Key.empty() || !Ca.empty() || !ClusterId.empty() || !Identity.empty() ||
-            ExpiryWarnDaysGiven;
+            !Crl.empty() || ExpiryWarnDaysGiven;
     }
 
     // If argv[i] is a --tls-* option, takes its value (advancing i) and returns
@@ -40,7 +42,7 @@ struct TTlsOptions {
         }
         std::string* target = flag == "--tls-cert" ? &Cert : flag == "--tls-key" ? &Key
             : flag == "--tls-ca" ? &Ca : flag == "--tls-cluster-id" ? &ClusterId
-            : flag == "--tls-identity" ? &Identity : nullptr;
+            : flag == "--tls-identity" ? &Identity : flag == "--tls-crl" ? &Crl : nullptr;
         if (!target) return false;
         if (i + 1 >= argc || !argv[i + 1][0]) error = flag + " requires a value";
         else if (!target->empty()) error = flag + " given twice";
@@ -53,6 +55,15 @@ struct TTlsOptions {
     void ReportCertificateExpiry() const {
         if (const auto notice = NPeerIdentity::CertificateExpiryNotice(Cert, ExpiryWarnDays); !notice.empty())
             std::cerr << notice << "\n";
+        if (!Crl.empty())
+            if (const auto notice = NPeerIdentity::CrlNotice(Crl, ExpiryWarnDays); !notice.empty())
+                std::cerr << notice << "\n";
+    }
+
+    // Makes the context check the certificates it verifies against --tls-crl, if
+    // given. Throws if the list cannot be loaded.
+    void ApplyCrl(SSL_CTX* context) const {
+        if (!Crl.empty()) NPeerIdentity::LoadCrl(context, Crl);
     }
 
     // Returns the problem with these options, or an empty string. For a server it

@@ -99,7 +99,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)]]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-crl pem]]" << "\n";
     exit(0);
 }
 
@@ -326,6 +326,8 @@ int main(int argc, char** argv)
                 tlsOptions.Ca.c_str(), tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), log));
             serverContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsServer(
                 tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), tlsOptions.Ca.c_str(), log));
+            tlsOptions.ApplyCrl(clientContext->Ctx);
+            tlsOptions.ApplyCrl(serverContext->Ctx);
         } catch (const std::exception& error) {
             std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
         }
@@ -345,6 +347,8 @@ int main(int argc, char** argv)
                     tlsOptions.Ca.c_str(), tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), log);
                 auto freshServer = NNet::TSslContext::MutualTlsServer(
                     tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), tlsOptions.Ca.c_str(), log);
+                tlsOptions.ApplyCrl(freshClient.Ctx);
+                tlsOptions.ApplyCrl(freshServer.Ctx);
                 std::swap(clientContext->Ctx, freshClient.Ctx);
                 std::swap(serverContext->Ctx, freshServer.Ctx);
             });
@@ -357,6 +361,7 @@ int main(int argc, char** argv)
                 context = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsClient(
                     tlsOptions.Ca.c_str(), tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(),
                     [](const char* message) { std::cerr << message << "\n"; }));
+                tlsOptions.ApplyCrl(context->Ctx);
             } catch (const std::exception& error) {
                 std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
             }

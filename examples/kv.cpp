@@ -609,7 +609,8 @@ void usage(const char* prog) {
         "[--persist|--durable [--sync-storage|--sync-compaction]] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
-        "[--tls-expiry-warn-days n (7; 0: no early warning)]] "
+        "[--tls-expiry-warn-days n (7; 0: no early warning)] "
+        "[--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
         "[--validate-local-snapshots (decode each checkpoint's own image before publishing it)] "
@@ -1363,6 +1364,8 @@ int main(int argc, char** argv) {
                 tlsCa.c_str(), tlsCert.c_str(), tlsKey.c_str(), log));
             serverContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsServer(
                 tlsCert.c_str(), tlsKey.c_str(), tlsCa.c_str(), log));
+            tlsOptions.ApplyCrl(clientContext->Ctx);
+            tlsOptions.ApplyCrl(serverContext->Ctx);
         } catch (const std::exception& error) {
             std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
         }
@@ -1383,6 +1386,8 @@ int main(int argc, char** argv) {
                     tlsCa.c_str(), tlsCert.c_str(), tlsKey.c_str(), log);
                 auto freshServer = NNet::TSslContext::MutualTlsServer(
                     tlsCert.c_str(), tlsKey.c_str(), tlsCa.c_str(), log);
+                tlsOptions.ApplyCrl(freshClient.Ctx);
+                tlsOptions.ApplyCrl(freshServer.Ctx);
                 std::swap(clientContext->Ctx, freshClient.Ctx);
                 std::swap(serverContext->Ctx, freshServer.Ctx);
             });
@@ -1395,6 +1400,7 @@ int main(int argc, char** argv) {
                 context = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsClient(
                     tlsCa.c_str(), tlsCert.c_str(), tlsKey.c_str(),
                     [](const char* message) { std::cerr << message << "\n"; }));
+                tlsOptions.ApplyCrl(context->Ctx);
             } catch (const std::exception& error) {
                 std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
             }
