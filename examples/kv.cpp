@@ -21,6 +21,7 @@
 #include <miniraft/membership_reconciler.h>
 #include <miniraft/membership_target.h>
 #include <miniraft/net/peer_identity.h>
+#include "membership_admin.h"
 #include "tls_options.h"
 #include <miniraft/net/server.h>
 #include <miniraft/persist.h>
@@ -1378,27 +1379,8 @@ int main(int argc, char** argv) {
                 });
                 server.SetMembershipTargetFile("state.membership-target." + std::to_string(myHost.Id));
                 if (!membershipAdminFrom.empty() || !membershipAdminCertNames.empty()) {
-                    server.SetMembershipAdminAuthorizer([membershipAdminFrom, membershipAdminCertNames,
-                            cluster = tlsPolicy.ClusterId](const auto& socket) {
-                        if constexpr (requires { socket.GetPeerCertificate(); }) {
-                            // TLS: the client's certificate names an administrator.
-                            const auto certificate = socket.GetPeerCertificate();
-                            const auto name = certificate
-                                ? NPeerIdentity::ResolveAdminNameFromCertificate(certificate.get(), cluster)
-                                : std::nullopt;
-                            return name && std::find(membershipAdminCertNames.begin(),
-                                membershipAdminCertNames.end(), *name) != membershipAdminCertNames.end();
-                        } else if constexpr (requires { socket.Addr().ToString(); }) {
-                            // ToString() is "address:port" ("[address]:port" for IPv6).
-                            auto address = socket.Addr().ToString();
-                            address = address.substr(0, address.rfind(':'));
-                            if (address.size() > 2 && address.front() == '[') address = address.substr(1, address.size() - 2);
-                            return std::find(membershipAdminFrom.begin(), membershipAdminFrom.end(), address) !=
-                                membershipAdminFrom.end();
-                        } else {
-                            return false;
-                        }
-                    });
+                    server.SetMembershipAdminAuthorizer(MakeMembershipAdminAuthorizer<TSock>(
+                        membershipAdminFrom, membershipAdminCertNames, tlsPolicy.ClusterId));
                 }
             }
             server.Serve();

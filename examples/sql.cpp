@@ -10,6 +10,7 @@
 #include <miniraft/durable.h>
 #include <miniraft/net/peer_identity.h>
 #include <miniraft/net/server.h>
+#include "membership_admin.h"
 #include "payload_validation.h"
 #include "tls_options.h"
 
@@ -100,7 +101,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-expiry-report-seconds n (86400)] [--tls-crl pem] [client: --tls-expect-node id (with --tls-cluster-id name or --tls-identity cn)] [--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port]]]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-expiry-report-seconds n (86400)] [--tls-crl pem] [client: --tls-expect-node id (with --tls-cluster-id name or --tls-identity cn)] [--membership-admin [--membership-admin-from ip] [--membership-admin-cert-name name]] [--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port]]]" << "\n";
     exit(0);
 }
 
@@ -122,6 +123,8 @@ int main(int argc, char** argv)
     std::optional<uint64_t> certificateMaxTermAge;
     TTlsOptions tlsOptions;
     std::string clientListen, clientTlsCa, clientTlsCert, clientTlsKey;
+    bool membershipAdmin = false;  // Follow replicated membership targets.
+    std::vector<std::string> membershipAdminFrom, membershipAdminCertNames;
     bool peersOnly = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
@@ -171,6 +174,14 @@ int main(int argc, char** argv)
                 return 1;
             }
             certificateMaxTermAge = terms;
+        } else if (!strcmp(argv[i], "--membership-admin")) {
+            membershipAdmin = true;
+        } else if (!strcmp(argv[i], "--membership-admin-from") ||
+                   !strcmp(argv[i], "--membership-admin-cert-name")) {
+            auto& list = !strcmp(argv[i], "--membership-admin-from") ? membershipAdminFrom
+                                                                      : membershipAdminCertNames;
+            if (i + 1 >= argc || !argv[i + 1][0]) { std::cerr << argv[i] << " requires a value\n"; return 1; }
+            list.push_back(argv[++i]);
         } else if (!strcmp(argv[i], "--peers-only-main-port")) {
             peersOnly = true;
         } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca") ||
@@ -202,6 +213,24 @@ int main(int argc, char** argv)
     }
     if (clientTlsCert.empty() != clientTlsKey.empty() || (!clientTlsCert.empty() && clientListen.empty())) {
         std::cerr << "--client-tls-cert and --client-tls-key go together and need --client-listen\n"; return 1;
+    }
+    if (!server && (membershipAdmin || !membershipAdminFrom.empty() || !membershipAdminCertNames.empty())) {
+        std::cerr << "The --membership-admin options require --server\n"; return 1;
+    }
+    if (membershipAdmin && !durable) { std::cerr << "--membership-admin requires --durable\n"; return 1; }
+    if ((!membershipAdminFrom.empty() || !membershipAdminCertNames.empty()) && !membershipAdmin) {
+        std::cerr << "--membership-admin-from and --membership-admin-cert-name require --membership-admin\n";
+        return 1;
+    }
+    if (!membershipAdminCertNames.empty()) {
+        if (!tls || tlsPolicy.Source != NPeerIdentity::ESource::SanUri) {
+            std::cerr << "--membership-admin-cert-name needs TLS with the san identity and a cluster id\n";
+            return 1;
+        }
+        for (const auto& name : membershipAdminCertNames)
+            if (!NPeerIdentity::IsValidClusterId(name)) {
+                std::cerr << "--membership-admin-cert-name takes letters, digits, '.', '_' and '-'\n"; return 1;
+            }
     }
     if (peersOnly && clientListen.empty()) {
         std::cerr << "--peers-only-main-port needs --client-listen\n"; return 1;
@@ -259,6 +288,11 @@ int main(int argc, char** argv)
                 std::function<std::optional<uint32_t>(const TSock&)> resolver,
                 std::function<void()> reloadTls,
                 std::function<TSock(TPoller::TSocket&&)> makeClientListener) -> int {
+            const auto makeEndpoint = [&](const THost& host) {
+                return std::make_shared<TNode<TSock>>(
+                    [&](const NNet::TAddress& addr) { return makeSocket(addr); },
+                    std::to_string(host.Id), NNet::TAddress{host.Address, host.Port}, timeSource);
+            };
             for (auto& host : hosts) {
                 if (!host) {
                     std::cerr << "Empty host\n"; return 1;
@@ -266,11 +300,7 @@ int main(int argc, char** argv)
                 if (host.Id == id) {
                     myHost = host;
                 } else {
-                    nodes[host.Id] = std::make_shared<TNode<TSock>>(
-                        [&](const NNet::TAddress& addr) { return makeSocket(addr); },
-                        std::to_string(host.Id),
-                        NNet::TAddress{host.Address, host.Port},
-                        timeSource);
+                    nodes[host.Id] = makeEndpoint(host);
                 }
             }
 
@@ -330,6 +360,16 @@ int main(int argc, char** argv)
                 {}, {}, {}, resolver, {}, {}, {}, tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
             if (clientSocket) server.SetClientListener(makeClientListener(std::move(*clientSocket)));
             if (peersOnly) server.SetPeersOnlyOnMainListener();
+            if (membershipAdmin) {
+                // Addresses in membership targets are "ip:port".
+                server.SetMembershipEndpointFactory([&](uint32_t peerId, const std::string& address) {
+                    return makeEndpoint(THost(address + ":" + std::to_string(peerId)));
+                });
+                server.SetMembershipTargetFile("state.membership-target." + std::to_string(myHost.Id));
+                if (!membershipAdminFrom.empty() || !membershipAdminCertNames.empty())
+                    server.SetMembershipAdminAuthorizer(MakeMembershipAdminAuthorizer<TSock>(
+                        membershipAdminFrom, membershipAdminCertNames, tlsPolicy.ClusterId));
+            }
             server.Serve();
             if (snapshotInterval) CompactLoop(loop.Poller(), server, rsm, snapshotInterval, savedSnapshot);
     #ifdef __linux__

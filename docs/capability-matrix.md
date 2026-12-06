@@ -102,8 +102,13 @@ With TLS:
 - Cluster-wide endpoint changes for existing peers: `kv --admin move <id> <ip:port>`
   commits a new address for a voter and every replica switches to it with
   `ReplacePeerTarget` (see [the membership admin design](membership-admin-api-design.md)).
-  The moved node still restarts with its own new address by hand, learners cannot be
-  moved from the admin client, and `sql` has no membership admin.
+  The moved node still restarts with its own new address by hand, and learners cannot be
+  moved from the admin client.
+- `sql --server` takes `--membership-admin`, `--membership-admin-from` and
+  `--membership-admin-cert-name` like `kv`, and `kv --admin` administers it (the protocol is
+  not application specific). `sql` has no `--peer-config`, so a new node cannot be started
+  as a learner from a catalog; `add` and `move` are tested only with nodes that already have
+  their configuration, and `remove` and `move` with a running cluster.
 - End-to-end streaming or logical-object snapshots for large application state,
   plus allocator-wide accounting for application-owned state and untracked
   callback allocations. Tracked snapshot and server transport buffers now share

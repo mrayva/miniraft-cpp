@@ -37,6 +37,7 @@ def main():
         # The CA of the client-only listener; its certificates are no peers'.
         client_ca = Authority(root, "client-ca")
         app_identity = client_ca.issue("app", "DNS:app.example.com")
+        admin_identity = ca.issue("ops", f"URI:miniraft://{CLUSTER}/admin/ops")
         # What the client port presents: a certificate and key of its own.
         frontend = ca.issue("frontend", "DNS:sql.example.com")
         client_ca.write_crl(root / "client-ca-crl.pem")
@@ -107,6 +108,7 @@ def main():
                         if n == 1 else flags(node_certs[n])
                     children[n] = subprocess.Popen(
                         [binary, "--server", "--id", str(n), *nodes, "--durable", *own,
+                         "--membership-admin", "--membership-admin-cert-name", "ops",
                          "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl),
                          "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),
                          "--client-tls-cert", str(front_cert if n == 1 else frontend[0]),
@@ -181,6 +183,22 @@ def main():
                                                                               "--tls-cluster-id", CLUSTER])
                 assert wrong.returncode == 1 and "names node 1, not node 2" in wrong.stderr and \
                     not has_row(wrong.stdout), wrong
+                # Membership admin over TLS: only a certificate named as an
+                # administrator may change membership (kv --admin speaks the same
+                # protocol); status is open to any client of the cluster.
+                kv_admin = str(pathlib.Path(binary).with_name("kv"))
+
+                def admin(identity, *args):
+                    return subprocess.run([kv_admin, "--admin", f"127.0.0.1:{ports[1]}", *args, *flags(identity)],
+                                          capture_output=True, text=True, timeout=60, cwd=root, preexec_fn=no_core)
+                status = admin(client_identity, "status")
+                assert status.returncode == 0 and "configuration" in status.stdout, status
+                for identity in (client_identity, node_certs[2]):
+                    refusal = admin(identity, "add", "4", f"127.0.0.1:{free_port()}")
+                    assert refusal.returncode == 1 and "not authorized" in refusal.stderr, refusal
+                accepted = admin(admin_identity, "add", "4", f"127.0.0.1:{free_port()}")
+                assert accepted.returncode == 0 and "accepted target 1 2 3 4" in accepted.stdout, accepted
+
                 # A revoked certificate gets nothing, on any node; the same client
                 # with a valid certificate does.
                 for n in ports:

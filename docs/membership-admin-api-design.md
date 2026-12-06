@@ -278,6 +278,9 @@ Limits:
   commit the move (it is unreachable by the others until then, which a majority
   tolerates). A replica restarted with the old address in its configuration applies
   the saved committed target and moves too.
+- `sql --server` has the same options and shares the authorizer (`examples/membership_admin.h`);
+  `test_sql_membership_admin` runs `move` and `remove` against it and `test_sql_mutual_tls`
+  the certificate-based authorization.
 - The admin client moves voters only (the status report lists voters), though the
   replicas handle any known peer, learners included.
 - Moving the leader works: it restarts, another node wins a later term, and the old leader rejoins at its new address (`test_kv_move_leader`, `test_kv_move_leader_mutual_tls`).
