@@ -1,10 +1,13 @@
 #pragma once
 
 #include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
 #include <cstdint>
+#include <ctime>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -139,6 +142,36 @@ inline std::optional<std::string> ResolveAdminNameFromCertificate(const X509* ce
     const auto name = path->substr(adminPrefix.size());
     if (!IsValidClusterId(name)) return std::nullopt;
     return std::string(name);
+}
+
+// Seconds from now until the first certificate in a PEM file (the leaf of a chain
+// file) expires, negative once it has. nullopt if the file cannot be read.
+inline std::optional<int64_t> SecondsUntilCertificateExpiry(const std::string& pemFile) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> file(BIO_new_file(pemFile.c_str(), "r"), &BIO_free);
+    if (!file) return std::nullopt;
+    std::unique_ptr<X509, decltype(&X509_free)> certificate(
+        PEM_read_bio_X509(file.get(), nullptr, nullptr, nullptr), &X509_free);
+    if (!certificate) return std::nullopt;
+    std::unique_ptr<ASN1_TIME, decltype(&ASN1_STRING_free)> now(ASN1_TIME_set(nullptr, std::time(nullptr)),
+        &ASN1_STRING_free);
+    int days = 0, seconds = 0;
+    if (!now || !ASN1_TIME_diff(&days, &seconds, now.get(), X509_get0_notAfter(certificate.get())))
+        return std::nullopt;
+    return int64_t(days) * 86400 + seconds;
+}
+
+// A line to log about the certificate's expiry, or an empty string when it is
+// valid for longer than warnDays (0 turns the early warning off; an expired or
+// unreadable certificate is always reported).
+inline std::string CertificateExpiryNotice(const std::string& pemFile, int warnDays) {
+    const auto remaining = SecondsUntilCertificateExpiry(pemFile);
+    if (!remaining) return "Cannot read the expiry of TLS certificate " + pemFile;
+    const auto days = [](int64_t seconds) { return std::to_string(seconds / 86400); };
+    if (*remaining < 0)
+        return "TLS certificate " + pemFile + " has expired (" + days(-*remaining) + " days ago); new connections fail";
+    if (warnDays > 0 && *remaining <= int64_t(warnDays) * 86400)
+        return "TLS certificate " + pemFile + " expires soon (in " + days(*remaining) + " days)";
+    return {};
 }
 
 // A TPeerIdentityResolver for any socket with GetPeerCertificate()

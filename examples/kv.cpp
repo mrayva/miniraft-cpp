@@ -21,6 +21,7 @@
 #include <miniraft/membership_reconciler.h>
 #include <miniraft/membership_target.h>
 #include <miniraft/net/peer_identity.h>
+#include "tls_options.h"
 #include <miniraft/net/server.h>
 #include <miniraft/persist.h>
 #include <miniraft/durable.h>
@@ -607,7 +608,8 @@ void usage(const char* prog) {
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
         "[--persist|--durable [--sync-storage|--sync-compaction]] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
-        "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn]] "
+        "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
+        "[--tls-expiry-warn-days n (7; 0: no early warning)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
         "[--validate-local-snapshots (decode each checkpoint's own image before publishing it)] "
@@ -839,7 +841,12 @@ int main(int argc, char** argv) {
     // send membership requests.
     std::vector<std::string> membershipAdminCertNames;
     // Mutual TLS for peer and client connections (docs/peer-authentication-design.md).
-    std::string tlsCert, tlsKey, tlsCa, tlsClusterId, tlsIdentity;
+    TTlsOptions tlsOptions;
+    auto& tlsCert = tlsOptions.Cert;
+    auto& tlsKey = tlsOptions.Key;
+    auto& tlsCa = tlsOptions.Ca;
+    auto& tlsClusterId = tlsOptions.ClusterId;
+    auto& tlsIdentity = tlsOptions.Identity;
     TRaft::TLogLimits logLimits;
     // This KV's encoder writes the images it captures; followers and restarts
     // still validate what they install.
@@ -857,18 +864,8 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::cerr << "--node requires address:port:id\n"; return 1; }
             try { hosts.emplace_back(argv[++i]); }
             catch (const std::invalid_argument& error) { std::cerr << error.what() << "\n"; return 1; }
-        } else if (!strcmp(argv[i], "--tls-cert") || !strcmp(argv[i], "--tls-key") ||
-                   !strcmp(argv[i], "--tls-ca") || !strcmp(argv[i], "--tls-cluster-id") ||
-                   !strcmp(argv[i], "--tls-identity")) {
-            const std::string_view flag(argv[i]);
-            if (i + 1 >= argc || !argv[i + 1][0]) {
-                std::cerr << flag << " requires a value\n"; return 1;
-            }
-            const std::string value = argv[++i];
-            std::string* target = flag == "--tls-cert" ? &tlsCert : flag == "--tls-key" ? &tlsKey
-                : flag == "--tls-ca" ? &tlsCa : flag == "--tls-cluster-id" ? &tlsClusterId : &tlsIdentity;
-            if (!target->empty()) { std::cerr << flag << " given twice\n"; return 1; }
-            *target = value;
+        } else if (std::string tlsError; tlsOptions.Take(argc, argv, i, tlsError)) {
+            if (!tlsError.empty()) { std::cerr << tlsError << "\n"; return 1; }
         } else if (!strcmp(argv[i], "--membership-admin-cert-name")) {
             if (i + 1 >= argc || !argv[i + 1][0]) {
                 std::cerr << "--membership-admin-cert-name requires a name\n"; return 1;
@@ -1109,8 +1106,7 @@ int main(int argc, char** argv) {
         std::cerr << "--client-state is only valid in client mode\n"; return 1;
     }
     if (hosts.empty()) { std::cerr << "No node endpoints configured\n"; return 1; }
-    const bool tls = !tlsCert.empty() || !tlsKey.empty() || !tlsCa.empty() ||
-        !tlsClusterId.empty() || !tlsIdentity.empty();
+    const bool tls = tlsOptions.Enabled();
     NPeerIdentity::TPolicy tlsPolicy;
     if (!membershipAdminCertNames.empty() && !tls) {
         std::cerr << "--membership-admin-cert-name requires TLS\n"; return 1;
@@ -1150,6 +1146,7 @@ int main(int argc, char** argv) {
                 }
         }
     }
+    if (tls) tlsOptions.ReportCertificateExpiry();
     using TPoller = NNet::TDefaultPoller;
     std::shared_ptr<ITimeSource> timeSource = std::make_shared<TTimeSource>();
     NNet::TLoop<TPoller> loop;
@@ -1341,6 +1338,7 @@ int main(int argc, char** argv) {
                         try {
                             reloadTls();
                             std::cerr << "TLS certificates reloaded\n";
+                            tlsOptions.ReportCertificateExpiry();
                         } catch (const std::exception& error) {
                             std::cerr << "TLS reload failed, keeping the current certificates: "
                                 << error.what() << "\n";

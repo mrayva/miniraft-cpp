@@ -5,6 +5,7 @@ A client must present a certificate from the cluster CA. A certificate for a
 node of another cluster is refused the peer protocol, and plaintext is refused.
 Needs the openssl command line tool."""
 import pathlib
+import re
 import resource
 import hashlib
 import shutil
@@ -44,7 +45,7 @@ class Authority:
             "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE")
         self.cert = root / f"{name}.crt"
 
-    def issue(self, name, alt_names):
+    def issue(self, name, alt_names, validity=("-days", "2")):
         key, request, cert = (self.root / f"{name}.{ext}" for ext in ("key", "csr", "crt"))
         extensions = self.root / f"{name}.ext"
         extensions.write_text(f"subjectAltName={alt_names}\n" if alt_names else "basicConstraints=CA:FALSE\n")
@@ -52,7 +53,7 @@ class Authority:
             "-keyout", str(key), "-out", str(request), "-subj", f"/CN=miniraft-{name}")
         run("openssl", "x509", "-req", "-in", str(request), "-CA", str(self.cert),
             "-CAkey", str(self.root / f"{self.name}.key"), "-CAcreateserial", "-out", str(cert),
-            "-days", "2", "-extfile", str(extensions))
+            *validity, "-extfile", str(extensions))
         return cert, key
 
 
@@ -134,6 +135,44 @@ def main():
         stranger = other_ca.issue("stranger", "DNS:client.example.com")
         # Same CA, named as an administrator of this cluster.
         admin_identity = ca.issue("ops", f"URI:miniraft://{CLUSTER}/admin/ops")
+
+        # A certificate's expiry is reported at startup. These certificates last
+        # two days, which is inside the default seven-day warning window.
+        def start_alone(identity, *extra, wait=2):
+            """Starts a one-node server, returns what it logged in `wait` seconds."""
+            command = [binary, "--server", "--id", "1", "--node", f"127.0.0.1:{free_port()}:1",
+                       "--tls-cert", str(identity[0]), "--tls-key", str(identity[1]), "--tls-ca", str(ca.cert),
+                       "--tls-cluster-id", CLUSTER, *extra]
+            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     cwd=root, preexec_fn=no_core)
+            time.sleep(wait)
+            running = child.poll() is None
+            child.terminate()
+            return running, child.communicate(timeout=10)[0]
+        node1 = node_certs[1]
+        running, output = start_alone(node1)
+        assert running and re.search(r"expires soon \(in [12] days\)", output), output
+        for quiet in (("--tls-expiry-warn-days", "1"), ("--tls-expiry-warn-days", "0")):
+            running, output = start_alone(node1, *quiet)
+            assert running and "expires soon" not in output and "has expired" not in output, (quiet, output)
+        running, output = start_alone(node1, "--tls-expiry-warn-days", "30")
+        assert running and "expires soon" in output, output
+        try:
+            expired = ca.issue("old", f"URI:miniraft://{CLUSTER}/node/1",
+                               ("-not_before", "20190101000000Z", "-not_after", "20200101000000Z"))
+        except subprocess.CalledProcessError:
+            expired = None  # An older openssl cannot back-date a certificate.
+        if expired:
+            # An expired certificate is reported, even with the early warning off,
+            # and does not stop the server from starting.
+            for extra in ((), ("--tls-expiry-warn-days", "0")):
+                running, output = start_alone(expired, *extra)
+                assert running and "has expired" in output, (extra, output)
+        for bad in ("-1", "x", ""):
+            result = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1",
+                                     "--tls-expiry-warn-days", bad], capture_output=True, text=True,
+                                    timeout=10, preexec_fn=no_core)
+            assert result.returncode == 1 and "tls-expiry-warn-days" in result.stderr, (bad, result)
 
         # Misconfiguration fails at startup.
         for bad in (["--tls-cert", "x"], ["--tls-cert", "x", "--tls-key", "y", "--tls-ca", "z"]):
@@ -317,6 +356,8 @@ def main():
                 assert not refused(stranger_served)
                 shutil.copy(renewed[1], node1_key)
                 reload_node1("TLS certificates reloaded")
+                # Startup of the three nodes, and the two good reloads, each reported the expiry.
+                assert log_count("expires soon") >= 5, log_count("expires soon")
                 # The renewed node still takes part in the cluster.
                 assert call_via(1, b"tint", b"red")
                 for n in ports:

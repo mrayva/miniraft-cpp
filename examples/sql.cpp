@@ -95,7 +95,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn]]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)]]" << "\n";
     exit(0);
 }
 
@@ -179,6 +179,7 @@ int main(int argc, char** argv)
         std::cerr << problem << "\n"; return 1;
     }
     const bool tls = tlsOptions.Enabled();
+    if (tls) tlsOptions.ReportCertificateExpiry();
     if (certificateMaxTermAge && !server) {
         std::cerr << "--compaction-certificate-max-term-age requires --server\n"; return 1;
     }

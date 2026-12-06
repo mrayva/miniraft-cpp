@@ -71,6 +71,9 @@ def main():
                 assert not has_row(client(1, "select * from t\n", stranger).stdout)
                 for n, child in children.items():
                     assert child.poll() is None, f"node {n} exited"
+                # The test certificates last two days, inside the default warning window.
+                log.flush()
+                assert (root / "output.log").read_text().count("expires soon") == 3
                 assert replicated(3)()
             finally:
                 for child in children.values():

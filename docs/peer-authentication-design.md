@@ -181,8 +181,13 @@ Not done yet:
 - Not done: an optional `--tls-crl <file>`, loaded into the verify store with
   `X509_V_FLAG_CRL_CHECK`. No OCSP: it adds an online dependency to an
   election path.
-- Not done: log a warning a configurable time before the certificate expires
-  (default 7 days), so it is seen before an outage.
+- Expiry warning (done for `kv` and `sql`): at startup, and after each good
+  `kv` reload, the server reads the leaf certificate's `notAfter` and logs
+  "TLS certificate <file> expires soon (in N days)" when it is within
+  `--tls-expiry-warn-days` (default 7; 0 turns the early warning off), or "has
+  expired" once it has. An expired or unreadable certificate is always reported
+  and does not stop the server. It is checked at those moments only, not on a
+  timer, so a long-running server warns once per start or reload.
 
 ### 7. Snapshot senders (withdrawn, 2026-12-06)
 
@@ -248,7 +253,7 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 3. Done: peer-only classification of forwarding messages (section 3). The snapshot-sender check (section 7) was withdrawn.
 4. KV server, client and admin flags, the certificate-based admin authorizer and
    `EPeerAuthMode` and the SQL flags: done.
-5. Context reload: done for KV. Still to do: CRL, the expiry warning, and SQL.
+5. Context reload: done for KV. Expiry warning: done for KV and SQL. Still to do: CRL, and reload for SQL.
 6. Harness run and the operational sequence update.
 
 ## Open questions

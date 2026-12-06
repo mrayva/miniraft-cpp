@@ -1,5 +1,11 @@
 #include <miniraft/net/peer_identity.h>
 
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -153,6 +159,56 @@ void test_admin_names_are_separate_from_node_identities(void**) {
     assert_false(BySan("URI:miniraft://prod/admin/ops").has_value());
 }
 
+// Writes a self-signed certificate that expires `seconds` from now to a file.
+std::string WriteCertificateExpiringIn(const std::string& name, long seconds) {
+    TCertificate certificate = MakeCertificate({"1"});
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256"),
+        &EVP_PKEY_free);
+    assert_non_null(key.get());
+    X509_set_version(certificate.get(), 2);
+    assert_non_null(X509_gmtime_adj(X509_getm_notBefore(certificate.get()), -86400L * 400));
+    assert_non_null(X509_gmtime_adj(X509_getm_notAfter(certificate.get()), seconds));
+    X509_set_issuer_name(certificate.get(), X509_get_subject_name(certificate.get()));
+    assert_int_equal(X509_set_pubkey(certificate.get(), key.get()), 1);
+    assert_true(X509_sign(certificate.get(), key.get(), EVP_sha256()) > 0);
+    const auto path = (std::filesystem::temp_directory_path() / ("miniraft-expiry-" + name + ".pem")).string();
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "w"), &fclose);
+    assert_non_null(file.get());
+    assert_int_equal(PEM_write_X509(file.get(), certificate.get()), 1);
+    return path;
+}
+
+void test_expiry_notice_reports_expired_and_soon_to_expire_certificates(void**) {
+    struct TRemove {
+        std::vector<std::string> Paths;
+        ~TRemove() { for (const auto& path : Paths) std::remove(path.c_str()); }
+    } cleanup;
+    const auto make = [&](const std::string& name, long seconds) {
+        cleanup.Paths.push_back(WriteCertificateExpiringIn(name, seconds));
+        return cleanup.Paths.back();
+    };
+    const auto tenDays = make("ten", 10 * 86400L + 600);
+    const auto twoDays = make("two", 2 * 86400L + 600);
+    const auto expired = make("expired", -3 * 86400L - 600);
+
+    const auto remaining = SecondsUntilCertificateExpiry(tenDays);
+    assert_true(remaining && *remaining > 10 * 86400L && *remaining <= 10 * 86400L + 600);
+    assert_true(CertificateExpiryNotice(tenDays, 7).empty());
+    assert_true(CertificateExpiryNotice(tenDays, 14).find("expires soon (in 10 days)") != std::string::npos);
+    assert_true(CertificateExpiryNotice(twoDays, 7).find("expires soon (in 2 days)") != std::string::npos);
+    // 0 turns off the early warning only.
+    assert_true(CertificateExpiryNotice(twoDays, 0).empty());
+    assert_true(CertificateExpiryNotice(expired, 7).find("has expired (3 days ago)") != std::string::npos);
+    assert_true(CertificateExpiryNotice(expired, 0).find("has expired") != std::string::npos);
+    // An unreadable file is reported, not ignored.
+    assert_false(SecondsUntilCertificateExpiry("/nonexistent/certificate.pem").has_value());
+    assert_true(CertificateExpiryNotice("/nonexistent/certificate.pem", 7).find("Cannot read") != std::string::npos);
+    const auto garbage = (std::filesystem::temp_directory_path() / "miniraft-expiry-garbage.pem").string();
+    cleanup.Paths.push_back(garbage);
+    std::ofstream(garbage) << "not a certificate\n";
+    assert_false(SecondsUntilCertificateExpiry(garbage).has_value());
+}
+
 } // namespace
 
 int main() {
@@ -164,6 +220,7 @@ int main() {
         cmocka_unit_test(test_san_policy_rejects_ambiguous_or_malformed_names),
         cmocka_unit_test(test_policy_validation_rejects_unusable_cluster_ids),
         cmocka_unit_test(test_admin_names_are_separate_from_node_identities),
+        cmocka_unit_test(test_expiry_notice_reports_expired_and_soon_to_expire_certificates),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
