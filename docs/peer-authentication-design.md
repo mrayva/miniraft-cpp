@@ -1,8 +1,8 @@
 # Peer authentication design
 
 Status: proposed (2026-12-05). Implemented so far: the `EForwarded` fix (gap 4), the
-peer-only classification of forwarding messages (part of section 3), and the
-library resolver (section 1).
+peer-only classification of forwarding messages (part of section 3), the
+library resolver (section 1), and the KV server flags (section 5, server side).
 
 ## What exists
 
@@ -124,13 +124,28 @@ must allow peer addresses. The extended forwarding envelopes
 and went straight to the request processor, so a client could reach the leader's
 membership path through them too. They now need the same authorization.
 
-### 5. KV and SQL flags
+### 5. KV and SQL flags (KV server done)
 
-`--tls-cert`, `--tls-key`, `--tls-ca`, `--tls-cluster-id`, optional
-`--tls-identity cn|san`. Both use `TRetirableSslSocket` for peers so retirement
-keeps working (the raw TLS wrapper cannot be retired, per the capability matrix).
-The client-facing listener keeps working without TLS unless `--tls-clients` is
-given, which requires a client certificate and reuses the same CA.
+`kv --server` takes `--tls-cert`, `--tls-key` and `--tls-ca` (all three together)
+and either `--tls-cluster-id <name>` (SAN URI identity, the default) or
+`--tls-identity cn`. Peers and the listener then use `TRetirableSslSocket` with
+mutual TLS, and the resolver is `NPeerIdentity::MakeResolver`. Misconfiguration
+fails at startup. `test_kv_mutual_tls` starts three nodes, replicates a write
+through TLS peer connections, and checks the refusals: no client certificate, a
+certificate from another CA, plaintext, and a certificate of another cluster's
+node using the peer protocol.
+
+Not done yet:
+
+- The listener serves clients and peers alike, so with TLS on every client
+  needs a certificate from the same CA. The separate client-facing listener
+  and `--tls-clients` below are still to do.
+- `kv` client mode and `kv --admin` cannot speak TLS yet, so they cannot reach
+  a TLS server.
+- `--membership-admin-from` judges a client by its address, and the TLS socket
+  does not expose one, so with TLS the admin API refuses every client until an
+  authorizer based on the certificate exists.
+- The SQL example has no flags yet.
 
 ### 6. Rotation and revocation
 
@@ -185,7 +200,8 @@ change.
    the 2026-11-17 review.
 2. Done: the resolver in the library with the policy and its unit tests.
 3. Peer-only message classification and snapshot-sender check (sections 3, 7).
-4. `TPeerAuthMode` and the KV and SQL flags.
+4. KV server flags: done. Still to do: `TPeerAuthMode`, the SQL flags, client
+   mode and admin over TLS, and a certificate-based admin authorizer.
 5. Context reload and CRL (section 6).
 6. Harness run and the operational sequence update.
 

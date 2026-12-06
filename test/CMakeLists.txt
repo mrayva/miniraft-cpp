@@ -63,6 +63,9 @@ set_tests_properties(test_install_package PROPERTIES TIMEOUT 180)
 add_test(NAME test_membership_admin_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_membership_admin.py $<TARGET_FILE:kv>)
 set_tests_properties(test_membership_admin_cli PROPERTIES TIMEOUT 60)
+add_test(NAME test_kv_mutual_tls COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_tls.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_mutual_tls PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_checkpoints_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_checkpoints.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_checkpoints_cli PROPERTIES TIMEOUT 35)
