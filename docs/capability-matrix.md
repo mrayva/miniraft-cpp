@@ -39,7 +39,7 @@ design, with its open items, is in [peer authentication](peer-authentication-des
 | Required authentication | `EPeerAuthMode::Required`, the last `TRaftServer` constructor argument, makes construction throw unless a resolver is supplied. `kv` and `sql` use it whenever TLS options are given. | The library constructor defaults to `Disabled`, so an embedder must opt in. There is no warning when a server runs unauthenticated on a non-loopback address. |
 | What a peer connection may do | With a resolver, a Raft message's source ID must equal the authenticated ID, a capability probe needs an authenticated ID, and the forwarding messages (`TForwardedCommandRequest`, the session-forwarded pair and their responses) are accepted only from a configured peer. A client cannot skip the membership admin authorizer by setting `EForwarded`, directly or inside a forwarding envelope. | Which configured peer may lead or send a snapshot is a Raft decision under the dissertation's section 4.1 rules, not a transport one, so a configured non-voter's higher-term messages are still followed. Any certificate from the CA may connect as a client. |
 | Membership admin authorization | With TLS, `--membership-admin-cert-name <name>` (repeatable) lets a client whose certificate has the single name `miniraft://<cluster>/admin/<name>` send membership requests. Status requests stay open to any client of the cluster. | Needs the URI identity and a cluster id. `--membership-admin-from` judges by address, which a TLS socket does not expose, so it has no effect under TLS. A node certificate is not an administrator, and an administrator certificate is not a node. |
-| Rotation and expiry | `kv --server` reloads its certificate, key and CA files on `SIGHUP`: it builds both contexts first and replaces them together, so a bad file changes nothing and is logged. New connections use the new files. At startup, and after each `kv` reload, `kv` and `sql` log when the certificate expires within `--tls-expiry-warn-days` (default 7; 0 for no early warning), and always when it has expired. | Connections already established keep the context they started with, so a replaced or revoked certificate stays usable on an open connection until it closes. There is no CRL or OCSP check. `sql` has no reload. The expiry check runs at start and reload, not on a timer. |
+| Rotation and expiry | `kv --server` and `sql --server` reload their certificate, key and CA files on `SIGHUP`: it builds both contexts first and replaces them together, so a bad file changes nothing and is logged. New connections use the new files. At startup, and after each reload, they log when the certificate expires within `--tls-expiry-warn-days` (default 7; 0 for no early warning), and always when it has expired. | Connections already established keep the context they started with, so a replaced or revoked certificate stays usable on an open connection until it closes. There is no CRL or OCSP check. The expiry check runs at start and reload, not on a timer. |
 
 ## Operational sequence for a voter change
 
@@ -86,8 +86,7 @@ With TLS:
 ## Remaining gaps
 
 - Peer authentication: no CRL or OCSP revocation check, and a replaced
-  certificate stays valid on connections already open; `sql` has no certificate
-  reload; no separate client-facing listener, so clients need certificates from the
+  certificate stays valid on connections already open; no separate client-facing listener, so clients need certificates from the
   peers' CA; the library defaults to unauthenticated and does not warn about it
   on a non-loopback address; the admin and client tools do not check which node a
   server's certificate names. No independent security review is claimed.

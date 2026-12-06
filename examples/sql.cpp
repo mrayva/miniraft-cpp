@@ -1,5 +1,6 @@
 #include <sqlite3.h>
 #include <charconv>
+#include <csignal>
 #include <optional>
 #include <filesystem>
 #include <iostream>
@@ -75,6 +76,9 @@ NNet::TFuture<void> Client(TPoller& poller, TSocket socket) {
     }
     co_return;
 }
+
+static volatile std::sig_atomic_t TlsReloadRequested = 0;
+static void RequestTlsReload(int) { TlsReloadRequested = 1; }
 
 template<typename TPoller, typename TSocket>
 NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
@@ -224,7 +228,8 @@ int main(int argc, char** argv)
         auto serve = [&]<typename TSock>(
                 std::function<TSock(const NNet::TAddress&)> makeSocket,
                 std::function<TSock(TPoller::TSocket&&)> makeListener,
-                std::function<std::optional<uint32_t>(const TSock&)> resolver) -> int {
+                std::function<std::optional<uint32_t>(const TSock&)> resolver,
+                std::function<void()> reloadTls) -> int {
             for (auto& host : hosts) {
                 if (!host) {
                     std::cerr << "Empty host\n"; return 1;
@@ -270,19 +275,48 @@ int main(int argc, char** argv)
                 std::vector<uint32_t>{}, std::move(logLimits));
             const auto savedSnapshot = state->SnapshotIndex;
             TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
+    #ifdef __linux__
+            if (reloadTls) {
+                // Installed before listening: the default action of SIGHUP ends the process.
+                struct sigaction action{};
+                action.sa_handler = RequestTlsReload;
+                sigemptyset(&action.sa_mask);
+                if (sigaction(SIGHUP, &action, nullptr) != 0) {
+                    std::cerr << "Cannot install the TLS reload handler\n";
+                    return 1;
+                }
+            }
+    #endif
             socket.Bind();
             socket.Listen();
             TRaftServer server(loop.Poller(), makeListener(std::move(socket)), raft, rsm, nodes, timeSource,
                 {}, {}, {}, resolver, {}, {}, {}, tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
             server.Serve();
             if (snapshotInterval) CompactLoop(loop.Poller(), server, rsm, snapshotInterval, savedSnapshot);
+    #ifdef __linux__
+            if (reloadTls) {
+                for (;;) {
+                    loop.Step();
+                    if (!TlsReloadRequested) continue;
+                    TlsReloadRequested = 0;
+                    try {
+                        reloadTls();
+                        std::cerr << "TLS certificates reloaded\n";
+                        tlsOptions.ReportCertificateExpiry();
+                    } catch (const std::exception& error) {
+                        std::cerr << "TLS reload failed, keeping the current certificates: "
+                            << error.what() << "\n";
+                    }
+                }
+            }
+    #endif
             loop.Loop();
         return 0;
         };
         if (!tls) {
             return serve.template operator()<TPoller::TSocket>(
                 [&](const NNet::TAddress& addr) { return TPoller::TSocket(addr, loop.Poller()); },
-                [](TPoller::TSocket&& listener) { return std::move(listener); }, {});
+                [](TPoller::TSocket&& listener) { return std::move(listener); }, {}, {});
         }
         using TTlsSocket = NNet::TRetirableSslSocket<TPoller::TSocket>;
         std::shared_ptr<NNet::TSslContext> clientContext, serverContext;
@@ -300,7 +334,20 @@ int main(int argc, char** argv)
                 return TTlsSocket(TPoller::TSocket(addr, loop.Poller()), *clientContext);
             },
             [&](TPoller::TSocket&& listener) { return TTlsSocket(std::move(listener), *serverContext); },
-            NPeerIdentity::MakeResolver<TTlsSocket>(tlsPolicy));
+            NPeerIdentity::MakeResolver<TTlsSocket>(tlsPolicy),
+            // SIGHUP: load the certificate, key and CA files again. New
+            // connections use them; established ones keep their contexts. Both
+            // contexts are built before either is replaced, so a bad file
+            // changes nothing.
+            [&] {
+                const auto log = [](const char* message) { std::cerr << message << "\n"; };
+                auto freshClient = NNet::TSslContext::MutualTlsClient(
+                    tlsOptions.Ca.c_str(), tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), log);
+                auto freshServer = NNet::TSslContext::MutualTlsServer(
+                    tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), tlsOptions.Ca.c_str(), log);
+                std::swap(clientContext->Ctx, freshClient.Ctx);
+                std::swap(serverContext->Ctx, freshServer.Ctx);
+            });
     } else {
         NNet::TAddress addr{hosts[0].Address, hosts[0].Port};
         if (tls) {

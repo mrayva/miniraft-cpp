@@ -168,8 +168,9 @@ Not done yet:
 
 ### 6. Rotation and revocation (rotation done for KV)
 
-- `kv --server` reloads its `--tls-cert`, `--tls-key` and `--tls-ca` files on
-  `SIGHUP` (the same signal that reloads `--peer-config`). Both TLS contexts are
+- `kv --server` and `sql --server` reload their `--tls-cert`, `--tls-key` and
+  `--tls-ca` files on `SIGHUP` (for `kv`, the same signal that reloads
+  `--peer-config`). Both TLS contexts are
   built from the files first, and only then replace the live ones, so a bad file
   logs "TLS reload failed, keeping the current certificates" and changes
   nothing. New connections use the new files. Connections already established
@@ -177,12 +178,13 @@ Not done yet:
   replaced certificate stays in use on existing connections until they close.
   `test_kv_mutual_tls` replaces node 1's certificate and trust store, checks that
   new connections see them, that a connection opened before the reload survives,
-  and that a corrupt key file is rejected. `sql` has no reload yet.
+  and that a corrupt key file is rejected. `test_sql_mutual_tls` does the same
+  for `sql`, apart from the held connection.
 - Not done: an optional `--tls-crl <file>`, loaded into the verify store with
   `X509_V_FLAG_CRL_CHECK`. No OCSP: it adds an online dependency to an
   election path.
 - Expiry warning (done for `kv` and `sql`): at startup, and after each good
-  `kv` reload, the server reads the leaf certificate's `notAfter` and logs
+  reload, the server reads the leaf certificate's `notAfter` and logs
   "TLS certificate <file> expires soon (in N days)" when it is within
   `--tls-expiry-warn-days` (default 7; 0 turns the early warning off), or "has
   expired" once it has. An expired or unreadable certificate is always reported
@@ -253,7 +255,7 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 3. Done: peer-only classification of forwarding messages (section 3). The snapshot-sender check (section 7) was withdrawn.
 4. KV server, client and admin flags, the certificate-based admin authorizer and
    `EPeerAuthMode` and the SQL flags: done.
-5. Context reload: done for KV. Expiry warning: done for KV and SQL. Still to do: CRL, and reload for SQL.
+5. Context reload: done for KV. Expiry warning: done for KV and SQL. Context reload also done for SQL. Still to do: CRL.
 6. Harness run and the operational sequence update.
 
 ## Open questions

@@ -3,15 +3,17 @@
 A write replicates through certificate-authenticated peer connections, and a
 client needs a certificate from the cluster CA. Needs the openssl command line
 tool."""
+import hashlib
 import pathlib
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 sys.dont_write_bytecode = True
-from smoke_kv_tls import Authority, CLUSTER, free_port, no_core, wait_for
+from smoke_kv_tls import Authority, CLUSTER, free_port, no_core, tls_client, wait_for
 
 
 def main():
@@ -36,15 +38,25 @@ def main():
                                     capture_output=True, text=True, timeout=10, preexec_fn=no_core)
             assert result.returncode == 1, (bad, result)
 
+        # Node 1 reads its own copies of the trust store and identity, so the
+        # test can change them and send SIGHUP.
+        node1_ca = root / "node1-ca.pem"
+        node1_ca.write_bytes(ca.cert.read_bytes())
+        node1_cert, node1_key = root / "node1-identity.crt", root / "node1-identity.key"
+        shutil.copy(node_certs[1][0], node1_cert)
+        shutil.copy(node_certs[1][1], node1_key)
+
         ports = {n: free_port() for n in (1, 2, 3)}
         nodes = [arg for n in ports for arg in ("--node", f"127.0.0.1:{ports[n]}:{n}")]
         children = {}
         with (root / "output.log").open("w+") as log:
             try:
                 for n in ports:
+                    own = ["--tls-ca", str(node1_ca), "--tls-cert", str(node1_cert), "--tls-key", str(node1_key)] \
+                        if n == 1 else flags(node_certs[n])
                     children[n] = subprocess.Popen(
-                        [binary, "--server", "--id", str(n), *nodes, "--durable",
-                         *flags(node_certs[n]), "--tls-cluster-id", CLUSTER],
+                        [binary, "--server", "--id", str(n), *nodes, "--durable", *own,
+                         "--tls-cluster-id", CLUSTER],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
 
                 def client(n, script, identity=client_identity, tls=True):
@@ -55,7 +67,10 @@ def main():
                 def created():
                     return "commitIndex" in client(2, "create table t (a integer)\n").stdout
                 wait_for(created, 40, "a committed write")
-                assert "commitIndex" in client(1, "insert into t values (7)\n").stdout
+                # A read or write through a follower can fail transiently while
+                # peer connections settle, so what must succeed is retried.
+                wait_for(lambda: "commitIndex" in client(1, "insert into t values (7)\n").stdout, 20,
+                         "the first insert")
 
                 def has_row(output):
                     return re.search(r"(?m)^7$", output) is not None
@@ -74,7 +89,52 @@ def main():
                 # The test certificates last two days, inside the default warning window.
                 log.flush()
                 assert (root / "output.log").read_text().count("expires soon") == 3
-                assert replicated(3)()
+                wait_for(replicated(3), 20, "node 3 to serve the row")
+
+                # SIGHUP reloads node 1's certificate, key and CA files for new
+                # connections, and leaves established ones alone.
+                def log_count(text):
+                    log.flush()
+                    return (root / "output.log").read_text().count(text)
+
+                def served_fingerprint():
+                    with socket.create_connection(("127.0.0.1", ports[1]), timeout=3) as raw:
+                        raw.settimeout(5)
+                        with tls_client(ca.cert, client_identity).wrap_socket(raw) as sock:
+                            return hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+
+                def reload_node1(expected):
+                    before = log_count(expected)
+                    children[1].send_signal(signal.SIGHUP)
+                    wait_for(lambda: log_count(expected) > before, 10, f"{expected!r} in the log")
+
+                def stranger_reads():
+                    return has_row(client(1, "select * from t\n", stranger).stdout)
+                assert not stranger_reads(), "a certificate from another CA was accepted before the reload"
+                old_fingerprint = served_fingerprint()
+                node1_ca.write_bytes(ca.cert.read_bytes() + other_ca.cert.read_bytes())
+                renewed = ca.issue("node1b", f"URI:miniraft://{CLUSTER}/node/1")
+                shutil.copy(renewed[0], node1_cert)
+                shutil.copy(renewed[1], node1_key)
+                reload_node1("TLS certificates reloaded")
+                assert served_fingerprint() != old_fingerprint, "the old certificate is still served"
+                wait_for(stranger_reads, 20, "the new trust store to be used")
+                # A bad file is refused and the current certificates stay in use.
+                renewed_fingerprint = served_fingerprint()
+                node1_key.write_text("not a key\n")
+                reload_node1("TLS reload failed, keeping the current certificates")
+                assert served_fingerprint() == renewed_fingerprint
+                wait_for(stranger_reads, 20, "the old trust store to stay in use")
+                shutil.copy(renewed[1], node1_key)
+                reload_node1("TLS certificates reloaded")
+                # The three startups and two good reloads each reported the expiry.
+                assert log_count("expires soon") == 5, log_count("expires soon")
+                # The renewed node still takes part in the cluster.
+                wait_for(lambda: "commitIndex" in client(1, "insert into t values (8)\n").stdout, 20,
+                         "an insert through the renewed node")
+                for n in ports:
+                    wait_for(lambda n=n: re.search(r"(?m)^8$", client(n, "select * from t\n").stdout) is not None,
+                             20, f"node {n} to replicate after the reload")
             finally:
                 for child in children.values():
                     child.terminate()
