@@ -508,6 +508,11 @@ def main():
                 # kv --admin over TLS: only a certificate named as an
                 # administrator may change membership; status stays open to any
                 # client of the cluster.
+                def admin_with(args):
+                    return subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", "status",
+                                           *tls_flags(client_identity), *args],
+                                          capture_output=True, text=True, timeout=60, cwd=root, preexec_fn=no_core)
+
                 def admin(identity, *args):
                     return subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", *args, *tls_flags(identity)],
                                           capture_output=True, text=True, timeout=60, cwd=root, preexec_fn=no_core)
@@ -518,6 +523,21 @@ def main():
                     assert refusal.returncode == 1 and "not authorized" in refusal.stderr, refusal
                 accepted = admin(admin_identity, "add", "4", f"127.0.0.1:{free_port()}")
                 assert accepted.returncode == 0 and "accepted target 1 2 3 4" in accepted.stdout, accepted
+                # kv --admin checks revocation too, and refuses a list it cannot use.
+                assert admin_with(["--tls-crl", str(crl)]).returncode == 0
+                bad_crl = admin_with(["--tls-crl", str(root / "missing.pem")])
+                assert bad_crl.returncode != 0 and "revocation list" in bad_crl.stderr, bad_crl
+                cn_cluster = admin_with(["--tls-expect-node", "1", "--tls-identity", "cn", "--tls-cluster-id", CLUSTER])
+                assert cn_cluster.returncode == 2, cn_cluster
+                # A server refuses to start when its list covers only one of its CAs.
+                (root / "partial.pem").write_bytes((root / "ca-crl.pem").read_bytes())
+                partial = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1",
+                                          "--tls-cert", str(node_certs[1][0]), "--tls-key", str(node_certs[1][1]),
+                                          "--tls-ca", str(ca.cert), "--tls-cluster-id", CLUSTER,
+                                          "--tls-crl", str(root / "partial.pem"),
+                                          "--client-listen", "127.0.0.1:1", "--client-tls-ca", str(client_ca.cert)],
+                                         capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+                assert partial.returncode == 1 and "No revocation list" in partial.stderr, partial
                 # Admin TLS options are validated, and a plaintext admin client fails.
                 assert subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", "status", "--tls-ca", "x"],
                                       capture_output=True, text=True, timeout=10).returncode == 2

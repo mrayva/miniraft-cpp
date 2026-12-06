@@ -1257,11 +1257,18 @@ public:
     // and TLS), as for forwarded writes and Raft messages. Status requests stay
     // open. Set before Serve().
     using TMembershipAdminAuthorizer = std::function<bool(const TSocket&)>;
+    void SetMembershipAdminAuthorizer(TMembershipAdminAuthorizer authorizer) {
+        MembershipAdminAuthorizer = std::move(authorizer);
+    }
     // A second listener for clients only, typically one that verifies clients
     // against a different CA than the peer listener. Its connections may send
     // client requests only: Raft messages, capability probes and forwarded
     // requests are refused, and a request's EForwarded flag is never trusted.
     // Set before Serve().
+    void SetClientListener(TSocket socket) {
+        if (Serving) throw std::logic_error("Set the client listener before serving");
+        ClientSocket.emplace(std::move(socket));
+    }
     // Makes the main listener serve peers only: a connection whose identity the
     // resolver does not resolve to a node ID is closed on its first message, so
     // clients must use the client listener. Needs a peer identity resolver.
@@ -1269,13 +1276,6 @@ public:
         if (Serving) throw std::logic_error("Set peers-only before serving");
         if (!ResolvePeerIdentity) throw std::invalid_argument("Peers-only needs a peer identity resolver");
         PeersOnly = true;
-    }
-    void SetClientListener(TSocket socket) {
-        if (Serving) throw std::logic_error("Set the client listener before serving");
-        ClientSocket.emplace(std::move(socket));
-    }
-    void SetMembershipAdminAuthorizer(TMembershipAdminAuthorizer authorizer) {
-        MembershipAdminAuthorizer = std::move(authorizer);
     }
     // Save the newest committed membership target in this file and reload it
     // on restart: snapshots do not carry targets, and endpoints registered

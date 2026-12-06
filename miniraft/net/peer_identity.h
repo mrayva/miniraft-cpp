@@ -195,6 +195,23 @@ inline void LoadCrl(SSL_CTX* context, const std::string& crlFile) {
     }
     ERR_clear_error();  // The failed read that ended the loop.
     if (!loaded) throw std::runtime_error("No PEM revocation list in " + crlFile);
+    // With checking on, a CA that has no list in the store makes every certificate
+    // it issued fail verification, so say so now and not at the first handshake.
+    STACK_OF(X509_OBJECT)* objects = X509_STORE_get0_objects(store);
+    for (int i = 0; i < sk_X509_OBJECT_num(objects); ++i) {
+        X509* trusted = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(objects, i));
+        if (!trusted) continue;
+        bool covered = false;
+        for (int j = 0; j < sk_X509_OBJECT_num(objects) && !covered; ++j)
+            if (X509_CRL* list = X509_OBJECT_get0_X509_CRL(sk_X509_OBJECT_value(objects, j)))
+                covered = X509_NAME_cmp(X509_CRL_get_issuer(list), X509_get_subject_name(trusted)) == 0;
+        if (!covered) {
+            char* name = X509_NAME_oneline(X509_get_subject_name(trusted), nullptr, 0);
+            const std::string subject = name ? name : "?";
+            OPENSSL_free(name);
+            throw std::runtime_error("No revocation list in " + crlFile + " for trusted CA " + subject);
+        }
+    }
     X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK);
 }
 

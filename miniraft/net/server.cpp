@@ -45,11 +45,9 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
             InboundLastActivity[client] = CurrentTime();
             if (clientOnly) {
                 const auto messageType = EMessageType(mes->Type);
-                if (mes.IsEx() || messageType == EMessageType::PEER_CAPABILITIES_REQUEST ||
-                    messageType == EMessageType::FORWARDED_COMMAND_REQUEST ||
-                    messageType == EMessageType::FORWARDED_COMMAND_RESPONSE ||
-                    messageType == EMessageType::SESSION_FORWARDED_COMMAND_REQUEST ||
-                    messageType == EMessageType::SESSION_FORWARDED_COMMAND_RESPONSE)
+                // An allowlist: anything but a client request is peer traffic.
+                if (messageType != EMessageType::COMMAND_REQUEST &&
+                    messageType != EMessageType::IDEMPOTENT_COMMAND_REQUEST)
                     throw TMessageError("Peer message on the client listener");
             } else if (ResolvePeerIdentity && !peerIdentityResolved) {
                 authenticatedPeerId = (*ResolvePeerIdentity)(client->Sock());

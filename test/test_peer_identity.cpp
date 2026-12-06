@@ -269,6 +269,23 @@ void test_revocation_lists_load_into_a_context_and_report_their_age(void**) {
     assert_true(fails(garbage));
     assert_true(fails(write("empty", "")));
 
+    // A trusted CA needs a list in the file: without one every certificate it
+    // issued would fail. The lists above are all issued by "test-ca".
+    const auto trust = [&](const char* name) {
+        std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> other(SSL_CTX_new(TLS_method()), &SSL_CTX_free);
+        const auto ca = MakeCertificate({name});
+        assert_int_equal(X509_STORE_add_cert(SSL_CTX_get_cert_store(other.get()), ca.get()), 1);
+        return other;
+    };
+    auto covered = trust("test-ca");
+    LoadCrl(covered.get(), tenDays);
+    auto uncovered = trust("other-ca");
+    bool refusedUncovered = false;
+    try { LoadCrl(uncovered.get(), tenDays); } catch (const std::runtime_error& error) {
+        refusedUncovered = std::string(error.what()).find("other-ca") != std::string::npos;
+    }
+    assert_true(refusedUncovered);
+
     assert_true(CrlNotice(tenDays, 7).empty());
     assert_true(CrlNotice(tenDays, 14).find("needs replacing soon (next update in 10 days)") != std::string::npos);
     assert_true(CrlNotice(twoDays, 7).find("next update in 2 days") != std::string::npos);

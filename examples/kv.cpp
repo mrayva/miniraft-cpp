@@ -650,7 +650,7 @@ struct TReply { uint64_t Index = 0; uint32_t Error = 0; std::string Text; };
 // server's certificate is checked against that CA only, not for which node it
 // names, so the CA is the root of trust for who receives admin requests.
 struct TTls {
-    std::string Ca, Cert, Key, ClusterId, Identity, ExpectNode;
+    std::string Ca, Cert, Key, ClusterId, Identity, ExpectNode, Crl;
     bool Enabled() const { return !Ca.empty(); }
 };
 TTls Tls;
@@ -681,6 +681,7 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
             SSL_CTX_use_PrivateKey_file(context.get(), Tls.Key.c_str(), SSL_FILETYPE_PEM) != 1 ||
             SSL_CTX_check_private_key(context.get()) != 1)
             throw std::runtime_error("cannot load --tls-cert and --tls-key");
+        if (!Tls.Crl.empty()) NPeerIdentity::LoadCrl(context.get(), Tls.Crl);
         SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
         ssl.reset(SSL_new(context.get()));
         if (!ssl || SSL_set_fd(ssl.get(), fd) != 1 || SSL_connect(ssl.get()) != 1)
@@ -758,6 +759,7 @@ int Run(int argc, char** argv) {
         std::string* target = option == "--tls-ca" ? &Tls.Ca : option == "--tls-cert" ? &Tls.Cert
             : option == "--tls-key" ? &Tls.Key : option == "--tls-cluster-id" ? &Tls.ClusterId
             : option == "--tls-identity" ? &Tls.Identity : option == "--tls-expect-node" ? &Tls.ExpectNode
+            : option == "--tls-crl" ? &Tls.Crl
             : nullptr;
         if (!target) { kept.push_back(argv[i]); continue; }
         if (i + 1 >= argc || !argv[i + 1][0] || !target->empty()) {
@@ -777,6 +779,12 @@ int Run(int argc, char** argv) {
     if (!Tls.Identity.empty() && Tls.Identity != "san" && Tls.Identity != "cn") {
         std::cerr << "--tls-identity must be san or cn\n"; return 2;
     }
+    if (Tls.Identity == "cn" && !Tls.ClusterId.empty()) {
+        std::cerr << "--tls-cluster-id applies to --tls-identity san only\n"; return 2;
+    }
+    if (!Tls.Crl.empty() && !Tls.Enabled()) {
+        std::cerr << "--tls-crl needs TLS\n"; return 2;
+    }
     if (!Tls.ExpectNode.empty()) {
         NPeerIdentity::TPolicy policy;
         policy.Source = Tls.Identity == "cn" ? NPeerIdentity::ESource::CommonName : NPeerIdentity::ESource::SanUri;
@@ -788,7 +796,7 @@ int Run(int argc, char** argv) {
     argv = kept.data();
     if (argc < 4) {
         std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force] "
-                     "[--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]]]\n";
+                     "[--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
