@@ -1,8 +1,9 @@
 # Peer authentication design
 
-Status: proposed (2026-12-05). Implemented so far: the `EForwarded` fix (gap 4), the
-peer-only classification of forwarding messages (part of section 3), the
-library resolver (section 1), and the KV flags (section 5).
+Status: implemented for the `kv` and `sql` examples and the library (2026-12-06).
+The sections below keep the original analysis; each gap and section says what
+became of it. What is still open is under "Open questions" and in
+`docs/capability-matrix.md` ("Remaining gaps").
 
 ## What exists
 
@@ -23,17 +24,13 @@ library resolver (section 1), and the KV flags (section 5).
   single Common Name, parsed as a decimal node ID, to the peer ID.
   `test/test_read_write.cpp` covers one mutual-TLS round trip.
 
-`docs/repository-review-2026-11-17.md` still says the built-in TLS contexts do
-not configure mutual verification. That is out of date and should be corrected
-when this lands.
+## Gaps (as found, with what became of each)
 
-## Gaps
-
-1. **Only the example server uses it.** `examples/kv.cpp`, the application the
+1. **Only the example server uses it.** (Done: section 1, and `kv` and `sql` use it.) `examples/kv.cpp`, the application the
    membership admin API, the KV harness and the SQL example run on, has no TLS or
    resolver option. The resolver lives in `examples/server.cpp` rather than the
    library, so every embedder rewrites the OpenSSL name parsing.
-2. **Opt-in and silent.** Forgetting the resolver gives the legacy trust model
+2. **Opt-in and silent.** (Done for the examples: section 2. The library still defaults to `Disabled`.) Forgetting the resolver gives the legacy trust model
    with no warning.
 3. **Messages without `Src` are not tied to an identity (forwarding fixed, 2026-12-05).** The check applies to
    `TMessageEx` only. `TForwardedCommandRequest`,
@@ -44,19 +41,19 @@ when this lands.
    authorizer when a `TCommandRequest` had `EMembership | EForwarded`, a flag any
    client could set. `test_membership_admin_cli` reproduced it. The skip now
    requires a connection that resolved to a configured peer.
-5. **Client and peer traffic share a listener.** There is no separation between
+5. **Client and peer traffic share a listener.** (Done, optional: the client-facing listener section below.) There is no separation between
    a client and a cluster peer, so identity cannot gate "peer-only" messages.
-6. **Identity is one string.** A CN parsed as a decimal ID has no cluster or
+6. **Identity is one string.** (Done: the SAN URI identity with a cluster id.) A CN parsed as a decimal ID has no cluster or
    group scoping: a certificate for node 2 of cluster A is accepted by cluster B
    if both trust the same CA. CN is also deprecated for names in X.509.
-7. **No rotation or revocation.** Contexts are built once. There is no
+7. **No rotation or revocation.** (Done: section 6, apart from OCSP.) Contexts are built once. There is no
    reload of certificates or CA, and no CRL or OCSP check, so a compromised node
    key is trusted until the process restarts with a new CA.
-8. **Identity is not bound to log-stored membership.** A certificate for ID 7
+8. **Identity is not bound to log-stored membership.** (Left as is, and recorded under open questions.) A certificate for ID 7
    is accepted from a node that is not in the configuration. That is by design
    today, so that learners can connect (the CA is the issuer), but it should be
    a decision, not an accident.
-9. **Snapshot senders.** Snapshot CRC and metadata do not authenticate the
+9. **Snapshot senders.** (Withdrawn: section 7.) Snapshot CRC and metadata do not authenticate the
    sender (stated in the capability matrix). With gap 3 closed, an
    InstallSnapshot can be tied to an authenticated voter or leader.
 
@@ -126,7 +123,7 @@ must allow peer addresses. The extended forwarding envelopes
 and went straight to the request processor, so a client could reach the leader's
 membership path through them too. They now need the same authorization.
 
-### 5. KV and SQL flags (KV server done)
+### 5. KV and SQL flags (done)
 
 `kv --server` takes `--tls-cert`, `--tls-key` and `--tls-ca` (all three together)
 and either `--tls-cluster-id <name>` (SAN URI identity, the default) or
@@ -140,9 +137,9 @@ node using the peer protocol.
 Also done, in the same test:
 
 - `kv --client` and `kv --admin` take `--tls-ca`, `--tls-cert` and `--tls-key`.
-  The admin client checks the server's certificate against the CA only, not
-  which node it names, so the CA is the root of trust for who receives admin
-  requests. `kv --client --idempotent` refuses TLS, because the idempotent
+  By default the admin client checks the server's certificate against the CA
+  only, so the CA is the root of trust for who receives admin requests;
+  `--tls-expect-node` (below) adds a check of the node named. `kv --client --idempotent` refuses TLS, because the idempotent
   transport builds its own sockets.
 - Membership requests over TLS are authorized by certificate: a server started
   with `--membership-admin-cert-name <name>` (repeatable; needs the SAN identity)
@@ -159,15 +156,12 @@ write across three TLS nodes and checks that a client without a certificate, wit
 a certificate from another CA, or in plaintext gets no data. `kv` still has its
 own copy of the option parsing and could use the shared header.
 
-Not done yet:
+By default the one listener serves clients and peers alike, so with TLS on every
+client needs a certificate from the same CA; the optional client-facing listener
+below separates them. `sql` has no membership administration, so nothing there
+needs the certificate-based admin authorizer.
 
-- The listener serves clients and peers alike, so with TLS on every client
-  needs a certificate from the same CA. The separate client-facing listener
-  and `--tls-clients` below are still to do.
-- `sql` has no membership administration, so nothing there needs the
-  certificate-based admin authorizer.
-
-### 6. Rotation and revocation (rotation done for KV)
+### 6. Rotation and revocation (done, apart from OCSP)
 
 - `kv --server` and `sql --server` reload their `--tls-cert`, `--tls-key` and
   `--tls-ca` files on `SIGHUP` (for `kv`, the same signal that reloads
@@ -189,16 +183,18 @@ Not done yet:
   list's next update is therefore reported like a certificate expiry. A failed
   reload keeps the previous lists. `test_kv_mutual_tls` revokes a client
   certificate and checks that a reloaded node refuses it, a node that did not
-  reload still serves it, and a connection opened earlier stays up. No OCSP: it
-  adds an online dependency to an election path. `kv --admin` does not take a
-  list.
+  reload still serves it, and a connection opened earlier stays up. A server
+  refuses to start when a CA in its trust file has no list in the file. No OCSP:
+  it adds an online dependency to an election path. `kv --admin` takes
+  `--tls-crl` too.
 - Expiry warning (done for `kv` and `sql`): at startup, and after each good
   reload, the server reads the leaf certificate's `notAfter` and logs
   "TLS certificate <file> expires soon (in N days)" when it is within
   `--tls-expiry-warn-days` (default 7; 0 turns the early warning off), or "has
   expired" once it has. An expired or unreadable certificate is always reported
-  and does not stop the server. It is checked at those moments only, not on a
-  timer, so a long-running server warns once per start or reload.
+  and does not stop the server. A running server repeats the report every
+  `--tls-expiry-report-seconds` (default 86400), for the revocation list's next
+  update as well.
 
 ### 7. Snapshot senders (withdrawn, 2026-12-06)
 
@@ -247,7 +243,7 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 2. Confirm gap 4 first with a failing test, then fix.
 3. A server in `Required` mode refuses: an unauthenticated forwarded request; a
    forwarded request from an authenticated but unknown ID; a `Src` mismatch (already
-   covered, keep); an `InstallSnapshot` from a non-voter.
+   covered, keep). (The snapshot-sender case was withdrawn: section 7.)
 4. A learner added by the admin API can connect once its ID is in the peer
    dictionary and not before.
 5. Context reload: a connection opened before `SIGHUP` survives; one opened after
@@ -264,8 +260,10 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 3. Done: peer-only classification of forwarding messages (section 3). The snapshot-sender check (section 7) was withdrawn.
 4. KV server, client and admin flags, the certificate-based admin authorizer and
    `EPeerAuthMode` and the SQL flags: done.
-5. Context reload: done for KV. Expiry warning: done for KV and SQL. Context reload also done for SQL. CRL: done for KV and SQL.
-6. Harness run and the operational sequence update.
+5. Context reload, expiry warning (also on a timer) and CRL: done for KV and SQL.
+6. Done: the operational sequence update in the capability matrix. Not done: a
+   run of the combined simulation harness over TLS.
+7. Done: `--tls-expect-node`, the client-facing listener and `--peers-only-main-port`.
 
 ## Open questions
 
@@ -273,9 +271,9 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 - Should `Required` mode refuse a peer ID that is in the dictionary but whose
   certificate was issued before the node was added? Without a certificate
   serial or issue time recorded in the replicated configuration, the answer is no.
-- Should client-facing TLS use a separate CA from peer TLS, so client
-  certificates can never pass the peer-only checks? A separate CA is the safer
-  default, and it costs one more flag.
+- Client-facing TLS with a separate CA exists as an option (`--client-listen`).
+  Should it become the default? That would break clients that use the peer port
+  today, which `--peers-only-main-port` is meant to migrate.
 - Whether to authenticate by certificate public-key pin in the replicated
   membership target instead of a CA. This would remove the CA from the trust
   base, but it needs a new control-entry field and a format bump.
