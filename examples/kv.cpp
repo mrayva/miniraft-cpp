@@ -613,7 +613,7 @@ void usage(const char* prog) {
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
-        "[--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
+        "[--tls-expiry-report-seconds n (86400)] [--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
         "[--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
@@ -1411,8 +1411,11 @@ int main(int argc, char** argv) {
     #endif
     #ifdef __linux__
             if (!peerConfig.empty() || reloadTls) {
+                auto nextExpiryReport = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
                 for (;;) {
                     loop.Step();
+                    if (tls) tlsOptions.ReportExpiryIfDue(nextExpiryReport);
                     if (!PeerConfigReloadRequested) continue;
                     PeerConfigReloadRequested = 0;
                     if (!peerConfig.empty()) {

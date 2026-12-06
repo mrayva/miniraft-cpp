@@ -4,6 +4,8 @@
 
 #include <arpa/inet.h>
 
+#include <chrono>
+
 #include <charconv>
 #include <cstring>
 #include <iostream>
@@ -43,10 +45,14 @@ struct TTlsOptions {
     // node (with --tls-cluster-id, or --tls-identity cn), so a certificate the
     // CA issued to another node is not accepted as this server.
     uint32_t ExpectNode = 0;
+    // A running server repeats the expiry report this often, so an expired
+    // certificate or revocation list is logged without waiting for a SIGHUP.
+    int ExpiryReportSeconds = 86400;
+    bool ExpiryReportSecondsGiven = false;
 
     bool Enabled() const {
         return !Cert.empty() || !Key.empty() || !Ca.empty() || !ClusterId.empty() || !Identity.empty() ||
-            !Crl.empty() || ExpiryWarnDaysGiven || ExpectNode;
+            !Crl.empty() || ExpiryWarnDaysGiven || ExpiryReportSecondsGiven || ExpectNode;
     }
 
     // If argv[i] is a --tls-* option, takes its value (advancing i) and returns
@@ -61,6 +67,16 @@ struct TTlsOptions {
             if (code != std::errc{} || end != value.data() + value.size() || ExpiryWarnDays < 0)
                 error = flag + " requires a number of days (0 turns the early warning off)";
             ExpiryWarnDaysGiven = true;
+            return true;
+        }
+        if (flag == "--tls-expiry-report-seconds") {
+            if (i + 1 >= argc || !argv[i + 1][0]) { error = flag + " requires a value"; return true; }
+            if (ExpiryReportSecondsGiven) { error = flag + " given twice"; return true; }
+            const std::string_view value(argv[++i]);
+            const auto [end, code] = std::from_chars(value.data(), value.data() + value.size(), ExpiryReportSeconds);
+            if (code != std::errc{} || end != value.data() + value.size() || ExpiryReportSeconds < 1)
+                error = flag + " requires a positive number of seconds";
+            ExpiryReportSecondsGiven = true;
             return true;
         }
         if (flag == "--tls-expect-node") {
@@ -89,6 +105,15 @@ struct TTlsOptions {
         if (!Crl.empty())
             if (const auto notice = NPeerIdentity::CrlNotice(Crl, ExpiryWarnDays); !notice.empty())
                 std::cerr << notice << "\n";
+    }
+
+    // For the server's main loop: reports the expiry again once `next` has
+    // passed, and moves `next` on by the report interval.
+    void ReportExpiryIfDue(std::chrono::steady_clock::time_point& next) const {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next) return;
+        next = now + std::chrono::seconds(ExpiryReportSeconds);
+        ReportCertificateExpiry();
     }
 
     // Makes the context check the certificates it verifies against --tls-crl, if

@@ -65,6 +65,18 @@ def main():
                                     capture_output=True, text=True, timeout=10, preexec_fn=no_core)
             assert result.returncode == 1 and "client-" in result.stderr, (bad, result)
 
+        # A running server repeats the expiry report, so an expiring certificate is
+        # logged without a SIGHUP: at start, then each interval.
+        running, output = startup_output(binary, root, "127.0.0.1", *[*flags(node_certs[1]), "--tls-cluster-id", CLUSTER],
+                                         "--tls-expiry-report-seconds", "1", wait=4.5)
+        assert running and output.count("expires soon") >= 4, output
+        running, output = startup_output(binary, root, "127.0.0.1", *[*flags(node_certs[1]), "--tls-cluster-id", CLUSTER], wait=3)
+        assert running and output.count("expires soon") == 1, output
+        result = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1", *[*flags(node_certs[1]), "--tls-cluster-id", CLUSTER],
+                                 "--tls-expiry-report-seconds", "0"],
+                                capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+        assert result.returncode == 1 and "positive number of seconds" in result.stderr, result
+
         # Misconfiguration fails at startup.
         for bad in (["--tls-cert", "x"], ["--tls-cert", "x", "--tls-key", "y", "--tls-ca", "z", "--tls-cluster-id", "a/b"],
                     ["--tls-cert", "x", "--tls-cert", "y"]):
