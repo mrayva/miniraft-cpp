@@ -1257,6 +1257,15 @@ public:
     // and TLS), as for forwarded writes and Raft messages. Status requests stay
     // open. Set before Serve().
     using TMembershipAdminAuthorizer = std::function<bool(const TSocket&)>;
+    // A second listener for clients only, typically one that verifies clients
+    // against a different CA than the peer listener. Its connections may send
+    // client requests only: Raft messages, capability probes and forwarded
+    // requests are refused, and a request's EForwarded flag is never trusted.
+    // Set before Serve().
+    void SetClientListener(TSocket socket) {
+        if (Serving) throw std::logic_error("Set the client listener before serving");
+        ClientSocket.emplace(std::move(socket));
+    }
     void SetMembershipAdminAuthorizer(TMembershipAdminAuthorizer authorizer) {
         MembershipAdminAuthorizer = std::move(authorizer);
     }
@@ -1349,8 +1358,9 @@ private:
         }
         TRaftServer* Server;
     };
-    NNet::TVoidTask InboundServe();
-    NNet::TVoidTask InboundConnection(TSocket socket, std::shared_ptr<void> connectionReservation);
+    NNet::TVoidTask InboundServe(TSocket* listener, bool clientOnly);
+    NNet::TVoidTask InboundConnection(TSocket socket, std::shared_ptr<void> connectionReservation,
+        bool clientOnly = false);
     NNet::TVoidTask FinishPipelinedJob(std::future<bool> result,
         std::shared_ptr<TNode<TSocket>> client, std::shared_ptr<TConnectionJobs> jobs,
         uint64_t bytes);
@@ -1459,7 +1469,7 @@ private:
             co_return co_await AwaitRaftWorker(std::move(future));
         }
     }
-    NNet::TValueTask<TSocket> AcceptWithDeadline();
+    NNet::TValueTask<TSocket> AcceptWithDeadline(TSocket& listener);
     void RequestStop();
     bool HasPendingRetirement() const;
     void ReconcilePeerReadersBestEffort() noexcept;
@@ -1481,6 +1491,7 @@ private:
 
     typename TSocket::TPoller& Poller;
     TSocket Socket;
+    std::optional<TSocket> ClientSocket;
     std::shared_ptr<TRaft> Raft;
     std::shared_ptr<ITimeSource> TimeSource;
     std::shared_ptr<TCachedTimeSource> WorkerTimeSource;

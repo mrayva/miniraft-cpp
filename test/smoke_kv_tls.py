@@ -165,6 +165,9 @@ def main():
         root = pathlib.Path(directory)
         ca = Authority(root, "ca")
         other_ca = Authority(root, "other-ca")
+        # The CA of the client-only listener: its certificates are no peers'.
+        client_ca = Authority(root, "client-ca")
+        app_identity = client_ca.issue("app", "DNS:app.example.com")
         node_certs = {n: ca.issue(f"node{n}", f"URI:miniraft://{CLUSTER}/node/{n}") for n in (1, 2, 3)}
         # Same CA, other cluster: valid certificate, wrong cluster.
         foreign_node = ca.issue("foreign2", "URI:miniraft://elsewhere/node/2")
@@ -181,7 +184,9 @@ def main():
         def write_crls():
             ca.write_crl(root / "ca-crl.pem")
             other_ca.write_crl(root / "other-ca-crl.pem")
-            crl.write_bytes((root / "ca-crl.pem").read_bytes() + (root / "other-ca-crl.pem").read_bytes())
+            client_ca.write_crl(root / "client-ca-crl.pem")
+            crl.write_bytes((root / "ca-crl.pem").read_bytes() + (root / "other-ca-crl.pem").read_bytes() +
+                            (root / "client-ca-crl.pem").read_bytes())
         write_crls()
         # Same CA, named as an administrator of this cluster.
         admin_identity = ca.issue("ops", f"URI:miniraft://{CLUSTER}/admin/ops")
@@ -266,6 +271,7 @@ def main():
         node_files = {1: (node1_cert, node1_key, node1_ca)}
 
         ports = {n: free_port() for n in (1, 2, 3)}
+        client_ports = {n: free_port() for n in (1, 2, 3)}
         nodes = [arg for n in ports for arg in ("--node", f"127.0.0.1:{ports[n]}:{n}")]
         children = {}
         with (root / "output.log").open("w+") as log:
@@ -277,7 +283,8 @@ def main():
                         [binary, "--server", "--id", str(n), *nodes, "--durable", "--membership-admin",
                          "--membership-admin-cert-name", "ops", "--tls-crl", str(crl),
                          "--tls-cert", str(cert), "--tls-key", str(key),
-                         "--tls-ca", str(trust), "--tls-cluster-id", CLUSTER],
+                         "--tls-ca", str(trust), "--tls-cluster-id", CLUSTER,
+                         "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert)],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 client = tls_client(ca.cert, client_identity)
 
@@ -311,6 +318,57 @@ def main():
                     return check
                 for n in ports:
                     wait_for(replicated(n), 20, f"node {n} to replicate the write")
+
+                # The client-only listener verifies clients against their own CA.
+                def via_client_port(n, identity, action):
+                    with socket.create_connection(("127.0.0.1", client_ports[n]), timeout=3) as raw:
+                        raw.settimeout(5)
+                        with tls_client(ca.cert, identity).wrap_socket(raw) as sock:
+                            return action(sock)
+
+                def app_reads(n):
+                    return via_client_port(n, app_identity, lambda sock: call(sock, b"colour", cookie=71))
+                for n in ports:
+                    wait_for(lambda: app_reads(n) == (0, b"green"), 20, f"node {n}'s client listener to answer")
+                assert via_client_port(2, app_identity, lambda sock: call(sock, b"shade", b"teal", cookie=72))[0] == 0
+                # Neither CA is accepted on the other's port, so peer-CA certificates
+                # (including a peer's own) do not reach the client port, and the
+                # client CA's do not reach the peer port.
+                for identity in (client_identity, node_certs[2]):
+                    assert refused(lambda: via_client_port(1, identity, lambda sock: call(sock, b"colour", cookie=73)))
+                assert refused(lambda: exchange(1, lambda sock: call(sock, b"colour", cookie=74),
+                                                tls_client(client_ca.cert, app_identity)))
+                # A client-CA certificate may not use the peer protocol on its own port.
+                def forwarded_on_client_port(sock):
+                    payload = kv_payload(b"colour")
+                    body = struct.pack("<QII", (1 << 32) + 5, EFORWARDED | ESTALE, 5) + payload
+                    sock.sendall(struct.pack("<II", FORWARDED_COMMAND_REQUEST, 8 + len(body)) + body)
+                    kind, _ = struct.unpack("<II", receive(sock, 8))
+                    return kind
+                def capability_probe(sock):
+                    sock.sendall(struct.pack("<IIIIQQ", 17, 32, 1, 1, 0, 1))
+                    return struct.unpack("<II", receive(sock, 8))[0]
+                assert exchange(1, capability_probe, tls_client(ca.cert, node_certs[2])) == 18
+                assert refused(lambda: via_client_port(1, app_identity, capability_probe)), \
+                    "the client listener answered a peer capability probe"
+                assert refused(lambda: via_client_port(1, app_identity, forwarded_on_client_port)), \
+                    "the client listener answered a forwarded request"
+                # A membership request with the forwarded flag is judged like any other.
+                forged = via_client_port(1, app_identity,
+                                         lambda sock: call(sock, b"", flags=16 | EFORWARDED, cookie=75))
+                assert forged[0] != 0, forged
+
+                # The options go together and need a TLS server.
+                for bad_args in (["--client-listen", "127.0.0.1:1"], ["--client-tls-ca", str(client_ca.cert)],
+                                 ["--client-listen", "nonsense", "--client-tls-ca", str(client_ca.cert)]):
+                    result = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1",
+                                             "--tls-cert", str(node_certs[1][0]), "--tls-key", str(node_certs[1][1]),
+                                             "--tls-ca", str(ca.cert), "--tls-cluster-id", CLUSTER, *bad_args],
+                                            capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+                    assert result.returncode == 1 and "client-" in result.stderr, (bad_args, result)
+                assert subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1",
+                                       "--client-listen", "127.0.0.1:1", "--client-tls-ca", str(client_ca.cert)],
+                                      capture_output=True, text=True, timeout=10, preexec_fn=no_core).returncode == 1
 
                 # A peer certificate from the cluster may use the peer protocol:
                 # this forwarded read is answered.

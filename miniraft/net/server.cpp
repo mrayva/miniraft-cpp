@@ -16,7 +16,7 @@
 
 template<typename TSocket>
 NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
-        TSocket socket, std::shared_ptr<void> connectionReservation) {
+        TSocket socket, std::shared_ptr<void> connectionReservation, bool clientOnly) {
     TTaskGuard taskGuard(*this);
     (void)connectionReservation;
     std::shared_ptr<TNode<TSocket>> client;
@@ -43,11 +43,19 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
             // A shut down socket can still deliver what it had buffered.
             if (client->IsRetired()) break;
             InboundLastActivity[client] = CurrentTime();
-            if (ResolvePeerIdentity && !peerIdentityResolved) {
+            if (clientOnly) {
+                const auto messageType = EMessageType(mes->Type);
+                if (mes.IsEx() || messageType == EMessageType::PEER_CAPABILITIES_REQUEST ||
+                    messageType == EMessageType::FORWARDED_COMMAND_REQUEST ||
+                    messageType == EMessageType::FORWARDED_COMMAND_RESPONSE ||
+                    messageType == EMessageType::SESSION_FORWARDED_COMMAND_REQUEST ||
+                    messageType == EMessageType::SESSION_FORWARDED_COMMAND_RESPONSE)
+                    throw TMessageError("Peer message on the client listener");
+            } else if (ResolvePeerIdentity && !peerIdentityResolved) {
                 authenticatedPeerId = (*ResolvePeerIdentity)(client->Sock());
                 peerIdentityResolved = true;
             }
-            if (ResolvePeerIdentity) {
+            if (ResolvePeerIdentity && !clientOnly) {
                 const auto messageType = EMessageType(mes->Type);
                 if (messageType == EMessageType::PEER_CAPABILITIES_REQUEST && !authenticatedPeerId)
                     throw TMessageError("Unauthenticated peer capability request");
@@ -113,7 +121,7 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                 // request from the admin authorizer when the connection
                 // authenticated as a configured peer. Without a resolver no
                 // connection can claim that, and the authorizer judges it.
-                const bool trustedPeer = ResolvePeerIdentity && authenticatedPeerId &&
+                const bool trustedPeer = !clientOnly && ResolvePeerIdentity && authenticatedPeerId &&
                     PeerNodes.contains(*authenticatedPeerId);
                 const auto messageKind = EMessageType(mes->Type);
                 const bool forwardedKind =
@@ -241,7 +249,8 @@ void TRaftServer<TSocket>::Serve() {
             });
         FollowDurability();
     }
-    InboundServe();
+    InboundServe(&Socket, false);
+    if (ClientSocket) InboundServe(&*ClientSocket, true);
 }
 
 template<typename TSocket>
@@ -314,6 +323,7 @@ void TRaftServer<TSocket>::RequestStop() {
         if (DurabilityCompletion) DurabilityCompletion->Signal();  // Wakes FollowDurability.
 #endif
         Socket.Close();
+        if (ClientSocket) ClientSocket->Close();
         for (const auto& node : Nodes)
             if (auto realNode = std::dynamic_pointer_cast<TNode<TSocket>>(node))
                 realNode->Retire();
@@ -336,11 +346,11 @@ bool TRaftServer<TSocket>::HasPendingRetirement() const {
 }
 
 template<typename TSocket>
-NNet::TValueTask<TSocket> TRaftServer<TSocket>::AcceptWithDeadline() {
+NNet::TValueTask<TSocket> TRaftServer<TSocket>::AcceptWithDeadline(TSocket& listener) {
     if constexpr (requires(TSocket& socket, NNet::TTime deadline) { socket.Accept(deadline); }) {
-        co_return co_await Socket.Accept(NNet::TClock::now() + AcceptPollInterval);
+        co_return co_await listener.Accept(NNet::TClock::now() + AcceptPollInterval);
     } else {
-        co_return co_await Socket.Accept();
+        co_return co_await listener.Accept();
     }
 }
 
@@ -647,17 +657,17 @@ NNet::TVoidTask TRaftServer<TSocket>::FinishPipelinedJob(std::future<bool> resul
 }
 
 template<typename TSocket>
-NNet::TVoidTask TRaftServer<TSocket>::InboundServe() {
+NNet::TVoidTask TRaftServer<TSocket>::InboundServe(TSocket* listener, bool clientOnly) {
     TTaskGuard taskGuard(*this);
     while (!Stopping) {
         bool failed = false;
         try {
-            auto client = co_await AcceptWithDeadline();
+            auto client = co_await AcceptWithDeadline(*listener);
             if (Stopping) break;
             auto connectionReservation = InboundMessageBudget->TryReserveConnection();
             if (!connectionReservation) continue;
             std::cout << "Accepted\n";
-            InboundConnection(std::move(client), std::move(connectionReservation));
+            InboundConnection(std::move(client), std::move(connectionReservation), clientOnly);
         } catch (const std::system_error& ex) {
             if (Stopping) break;
             if (ex.code() == std::make_error_code(std::errc::timed_out)) continue;

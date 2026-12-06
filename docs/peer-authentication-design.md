@@ -287,3 +287,12 @@ server certificate with the same policy as peers (`--tls-cluster-id`, or
 `--tls-identity cn`) and refuses a mismatch. Without it clients still check only the CA.
 `kv --client` repeats the check on every reconnect. Covered in `test_kv_mutual_tls` and
 `test_sql_mutual_tls`.
+
+## Client-facing listener (done for kv)
+
+`TRaftServer::SetClientListener` adds a second accept loop whose connections are
+client-only (no Raft messages, probes or forwarded envelopes; `EForwarded` is never
+trusted; the membership authorizer still applies). `kv --client-listen` and
+`--client-tls-ca` use it with a TLS context built from the node's own certificate and
+key and the client CA, reloaded on `SIGHUP` and covered by `--tls-crl`. Not done:
+`sql`, and refusing clients on the peer port.
