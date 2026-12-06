@@ -1,4 +1,4 @@
-# Current membership and snapshot capabilities
+# Current membership, snapshot and peer authentication capabilities
 
 This page summarizes the current implementation and its operational limits.
 It supersedes the milestone-by-milestone status notes where those describe an
@@ -27,6 +27,20 @@ design notes. This is a capability summary, not a production-readiness claim.
 | Fresh learner bootstrap | An empty learner can install a stable or joint configuration-bearing snapshot and remains a learner afterward. | The learner must have no prior log, commit, snapshot, vote or application progress, and its configured voter set must exactly match the stable set or joint union. Existing voters and nonempty stores require matching committed history. See [online learner staging](online-learner-staging.md). |
 | Legacy-store migration | An offline converter plus durable-store and split-store voter-binding CLI modes are available. Both binding modes support dry runs and trusted-history validation; split-store binding requires an explicit commit index. | Old durable and 20-byte `TDiskState` metadata cannot establish the complete original voter set or commit boundary; supply these from independently trusted records. Baseline binding cannot validate retained configuration entries or configuration-bearing snapshots; those need a complete history anchored to the original voters. The offline CLI can bind a split store directly when that history remains available. See [legacy disk-state migration](legacy-disk-state-migration.md) and [trusted legacy voter binding](trusted-legacy-voter-binding.md). |
 
+## Peer authentication and TLS
+
+Authentication is opt-in. Without it a server trusts the IDs that connections claim, as before. The
+design, with its open items, is in [peer authentication](peer-authentication-design.md).
+
+| Capability | Available | Requirements and limits |
+| --- | --- | --- |
+| Mutual TLS | `kv` and `sql` take `--tls-cert`, `--tls-key` and `--tls-ca` (all three). Every connection, between peers and from clients, then needs a certificate verified against that CA in both directions, and plaintext is refused. `kv --client` and `kv --admin` take the same three options, and `sql --client` too. | The listener serves clients and peers alike, so every client needs a certificate from the same CA. `kv --client --idempotent` does not support TLS. `kv --admin` and the clients check the server's certificate against the CA only, not which node it names. The Raft library itself works with any socket: TLS is chosen by the application. |
+| Node identity | A connection's certificate maps to a node ID: by default one `miniraft://<cluster>/node/<id>` URI name (`--tls-cluster-id <cluster>`), so a certificate issued for another cluster that trusts the same CA is refused, or the single Common Name read as a decimal ID (`--tls-identity cn`, with no cluster scope). Outbound connections also check that the remote's ID equals the configured one. | Ambiguous names resolve to nothing: two names in our scheme, a zero, signed or zero-padded ID, an ID above 32 bits, or extra path text. A certificate is accepted as a peer only if its ID is in the configured peers. Embedders use `NPeerIdentity::MakeResolver` and pass the resolver to `TRaftServer`. |
+| Required authentication | `EPeerAuthMode::Required`, the last `TRaftServer` constructor argument, makes construction throw unless a resolver is supplied. `kv` and `sql` use it whenever TLS options are given. | The library constructor defaults to `Disabled`, so an embedder must opt in. There is no warning when a server runs unauthenticated on a non-loopback address. |
+| What a peer connection may do | With a resolver, a Raft message's source ID must equal the authenticated ID, a capability probe needs an authenticated ID, and the forwarding messages (`TForwardedCommandRequest`, the session-forwarded pair and their responses) are accepted only from a configured peer. A client cannot skip the membership admin authorizer by setting `EForwarded`, directly or inside a forwarding envelope. | Which configured peer may lead or send a snapshot is a Raft decision under the dissertation's section 4.1 rules, not a transport one, so a configured non-voter's higher-term messages are still followed. Any certificate from the CA may connect as a client. |
+| Membership admin authorization | With TLS, `--membership-admin-cert-name <name>` (repeatable) lets a client whose certificate has the single name `miniraft://<cluster>/admin/<name>` send membership requests. Status requests stay open to any client of the cluster. | Needs the URI identity and a cluster id. `--membership-admin-from` judges by address, which a TLS socket does not expose, so it has no effect under TLS. A node certificate is not an administrator, and an administrator certificate is not a node. |
+| Rotation and expiry | `kv --server` reloads its certificate, key and CA files on `SIGHUP`: it builds both contexts first and replaces them together, so a bad file changes nothing and is logged. New connections use the new files. At startup, and after each `kv` reload, `kv` and `sql` log when the certificate expires within `--tls-expiry-warn-days` (default 7; 0 for no early warning), and always when it has expired. | Connections already established keep the context they started with, so a replaced or revoked certificate stays usable on an open connection until it closes. There is no CRL or OCSP check. `sql` has no reload. The expiry check runs at start and reload, not on a timer. |
+
 ## Operational sequence for a voter change
 
 1. Upgrade every voter to a compatible build and snapshot format.
@@ -48,8 +62,35 @@ registers the new endpoint, and the leader stages the learner, waits for
 readiness, commits the joint entry, transfers leadership if it leaves, and
 finalizes. Step 1 and the snapshot-support prerequisites still apply.
 
+With TLS:
+
+- Before step 2, issue each new node a certificate from the cluster CA that names
+  it (`miniraft://<cluster>/node/<id>`). Peers refuse a connection whose
+  certificate ID is not the configured one, so a node without one cannot join.
+  Start it with the same CA and cluster id.
+- To change the CA, add the new CA to every node's trust file and send `SIGHUP`
+  to each before any node presents a certificate from it. Replace certificates
+  the same way: write the new files, send `SIGHUP`, and look for "TLS
+  certificates reloaded" in the log (a failed reload says it kept the old ones).
+  Remove the old CA only once no certificate from it is in use. An open
+  connection keeps its old certificate until it closes.
+- To authorize an administrator, give a client a certificate named
+  `miniraft://<cluster>/admin/<name>` and start every server with
+  `--membership-admin-cert-name <name>`. Run `kv --admin` with the three `--tls-*`
+  options.
+- Moving a running plaintext cluster to TLS needs every node restarted: a TLS
+  listener does not accept plaintext, so plaintext and TLS nodes cannot talk
+  during the change. Restart one node at a time while a majority stays reachable,
+  or accept a short outage.
+
 ## Remaining gaps
 
+- Peer authentication: no CRL or OCSP revocation check, and a replaced
+  certificate stays valid on connections already open; `sql` has no certificate
+  reload; no separate client-facing listener, so clients need certificates from the
+  peers' CA; the library defaults to unauthenticated and does not warn about it
+  on a non-loopback address; the admin and client tools do not check which node a
+  server's certificate names. No independent security review is claimed.
 - Cluster-wide endpoint changes for existing peers: the membership admin API
   distributes endpoints of added nodes, but a new address for a known peer is
   still provisioned on each replica (`ReplacePeerTarget`, `--peer-config`).
@@ -104,5 +145,6 @@ rename after writing its temporary image. A post-rename directory-sync failure
 also verifies restart loads the fully published image after the directory path
 is restored. Recovery checks that only manifest-selected state survives and
 incomplete files are reclaimed. These tests do not establish hardware power-loss
-behavior or cover every filesystem failure. They also do not authenticate peers
-or replace independent review.
+behavior or cover every filesystem failure. They do not replace independent
+review. Peer authentication is covered separately, by the unit and smoke tests
+named in the [peer authentication](peer-authentication-design.md) design.
