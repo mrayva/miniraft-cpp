@@ -166,17 +166,23 @@ Not done yet:
 - `sql` has no membership administration, so nothing there needs the
   certificate-based admin authorizer.
 
-### 6. Rotation and revocation
+### 6. Rotation and revocation (rotation done for KV)
 
-- `SIGHUP` already reloads peer config in the Linux KV server. Extend it to
-  rebuild the `TSslContext` objects from the same files; new connections use
-  the new context, and existing ones are not interrupted.
-- An optional `--tls-crl <file>`, loaded into the verify store with
+- `kv --server` reloads its `--tls-cert`, `--tls-key` and `--tls-ca` files on
+  `SIGHUP` (the same signal that reloads `--peer-config`). Both TLS contexts are
+  built from the files first, and only then replace the live ones, so a bad file
+  logs "TLS reload failed, keeping the current certificates" and changes
+  nothing. New connections use the new files. Connections already established
+  keep the context they started with and are not interrupted, so a revoked or
+  replaced certificate stays in use on existing connections until they close.
+  `test_kv_mutual_tls` replaces node 1's certificate and trust store, checks that
+  new connections see them, that a connection opened before the reload survives,
+  and that a corrupt key file is rejected. `sql` has no reload yet.
+- Not done: an optional `--tls-crl <file>`, loaded into the verify store with
   `X509_V_FLAG_CRL_CHECK`. No OCSP: it adds an online dependency to an
   election path.
-- A node whose certificate expires keeps its established connections but
-  fails every new one. Log this at warning level a configurable time before
-  expiry (default 7 days), so it is seen before an outage.
+- Not done: log a warning a configurable time before the certificate expires
+  (default 7 days), so it is seen before an outage.
 
 ### 7. Snapshot senders (withdrawn, 2026-12-06)
 
@@ -242,7 +248,7 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 3. Done: peer-only classification of forwarding messages (section 3). The snapshot-sender check (section 7) was withdrawn.
 4. KV server, client and admin flags, the certificate-based admin authorizer and
    `EPeerAuthMode` and the SQL flags: done.
-5. Context reload and CRL (section 6).
+5. Context reload: done for KV. Still to do: CRL, the expiry warning, and SQL.
 6. Harness run and the operational sequence update.
 
 ## Open questions

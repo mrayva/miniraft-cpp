@@ -6,7 +6,9 @@ node of another cluster is refused the peer protocol, and plaintext is refused.
 Needs the openssl command line tool."""
 import pathlib
 import resource
+import hashlib
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -144,6 +146,15 @@ def main():
                                 capture_output=True, text=True, timeout=10, preexec_fn=no_core)
         assert result.returncode == 1 and "cluster id" in result.stderr, result
 
+        # Node 1 reads its own copies of the trust store and identity, so the
+        # test can change them and send SIGHUP.
+        node1_ca = root / "node1-ca.pem"
+        node1_ca.write_bytes(ca.cert.read_bytes())
+        node1_cert, node1_key = root / "node1-identity.crt", root / "node1-identity.key"
+        shutil.copy(node_certs[1][0], node1_cert)
+        shutil.copy(node_certs[1][1], node1_key)
+        node_files = {1: (node1_cert, node1_key, node1_ca)}
+
         ports = {n: free_port() for n in (1, 2, 3)}
         nodes = [arg for n in ports for arg in ("--node", f"127.0.0.1:{ports[n]}:{n}")]
         children = {}
@@ -151,11 +162,12 @@ def main():
             try:
                 for n in ports:
                     cert, key = node_certs[n]
+                    cert, key, trust = node_files.get(n, (cert, key, ca.cert))
                     children[n] = subprocess.Popen(
                         [binary, "--server", "--id", str(n), *nodes, "--durable", "--membership-admin",
                          "--membership-admin-cert-name", "ops",
                          "--tls-cert", str(cert), "--tls-key", str(key),
-                         "--tls-ca", str(ca.cert), "--tls-cluster-id", CLUSTER],
+                         "--tls-ca", str(trust), "--tls-cluster-id", CLUSTER],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 client = tls_client(ca.cert, client_identity)
 
@@ -171,6 +183,16 @@ def main():
                     error, _ = exchange(2, lambda sock: call(sock, b"colour", b"green", cookie=31))
                     return error == 0
                 wait_for(write, 40, "a committed write")
+
+                def call_via(n, key, value):
+                    return wait_for(lambda: exchange(n, lambda sock: call(sock, key, value, cookie=51))[0] == 0,
+                                    30, "a write through the reloaded node")
+
+                def replicated_key(n, key, value):
+                    def check():
+                        error, data = exchange(n, lambda sock: call(sock, key, cookie=52))
+                        return error == 0 and data == value
+                    return check
 
                 def replicated(n):
                     def check():
@@ -250,6 +272,55 @@ def main():
                 unencrypted = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", "status"],
                                              capture_output=True, text=True, timeout=30, preexec_fn=no_core)
                 assert unencrypted.returncode != 0, unencrypted
+
+                # SIGHUP reloads node 1's certificate, key and CA files for new
+                # connections, and leaves established ones alone.
+                def served_fingerprint():
+                    with socket.create_connection(("127.0.0.1", ports[1]), timeout=3) as raw:
+                        raw.settimeout(5)
+                        with client.wrap_socket(raw) as sock:
+                            return hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+
+                def log_count(text):
+                    log.flush()
+                    return pathlib.Path(log.name).read_text().count(text)
+
+                def reload_node1(expected):
+                    before = log_count(expected)
+                    children[1].send_signal(signal.SIGHUP)
+                    wait_for(lambda: log_count(expected) > before, 10, f"{expected!r} in the log")
+
+                def stranger_served():
+                    return exchange(1, lambda sock: call(sock, b"colour", cookie=41),
+                                    tls_client(ca.cert, stranger))[0] == 0
+                assert refused(stranger_served), "a certificate from another CA was accepted before the reload"
+                old_fingerprint = served_fingerprint()
+                with socket.create_connection(("127.0.0.1", ports[1]), timeout=3) as raw:
+                    raw.settimeout(5)
+                    with client.wrap_socket(raw) as held:
+                        assert call(held, b"colour", cookie=42)[0] == 0
+                        # Trust the second CA too, and present a new certificate for the same node.
+                        node1_ca.write_bytes(ca.cert.read_bytes() + other_ca.cert.read_bytes())
+                        renewed = ca.issue("node1b", f"URI:miniraft://{CLUSTER}/node/1")
+                        shutil.copy(renewed[0], node1_cert)
+                        shutil.copy(renewed[1], node1_key)
+                        reload_node1("TLS certificates reloaded")
+                        assert served_fingerprint() != old_fingerprint, "the old certificate is still served"
+                        assert not refused(stranger_served), "the new trust store was not used"
+                        # The connection from before the reload still works.
+                        assert call(held, b"colour", cookie=43)[0] == 0
+                # A bad file is refused and the current certificates stay in use.
+                renewed_fingerprint = served_fingerprint()
+                node1_key.write_text("not a key\n")
+                reload_node1("TLS reload failed, keeping the current certificates")
+                assert served_fingerprint() == renewed_fingerprint
+                assert not refused(stranger_served)
+                shutil.copy(renewed[1], node1_key)
+                reload_node1("TLS certificates reloaded")
+                # The renewed node still takes part in the cluster.
+                assert call_via(1, b"tint", b"red")
+                for n in ports:
+                    wait_for(replicated_key(n, b"tint", b"red"), 20, f"node {n} to replicate after the reload")
 
                 # The cluster still works after the refusals.
                 assert replicated(3)()

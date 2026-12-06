@@ -1160,7 +1160,8 @@ int main(int argc, char** argv) {
         auto serve = [&]<typename TSock>(
                 std::function<TSock(const NNet::TAddress&)> makeSocket,
                 std::function<TSock(TPoller::TSocket&&)> makeListener,
-                std::function<std::optional<uint32_t>(const TSock&)> resolver) -> int {
+                std::function<std::optional<uint32_t>(const TSock&)> resolver,
+                std::function<void()> reloadTls) -> int {
             const auto makeEndpoint = [&](const THost& host) {
                 return std::make_shared<TNode<TSock>>(
                     [&](const NNet::TAddress& addr) { return makeSocket(addr); },
@@ -1262,7 +1263,7 @@ int main(int argc, char** argv) {
             }
             TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
     #ifdef __linux__
-            if (!peerConfig.empty()) {
+            if (!peerConfig.empty() || reloadTls) {
                 struct sigaction action{};
                 action.sa_handler = RequestPeerConfigReload;
                 sigemptyset(&action.sa_mask);
@@ -1324,15 +1325,26 @@ int main(int argc, char** argv) {
             }
     #endif
     #ifdef __linux__
-            if (!peerConfig.empty()) {
+            if (!peerConfig.empty() || reloadTls) {
                 for (;;) {
                     loop.Step();
                     if (!PeerConfigReloadRequested) continue;
                     PeerConfigReloadRequested = 0;
-                    try {
-                        ReloadPeerConfig(peerConfig, myHost.Id, hosts, learners, server, makeEndpoint);
-                    } catch (const std::exception& error) {
-                        std::cerr << "Peer config reload failed: " << error.what() << "\n";
+                    if (!peerConfig.empty()) {
+                        try {
+                            ReloadPeerConfig(peerConfig, myHost.Id, hosts, learners, server, makeEndpoint);
+                        } catch (const std::exception& error) {
+                            std::cerr << "Peer config reload failed: " << error.what() << "\n";
+                        }
+                    }
+                    if (reloadTls) {
+                        try {
+                            reloadTls();
+                            std::cerr << "TLS certificates reloaded\n";
+                        } catch (const std::exception& error) {
+                            std::cerr << "TLS reload failed, keeping the current certificates: "
+                                << error.what() << "\n";
+                        }
                     }
                 }
             }
@@ -1343,7 +1355,7 @@ int main(int argc, char** argv) {
         if (!tls) {
             return serve.template operator()<TPoller::TSocket>(
                 [&](const NNet::TAddress& addr) { return TPoller::TSocket(addr, loop.Poller()); },
-                [](TPoller::TSocket&& listener) { return std::move(listener); }, {});
+                [](TPoller::TSocket&& listener) { return std::move(listener); }, {}, {});
         }
         using TTlsSocket = NNet::TRetirableSslSocket<TPoller::TSocket>;
         std::shared_ptr<NNet::TSslContext> clientContext, serverContext;
@@ -1361,7 +1373,21 @@ int main(int argc, char** argv) {
                 return TTlsSocket(TPoller::TSocket(addr, loop.Poller()), *clientContext);
             },
             [&](TPoller::TSocket&& listener) { return TTlsSocket(std::move(listener), *serverContext); },
-            NPeerIdentity::MakeResolver<TTlsSocket>(tlsPolicy));
+            NPeerIdentity::MakeResolver<TTlsSocket>(tlsPolicy),
+            // SIGHUP: load the certificate, key and CA files again. New
+            // connections use them; established ones keep the SSL contexts
+            // they started with. Both contexts are built before either is
+            // replaced, so a bad file changes nothing. Sockets read the context
+            // when they create a connection, on this thread.
+            [&] {
+                const auto log = [](const char* message) { std::cerr << message << "\n"; };
+                auto freshClient = NNet::TSslContext::MutualTlsClient(
+                    tlsCa.c_str(), tlsCert.c_str(), tlsKey.c_str(), log);
+                auto freshServer = NNet::TSslContext::MutualTlsServer(
+                    tlsCert.c_str(), tlsKey.c_str(), tlsCa.c_str(), log);
+                std::swap(clientContext->Ctx, freshClient.Ctx);
+                std::swap(serverContext->Ctx, freshServer.Ctx);
+            });
     } else {
         NNet::TAddress addr{hosts[0].Address, hosts[0].Port};
         if (tls) {
