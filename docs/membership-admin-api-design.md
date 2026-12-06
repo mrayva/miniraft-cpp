@@ -255,3 +255,33 @@ harness covers forwarding).
   `Retire` list drops endpoints.
 - The endpoint factory is a `TRaftServer` option that turns an address into
   an endpoint, as `--peer-config` already does for host and port.
+
+## Moving a voter to a new address
+
+Added 2026-12-06. A target already carries endpoints (id and `ip:port`), so a move
+needs no new format: `kv --admin ip:port move <id> <ip:port>` commits a target with
+the current voters and one endpoint for a current voter, using the same
+compare-and-set as `add` and `remove`.
+
+On every replica `FollowMembershipTarget` handles an endpoint for a peer it already
+has: when the committed text differs from the one it last applied, it builds an
+endpoint through the factory and, if its address differs from the live peer's,
+calls `ReplacePeerTarget`. That call checks the new endpoint's identity under TLS,
+keeps the old endpoint until its reader unwinds, and resets the peer's replication
+progress so the leader resends from its match point. A failure is logged once per
+address and retried on later ticks. An unchanged endpoint costs a string comparison.
+
+Limits:
+
+- The node that moves restarts at its new address with its own configuration; the
+  target skips a replica's own ID. Move order: start it at the new address, then
+  commit the move (it is unreachable by the others until then, which a majority
+  tolerates). A replica restarted with the old address in its configuration applies
+  the saved committed target and moves too.
+- The admin client moves voters only (the status report lists voters), though the
+  replicas handle any known peer, learners included.
+- Moving the leader works, and loses leadership as any restart does.
+
+Tests: `test_kv_move` and `test_kv_move_mutual_tls` start three nodes, restart node 3
+on another port, check the others cannot reach it, run `move`, and check node 3
+catches up and follows later writes, including through a restarted node 2.

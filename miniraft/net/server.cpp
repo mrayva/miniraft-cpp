@@ -878,13 +878,36 @@ NNet::TValueTask<void> TRaftServer<TSocket>::FollowMembershipTarget(ITimeSource:
     // itself. A failure leaves readiness reporting the missing target.
     const auto& retire = target->second.Retire;
     for (const auto& endpoint : target->second.Endpoints) {
-        if (endpoint.Id == Raft->GetId() || PeerNodes.contains(endpoint.Id) ||
-            std::binary_search(retire.begin(), retire.end(), endpoint.Id))
+        if (endpoint.Id == Raft->GetId() || std::binary_search(retire.begin(), retire.end(), endpoint.Id))
             continue;
+        if (!PeerNodes.contains(endpoint.Id)) {
+            try {
+                RegisterPeerTarget(endpoint.Id, MembershipEndpointFactory(endpoint.Id, endpoint.Address));
+                AppliedEndpointText[endpoint.Id] = endpoint.Address;
+            } catch (const std::exception& ex) {
+                std::cerr << "Membership target: cannot register peer " << endpoint.Id << ": " << ex.what() << "\n";
+            }
+            continue;
+        }
+        // A known peer whose committed address differs from the one in use moves
+        // to it: the same node ID at a new address. Looked at once per change.
+        auto applied = AppliedEndpointText.find(endpoint.Id);
+        if (applied != AppliedEndpointText.end() && applied->second == endpoint.Address) continue;
         try {
-            RegisterPeerTarget(endpoint.Id, MembershipEndpointFactory(endpoint.Id, endpoint.Address));
+            auto replacement = MembershipEndpointFactory(endpoint.Id, endpoint.Address);
+            if (replacement->AddressText() != PeerNodes.at(endpoint.Id)->AddressText()) {
+                ReplacePeerTarget(endpoint.Id, replacement);
+                std::cerr << "Membership: peer " << endpoint.Id << " moved to " << endpoint.Address << "\n";
+            }
+            AppliedEndpointText[endpoint.Id] = endpoint.Address;
+            FailedEndpointText.erase(endpoint.Id);
         } catch (const std::exception& ex) {
-            std::cerr << "Membership target: cannot register peer " << endpoint.Id << ": " << ex.what() << "\n";
+            auto& failed = FailedEndpointText[endpoint.Id];
+            if (failed != endpoint.Address) {
+                failed = endpoint.Address;
+                std::cerr << "Membership target: cannot move peer " << endpoint.Id << " to " << endpoint.Address
+                          << ": " << ex.what() << "\n";
+            }
         }
     }
     auto status = co_await RunOnRaftWorker([this, voters = target->second.Voters, now] {

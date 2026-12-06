@@ -795,7 +795,7 @@ int Run(int argc, char** argv) {
     argc = int(kept.size());
     argv = kept.data();
     if (argc < 4) {
-        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force] "
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force] "
                      "[--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
         return 2;
     }
@@ -808,8 +808,9 @@ int Run(int argc, char** argv) {
     }
     const bool force = argc >= 5 && !strcmp(argv[argc - 1], "--force");
     const int arguments = argc - (force ? 1 : 0);
-    if ((command != "add" || arguments != 6) && (command != "remove" || arguments != 5)) {
-        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]\n";
+    if ((command != "add" || arguments != 6) && (command != "move" || arguments != 6) &&
+            (command != "remove" || arguments != 5)) {
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force]\n";
         return 2;
     }
     const auto id = uint32_t(std::stoul(argv[4]));
@@ -819,7 +820,13 @@ int Run(int argc, char** argv) {
         if (!status.Settled && !force) continue;  // A change is in progress.
         TMembershipTarget target;
         target.Voters = status.Voters;
-        if (command == "add") {
+        if (command == "move") {
+            // The same voters, with a new address for one of them.
+            if (std::find(target.Voters.begin(), target.Voters.end(), id) == target.Voters.end()) {
+                std::cerr << "kv --admin: move needs a current voter\n"; return 1;
+            }
+            target.Endpoints = {{id, argv[5]}};
+        } else if (command == "add") {
             if (std::find(target.Voters.begin(), target.Voters.end(), id) == target.Voters.end())
                 target.Voters.push_back(id);
             std::sort(target.Voters.begin(), target.Voters.end());

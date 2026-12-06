@@ -69,6 +69,12 @@ set_tests_properties(test_kv_mutual_tls PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_mutual_tls_join COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_tls_join.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_mutual_tls_join PROPERTIES TIMEOUT 180)
+add_test(NAME test_kv_move COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_move PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_move_mutual_tls COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv> tls)
+set_tests_properties(test_kv_move_mutual_tls PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_checkpoints_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_checkpoints.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_checkpoints_cli PROPERTIES TIMEOUT 35)

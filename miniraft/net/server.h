@@ -695,6 +695,9 @@ public:
         , TimeSource(ts)
     { }
 
+    // "ip:port" of an outbound node, or an empty string for an accepted connection.
+    std::string AddressText() const { return Address ? Address->ToString() : std::string(); }
+
     ~TNode() {
         // Completed suspended tasks own their coroutine frames until destroyed.
         // The server normally reaps them from Drain(), but standalone nodes can
@@ -1380,6 +1383,11 @@ private:
     std::string MembershipTargetFile;
     TMembershipAdminAuthorizer MembershipAdminAuthorizer;
     bool MembershipTargetFileLoaded = false;
+    // The endpoint text of each peer that the committed target was last applied
+    // for, so an unchanged address costs nothing on later ticks; and the one
+    // whose failure was already logged.
+    std::unordered_map<uint32_t, std::string> AppliedEndpointText;
+    std::unordered_map<uint32_t, std::string> FailedEndpointText;
     uint64_t SavedMembershipTargetIndex = 0;
     // Group commit: flush staged entries in a worker job queued behind the work
     // already submitted, so that one flush covers all of it.

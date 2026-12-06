@@ -99,9 +99,11 @@ With TLS:
   check which node a server names only with `--tls-expect-node`; the client
   listener and `--peers-only-main-port` are optional, and the client port uses the
   node's certificate and key unless `--client-tls-cert` and `--client-tls-key` are given. No independent security review is claimed.
-- Cluster-wide endpoint changes for existing peers: the membership admin API
-  distributes endpoints of added nodes, but a new address for a known peer is
-  still provisioned on each replica (`ReplacePeerTarget`, `--peer-config`).
+- Cluster-wide endpoint changes for existing peers: `kv --admin move <id> <ip:port>`
+  commits a new address for a voter and every replica switches to it with
+  `ReplacePeerTarget` (see [the membership admin design](membership-admin-api-design.md)).
+  The moved node still restarts with its own new address by hand, learners cannot be
+  moved from the admin client, and `sql` has no membership admin.
 - End-to-end streaming or logical-object snapshots for large application state,
   plus allocator-wide accounting for application-owned state and untracked
   callback allocations. Tracked snapshot and server transport buffers now share
