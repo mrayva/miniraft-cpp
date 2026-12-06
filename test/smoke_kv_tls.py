@@ -91,6 +91,20 @@ def tls_client(ca, identity=None):
     return context
 
 
+def startup_output(binary, cwd, address, *extra, wait=1.5):
+    """What a one-node server listening on `address` logs while it starts."""
+    # Its own directory: a server may leave state behind that a later cluster
+    # in `cwd` would find.
+    probe = pathlib.Path(tempfile.mkdtemp(prefix="probe-", dir=cwd))
+    child = subprocess.Popen([binary, "--server", "--id", "1", "--node", f"{address}:{free_port()}:1", *extra],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=probe,
+                             preexec_fn=no_core)
+    time.sleep(wait)
+    running = child.poll() is None
+    child.terminate()
+    return running, child.communicate(timeout=10)[0]
+
+
 def receive(sock, size):
     data = bytearray()
     while len(data) < size:
@@ -217,6 +231,19 @@ def main():
                                      "--tls-ca", str(ca.cert), "--tls-cluster-id", CLUSTER, *missing],
                                     capture_output=True, text=True, timeout=10, preexec_fn=no_core)
             assert result.returncode == 1 and "Cannot set up TLS" in result.stderr, (missing, result)
+
+        # Listening beyond this machine without TLS is reported once; loopback, or
+        # TLS on any address, is not.
+        for address, tls, warned in (("0.0.0.0", False, True), ("127.0.0.1", False, False),
+                                     ("0.0.0.0", True, False)):
+            extra = ["--tls-cert", str(node_certs[1][0]), "--tls-key", str(node_certs[1][1]),
+                     "--tls-ca", str(ca.cert), "--tls-cluster-id", CLUSTER] if tls else []
+            running, output = startup_output(binary, root, address, *extra)
+            assert running, (address, tls, output)
+            assert (output.count("WARNING: listening on") == 1) == warned and \
+                output.count("WARNING: listening on") <= 1, (address, tls, output)
+            if warned:
+                assert "--tls-cert" in output and f"listening on {address} without TLS" in output, output
 
         # Misconfiguration fails at startup.
         for bad in (["--tls-cert", "x"], ["--tls-cert", "x", "--tls-key", "y", "--tls-ca", "z"]):

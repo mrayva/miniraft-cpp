@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 sys.dont_write_bytecode = True
-from smoke_kv_tls import Authority, CLUSTER, free_port, no_core, tls_client, wait_for
+from smoke_kv_tls import Authority, CLUSTER, free_port, no_core, startup_output, tls_client, wait_for
 
 
 def main():
@@ -38,6 +38,15 @@ def main():
 
         def flags(identity):
             return ["--tls-ca", str(ca.cert), "--tls-cert", str(identity[0]), "--tls-key", str(identity[1])]
+
+        # Listening beyond this machine without TLS is reported once; loopback, or
+        # TLS on any address, is not.
+        for address, tls, warned in (("0.0.0.0", False, True), ("127.0.0.1", False, False),
+                                     ("0.0.0.0", True, False)):
+            extra = [*flags(node_certs[1]), "--tls-cluster-id", CLUSTER] if tls else []
+            running, output = startup_output(binary, root, address, *extra)
+            assert running, (address, tls, output)
+            assert output.count("WARNING: listening on") == (1 if warned else 0), (address, tls, output)
 
         # Misconfiguration fails at startup.
         for bad in (["--tls-cert", "x"], ["--tls-cert", "x", "--tls-key", "y", "--tls-ca", "z", "--tls-cluster-id", "a/b"],

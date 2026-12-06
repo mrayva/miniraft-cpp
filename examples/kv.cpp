@@ -1181,6 +1181,7 @@ int main(int argc, char** argv) {
             if (!myHost) {
                 std::cerr << "Host not found\n"; return 1;
             }
+            tlsOptions.WarnIfUnauthenticated(myHost.Address);
 
             std::shared_ptr<IRsm> rsm = idempotent
                 ? std::static_pointer_cast<IRsm>(std::make_shared<TIdempotentKvRsm>())

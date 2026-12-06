@@ -96,8 +96,9 @@ guidance prefers over CN, and mirrors SPIFFE-style IDs without depending on it.
   supplied. `kv --server` passes `Required` whenever its TLS flags are given.
 
 The legacy constructor form is unchanged, so existing embedders and tests are
-unaffected. Not done: a warning when a server runs `Disabled` on a non-loopback
-listener.
+unaffected. `kv` and `sql` log one warning at startup when they listen on a non-loopback
+address without TLS (`IsLoopbackAddress` in `examples/tls_options.h`). Embedders
+that use `TRaftServer` directly get no warning.
 
 ### 3. Peer-only messages need a peer identity
 

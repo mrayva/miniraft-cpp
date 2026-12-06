@@ -1,4 +1,5 @@
 #include <miniraft/net/peer_identity.h>
+#include "../examples/tls_options.h"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -280,6 +281,14 @@ void test_revocation_lists_load_into_a_context_and_report_their_age(void**) {
     assert_true(CrlNotice(garbage, 7).find("Cannot read") != std::string::npos);
 }
 
+void test_only_machine_local_addresses_count_as_loopback(void**) {
+    for (const char* local : {"127.0.0.1", "127.0.0.2", "127.255.255.255", "::1", "[::1]", "localhost"})
+        assert_true(IsLoopbackAddress(local));
+    for (const char* open : {"0.0.0.0", "::", "[::]", "10.0.0.1", "192.168.1.5", "128.0.0.1", "126.255.255.255",
+            "1270.0.0.1", "127.0.0", "", "example.com", "localhost.example.com", "::ffff:10.0.0.1", "::2"})
+        assert_false(IsLoopbackAddress(open));
+}
+
 } // namespace
 
 int main() {
@@ -293,6 +302,7 @@ int main() {
         cmocka_unit_test(test_admin_names_are_separate_from_node_identities),
         cmocka_unit_test(test_expiry_notice_reports_expired_and_soon_to_expire_certificates),
         cmocka_unit_test(test_revocation_lists_load_into_a_context_and_report_their_age),
+        cmocka_unit_test(test_only_machine_local_addresses_count_as_loopback),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

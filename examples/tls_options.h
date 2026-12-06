@@ -2,11 +2,30 @@
 
 #include <miniraft/net/peer_identity.h>
 
+#include <arpa/inet.h>
+
 #include <charconv>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <string_view>
+
+// Whether a listen address only accepts connections from this machine: an
+// IPv4 address in 127.0.0.0/8, ::1 (also in brackets), or "localhost".
+// Anything else, including 0.0.0.0, ::, other addresses and unresolved names, may
+// accept connections from the network.
+inline bool IsLoopbackAddress(std::string address) {
+    if (address.size() >= 2 && address.front() == '[' && address.back() == ']')
+        address = address.substr(1, address.size() - 2);
+    if (address == "localhost") return true;
+    in_addr v4{};
+    if (inet_pton(AF_INET, address.c_str(), &v4) == 1)
+        return (ntohl(v4.s_addr) >> 24) == 127;
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, address.c_str(), &v6) == 1)
+        return memcmp(&v6, &in6addr_loopback, sizeof(v6)) == 0;
+    return false;
+}
 
 // The --tls-* command line options shared by the example servers and clients
 // (docs/peer-authentication-design.md). Mutual TLS: every connection presents a
@@ -64,6 +83,16 @@ struct TTlsOptions {
     // given. Throws if the list cannot be loaded.
     void ApplyCrl(SSL_CTX* context) const {
         if (!Crl.empty()) NPeerIdentity::LoadCrl(context, Crl);
+    }
+
+    // A server that listens beyond this machine without TLS trusts every
+    // connection by the IDs it claims and sends everything in the clear. Say so
+    // once at startup.
+    void WarnIfUnauthenticated(const std::string& listenAddress) const {
+        if (Enabled() || IsLoopbackAddress(listenAddress)) return;
+        std::cerr << "WARNING: listening on " << listenAddress << " without TLS: peers and clients are not "
+            "authenticated and traffic is not encrypted. Use --tls-cert, --tls-key and --tls-ca "
+            "(docs/peer-authentication-design.md).\n";
     }
 
     // Returns the problem with these options, or an empty string. For a server it

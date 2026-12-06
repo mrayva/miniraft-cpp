@@ -248,6 +248,7 @@ int main(int argc, char** argv)
             if (!myHost) {
                 std::cerr << "Host not found\n"; return 1;
             }
+            tlsOptions.WarnIfUnauthenticated(myHost.Address);
 
             auto sqlRsm = std::make_shared<TSql>("sql_file.db", myHost.Id);
             std::shared_ptr<IRsm> rsm = sqlRsm;
