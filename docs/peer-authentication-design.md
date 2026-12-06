@@ -152,12 +152,19 @@ Also done, in the same test:
   expose, so it has no effect under TLS. Status requests stay open to any client
   of the cluster.
 
+`sql` takes the same `--tls-*` options through `examples/tls_options.h`, with
+`EPeerAuthMode::Required` when they are given. `test_sql_mutual_tls` replicates a
+write across three TLS nodes and checks that a client without a certificate, with
+a certificate from another CA, or in plaintext gets no data. `kv` still has its
+own copy of the option parsing and could use the shared header.
+
 Not done yet:
 
 - The listener serves clients and peers alike, so with TLS on every client
   needs a certificate from the same CA. The separate client-facing listener
   and `--tls-clients` below are still to do.
-- The SQL example has no flags yet.
+- `sql` has no membership administration, so nothing there needs the
+  certificate-based admin authorizer.
 
 ### 6. Rotation and revocation
 
@@ -213,7 +220,7 @@ change.
 2. Done: the resolver in the library with the policy and its unit tests.
 3. Peer-only message classification and snapshot-sender check (sections 3, 7).
 4. KV server, client and admin flags, the certificate-based admin authorizer and
-   `EPeerAuthMode`: done. Still to do: the SQL flags.
+   `EPeerAuthMode` and the SQL flags: done.
 5. Context reload and CRL (section 6).
 6. Harness run and the operational sequence update.
 

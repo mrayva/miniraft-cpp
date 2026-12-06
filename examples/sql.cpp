@@ -7,8 +7,10 @@
 #include <miniraft/raft.h>
 #include <miniraft/persist.h>
 #include <miniraft/durable.h>
+#include <miniraft/net/peer_identity.h>
 #include <miniraft/net/server.h>
 #include "payload_validation.h"
+#include "tls_options.h"
 
 #include "sql_rsm.h"
 
@@ -16,7 +18,7 @@ template<typename TPoller, typename TSocket>
 NNet::TFuture<void> Client(TPoller& poller, TSocket socket) {
     using TFileHandle = typename TPoller::TFileHandle;
     TFileHandle input{0, poller}; // stdin
-    co_await socket.Connect();
+    co_await socket.Connect(NNet::TClock::now() + std::chrono::seconds(5));
     std::cout << "Connected\n";
 
     NNet::TLine line;
@@ -93,7 +95,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn]]" << "\n";
     exit(0);
 }
 
@@ -113,6 +115,7 @@ int main(int argc, char** argv)
     std::string snapshotStagingDirectory;
     std::string snapshotStagingNamespace;
     std::optional<uint64_t> certificateMaxTermAge;
+    TTlsOptions tlsOptions;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
             server = true;
@@ -161,6 +164,8 @@ int main(int argc, char** argv)
                 return 1;
             }
             certificateMaxTermAge = terms;
+        } else if (std::string tlsError; tlsOptions.Take(argc, argv, i, tlsError)) {
+            if (!tlsError.empty()) { std::cerr << tlsError << "\n"; return 1; }
         } else if (!strcmp(argv[i], "--help")) {
             usage(argv[0]);
         } else if (strcmp(argv[i], "--client")) { // Client mode is the default.
@@ -169,6 +174,11 @@ int main(int argc, char** argv)
         }
     }
 
+    NPeerIdentity::TPolicy tlsPolicy;
+    if (const auto problem = tlsOptions.Validate(server, tlsPolicy); !problem.empty()) {
+        std::cerr << problem << "\n"; return 1;
+    }
+    const bool tls = tlsOptions.Enabled();
     if (certificateMaxTermAge && !server) {
         std::cerr << "--compaction-certificate-max-term-age requires --server\n"; return 1;
     }
@@ -208,59 +218,104 @@ int main(int argc, char** argv)
     NNet::TLoop<TPoller> loop;
 
     if (server) {
-        for (auto& host : hosts) {
-            if (!host) {
-                std::cerr << "Empty host\n"; return 1;
+        // One body for plain TCP and for mutual TLS: TSock is the socket type
+        // of every peer and of the listener.
+        auto serve = [&]<typename TSock>(
+                std::function<TSock(const NNet::TAddress&)> makeSocket,
+                std::function<TSock(TPoller::TSocket&&)> makeListener,
+                std::function<std::optional<uint32_t>(const TSock&)> resolver) -> int {
+            for (auto& host : hosts) {
+                if (!host) {
+                    std::cerr << "Empty host\n"; return 1;
+                }
+                if (host.Id == id) {
+                    myHost = host;
+                } else {
+                    nodes[host.Id] = std::make_shared<TNode<TSock>>(
+                        [&](const NNet::TAddress& addr) { return makeSocket(addr); },
+                        std::to_string(host.Id),
+                        NNet::TAddress{host.Address, host.Port},
+                        timeSource);
+                }
             }
-            if (host.Id == id) {
-                myHost = host;
-            } else {
-                nodes[host.Id] = std::make_shared<TNode<TPoller::TSocket>>(
-                    [&](const NNet::TAddress& addr) { return TPoller::TSocket(addr, loop.Poller()); },
-                    std::to_string(host.Id),
-                    NNet::TAddress{host.Address, host.Port},
-                    timeSource);
+
+            if (!myHost) {
+                std::cerr << "Host not found\n"; return 1;
             }
-        }
 
-        if (!myHost) {
-            std::cerr << "Host not found\n"; return 1;
+            auto sqlRsm = std::make_shared<TSql>("sql_file.db", myHost.Id);
+            std::shared_ptr<IRsm> rsm = sqlRsm;
+            TApplicationSnapshotGenerationResolver generationResolver;
+    #ifdef __linux__
+            generationResolver =
+                [sqlRsm](const TApplicationSnapshotGenerationReference& reference) {
+                    return sqlRsm->ResolveSnapshotGeneration(reference);
+                };
+    #endif
+            std::shared_ptr<IState> state = durable
+                ? std::static_pointer_cast<IState>(std::make_shared<TDurableState>(
+                    "sql_state", myHost.Id, TDurableState::TOptions{.AsyncPublication = !syncStorage},
+                    TDurableState::THook{}, generationResolver))
+                : std::static_pointer_cast<IState>(std::make_shared<TDiskState>(
+                    "sql_state", myHost.Id, TDiskState::TCommitHook{}, true, generationResolver));
+    #ifdef __linux__
+            sqlRsm->ReconcileSnapshotGenerations(state->GetApplicationSnapshotGenerationReference());
+    #endif
+            TRaft::TLogLimits logLimits;
+            logLimits.SnapshotStagingDirectory = std::move(snapshotStagingDirectory);
+            logLimits.SnapshotStagingNamespace = std::move(snapshotStagingNamespace);
+            if (certificateMaxTermAge) logLimits.CompactionCertificateMaxTermAge = *certificateMaxTermAge;
+            auto raft = std::make_shared<TRaft>(state, myHost.Id, nodes,
+                std::vector<uint32_t>{}, std::move(logLimits));
+            const auto savedSnapshot = state->SnapshotIndex;
+            TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
+            socket.Bind();
+            socket.Listen();
+            TRaftServer server(loop.Poller(), makeListener(std::move(socket)), raft, rsm, nodes, timeSource,
+                {}, {}, {}, resolver, {}, {}, {}, tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
+            server.Serve();
+            if (snapshotInterval) CompactLoop(loop.Poller(), server, rsm, snapshotInterval, savedSnapshot);
+            loop.Loop();
+        return 0;
+        };
+        if (!tls) {
+            return serve.template operator()<TPoller::TSocket>(
+                [&](const NNet::TAddress& addr) { return TPoller::TSocket(addr, loop.Poller()); },
+                [](TPoller::TSocket&& listener) { return std::move(listener); }, {});
         }
-
-        auto sqlRsm = std::make_shared<TSql>("sql_file.db", myHost.Id);
-        std::shared_ptr<IRsm> rsm = sqlRsm;
-        TApplicationSnapshotGenerationResolver generationResolver;
-#ifdef __linux__
-        generationResolver =
-            [sqlRsm](const TApplicationSnapshotGenerationReference& reference) {
-                return sqlRsm->ResolveSnapshotGeneration(reference);
-            };
-#endif
-        std::shared_ptr<IState> state = durable
-            ? std::static_pointer_cast<IState>(std::make_shared<TDurableState>(
-                "sql_state", myHost.Id, TDurableState::TOptions{.AsyncPublication = !syncStorage},
-                TDurableState::THook{}, generationResolver))
-            : std::static_pointer_cast<IState>(std::make_shared<TDiskState>(
-                "sql_state", myHost.Id, TDiskState::TCommitHook{}, true, generationResolver));
-#ifdef __linux__
-        sqlRsm->ReconcileSnapshotGenerations(state->GetApplicationSnapshotGenerationReference());
-#endif
-        TRaft::TLogLimits logLimits;
-        logLimits.SnapshotStagingDirectory = std::move(snapshotStagingDirectory);
-        logLimits.SnapshotStagingNamespace = std::move(snapshotStagingNamespace);
-        if (certificateMaxTermAge) logLimits.CompactionCertificateMaxTermAge = *certificateMaxTermAge;
-        auto raft = std::make_shared<TRaft>(state, myHost.Id, nodes,
-            std::vector<uint32_t>{}, std::move(logLimits));
-        const auto savedSnapshot = state->SnapshotIndex;
-        TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
-        socket.Bind();
-        socket.Listen();
-        TRaftServer server(loop.Poller(), std::move(socket), raft, rsm, nodes, timeSource);
-        server.Serve();
-        if (snapshotInterval) CompactLoop(loop.Poller(), server, rsm, snapshotInterval, savedSnapshot);
-        loop.Loop();
+        using TTlsSocket = NNet::TRetirableSslSocket<TPoller::TSocket>;
+        std::shared_ptr<NNet::TSslContext> clientContext, serverContext;
+        try {
+            const auto log = [](const char* message) { std::cerr << message << "\n"; };
+            clientContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsClient(
+                tlsOptions.Ca.c_str(), tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), log));
+            serverContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsServer(
+                tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), tlsOptions.Ca.c_str(), log));
+        } catch (const std::exception& error) {
+            std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
+        }
+        return serve.template operator()<TTlsSocket>(
+            [&](const NNet::TAddress& addr) {
+                return TTlsSocket(TPoller::TSocket(addr, loop.Poller()), *clientContext);
+            },
+            [&](TPoller::TSocket&& listener) { return TTlsSocket(std::move(listener), *serverContext); },
+            NPeerIdentity::MakeResolver<TTlsSocket>(tlsPolicy));
     } else {
         NNet::TAddress addr{hosts[0].Address, hosts[0].Port};
+        if (tls) {
+            using TTlsSocket = NNet::TRetirableSslSocket<TPoller::TSocket>;
+            std::shared_ptr<NNet::TSslContext> context;
+            try {
+                context = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsClient(
+                    tlsOptions.Ca.c_str(), tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(),
+                    [](const char* message) { std::cerr << message << "\n"; }));
+            } catch (const std::exception& error) {
+                std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
+            }
+            auto h = Client(loop.Poller(), TTlsSocket(TPoller::TSocket(addr, loop.Poller()), *context));
+            while (!h.done()) loop.Step();
+            return 0;
+        }
         NNet::TSocket socket(std::move(addr), loop.Poller());
 
         auto h = Client(loop.Poller(), std::move(socket));

@@ -155,9 +155,15 @@ capacity changes before proposing.
   without an authenticated identity and rejects ID-bearing messages whose
   `Src` differs from the resolved identity. The resolver must use credentials
   supplied by the transport, not the message's claimed ID. It remains opt-in
-  for compatibility, and the built-in TLS contexts do not yet configure
-  mutual certificate verification or identity mapping. Deployments without a
-  resolver retain the legacy unauthenticated peer behavior.
+  for compatibility. Deployments without a resolver retain the legacy
+  unauthenticated peer behavior.
+  Update (2026-12-06): coroio has mutual-TLS contexts, `NPeerIdentity` maps a
+  verified certificate to a node ID (a cluster-scoped URI name or the Common
+  Name), `EPeerAuthMode::Required` refuses to start without a resolver, and the
+  KV and SQL examples take `--tls-*` options. Forwarding messages are refused
+  from connections that are not configured peers, and membership requests can be
+  authorized by certificate. See [peer authentication](peer-authentication-design.md)
+  for what remains.
 - No replicated client deduplication/session protocol. Retrying a write after
   an uncertain outcome can execute it again. Correlation cookies do not provide
   durable operation identity. Forwarding uses negotiated sessionized
