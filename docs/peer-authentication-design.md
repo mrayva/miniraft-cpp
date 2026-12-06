@@ -105,7 +105,7 @@ Classify messages:
 
 | Class | Messages | Requirement under `Required` |
 | --- | --- | --- |
-| Raft RPC | `TMessageEx` family | `Src` equals the resolved ID, and the ID is a known voter or learner (new check) |
+| Raft RPC | `TMessageEx` family | `Src` equals the resolved ID (done); the ID is a configured peer (already enforced by `TRaft::ValidateRpc`) |
 | Peer transport | forwarded command and session-forwarded request/response, capability probe | resolved ID present, and a known voter or learner |
 | Client | `TCommandRequest` without `EForwarded`, idempotent requests, status | any authenticated or authorized client per the existing authorizers |
 
@@ -178,12 +178,34 @@ Not done yet:
   fails every new one. Log this at warning level a configurable time before
   expiry (default 7 days), so it is seen before an outage.
 
-### 7. Snapshot senders
+### 7. Snapshot senders (withdrawn, 2026-12-06)
 
-With section 3 in place, accept `InstallSnapshot` (both legacy and manifest
-paths) only from an authenticated peer that is a voter in the committed
-configuration, in addition to the existing term and lineage checks. No wire
-change.
+The first draft required an `InstallSnapshot` sender to be a voter in the
+committed configuration, on top of the existing checks. Reading the receive path
+showed that this is not needed and would conflict with a recorded decision:
+
+- With a resolver, a message's `Src` must already equal the authenticated
+  identity (`InboundConnection`), and `TRaft::ValidateRpc` drops any message
+  whose `Src` is not a configured peer. A snapshot also needs
+  `LeaderId == Src`. So a snapshot can only come from the node that
+  authenticated as that peer.
+- Which configured peer may lead is a Raft question, not a transport one. The
+  project follows the Raft dissertation, section 4.1 here: a node's
+  configuration can predate the change that made the current leader a voter, so
+  a higher-term message from a configured non-voter is followed, and role-based
+  filtering of votes and appends was dropped
+  (`test_higher_term_leader_outside_local_voters_is_followed`). The snapshot
+  metadata probe still requires the leader to be in the voter sets it can
+  prove (the committed configuration, or a lineage-checked history for a stale
+  store), and that is where a recovering node that has fallen behind is allowed
+  to follow a leader outside its stale configuration.
+- A transport rule "sender must be a committed voter" would break that
+  recovery and reintroduce the role filter.
+
+So nothing is added for snapshots. What authentication adds for them is the
+binding of `Src` to a certificate identity, which section 3 covers. The same
+applies to the "known voter or learner" requirement for Raft RPCs in section 3's
+table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 
 ## Compatibility and rollout
 
@@ -218,7 +240,7 @@ change.
 1. Done: the `EForwarded` bypass (gap 4). Still to do: correct the stale text in
    the 2026-11-17 review.
 2. Done: the resolver in the library with the policy and its unit tests.
-3. Peer-only message classification and snapshot-sender check (sections 3, 7).
+3. Done: peer-only classification of forwarding messages (section 3). The snapshot-sender check (section 7) was withdrawn.
 4. KV server, client and admin flags, the certificate-based admin authorizer and
    `EPeerAuthMode` and the SQL flags: done.
 5. Context reload and CRL (section 6).
