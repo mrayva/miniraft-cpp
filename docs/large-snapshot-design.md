@@ -1430,6 +1430,9 @@ membership mode. That needs a 64 GiB synthetic image in
 - **Mutation checks:** acknowledging the highest received offset instead of the
   contiguous durable one; skipping the per-object digest; trusting a
   generation reference whose digest was not computed from the bytes.
+- **Random power-loss sequences:** `test_durable` with
+  `MINIRAFT_POWER_LOSS_FIRST_SEED=N MINIRAFT_POWER_LOSS_SEEDS=M` runs seeds
+  N to N+M-1. Seeds 101 to 1000 pass (2026-12-05).
 
 ## Open questions
 
