@@ -33,8 +33,13 @@ def main():
         ca.revoke(revoked_identity[0])
         ca.write_crl(root / "ca-crl.pem")
         other_ca.write_crl(root / "other-ca-crl.pem")
+        # The CA of the client-only listener; its certificates are no peers'.
+        client_ca = Authority(root, "client-ca")
+        app_identity = client_ca.issue("app", "DNS:app.example.com")
+        client_ca.write_crl(root / "client-ca-crl.pem")
         crl = root / "crl.pem"
-        crl.write_bytes((root / "ca-crl.pem").read_bytes() + (root / "other-ca-crl.pem").read_bytes())
+        crl.write_bytes((root / "ca-crl.pem").read_bytes() + (root / "other-ca-crl.pem").read_bytes() +
+                        (root / "client-ca-crl.pem").read_bytes())
 
         def flags(identity):
             return ["--tls-ca", str(ca.cert), "--tls-cert", str(identity[0]), "--tls-key", str(identity[1])]
@@ -47,6 +52,15 @@ def main():
             running, output = startup_output(binary, root, address, *extra)
             assert running, (address, tls, output)
             assert output.count("WARNING: listening on") == (1 if warned else 0), (address, tls, output)
+
+        # The client listener options go together and need a TLS server.
+        for bad in (["--client-listen", "127.0.0.1:1"], ["--client-tls-ca", str(ca.cert)],
+                    ["--client-listen", "nonsense", "--client-tls-ca", str(ca.cert), *flags(node_certs[1]),
+                     "--tls-cluster-id", CLUSTER],
+                    ["--client-listen", "127.0.0.1:1", "--client-tls-ca", str(ca.cert)]):
+            result = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1", *bad],
+                                    capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+            assert result.returncode == 1 and "client-" in result.stderr, (bad, result)
 
         # Misconfiguration fails at startup.
         for bad in (["--tls-cert", "x"], ["--tls-cert", "x", "--tls-key", "y", "--tls-ca", "z", "--tls-cluster-id", "a/b"],
@@ -64,6 +78,7 @@ def main():
         shutil.copy(node_certs[1][1], node1_key)
 
         ports = {n: free_port() for n in (1, 2, 3)}
+        client_ports = {n: free_port() for n in (1, 2, 3)}
         nodes = [arg for n in ports for arg in ("--node", f"127.0.0.1:{ports[n]}:{n}")]
         children = {}
         with (root / "output.log").open("w+") as log:
@@ -73,7 +88,8 @@ def main():
                         if n == 1 else flags(node_certs[n])
                     children[n] = subprocess.Popen(
                         [binary, "--server", "--id", str(n), *nodes, "--durable", *own,
-                         "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl)],
+                         "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl),
+                         "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert)],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
 
                 def client(n, script, identity=client_identity, tls=True, extra=()):
@@ -101,6 +117,19 @@ def main():
                 # plaintext: no service.
                 assert not has_row(client(1, "select * from t\n", tls=False).stdout)
                 assert not has_row(client(1, "select * from t\n", stranger).stdout)
+                # The client-only listener takes the client CA's certificates, and
+                # neither CA is accepted on the other's port.
+                def via_client_port(n, identity):
+                    command = [binary, "--client", "--node", f"127.0.0.1:{client_ports[n]}:{n}", *flags(identity)]
+                    return subprocess.run(command, input="select * from t\n", capture_output=True, text=True,
+                                          timeout=30, cwd=root, preexec_fn=no_core)
+                for n in ports:
+                    wait_for(lambda: has_row(via_client_port(n, app_identity).stdout), 20,
+                             f"node {n}'s client listener to answer")
+                for identity in (client_identity, node_certs[2]):
+                    assert not has_row(via_client_port(1, identity).stdout), identity
+                assert not has_row(client(1, "select * from t\n", app_identity).stdout), "client CA on the peer port"
+
                 # --tls-expect-node: node 1 serves node 1's certificate only.
                 right = client(1, "select * from t\n", client_identity, extra=["--tls-expect-node", "1",
                                                                               "--tls-cluster-id", CLUSTER])

@@ -100,7 +100,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-crl pem]]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-crl pem] [--client-listen ip:port --client-tls-ca pem]]" << "\n";
     exit(0);
 }
 
@@ -121,6 +121,7 @@ int main(int argc, char** argv)
     std::string snapshotStagingNamespace;
     std::optional<uint64_t> certificateMaxTermAge;
     TTlsOptions tlsOptions;
+    std::string clientListen, clientTlsCa;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
             server = true;
@@ -169,6 +170,12 @@ int main(int argc, char** argv)
                 return 1;
             }
             certificateMaxTermAge = terms;
+        } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca")) {
+            std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen : clientTlsCa;
+            if (i + 1 >= argc || !argv[i + 1][0] || !target.empty()) {
+                std::cerr << argv[i] << " requires one value\n"; return 1;
+            }
+            target = argv[++i];
         } else if (std::string tlsError; tlsOptions.Take(argc, argv, i, tlsError)) {
             if (!tlsError.empty()) { std::cerr << tlsError << "\n"; return 1; }
         } else if (!strcmp(argv[i], "--help")) {
@@ -184,6 +191,14 @@ int main(int argc, char** argv)
         std::cerr << problem << "\n"; return 1;
     }
     const bool tls = tlsOptions.Enabled();
+    if (clientListen.empty() != clientTlsCa.empty()) {
+        std::cerr << "--client-listen and --client-tls-ca go together\n"; return 1;
+    }
+    if (!clientListen.empty()) {
+        if (!server || !tls) { std::cerr << "--client-listen needs --server and TLS\n"; return 1; }
+        try { THost{clientListen + ":1"}; }
+        catch (const std::invalid_argument&) { std::cerr << "--client-listen requires ip:port\n"; return 1; }
+    }
     if (tls) tlsOptions.ReportCertificateExpiry();
     if (certificateMaxTermAge && !server) {
         std::cerr << "--compaction-certificate-max-term-age requires --server\n"; return 1;
@@ -230,7 +245,8 @@ int main(int argc, char** argv)
                 std::function<TSock(const NNet::TAddress&)> makeSocket,
                 std::function<TSock(TPoller::TSocket&&)> makeListener,
                 std::function<std::optional<uint32_t>(const TSock&)> resolver,
-                std::function<void()> reloadTls) -> int {
+                std::function<void()> reloadTls,
+                std::function<TSock(TPoller::TSocket&&)> makeClientListener) -> int {
             for (auto& host : hosts) {
                 if (!host) {
                     std::cerr << "Empty host\n"; return 1;
@@ -291,8 +307,16 @@ int main(int argc, char** argv)
     #endif
             socket.Bind();
             socket.Listen();
+            std::optional<TPoller::TSocket> clientSocket;
+            if (makeClientListener) {
+                const THost clientHost{clientListen + ":1"};
+                clientSocket.emplace(NNet::TAddress{clientHost.Address, clientHost.Port}, loop.Poller());
+                clientSocket->Bind();
+                clientSocket->Listen();
+            }
             TRaftServer server(loop.Poller(), makeListener(std::move(socket)), raft, rsm, nodes, timeSource,
                 {}, {}, {}, resolver, {}, {}, {}, tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
+            if (clientSocket) server.SetClientListener(makeClientListener(std::move(*clientSocket)));
             server.Serve();
             if (snapshotInterval) CompactLoop(loop.Poller(), server, rsm, snapshotInterval, savedSnapshot);
     #ifdef __linux__
@@ -318,10 +342,10 @@ int main(int argc, char** argv)
         if (!tls) {
             return serve.template operator()<TPoller::TSocket>(
                 [&](const NNet::TAddress& addr) { return TPoller::TSocket(addr, loop.Poller()); },
-                [](TPoller::TSocket&& listener) { return std::move(listener); }, {}, {});
+                [](TPoller::TSocket&& listener) { return std::move(listener); }, {}, {}, {});
         }
         using TTlsSocket = NNet::TRetirableSslSocket<TPoller::TSocket>;
-        std::shared_ptr<NNet::TSslContext> clientContext, serverContext;
+        std::shared_ptr<NNet::TSslContext> clientContext, serverContext, clientListenContext;
         try {
             const auto log = [](const char* message) { std::cerr << message << "\n"; };
             clientContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsClient(
@@ -330,6 +354,12 @@ int main(int argc, char** argv)
                 tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), tlsOptions.Ca.c_str(), log));
             tlsOptions.ApplyCrl(clientContext->Ctx);
             tlsOptions.ApplyCrl(serverContext->Ctx);
+            if (!clientListen.empty()) {
+                // Same certificate and key, a different CA for the clients.
+                clientListenContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsServer(
+                    tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), clientTlsCa.c_str(), log));
+                tlsOptions.ApplyCrl(clientListenContext->Ctx);
+            }
         } catch (const std::exception& error) {
             std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
         }
@@ -351,9 +381,21 @@ int main(int argc, char** argv)
                     tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), tlsOptions.Ca.c_str(), log);
                 tlsOptions.ApplyCrl(freshClient.Ctx);
                 tlsOptions.ApplyCrl(freshServer.Ctx);
+                std::optional<NNet::TSslContext> freshClientListen;
+                if (clientListenContext) {
+                    freshClientListen.emplace(NNet::TSslContext::MutualTlsServer(
+                        tlsOptions.Cert.c_str(), tlsOptions.Key.c_str(), clientTlsCa.c_str(), log));
+                    tlsOptions.ApplyCrl(freshClientListen->Ctx);
+                }
                 std::swap(clientContext->Ctx, freshClient.Ctx);
                 std::swap(serverContext->Ctx, freshServer.Ctx);
-            });
+                if (freshClientListen) std::swap(clientListenContext->Ctx, freshClientListen->Ctx);
+            },
+            clientListenContext
+                ? std::function<TTlsSocket(TPoller::TSocket&&)>([&](TPoller::TSocket&& listener) {
+                      return TTlsSocket(std::move(listener), *clientListenContext);
+                  })
+                : std::function<TTlsSocket(TPoller::TSocket&&)>());
     } else {
         NNet::TAddress addr{hosts[0].Address, hosts[0].Port};
         if (tls) {
