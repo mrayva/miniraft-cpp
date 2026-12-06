@@ -261,8 +261,12 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 4. KV server, client and admin flags, the certificate-based admin authorizer and
    `EPeerAuthMode` and the SQL flags: done.
 5. Context reload, expiry warning (also on a timer) and CRL: done for KV and SQL.
-6. Done: the operational sequence update in the capability matrix. Not done: a
-   run of the combined simulation harness over TLS.
+6. Done: the operational sequence update in the capability matrix, and
+   `test_kv_mutual_tls_join`: a fourth node, added with `kv --admin add` and an
+   administrator certificate, installs a snapshot from the compacted voters over
+   TLS peer connections and settles into the four-voter configuration. The
+   in-process simulation (`test_simulation`) does not use sockets, so it has no
+   TLS variant.
 7. Done: `--tls-expect-node`, the client-facing listener and `--peers-only-main-port`.
 
 ## Open questions
