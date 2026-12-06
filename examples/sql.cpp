@@ -16,10 +16,11 @@
 #include "sql_rsm.h"
 
 template<typename TPoller, typename TSocket>
-NNet::TFuture<void> Client(TPoller& poller, TSocket socket) {
+NNet::TFuture<void> Client(TPoller& poller, TSocket socket, std::function<void(TSocket&)> verifyServer = {}) {
     using TFileHandle = typename TPoller::TFileHandle;
     TFileHandle input{0, poller}; // stdin
     co_await socket.Connect(NNet::TClock::now() + std::chrono::seconds(5));
+    if (verifyServer) verifyServer(socket);
     std::cout << "Connected\n";
 
     NNet::TLine line;
@@ -366,8 +367,14 @@ int main(int argc, char** argv)
             } catch (const std::exception& error) {
                 std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
             }
-            auto h = Client(loop.Poller(), TTlsSocket(TPoller::TSocket(addr, loop.Poller()), *context));
+            auto h = Client<TPoller, TTlsSocket>(loop.Poller(),
+                TTlsSocket(TPoller::TSocket(addr, loop.Poller()), *context),
+                [&](TTlsSocket& connected) {
+                    tlsOptions.VerifyServerNode(connected.GetPeerCertificate().get(), tlsPolicy);
+                });
             while (!h.done()) loop.Step();
+            try { h.await_resume(); }
+            catch (const std::exception& error) { std::cerr << "TLS client: " << error.what() << "\n"; return 1; }
             return 0;
         }
         NNet::TSocket socket(std::move(addr), loop.Poller());

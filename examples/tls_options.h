@@ -39,10 +39,14 @@ struct TTlsOptions {
     // warn early; an expired certificate is always reported).
     int ExpiryWarnDays = 7;
     bool ExpiryWarnDaysGiven = false;
+    // For a client: the node it dials. The server's certificate must name that
+    // node (with --tls-cluster-id, or --tls-identity cn), so a certificate the
+    // CA issued to another node is not accepted as this server.
+    uint32_t ExpectNode = 0;
 
     bool Enabled() const {
         return !Cert.empty() || !Key.empty() || !Ca.empty() || !ClusterId.empty() || !Identity.empty() ||
-            !Crl.empty() || ExpiryWarnDaysGiven;
+            !Crl.empty() || ExpiryWarnDaysGiven || ExpectNode;
     }
 
     // If argv[i] is a --tls-* option, takes its value (advancing i) and returns
@@ -57,6 +61,14 @@ struct TTlsOptions {
             if (code != std::errc{} || end != value.data() + value.size() || ExpiryWarnDays < 0)
                 error = flag + " requires a number of days (0 turns the early warning off)";
             ExpiryWarnDaysGiven = true;
+            return true;
+        }
+        if (flag == "--tls-expect-node") {
+            if (i + 1 >= argc || !argv[i + 1][0]) { error = flag + " requires a node ID"; return true; }
+            if (ExpectNode) { error = flag + " given twice"; return true; }
+            const auto id = NPeerIdentity::ParseNodeId(argv[++i]);
+            if (!id) error = flag + " requires a positive node ID";
+            else ExpectNode = *id;
             return true;
         }
         std::string* target = flag == "--tls-cert" ? &Cert : flag == "--tls-key" ? &Key
@@ -95,14 +107,27 @@ struct TTlsOptions {
             "(docs/peer-authentication-design.md).\n";
     }
 
-    // Returns the problem with these options, or an empty string. For a server it
-    // also fills policy, the way peers' certificates become node IDs.
+    // Throws unless the server's certificate names the node this client expects.
+    // Does nothing without --tls-expect-node. `policy` is the one Validate filled.
+    void VerifyServerNode(const X509* certificate, const NPeerIdentity::TPolicy& policy) const {
+        if (!ExpectNode) return;
+        const auto id = certificate ? NPeerIdentity::ResolveNodeIdFromCertificate(certificate, policy)
+                                    : std::nullopt;
+        if (!id) throw std::runtime_error("The server's certificate does not name a node of this cluster");
+        if (*id != ExpectNode)
+            throw std::runtime_error("The server's certificate names node " + std::to_string(*id) +
+                ", not node " + std::to_string(ExpectNode));
+    }
+
+    // Returns the problem with these options, or an empty string. For a server, or a client
+    // with --tls-expect-node, it also fills policy, the way certificates become node IDs.
     std::string Validate(bool server, NPeerIdentity::TPolicy& policy) const {
         if (!Enabled()) return {};
         if (Cert.empty() || Key.empty() || Ca.empty()) return "TLS requires --tls-cert, --tls-key and --tls-ca";
-        if (!server)
+        if (server && ExpectNode) return "--tls-expect-node applies to clients only";
+        if (!server && !ExpectNode)
             return ClusterId.empty() && Identity.empty() ? std::string()
-                : "--tls-cluster-id and --tls-identity apply to --server only";
+                : "--tls-cluster-id and --tls-identity on a client need --tls-expect-node";
         if (!Identity.empty() && Identity != "san" && Identity != "cn") return "--tls-identity must be san or cn";
         policy.Source = Identity == "cn" ? NPeerIdentity::ESource::CommonName : NPeerIdentity::ESource::SanUri;
         policy.ClusterId = ClusterId;

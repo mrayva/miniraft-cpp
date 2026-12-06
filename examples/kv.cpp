@@ -93,12 +93,14 @@ template<typename TPoller, typename TSocket>
 NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
         NNet::TAddress address, uint32_t flags,
         std::shared_ptr<TIdempotentClientSession> idempotentClient,
-        std::function<std::unique_ptr<TSocket>()> makeSocket) {
+        std::function<std::unique_ptr<TSocket>()> makeSocket,
+        std::function<void(TSocket&)> verifyServer = {}) {
     using TFileHandle = typename TPoller::TFileHandle;
     TFileHandle input{0, poller}; // stdin
     bool socketConnected = false;
     try {
         co_await socket->Connect(NNet::TClock::now() + std::chrono::seconds(2));
+        if (verifyServer) verifyServer(*socket);
         socketConnected = true;
         std::cout << "Connected\n";
     } catch (const std::exception& error) {
@@ -256,6 +258,7 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                 if (!socketConnected) {
                     socket = makeSocket();
                     co_await socket->Connect(NNet::TClock::now() + std::chrono::seconds(2));
+                    if (verifyServer) verifyServer(*socket);
                     socketConnected = true;
                 }
                 co_await TMessageWriter(*socket).Write(std::move(req));
@@ -645,7 +648,10 @@ struct TReply { uint64_t Index = 0; uint32_t Error = 0; std::string Text; };
 // --tls-ca, --tls-cert and --tls-key: mutual TLS with the cluster's CA. The
 // server's certificate is checked against that CA only, not for which node it
 // names, so the CA is the root of trust for who receives admin requests.
-struct TTls { std::string Ca, Cert, Key; bool Enabled() const { return !Ca.empty(); } };
+struct TTls {
+    std::string Ca, Cert, Key, ClusterId, Identity, ExpectNode;
+    bool Enabled() const { return !Ca.empty(); }
+};
 TTls Tls;
 
 TReply Exchange(const std::string& server, uint32_t flags, const std::string& data, uint32_t cookie) {
@@ -678,6 +684,18 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
         ssl.reset(SSL_new(context.get()));
         if (!ssl || SSL_set_fd(ssl.get(), fd) != 1 || SSL_connect(ssl.get()) != 1)
             throw std::runtime_error("TLS handshake failed");
+        if (!Tls.ExpectNode.empty()) {
+            TTlsOptions expect;
+            expect.ExpectNode = *NPeerIdentity::ParseNodeId(Tls.ExpectNode);
+            NPeerIdentity::TPolicy policy;
+            policy.Source = Tls.Identity == "cn" ? NPeerIdentity::ESource::CommonName
+                : NPeerIdentity::ESource::SanUri;
+            policy.ClusterId = Tls.ClusterId;
+            NPeerIdentity::ValidatePolicy(policy);
+            std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(ssl.get()),
+                &X509_free);
+            expect.VerifyServerNode(certificate.get(), policy);
+        }
     }
     std::string frame(16, '\0');
     const uint32_t header[4] = {uint32_t(EMessageType::COMMAND_REQUEST), uint32_t(16 + data.size()), flags, cookie};
@@ -737,7 +755,9 @@ int Run(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view option(argv[i]);
         std::string* target = option == "--tls-ca" ? &Tls.Ca : option == "--tls-cert" ? &Tls.Cert
-            : option == "--tls-key" ? &Tls.Key : nullptr;
+            : option == "--tls-key" ? &Tls.Key : option == "--tls-cluster-id" ? &Tls.ClusterId
+            : option == "--tls-identity" ? &Tls.Identity : option == "--tls-expect-node" ? &Tls.ExpectNode
+            : nullptr;
         if (!target) { kept.push_back(argv[i]); continue; }
         if (i + 1 >= argc || !argv[i + 1][0] || !target->empty()) {
             std::cerr << option << " requires one path\n"; return 2;
@@ -747,11 +767,27 @@ int Run(int argc, char** argv) {
     if (!Tls.Ca.empty() != !Tls.Cert.empty() || !Tls.Ca.empty() != !Tls.Key.empty()) {
         std::cerr << "TLS requires --tls-ca, --tls-cert and --tls-key\n"; return 2;
     }
+    if (!Tls.ExpectNode.empty() && (!Tls.Enabled() || !NPeerIdentity::ParseNodeId(Tls.ExpectNode))) {
+        std::cerr << "--tls-expect-node takes a positive node ID and needs TLS\n"; return 2;
+    }
+    if (Tls.ExpectNode.empty() && (!Tls.ClusterId.empty() || !Tls.Identity.empty())) {
+        std::cerr << "--tls-cluster-id and --tls-identity need --tls-expect-node\n"; return 2;
+    }
+    if (!Tls.Identity.empty() && Tls.Identity != "san" && Tls.Identity != "cn") {
+        std::cerr << "--tls-identity must be san or cn\n"; return 2;
+    }
+    if (!Tls.ExpectNode.empty()) {
+        NPeerIdentity::TPolicy policy;
+        policy.Source = Tls.Identity == "cn" ? NPeerIdentity::ESource::CommonName : NPeerIdentity::ESource::SanUri;
+        policy.ClusterId = Tls.ClusterId;
+        try { NPeerIdentity::ValidatePolicy(policy); }
+        catch (const std::invalid_argument& error) { std::cerr << error.what() << " (--tls-cluster-id)\n"; return 2; }
+    }
     argc = int(kept.size());
     argv = kept.data();
     if (argc < 4) {
         std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force] "
-                     "[--tls-ca pem --tls-cert pem --tls-key pem]\n";
+                     "[--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]]]\n";
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
@@ -1116,10 +1152,14 @@ int main(int argc, char** argv) {
         if (tlsCert.empty() || tlsKey.empty() || tlsCa.empty()) {
             std::cerr << "TLS requires --tls-cert, --tls-key and --tls-ca\n"; return 1;
         }
+        if (server && tlsOptions.ExpectNode) {
+            std::cerr << "--tls-expect-node applies to clients only\n"; return 1;
+        }
         if (!server) {
-            if (!tlsClusterId.empty() || !tlsIdentity.empty() || !membershipAdminCertNames.empty()) {
-                std::cerr << "--tls-cluster-id, --tls-identity and --membership-admin-cert-name "
-                    "apply to --server only\n";
+            if (!membershipAdminCertNames.empty() ||
+                    (!tlsOptions.ExpectNode && (!tlsClusterId.empty() || !tlsIdentity.empty()))) {
+                std::cerr << "--membership-admin-cert-name applies to --server only, and --tls-cluster-id and "
+                    "--tls-identity to --server or --tls-expect-node\n";
                 return 1;
             }
             if (idempotent) { std::cerr << "--idempotent does not support TLS yet\n"; return 1; }
@@ -1133,7 +1173,7 @@ int main(int argc, char** argv) {
         if (tlsPolicy.Source == NPeerIdentity::ESource::CommonName && !tlsClusterId.empty()) {
             std::cerr << "--tls-cluster-id applies to --tls-identity san only\n"; return 1;
         }
-        if (server) {
+        if (server || tlsOptions.ExpectNode) {
             try { NPeerIdentity::ValidatePolicy(tlsPolicy); }
             catch (const std::invalid_argument& error) {
                 std::cerr << error.what() << " (--tls-cluster-id)\n"; return 1;
@@ -1408,8 +1448,13 @@ int main(int argc, char** argv) {
             auto makeSocket = [addr, context, &loop]() {
                 return std::make_unique<TTlsSocket>(TPoller::TSocket(addr, loop.Poller()), *context);
             };
-            auto h = Client<TPoller, TTlsSocket>(loop.Poller(), makeSocket(), addr, flags, nullptr, makeSocket);
+            auto h = Client<TPoller, TTlsSocket>(loop.Poller(), makeSocket(), addr, flags, nullptr, makeSocket,
+                [&](TTlsSocket& connected) {
+                    tlsOptions.VerifyServerNode(connected.GetPeerCertificate().get(), tlsPolicy);
+                });
             while (!h.done()) loop.Step();
+            try { h.await_resume(); }
+            catch (const std::exception& error) { std::cerr << "TLS client: " << error.what() << "\n"; return 1; }
             return 0;
         }
         auto makePlainSocket = [addr, &loop]() { return std::make_unique<TPoller::TSocket>(addr, loop.Poller()); };

@@ -363,6 +363,43 @@ def main():
                                      capture_output=True, text=True, timeout=10, preexec_fn=no_core)
                 assert bad.returncode == 1 and "requires --tls-cert" in bad.stderr, bad
 
+                def admin_status(port_node, expected):
+                    return subprocess.run([binary, "--admin", f"127.0.0.1:{ports[port_node]}", "status",
+                                           *tls_flags(client_identity), "--tls-expect-node", expected,
+                                           "--tls-cluster-id", CLUSTER],
+                                          capture_output=True, text=True, timeout=60, cwd=root, preexec_fn=no_core)
+
+                # --tls-expect-node: the server's certificate must name the node dialed.
+                # Node 1 serves node 1's certificate, so expecting 1 works and expecting
+                # 2 (a certificate the CA issued to another node) is refused.
+                expect = ["--tls-cluster-id", CLUSTER]
+                right = subprocess.run(
+                    [binary, "--client", "--id", "1", "--node", f"127.0.0.1:{ports[1]}:1",
+                     *tls_flags(client_identity), "--tls-expect-node", "1", *expect],
+                    input="get shade\n", capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
+                assert "blue" in right.stdout, right
+                wrong = subprocess.run(
+                    [binary, "--client", "--id", "1", "--node", f"127.0.0.1:{ports[1]}:1",
+                     *tls_flags(client_identity), "--tls-expect-node", "2", *expect],
+                    input="get shade\n", capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
+                assert wrong.returncode == 1 and "names node 1, not node 2" in wrong.stderr and \
+                    "blue" not in wrong.stdout, wrong
+                other_cluster = subprocess.run(
+                    [binary, "--client", "--id", "1", "--node", f"127.0.0.1:{ports[1]}:1",
+                     *tls_flags(client_identity), "--tls-expect-node", "1", "--tls-cluster-id", "elsewhere"],
+                    input="get shade\n", capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
+                assert other_cluster.returncode == 1 and "does not name a node" in other_cluster.stderr, other_cluster
+                for bad_args in (["--tls-expect-node", "1"], ["--tls-expect-node", "0", *expect],
+                                 ["--tls-cluster-id", CLUSTER]):
+                    result = subprocess.run([binary, "--client", "--id", "1", "--node", "127.0.0.1:1:1",
+                                             *tls_flags(client_identity), *bad_args],
+                                            capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+                    assert result.returncode == 1, (bad_args, result)
+                # Same for kv --admin.
+                assert admin_status(1, "1").returncode == 0
+                mismatch = admin_status(1, "3")
+                assert mismatch.returncode != 0 and "names node 1, not node 3" in mismatch.stderr, mismatch
+
                 # kv --admin over TLS: only a certificate named as an
                 # administrator may change membership; status stays open to any
                 # client of the cluster.

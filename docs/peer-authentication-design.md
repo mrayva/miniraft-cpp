@@ -279,3 +279,11 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 - Whether to authenticate by certificate public-key pin in the replicated
   membership target instead of a CA. This would remove the CA from the trust
   base, but it needs a new control-entry field and a format bump.
+
+## Server identity check in clients (done)
+
+`--tls-expect-node <id>` on `kv --client`, `kv --admin` and `sql --client` resolves the
+server certificate with the same policy as peers (`--tls-cluster-id`, or
+`--tls-identity cn`) and refuses a mismatch. Without it clients still check only the CA.
+`kv --client` repeats the check on every reconnect. Covered in `test_kv_mutual_tls` and
+`test_sql_mutual_tls`.

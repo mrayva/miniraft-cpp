@@ -76,9 +76,9 @@ def main():
                          "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl)],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
 
-                def client(n, script, identity=client_identity, tls=True):
+                def client(n, script, identity=client_identity, tls=True, extra=()):
                     command = [binary, "--client", "--node", f"127.0.0.1:{ports[n]}:{n}"]
-                    return subprocess.run(command + (flags(identity) if tls else []), input=script,
+                    return subprocess.run(command + (flags(identity) if tls else []) + list(extra), input=script,
                                           capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
 
                 def created():
@@ -101,6 +101,14 @@ def main():
                 # plaintext: no service.
                 assert not has_row(client(1, "select * from t\n", tls=False).stdout)
                 assert not has_row(client(1, "select * from t\n", stranger).stdout)
+                # --tls-expect-node: node 1 serves node 1's certificate only.
+                right = client(1, "select * from t\n", client_identity, extra=["--tls-expect-node", "1",
+                                                                              "--tls-cluster-id", CLUSTER])
+                assert has_row(right.stdout), right
+                wrong = client(1, "select * from t\n", client_identity, extra=["--tls-expect-node", "2",
+                                                                              "--tls-cluster-id", CLUSTER])
+                assert wrong.returncode == 1 and "names node 1, not node 2" in wrong.stderr and \
+                    not has_row(wrong.stdout), wrong
                 # A revoked certificate gets nothing, on any node; the same client
                 # with a valid certificate does.
                 for n in ports:
