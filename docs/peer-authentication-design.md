@@ -237,8 +237,7 @@ table: `Nodes.contains(Src)` in `ValidateRpc` is that check.
 
 ## Slices
 
-1. Done: the `EForwarded` bypass (gap 4). Still to do: correct the stale text in
-   the 2026-11-17 review.
+1. Done: the `EForwarded` bypass (gap 4) and the stale text in the 2026-11-17 review.
 2. Done: the resolver in the library with the policy and its unit tests.
 3. Done: peer-only classification of forwarding messages (section 3). The snapshot-sender check (section 7) was withdrawn.
 4. KV server, client and admin flags, the certificate-based admin authorizer and
