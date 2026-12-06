@@ -1372,6 +1372,107 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     assert_true(missingCertificateRejected);
     assert_true(identityResolutions.load(std::memory_order_relaxed) == 2);
 }
+
+// Forwarding is a peer protocol: with a resolver, only a connection that
+// authenticated as a configured peer may use it.
+void test_server_accepts_forwarded_requests_only_from_configured_peers(void**) {
+    using namespace std::chrono_literals;
+    using TTlsSocket = NNet::TRetirableSslSocket<NNet::TSocket>;
+
+    const auto tempDir = std::filesystem::temp_directory_path() /
+        ("miniraft-forwarded-mtls-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert_true(std::filesystem::create_directory(tempDir));
+    struct TDirectoryCleanup {
+        std::filesystem::path Path;
+        ~TDirectoryCleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(Path, ignored);
+        }
+    } cleanup{tempDir};
+    const auto certFile = (tempDir / "identity.pem").string();
+    const auto keyFile = (tempDir / "identity.key").string();
+    {
+        std::ofstream cert(certFile, std::ios::binary);
+        std::ofstream key(keyFile, std::ios::binary);
+        assert_true(cert.good() && key.good());
+        cert << testMutualAuthCert;
+        key << testMutualAuthKey;
+        assert_true(cert.good() && key.good());
+    }
+    auto clientContext = std::make_shared<NNet::TSslContext>(
+        NNet::TSslContext::MutualTlsClient(certFile.c_str(), certFile.c_str(), keyFile.c_str()));
+    auto serverContext = std::make_shared<NNet::TSslContext>(
+        NNet::TSslContext::MutualTlsServer(certFile.c_str(), keyFile.c_str(), certFile.c_str()));
+
+    // The test certificate's Common Name is "2". `configuredPeer` is the one
+    // peer the server knows; `resolvesTo` is what its resolver makes of the
+    // connection. Returns whether the server answered a forwarded read.
+    const auto forwardedAnswered = [&](uint32_t configuredPeer, std::optional<uint32_t> resolvesTo) {
+        NNet::TLoop<NNet::TPoll> loop;
+        loop.Poller().SetMaxDuration(1ms);
+        auto timeSource = std::make_shared<TTimeSource>();
+        NNet::TSocket rawListener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+        rawListener.Bind();
+        rawListener.Listen();
+        sockaddr_in bound{};
+        socklen_t boundSize = sizeof(bound);
+        assert_int_equal(::getsockname(rawListener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+        const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
+
+        // A real node, so that the server counts it as a configured peer. It
+        // points at a port nobody listens on and never connects.
+        auto peer = std::make_shared<TNode<TTlsSocket>>(
+            [&](const NNet::TAddress& peerAddress) {
+                return TTlsSocket(NNet::TSocket(peerAddress, loop.Poller()), *clientContext);
+            },
+            "configured-peer", NNet::TAddress{"127.0.0.1", 1}, timeSource);
+        TNodeDict peers{{configuredPeer, peer}};
+        auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, peers);
+        auto resolver = [resolvesTo](const TTlsSocket&) { return resolvesTo; };
+        TRaftServer<TTlsSocket> server(loop.Poller(), TTlsSocket(std::move(rawListener), *serverContext),
+            raft, std::make_shared<TDummyRsm>(), peers, timeSource,
+            TRequestProcessor::TAdmissionLimits{}, TOutboundQueueLimits{},
+            TInboundMessageBudgetLimits{}, resolver);
+        server.Serve();
+
+        TTlsSocket client(NNet::TSocket(address, loop.Poller()), *clientContext);
+        bool answered = false;
+        auto exchange = [&]() -> NNet::TFuture<void> {
+            try {
+                co_await client.Connect(NNet::TClock::now() + 3s);
+                auto request = NewHoldedMessage<TForwardedCommandRequest>(
+                    sizeof(TForwardedCommandRequest) + sizeof(int64_t));  // The dummy RSM reads an int64.
+                request->ForwardCookie = (uint64_t{1} << 32) + 1;
+                request->Flags = TCommandRequest::EForwarded | TCommandRequest::EStale;
+                request->ClientCookie = 1;
+                co_await TMessageWriter(client).Write(std::move(request));
+                auto reply = co_await TMessageReader(client).Read();
+                answered = reply && reply->Type == uint32_t(EMessageType::FORWARDED_COMMAND_RESPONSE);
+            } catch (const std::exception&) {
+                answered = false;
+            }
+        };
+        auto task = exchange();
+        const auto deadline = NNet::TClock::now() + 3s;
+        while (!task.done() && NNet::TClock::now() < deadline) loop.Step();
+        const bool finished = task.done();
+        client.Close();
+        bool stopped = false;
+        StopServerAndMark(server, stopped);
+        const auto stopDeadline = NNet::TClock::now() + 3s;
+        while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
+        assert_true(stopped);
+        return finished && answered;
+    };
+
+    // Authenticated as peer 2, and 2 is configured: the server answers.
+    assert_true(forwardedAnswered(2, 2u));
+    // Authenticated as peer 2, but only peer 3 is configured.
+    assert_false(forwardedAnswered(3, 2u));
+    // The resolver does not recognize the connection at all.
+    assert_false(forwardedAnswered(2, std::nullopt));
+}
 #endif
 
 // Replies for one client can all come due in a single tick, before the poller
@@ -2610,6 +2711,7 @@ int main() {
         cmocka_unit_test(test_server_poller_progresses_while_worker_callback_is_blocked),
         cmocka_unit_test(test_serialized_raft_task_keeps_poller_timers_running),
         cmocka_unit_test(test_server_binds_peer_rpc_source_to_authenticated_identity),
+        cmocka_unit_test(test_server_accepts_forwarded_requests_only_from_configured_peers),
         cmocka_unit_test(test_server_transitions_membership_and_installs_joint_snapshot_over_socket_transport),
         cmocka_unit_test(test_serving_server_retires_demoted_joint_voter_reader),
 #endif

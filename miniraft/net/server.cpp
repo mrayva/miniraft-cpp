@@ -115,6 +115,28 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                 // connection can claim that, and the authorizer judges it.
                 const bool trustedPeer = ResolvePeerIdentity && authenticatedPeerId &&
                     PeerNodes.contains(*authenticatedPeerId);
+                const auto messageKind = EMessageType(mes->Type);
+                const bool forwardedKind =
+                    messageKind == EMessageType::FORWARDED_COMMAND_REQUEST ||
+                    messageKind == EMessageType::FORWARDED_COMMAND_RESPONSE ||
+                    messageKind == EMessageType::SESSION_FORWARDED_COMMAND_REQUEST ||
+                    messageKind == EMessageType::SESSION_FORWARDED_COMMAND_RESPONSE;
+                // Forwarding is a peer protocol. With a resolver, only a
+                // configured peer may use it.
+                if (ResolvePeerIdentity && forwardedKind && !trustedPeer)
+                    throw TMessageError("Forwarded message from a connection that is not a configured peer");
+                // The envelopes carry the command flags, so a membership
+                // request in one needs the same authorization as a direct one.
+                if (forwardedKind && !trustedPeer) {
+                    uint32_t forwardedFlags = 0;
+                    if (auto maybe = mes.template Maybe<TForwardedCommandRequest>())
+                        forwardedFlags = maybe.Cast()->Flags;
+                    else if (auto maybe = mes.template Maybe<TSessionForwardedCommandRequest>())
+                        forwardedFlags = maybe.Cast()->Flags;
+                    if ((forwardedFlags & TCommandRequest::EMembership) &&
+                            !(MembershipAdminAuthorizer && client->SocketSatisfies(MembershipAdminAuthorizer)))
+                        throw TMessageError("Forwarded membership request from an unauthorized connection");
+                }
                 auto job = [this, request = std::move(mes), client, jobs,
                         now, processTick = std::move(processTick), trustedPeer]() mutable {
                     if (jobs->Failed) return false;

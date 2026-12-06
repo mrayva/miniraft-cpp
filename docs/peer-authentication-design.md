@@ -1,6 +1,7 @@
 # Peer authentication design
 
-Status: proposed (2026-12-05). Only the `EForwarded` fix (gap 4) is implemented.
+Status: proposed (2026-12-05). Implemented so far: the `EForwarded` fix (gap 4) and the
+peer-only classification of forwarding messages (part of section 3).
 
 ## What exists
 
@@ -33,7 +34,7 @@ when this lands.
    library, so every embedder rewrites the OpenSSL name parsing.
 2. **Opt-in and silent.** Forgetting the resolver gives the legacy trust model
    with no warning.
-3. **Messages without `Src` are not tied to an identity.** The check applies to
+3. **Messages without `Src` are not tied to an identity (forwarding fixed, 2026-12-05).** The check applies to
    `TMessageEx` only. `TForwardedCommandRequest`,
    `TSessionForwardedCommandRequest`, their responses, and `TCommandRequest`
    carry no `Src`, so a connection authenticated as *anyone* the CA signed can
@@ -111,9 +112,10 @@ The check lives in `InboundConnection` next to the existing `Src` check, using
 A membership `TCommandRequest` with `EForwarded` skips the admin authorizer only
 when its inbound connection resolved to an ID in the peer dictionary. Without a
 resolver nothing qualifies, so the authorizer judges forwarded requests too and
-must allow peer addresses. Other forwarded message types (`TForwardedCommandRequest`
-and the session-forwarded pair) still need the peer-only classification in
-section 3.
+must allow peer addresses. The extended forwarding envelopes
+(`TForwardedCommandRequest` and the session-forwarded pair) carry the same flags
+and went straight to the request processor, so a client could reach the leader's
+membership path through them too. They now need the same authorization.
 
 ### 5. KV and SQL flags
 
