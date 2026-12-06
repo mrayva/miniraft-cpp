@@ -1432,7 +1432,7 @@ membership mode. That needs a 64 GiB synthetic image in
   generation reference whose digest was not computed from the bytes.
 - **Random power-loss sequences:** `test_durable` with
   `MINIRAFT_POWER_LOSS_FIRST_SEED=N MINIRAFT_POWER_LOSS_SEEDS=M` runs seeds
-  N to N+M-1. Seeds 101 to 1500 pass (2026-12-05).
+  N to N+M-1. Seeds 101 to 2500 pass (2026-12-05).
 
 ## Open questions
 
