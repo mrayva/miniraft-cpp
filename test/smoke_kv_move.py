@@ -3,7 +3,8 @@
 Node 3 is restarted on another port (its own configuration lists the new one).
 Nodes 1 and 2 still dial the old address until the committed membership target
 carries the new one; then they reach node 3 and it catches up. With a second
-argument "tls" the cluster runs over mutual TLS (needs openssl)."""
+argument "tls" the cluster runs over mutual TLS (needs openssl). With "leader" the
+node that moves is the current leader, found from its log."""
 import pathlib
 import shutil
 import socket
@@ -18,7 +19,8 @@ from smoke_kv_tls import Authority, CLUSTER, call, free_port, no_core, tls_clien
 
 def main():
     binary = str(pathlib.Path(sys.argv[1]).resolve())
-    use_tls = len(sys.argv) > 2 and sys.argv[2] == "tls"
+    use_tls = "tls" in sys.argv[2:]
+    move_leader = "leader" in sys.argv[2:]
     if use_tls and not shutil.which("openssl"):
         print("skipped: no openssl command")
         return
@@ -37,13 +39,15 @@ def main():
                     "--tls-cluster-id", CLUSTER, "--membership-admin-cert-name", "ops"] if use_tls else \
                 ["--membership-admin-from", "127.0.0.1"]
 
-        def start(n, third_port):
-            node_ports = {**ports, 3: third_port}
+        moved = 3
+
+        def start(n, moved_port):
+            node_ports = {**ports, moved: moved_port}
             directory = root / f"node{n}"
             directory.mkdir(exist_ok=True)
             logs[n] = (directory / "output.log").open("a+")
             children[n] = subprocess.Popen(
-                [binary, "--server", "--id", str(n), "--durable", "--membership-admin", *tls_flags(n),
+                ["stdbuf", "-oL", binary, "--server", "--id", str(n), "--durable", "--membership-admin", *tls_flags(n),
                  *[a for m in (1, 2, 3) for a in ("--node", f"127.0.0.1:{node_ports[m]}:{m}")]],
                 cwd=directory, stdout=logs[n], stderr=logs[n], preexec_fn=no_core)
 
@@ -67,35 +71,55 @@ def main():
             for n in (1, 2, 3):
                 start(n, ports[3])
             wait_for(lambda: put(1, b"before", b"one", 1), 40, "a committed write")
-            wait_for(lambda: get(ports[3], b"before") == b"one", 30, "node 3 to replicate")
+            wait_for(lambda: get(ports[moved], b"before") == b"one", 30, "node 3 to replicate")
+            if move_leader:
+                def leader():
+                    best = (0, 0)
+                    for n in (1, 2, 3):
+                        for line in (root / f"node{n}" / "output.log").read_text().splitlines():
+                            if line.startswith("Leader, Term: "):
+                                best = max(best, (int(line.split("Term: ")[1].split(",")[0]), n))
+                    return best if best[1] else None
+                old_term, moved = wait_for(leader, 30, "a leader in the logs")
+            survivors = [n for n in (1, 2, 3) if n != moved]
+            via, restarted = survivors
 
-            # Node 3 restarts on a new port. Nodes 1 and 2 know only the old one.
-            children[3].send_signal(signal.SIGTERM)
-            children[3].wait(timeout=10)
-            start(3, new_port)
-            wait_for(lambda: put(1, b"after", b"two", 2), 40, "a write while node 3 is unreachable")
+            # The moved node restarts on a new port. The others know only the old one.
+            children[moved].send_signal(signal.SIGTERM)
+            children[moved].wait(timeout=10)
+            start(moved, new_port)
+            wait_for(lambda: put(via, b"after", b"two", 2), 40, "a write while the moved node is unreachable")
             assert refuses(lambda: get(new_port, b"after") == b"two"), "node 3 got the write without being moved"
 
             tls_args = ["--tls-ca", str(ca.cert), "--tls-cert", str(admin_identity[0]),
                         "--tls-key", str(admin_identity[1])] if use_tls else []
-            moved = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", "move", "3",
+            move_result = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", str(moved),
                                     f"127.0.0.1:{new_port}", *tls_args],
                                    capture_output=True, text=True, timeout=120, cwd=root, preexec_fn=no_core)
-            assert moved.returncode == 0 and "accepted target 1 2 3" in moved.stdout, moved
+            assert move_result.returncode == 0 and "accepted target 1 2 3" in move_result.stdout, move_result
             wait_for(lambda: get(new_port, b"after") == b"two", 60, "node 3 to catch up at its new address")
+            if move_leader:
+                # The old leader went down, so another node leads in a later term.
+                def new_leader():
+                    terms = [int(line.split("Term: ")[1].split(",")[0])
+                             for n in survivors
+                             for line in (root / f"node{n}" / "output.log").read_text().splitlines()
+                             if line.startswith("Leader, Term: ")]
+                    return bool(terms) and max(terms) > old_term
+                wait_for(new_leader, 30, "a new leader after the old one moved")
             # And it keeps following: a write after the move reaches it.
-            wait_for(lambda: put(2, b"later", b"three", 3), 30, "a write after the move")
+            wait_for(lambda: put(via, b"later", b"three", 3), 30, "a write after the move")
             wait_for(lambda: get(new_port, b"later") == b"three", 30, "node 3 to get the later write")
-            assert "peer 3 moved to" in (root / "node1" / "output.log").read_text()
+            assert f"peer {moved} moved to" in (root / f"node{via}" / "output.log").read_text()
             # A restarted node applies the saved target to its own configuration.
-            children[2].send_signal(signal.SIGTERM)
-            children[2].wait(timeout=10)
-            start(2, ports[3])  # Its configuration still names node 3's old port.
-            wait_for(lambda: put(1, b"final", b"four", 4), 40, "a write after node 2 restarted")
-            wait_for(lambda: get(new_port, b"final") == b"four", 60, "node 3 to follow through the restarted node")
-            assert "peer 3 moved to" in (root / "node2" / "output.log").read_text()
+            children[restarted].send_signal(signal.SIGTERM)
+            children[restarted].wait(timeout=10)
+            start(restarted, ports[moved])  # Its configuration still names the old port.
+            wait_for(lambda: put(via, b"final", b"four", 4), 40, "a write after a node restarted")
+            wait_for(lambda: get(new_port, b"final") == b"four", 60, "the moved node to follow through the restart")
+            assert f"peer {moved} moved to" in (root / f"node{restarted}" / "output.log").read_text()
             # Moving a node that is not a voter is refused.
-            refused = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[1]}", "move", "9",
+            refused = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", "9",
                                       "127.0.0.1:1", *tls_args],
                                      capture_output=True, text=True, timeout=60, cwd=root, preexec_fn=no_core)
             assert refused.returncode == 1 and "current voter" in refused.stderr, refused
@@ -107,7 +131,7 @@ def main():
                     child.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     child.kill()
-    print("kv move" + (" over mutual TLS" if use_tls else "") + ": ok")
+    print("kv move" + (" of the leader" if move_leader else "") + (" over mutual TLS" if use_tls else "") + ": ok")
 
 
 def refuses(action):

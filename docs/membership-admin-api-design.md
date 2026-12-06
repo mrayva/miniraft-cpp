@@ -280,7 +280,7 @@ Limits:
   the saved committed target and moves too.
 - The admin client moves voters only (the status report lists voters), though the
   replicas handle any known peer, learners included.
-- Moving the leader works, and loses leadership as any restart does.
+- Moving the leader works: it restarts, another node wins a later term, and the old leader rejoins at its new address (`test_kv_move_leader`, `test_kv_move_leader_mutual_tls`).
 
 Tests: `test_kv_move` and `test_kv_move_mutual_tls` start three nodes, restart node 3
 on another port, check the others cannot reach it, run `move`, and check node 3
