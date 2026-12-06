@@ -45,6 +45,7 @@ endif()
 if(MINIRAFT_BUILD_NETWORK)
 ut(test_read_write test_read_write.cpp miniraft.net)
 ut(test_network_frames test_network_frames.cpp miniraft.net)
+ut(test_peer_identity test_peer_identity.cpp miniraft.net)
 ut(test_node_lifecycle test_node_lifecycle.cpp miniraft.net)
 add_test(NAME test_server_rejects_unknown_argument COMMAND $<TARGET_FILE:debug_server> --bogus)
 set_tests_properties(test_server_rejects_unknown_argument PROPERTIES TIMEOUT 10

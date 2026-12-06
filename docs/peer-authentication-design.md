@@ -1,7 +1,8 @@
 # Peer authentication design
 
-Status: proposed (2026-12-05). Implemented so far: the `EForwarded` fix (gap 4) and the
-peer-only classification of forwarding messages (part of section 3).
+Status: proposed (2026-12-05). Implemented so far: the `EForwarded` fix (gap 4), the
+peer-only classification of forwarding messages (part of section 3), and the
+library resolver (section 1).
 
 ## What exists
 
@@ -61,7 +62,13 @@ when this lands.
 
 ## Design
 
-### 1. Library resolver
+### 1. Library resolver (done)
+
+`miniraft/net/peer_identity.h`, namespace `NPeerIdentity`: `TPolicy`,
+`ResolveNodeIdFromCertificate`, `MakeResolver<TSocket>(policy)` and
+`ValidatePolicy`. `examples/server.cpp` uses it with the Common Name policy.
+Tests are in `test/test_peer_identity.cpp`. The design below is what was built,
+except that the cluster id is limited to letters, digits, `.`, `_` and `-`.
 
 Add `TCertificateIdentity` helpers to `miniraft/net` (OpenSSL-only, compiled
 only with TLS support):
@@ -176,7 +183,7 @@ change.
 
 1. Done: the `EForwarded` bypass (gap 4). Still to do: correct the stale text in
    the 2026-11-17 review.
-2. Move the resolver into the library with the policy and its unit tests.
+2. Done: the resolver in the library with the policy and its unit tests.
 3. Peer-only message classification and snapshot-sender check (sections 3, 7).
 4. `TPeerAuthMode` and the KV and SQL flags.
 5. Context reload and CRL (section 6).

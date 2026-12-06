@@ -2,6 +2,7 @@
 #include <csignal>
 #include <miniraft/timesource.h>
 #include <miniraft/raft.h>
+#include <miniraft/net/peer_identity.h>
 #include <miniraft/net/server.h>
 #include <charconv>
 #include <optional>
@@ -106,27 +107,13 @@ int main(int argc, char** argv) {
     std::function<std::optional<uint32_t>(const TPeerSocket&)> peerIdentityResolver;
     if (mtls) {
         // The trusted certificate's Common Name is the authenticated peer ID.
-        // Reject ambiguous names and malformed IDs; outbound Raft connections
-        // also require the certificate ID to match the configured endpoint.
-        // The CA is the identity issuer, so later learner IDs are supported.
-        peerIdentityResolver = [](const TPeerSocket& socket) -> std::optional<uint32_t> {
-            auto certificate = socket.GetPeerCertificate();
-            if (!certificate) return std::nullopt;
-            X509_NAME* subject = X509_get_subject_name(certificate.get());
-            const int nameIndex = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
-            if (nameIndex < 0 || X509_NAME_get_index_by_NID(subject, NID_commonName, nameIndex) >= 0)
-                return std::nullopt;
-            X509_NAME_ENTRY* commonName = X509_NAME_get_entry(subject, nameIndex);
-            ASN1_STRING* value = X509_NAME_ENTRY_get_data(commonName);
-            const auto* text = reinterpret_cast<const char*>(ASN1_STRING_get0_data(value));
-            const int length = ASN1_STRING_length(value);
-            if (!text || length <= 0) return std::nullopt;
-            uint32_t peerId = 0;
-            const auto [end, error] = std::from_chars(text, text + length, peerId);
-            if (error != std::errc{} || end != text + length || !peerId)
-                return std::nullopt;
-            return peerId;
-        };
+        // Ambiguous names and malformed IDs are rejected, and outbound Raft
+        // connections also require the certificate ID to match the configured
+        // endpoint. The CA is the identity issuer, so later learner IDs are
+        // supported. See miniraft/net/peer_identity.h for the cluster-scoped
+        // URI SAN form.
+        peerIdentityResolver = NPeerIdentity::MakeResolver<TPeerSocket>(
+            NPeerIdentity::TPolicy{NPeerIdentity::ESource::CommonName, {}});
     }
 
     std::shared_ptr<IRsm> rsm = std::make_shared<TDummyRsm>();
