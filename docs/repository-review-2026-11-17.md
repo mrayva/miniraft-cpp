@@ -162,8 +162,11 @@ capacity changes before proposing.
   Name), `EPeerAuthMode::Required` refuses to start without a resolver, and the
   KV and SQL examples take `--tls-*` options. Forwarding messages are refused
   from connections that are not configured peers, and membership requests can be
-  authorized by certificate. See [peer authentication](peer-authentication-design.md)
-  for what remains.
+  authorized by certificate. Since then: SIGHUP reload of certificates for
+  `kv` and `sql`, expiry warnings, `--tls-crl` revocation lists, a startup warning for
+  non-loopback servers without TLS, `--tls-expect-node` for clients, an optional
+  client-only listener with its own CA, and `--peers-only-main-port`. See
+  [peer authentication](peer-authentication-design.md) for what remains.
 - No replicated client deduplication/session protocol. Retrying a write after
   an uncertain outcome can execute it again. Correlation cookies do not provide
   durable operation identity. Forwarding uses negotiated sessionized

@@ -93,10 +93,12 @@ With TLS:
 ## Remaining gaps
 
 - Peer authentication: no OCSP, and a replaced or revoked
-  certificate stays valid on connections already open; no separate client-facing listener, so clients need certificates from the
-  peers' CA; the library defaults to unauthenticated, and only the `kv` and `sql`
-  examples warn about it on a non-loopback address; the admin and client tools do not check which node a
-  server's certificate names. No independent security review is claimed.
+  certificate stays valid on connections already open; only the leaf of a
+  certificate is revocation-checked; the library defaults to unauthenticated, and
+  only the `kv` and `sql` examples warn about it on a non-loopback address; clients
+  check which node a server names only with `--tls-expect-node`; the client
+  listener and `--peers-only-main-port` are optional, and the client port shares the
+  node's certificate and key. No independent security review is claimed.
 - Cluster-wide endpoint changes for existing peers: the membership admin API
   distributes endpoints of added nodes, but a new address for a known peer is
   still provisioned on each replica (`ReplacePeerTarget`, `--peer-config`).

@@ -142,7 +142,7 @@ def main():
                                          *flags(client_identity)], input="select * from t\n",
                                         capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
                 assert not has_row(direct.stdout), direct
-                assert has_row(client(3, "select * from t\n").stdout)
+                wait_for(lambda: has_row(client(3, "select * from t\n").stdout), 20, "node 3 to serve its client port")
 
                 # --tls-expect-node: node 1 serves node 1's certificate only.
                 right = client(1, "select * from t\n", client_identity, extra=["--tls-expect-node", "1",
