@@ -1,0 +1,194 @@
+# Peer authentication design
+
+Status: proposed (2026-12-05). Only the `EForwarded` fix (gap 4) is implemented.
+
+## What exists
+
+- `TRaftServer` takes an optional `TPeerIdentityResolver`
+  (`std::function<std::optional<uint32_t>(const TSocket&)>`). It is opt-in; without
+  it the transport behaves as it always did and trusts claimed source IDs.
+- Inbound (`server.cpp`, `InboundConnection`): the resolver runs once per
+  connection, on the first message. With a resolver, a capability probe from an
+  unauthenticated connection is refused, and any message that carries a `Src`
+  (`TMessageEx`) must match the resolved ID.
+- Outbound (`node_impl.h`, `SetExpectedPeerIdentity`): after connect, the
+  resolved ID of the remote must equal the configured node ID, or the socket is
+  shut down and the connect fails.
+- coroio has `TSslContext::MutualTlsClient` and `MutualTlsServer` (verify peer
+  against a CA file; the server requires a client certificate) and
+  `TSslSocket::GetPeerCertificate()`.
+- `examples/server.cpp` wires these with a resolver that maps the certificate's
+  single Common Name, parsed as a decimal node ID, to the peer ID.
+  `test/test_read_write.cpp` covers one mutual-TLS round trip.
+
+`docs/repository-review-2026-11-17.md` still says the built-in TLS contexts do
+not configure mutual verification. That is out of date and should be corrected
+when this lands.
+
+## Gaps
+
+1. **Only the example server uses it.** `examples/kv.cpp`, the application the
+   membership admin API, the KV harness and the SQL example run on, has no TLS or
+   resolver option. The resolver lives in `examples/server.cpp` rather than the
+   library, so every embedder rewrites the OpenSSL name parsing.
+2. **Opt-in and silent.** Forgetting the resolver gives the legacy trust model
+   with no warning.
+3. **Messages without `Src` are not tied to an identity.** The check applies to
+   `TMessageEx` only. `TForwardedCommandRequest`,
+   `TSessionForwardedCommandRequest`, their responses, and `TCommandRequest`
+   carry no `Src`, so a connection authenticated as *anyone* the CA signed can
+   send them. Nothing requires the sender to be a current voter or learner.
+4. **Admin bypass (fixed, 2026-12-05).** `server.cpp` skipped the membership
+   authorizer when a `TCommandRequest` had `EMembership | EForwarded`, a flag any
+   client could set. `test_membership_admin_cli` reproduced it. The skip now
+   requires a connection that resolved to a configured peer.
+5. **Client and peer traffic share a listener.** There is no separation between
+   a client and a cluster peer, so identity cannot gate "peer-only" messages.
+6. **Identity is one string.** A CN parsed as a decimal ID has no cluster or
+   group scoping: a certificate for node 2 of cluster A is accepted by cluster B
+   if both trust the same CA. CN is also deprecated for names in X.509.
+7. **No rotation or revocation.** Contexts are built once. There is no
+   reload of certificates or CA, and no CRL or OCSP check, so a compromised node
+   key is trusted until the process restarts with a new CA.
+8. **Identity is not bound to log-stored membership.** A certificate for ID 7
+   is accepted from a node that is not in the configuration. That is by design
+   today, so that learners can connect (the CA is the issuer), but it should be
+   a decision, not an accident.
+9. **Snapshot senders.** Snapshot CRC and metadata do not authenticate the
+   sender (stated in the capability matrix). With gap 3 closed, an
+   InstallSnapshot can be tied to an authenticated voter or leader.
+
+## Design
+
+### 1. Library resolver
+
+Add `TCertificateIdentity` helpers to `miniraft/net` (OpenSSL-only, compiled
+only with TLS support):
+
+- `ResolveNodeIdFromCertificate(const X509&, const TIdentityPolicy&)`.
+- Policy `TIdentityPolicy`:
+  - `Source`: `SanUri` (default: `miniraft://<cluster>/node/<id>`), or
+    `CommonName` (legacy, still supported for existing deployments).
+  - `ClusterId`: a required string for `SanUri`. A certificate from a
+    different cluster resolves to `nullopt`.
+  - Exactly one matching SAN entry; zero or several resolve to `nullopt`.
+  - ID must be a non-zero decimal that fits `uint32_t`, no sign, no leading zeros.
+- Move the example's parsing here, with tests for each rejection.
+
+Rationale for a URI SAN: it carries cluster scope, is what current X.509
+guidance prefers over CN, and mirrors SPIFFE-style IDs without depending on it.
+
+### 2. Make authentication explicit
+
+Add `TPeerAuthMode` to the server constructor options:
+
+- `Disabled` (today's behavior; allowed only for loopback listeners or when the
+  caller says `AllowUnauthenticatedPeers`, and then logs one warning at start).
+- `Required`: a resolver must be supplied or construction throws. The
+  default for `TOptions`-style construction in the KV and SQL examples when
+  `--tls-*` flags are given.
+
+No change to the legacy constructor, to keep the ~350 test sites untouched.
+
+### 3. Peer-only messages need a peer identity
+
+Classify messages:
+
+| Class | Messages | Requirement under `Required` |
+| --- | --- | --- |
+| Raft RPC | `TMessageEx` family | `Src` equals the resolved ID, and the ID is a known voter or learner (new check) |
+| Peer transport | forwarded command and session-forwarded request/response, capability probe | resolved ID present, and a known voter or learner |
+| Client | `TCommandRequest` without `EForwarded`, idempotent requests, status | any authenticated or authorized client per the existing authorizers |
+
+"Known" means present in the node's current peer dictionary, which already
+follows committed membership.
+
+The check lives in `InboundConnection` next to the existing `Src` check, using
+`authenticatedPeerId`, so it costs one set lookup per message.
+
+### 4. The `EForwarded` hole (done)
+
+A membership `TCommandRequest` with `EForwarded` skips the admin authorizer only
+when its inbound connection resolved to an ID in the peer dictionary. Without a
+resolver nothing qualifies, so the authorizer judges forwarded requests too and
+must allow peer addresses. Other forwarded message types (`TForwardedCommandRequest`
+and the session-forwarded pair) still need the peer-only classification in
+section 3.
+
+### 5. KV and SQL flags
+
+`--tls-cert`, `--tls-key`, `--tls-ca`, `--tls-cluster-id`, optional
+`--tls-identity cn|san`. Both use `TRetirableSslSocket` for peers so retirement
+keeps working (the raw TLS wrapper cannot be retired, per the capability matrix).
+The client-facing listener keeps working without TLS unless `--tls-clients` is
+given, which requires a client certificate and reuses the same CA.
+
+### 6. Rotation and revocation
+
+- `SIGHUP` already reloads peer config in the Linux KV server. Extend it to
+  rebuild the `TSslContext` objects from the same files; new connections use
+  the new context, and existing ones are not interrupted.
+- An optional `--tls-crl <file>`, loaded into the verify store with
+  `X509_V_FLAG_CRL_CHECK`. No OCSP: it adds an online dependency to an
+  election path.
+- A node whose certificate expires keeps its established connections but
+  fails every new one. Log this at warning level a configurable time before
+  expiry (default 7 days), so it is seen before an outage.
+
+### 7. Snapshot senders
+
+With section 3 in place, accept `InstallSnapshot` (both legacy and manifest
+paths) only from an authenticated peer that is a voter in the committed
+configuration, in addition to the existing term and lineage checks. No wire
+change.
+
+## Compatibility and rollout
+
+- No wire format change. A TLS listener does not accept plaintext, so moving a
+  running cluster to TLS needs every node restarted with the new flags. During
+  that rolling restart, nodes on different sides of the change cannot talk to
+  each other, so run it one node at a time and keep a majority reachable, or
+  accept a short outage. Whether a dual-listener transition is worth building is
+  an open question below.
+- `Disabled` stays the default for the library constructor, so existing
+  embedders and tests are unaffected.
+
+## Tests
+
+1. `ResolveNodeIdFromCertificate`: each rejection (no SAN, two SANs, wrong
+   cluster, ID zero, leading zero, overflow, CN with trailing text); both sources.
+2. Confirm gap 4 first with a failing test, then fix.
+3. A server in `Required` mode refuses: an unauthenticated forwarded request; a
+   forwarded request from an authenticated but unknown ID; a `Src` mismatch (already
+   covered, keep); an `InstallSnapshot` from a non-voter.
+4. A learner added by the admin API can connect once its ID is in the peer
+   dictionary and not before.
+5. Context reload: a connection opened before `SIGHUP` survives; one opened after
+   uses the new CA; an old CA is refused.
+6. KV harness: one run with `--tls-*` on all nodes, including the membership
+   admin flow and a snapshot install, in the combined simulation step.
+7. Fuzz: add the resolver's certificate parsing to a new fuzz target
+   (`fuzz_peer_certificate.cpp`) with DER seeds from `make_seeds.cpp`.
+
+## Slices
+
+1. Done: the `EForwarded` bypass (gap 4). Still to do: correct the stale text in
+   the 2026-11-17 review.
+2. Move the resolver into the library with the policy and its unit tests.
+3. Peer-only message classification and snapshot-sender check (sections 3, 7).
+4. `TPeerAuthMode` and the KV and SQL flags.
+5. Context reload and CRL (section 6).
+6. Harness run and the operational sequence update.
+
+## Open questions
+
+- Whether to support a dual plaintext and TLS listener for a no-outage migration.
+- Should `Required` mode refuse a peer ID that is in the dictionary but whose
+  certificate was issued before the node was added? Without a certificate
+  serial or issue time recorded in the replicated configuration, the answer is no.
+- Should client-facing TLS use a separate CA from peer TLS, so client
+  certificates can never pass the peer-only checks? A separate CA is the safer
+  default, and it costs one more flag.
+- Whether to authenticate by certificate public-key pin in the replicated
+  membership target instead of a CA. This would remove the CA from the trust
+  base, but it needs a new control-entry field and a format bump.
