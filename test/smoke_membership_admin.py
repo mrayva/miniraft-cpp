@@ -11,6 +11,7 @@ import time
 import zlib
 
 EMEMBERSHIP, EMEMBERSHIP_STATUS = 16, 32
+EFORWARDED = 8
 UNSUPPORTED = 5
 
 
@@ -83,6 +84,10 @@ def main():
                 assert error == UNSUPPORTED and "not authorized" in reason, (error, reason)
                 _, error, report = request(sock, EMEMBERSHIP_STATUS, b"", 2)
                 assert error == 0 and "configuration" in report, (error, report)
+                # A client cannot claim to be a forwarding peer: EForwarded is
+                # a field of the message, so it must not skip the authorizer.
+                _, error, reason = request(sock, EMEMBERSHIP | EFORWARDED, encode_target([1]), 8)
+                assert error == UNSUPPORTED and "not authorized" in reason, (error, reason)
             finally:
                 stop(child, sock)
 

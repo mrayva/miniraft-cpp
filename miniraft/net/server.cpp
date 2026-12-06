@@ -109,8 +109,14 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                      type == EMessageType::FORWARDED_COMMAND_REQUEST ||
                      type == EMessageType::SESSION_FORWARDED_COMMAND_REQUEST);
                 const uint64_t bytes = mes->Len;
+                // EForwarded is a field of the message, so it only exempts a
+                // request from the admin authorizer when the connection
+                // authenticated as a configured peer. Without a resolver no
+                // connection can claim that, and the authorizer judges it.
+                const bool trustedPeer = ResolvePeerIdentity && authenticatedPeerId &&
+                    PeerNodes.contains(*authenticatedPeerId);
                 auto job = [this, request = std::move(mes), client, jobs,
-                        now, processTick = std::move(processTick)]() mutable {
+                        now, processTick = std::move(processTick), trustedPeer]() mutable {
                     if (jobs->Failed) return false;
                     try {
                         if (auto maybe = request.template Maybe<TSessionForwardedCommandRequest>()) {
@@ -129,7 +135,7 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                         } else if (auto maybe = request.template Maybe<TCommandRequest>()) {
                             auto command = std::move(maybe.Cast());
                             const bool admin = (command->Flags & TCommandRequest::EMembership) &&
-                                !(command->Flags & TCommandRequest::EForwarded);
+                                !((command->Flags & TCommandRequest::EForwarded) && trustedPeer);
                             if (admin && !(MembershipAdminAuthorizer &&
                                     client->SocketSatisfies(MembershipAdminAuthorizer))) {
                                 static constexpr std::string_view reason = "membership requests are not authorized";

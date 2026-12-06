@@ -215,10 +215,12 @@ judges the inbound connection's socket (for example its remote address or a
 TLS certificate) before a membership request reaches the request processor;
 without an authorizer, membership requests are refused with `Unsupported` and
 "membership requests are not authorized". A request forwarded by a follower
-(`EForwarded`) was authorized there and is not checked again, so a deployment
-that cannot trust every inbound connection must also authenticate peers (the
-peer identity resolver with TLS), as it must for forwarded writes and Raft
-messages. Status requests stay open. The KV example's
+(`EForwarded`) skips the authorizer only when its connection authenticated as a
+configured peer (the peer identity resolver with TLS); `EForwarded` is a field
+of the message, so without a resolver the authorizer judges forwarded requests
+like any other, and must allow the peers' addresses. A deployment that cannot
+trust every inbound connection must also authenticate peers, as it must for
+forwarded writes and Raft messages. Status requests stay open. The KV example's
 `--membership-admin-from <ip>` allows clients from those addresses; the KV
 harness allows 127.0.0.1, and `test_membership_admin_cli` checks refusal
 without an authorizer, refusal from another address and acceptance.
