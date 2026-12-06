@@ -106,9 +106,10 @@ With TLS:
   moved from the admin client.
 - `sql --server` takes `--membership-admin`, `--membership-admin-from` and
   `--membership-admin-cert-name` like `kv`, and `kv --admin` administers it (the protocol is
-  not application specific). `sql` has no `--peer-config`, so a new node cannot be started
-  as a learner from a catalog; `add` and `move` are tested only with nodes that already have
-  their configuration, and `remove` and `move` with a running cluster.
+  not application specific). `sql --server --peer-config <file>` reads the same voter/learner
+  catalog as `kv` at start, so a new node can start as a learner; unlike `kv`, `sql` does not
+  reread it on `SIGHUP`. `test_sql_membership_admin` adds a fourth node that installs a
+  snapshot, moves a voter, and removes one.
 - End-to-end streaming or logical-object snapshots for large application state,
   plus allocator-wide accounting for application-owned state and untracked
   callback allocations. Tracked snapshot and server transport buffers now share

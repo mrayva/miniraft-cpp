@@ -12,6 +12,7 @@
 #include <miniraft/net/server.h>
 #include "membership_admin.h"
 #include "payload_validation.h"
+#include "peer_config.h"
 #include "tls_options.h"
 
 #include "sql_rsm.h"
@@ -101,7 +102,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-expiry-report-seconds n (86400)] [--tls-crl pem] [client: --tls-expect-node id (with --tls-cluster-id name or --tls-identity cn)] [--membership-admin [--membership-admin-from ip] [--membership-admin-cert-name name]] [--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port]]]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-expiry-report-seconds n (86400)] [--tls-crl pem] [client: --tls-expect-node id (with --tls-cluster-id name or --tls-identity cn)] [--peer-config path] [--membership-admin [--membership-admin-from ip] [--membership-admin-cert-name name]] [--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port]]]" << "\n";
     exit(0);
 }
 
@@ -126,6 +127,8 @@ int main(int argc, char** argv)
     bool membershipAdmin = false;  // Follow replicated membership targets.
     std::vector<std::string> membershipAdminFrom, membershipAdminCertNames;
     bool peersOnly = false;
+    std::string peerConfig;
+    std::vector<uint32_t> learners;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
             server = true;
@@ -174,6 +177,11 @@ int main(int argc, char** argv)
                 return 1;
             }
             certificateMaxTermAge = terms;
+        } else if (!strcmp(argv[i], "--peer-config")) {
+            if (!peerConfig.empty() || i + 1 >= argc || !argv[i + 1][0]) {
+                std::cerr << "--peer-config requires one path\n"; return 1;
+            }
+            peerConfig = argv[++i];
         } else if (!strcmp(argv[i], "--membership-admin")) {
             membershipAdmin = true;
         } else if (!strcmp(argv[i], "--membership-admin-from") ||
@@ -213,6 +221,19 @@ int main(int argc, char** argv)
     }
     if (clientTlsCert.empty() != clientTlsKey.empty() || (!clientTlsCert.empty() && clientListen.empty())) {
         std::cerr << "--client-tls-cert and --client-tls-key go together and need --client-listen\n"; return 1;
+    }
+    if (!peerConfig.empty()) {
+        if (!server || !durable || !hosts.empty()) {
+            std::cerr << "--peer-config requires --server --durable and replaces --node\n"; return 1;
+        }
+        try {
+            LoadPeerConfig(peerConfig, hosts, learners);
+            if (std::none_of(hosts.begin(), hosts.end(), [id](const THost& host) { return host.Id == id; }))
+                throw std::invalid_argument("Local node ID is missing from peer config");
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
     }
     if (!server && (membershipAdmin || !membershipAdminFrom.empty() || !membershipAdminCertNames.empty())) {
         std::cerr << "The --membership-admin options require --server\n"; return 1;
@@ -332,7 +353,7 @@ int main(int argc, char** argv)
             logLimits.SnapshotStagingNamespace = std::move(snapshotStagingNamespace);
             if (certificateMaxTermAge) logLimits.CompactionCertificateMaxTermAge = *certificateMaxTermAge;
             auto raft = std::make_shared<TRaft>(state, myHost.Id, nodes,
-                std::vector<uint32_t>{}, std::move(logLimits));
+                learners, std::move(logLimits));
             const auto savedSnapshot = state->SnapshotIndex;
             TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
     #ifdef __linux__

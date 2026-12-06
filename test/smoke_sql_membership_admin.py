@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 
+from smoke_kv_checkpoints import snapshot_boundary
 from smoke_kv_tls import free_port, no_core, wait_for
 
 
@@ -18,7 +19,7 @@ def main():
     kv = str(pathlib.Path(sys.argv[2]).resolve())
     with tempfile.TemporaryDirectory(prefix="miniraft-sql-admin-") as directory:
         root = pathlib.Path(directory)
-        ports = {n: free_port() for n in (1, 2, 3)}
+        ports = {n: free_port() for n in (1, 2, 3, 4)}
         new_port = free_port()
         children = {}
 
@@ -43,7 +44,7 @@ def main():
         def rows(port):
             return client(port, "select * from t\n").stdout
 
-        extra = ["--membership-admin", "--membership-admin-from", "127.0.0.1"]
+        extra = ["--membership-admin", "--membership-admin-from", "127.0.0.1", "--snapshots", "1"]
         try:
             for n in (1, 2, 3):
                 start(n, ports[3], *extra)
@@ -67,16 +68,44 @@ def main():
                      "a write after the move")
             wait_for(lambda: re.search(r"(?m)^3$", rows(new_port)), 30, "node 3 to follow after the move")
 
-            # Remove node 3: a two-voter configuration that keeps serving.
-            removed = admin("remove", "3")
-            assert removed.returncode == 0 and "accepted target 1 2" in removed.stdout, removed
+            # Add a real fourth node. The voters first compact their logs, so it can only
+            # get the old prefix by installing a snapshot.
+            for i in range(4, 40):
+                wait_for(lambda i=i: "commitIndex" in client(ports[1], f"insert into t values ({i})\n").stdout, 30,
+                         "an insert")
+            third = {1: ports[1], 2: ports[2], 3: new_port}
 
-            def settled():
+            def compacted():
+                return all(snapshot_boundary(root / f"node{n}" / f"sql_state.durable.{n}") >= 30 for n in (1, 2, 3))
+            wait_for(compacted, 60, "the voters to compact their logs")
+            config = root / "node4.conf"
+            config.write_text("".join(f"voter 127.0.0.1:{third[n]}:{n}\n" for n in (1, 2, 3)) +
+                              f"learner 127.0.0.1:{ports[4]}:4\n")
+            directory4 = root / "node4"
+            directory4.mkdir()
+            log4 = (directory4 / "output.log").open("a+")
+            children[4] = subprocess.Popen([sql, "--server", "--id", "4", "--durable", "--peer-config", str(config)],
+                                           cwd=directory4, stdout=log4, stderr=log4, preexec_fn=no_core)
+            added = admin("add", "4", f"127.0.0.1:{ports[4]}")
+            assert added.returncode == 0 and "accepted target 1 2 3 4" in added.stdout, added
+            wait_for(lambda: re.search(r"(?m)^39$", rows(ports[4])), 90, "node 4 to hold every row")
+            # Node 4 takes no snapshots itself, so a boundary in its durable state means an
+            # install (published a moment after the rows arrive).
+            wait_for(lambda: snapshot_boundary(directory4 / "sql_state.durable.4") > 0, 30,
+                     "node 4 to record the snapshot it installed")
+
+            def settled(voters):
                 text = admin("status").stdout
-                return "->" not in text and re.search(r"\b1,2\b", text) and "3" not in text.split("configuration")[1][:12]
-            wait_for(settled, 60, "the two-voter configuration to settle")
-            wait_for(lambda: "commitIndex" in client(ports[1], "insert into t values (4)\n").stdout, 30,
-                     "a write in the two-voter cluster")
+                return "->" not in text and text.rstrip().endswith(voters)
+            wait_for(lambda: settled("1,2,3,4"), 60, "the four-voter configuration to settle")
+
+            # Remove node 3: a configuration of the others that keeps serving.
+            removed = admin("remove", "3")
+            assert removed.returncode == 0 and "accepted target 1 2 4" in removed.stdout, removed
+            wait_for(lambda: settled("1,2,4"), 60, "the configuration without node 3 to settle")
+            wait_for(lambda: "commitIndex" in client(ports[1], "insert into t values (100)\n").stdout, 30,
+                     "a write after the removal")
+            wait_for(lambda: re.search(r"(?m)^100$", rows(ports[4])), 30, "node 4 to follow after the removal")
 
             # The options are checked at startup.
             for bad in (["--membership-admin-from", "127.0.0.1"], ["--membership-admin-cert-name", "ops"],
@@ -84,6 +113,11 @@ def main():
                 result = subprocess.run([sql, "--server", "--id", "1", "--node", "127.0.0.1:1:1", "--durable", *bad],
                                         capture_output=True, text=True, timeout=10, preexec_fn=no_core)
                 assert result.returncode == 1 and "membership-admin" in result.stderr, (bad, result)
+            for bad in (["--peer-config", str(config), "--node", "127.0.0.1:1:1"], ["--peer-config", str(config)],
+                        ["--peer-config", str(root / "missing.conf"), "--durable"]):
+                result = subprocess.run([sql, "--server", "--id", "4", *bad],
+                                        capture_output=True, text=True, timeout=10, preexec_fn=no_core)
+                assert result.returncode == 1 and "peer" in result.stderr.lower(), (bad, result)
             result = subprocess.run([sql, "--server", "--id", "1", "--node", "127.0.0.1:1:1", "--membership-admin"],
                                     capture_output=True, text=True, timeout=10, preexec_fn=no_core)
             assert result.returncode == 1 and "requires --durable" in result.stderr, result
