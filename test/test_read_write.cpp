@@ -1602,6 +1602,78 @@ void test_client_listener_refuses_peer_messages(void**) {
     assert_true(stopped);
 }
 
+// With peers-only on the main listener, a connection the resolver cannot name is
+// closed on its first message, even a plain client request; the client listener
+// keeps answering clients.
+void test_peers_only_main_listener_closes_unresolved_connections(void**) {
+    using namespace std::chrono_literals;
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    auto timeSource = std::make_shared<TTimeSource>();
+    const auto listen = [&] {
+        NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+        listener.Bind();
+        listener.Listen();
+        sockaddr_in bound{};
+        socklen_t boundSize = sizeof(bound);
+        assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+        return std::make_pair(std::move(listener), NNet::TAddress(reinterpret_cast<sockaddr*>(&bound), boundSize));
+    };
+    auto [mainListener, mainAddress] = listen();
+    auto [clientListener, clientAddress] = listen();
+    auto peer = std::make_shared<TNode<NNet::TSocket>>(
+        [&](const NNet::TAddress& peerAddress) { return NNet::TSocket(peerAddress, loop.Poller()); },
+        "configured-peer", NNet::TAddress{"127.0.0.1", 1}, timeSource);
+    TNodeDict peers{{2, peer}};
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, peers);
+    // Set before each connection's first message: whether the resolver names it.
+    bool resolvesAsPeer = false;
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(mainListener), raft,
+        std::make_shared<TDummyRsm>(), peers, timeSource, TRequestProcessor::TAdmissionLimits{},
+        TOutboundQueueLimits{}, TInboundMessageBudgetLimits{},
+        [&resolvesAsPeer](const NNet::TSocket&) {
+            return resolvesAsPeer ? std::optional<uint32_t>{2} : std::nullopt;
+        });
+    server.SetClientListener(std::move(clientListener));
+    server.SetPeersOnlyOnMainListener();
+    server.Serve();
+
+    const auto commandAnswered = [&](const NNet::TAddress& address, bool asPeer) {
+        resolvesAsPeer = asPeer;
+        NNet::TSocket client(address, loop.Poller());
+        uint32_t type = 0;
+        auto exchange = [&]() -> NNet::TFuture<void> {
+            try {
+                co_await client.Connect(NNet::TClock::now() + 3s);
+                auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(int64_t));
+                request->Flags = TCommandRequest::EStale;
+                request->Cookie = 1;
+                co_await TMessageWriter(client).Write(std::move(request));
+                auto reply = co_await TMessageReader(client).Read();
+                type = reply ? reply->Type : 0;
+            } catch (const std::exception&) {
+                type = 0;
+            }
+        };
+        auto task = exchange();
+        const auto deadline = NNet::TClock::now() + 3s;
+        while (!task.done() && NNet::TClock::now() < deadline) loop.Step();
+        const bool finished = task.done();
+        client.Close();
+        return finished && type == uint32_t(EMessageType::COMMAND_RESPONSE);
+    };
+    assert_true(commandAnswered(mainAddress, true));    // A named peer is served.
+    assert_false(commandAnswered(mainAddress, false));  // Anyone else is closed on.
+    // The client listener never asks the resolver and still serves clients.
+    assert_true(commandAnswered(clientAddress, false));
+
+    bool stopped = false;
+    StopServerAndMark(server, stopped);
+    const auto stopDeadline = NNet::TClock::now() + 3s;
+    while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
+    assert_true(stopped);
+}
+
 void test_client_listener_and_peers_only_setup(void**) {
     NNet::TLoop<NNet::TPoll> loop;
     auto timeSource = std::make_shared<TTimeSource>();
@@ -2869,6 +2941,7 @@ int main() {
         cmocka_unit_test(test_server_accepts_forwarded_requests_only_from_configured_peers),
         cmocka_unit_test(test_client_listener_and_peers_only_setup),
         cmocka_unit_test(test_client_listener_refuses_peer_messages),
+        cmocka_unit_test(test_peers_only_main_listener_closes_unresolved_connections),
         cmocka_unit_test(test_server_transitions_membership_and_installs_joint_snapshot_over_socket_transport),
         cmocka_unit_test(test_serving_server_retires_demoted_joint_voter_reader),
 #endif
