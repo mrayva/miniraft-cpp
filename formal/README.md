@@ -123,8 +123,10 @@ java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 12 \
 | --- | --- | --- | --- | --- | --- |
 | `JointConsensusDurableSnapshots.cfg` | 3; {1,2,3} to {1,2} | 3 terms, 3 entries | 316,786,451 | 44 | 50 min |
 
-No invariant is violated, `SnapshotsCommitted` included. Checks of the
-extension (2026-12-04):
+No invariant is violated, `SnapshotsCommitted` included. A rerun on 2026-12-05
+(TLC 1.8.0, 2 workers, 4 GB heap, 5 h 35 min) found the same 316,786,451
+distinct states and depth 44, and 3,734,846,916 states generated. Checks of
+the extension (2026-12-04):
 - **Unchanged without snapshots.** `JointConsensusDurable.cfg` still has
   9,255,711 distinct states at depth 37, since `dSnap` stays 0.
 - **Without the `install` gate** (3 terms, 2 entries), the check passes
