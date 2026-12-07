@@ -3,6 +3,7 @@
 A TCP proxy sits between the admin client and node 1. It can pass everything, forward a
 change and drop its reply (the change commits, the client times out: exit 3), or drop the
 change itself (nothing commits: exit 4). Usage: smoke_kv_admin_lost_reply.py <kv>."""
+import os
 import pathlib
 import socket
 import struct
@@ -14,6 +15,10 @@ import threading
 from smoke_kv_tls import free_port, no_core, wait_for
 
 MEMBERSHIP, STATUS = 16, 32
+
+
+# stdbuf preloads a library, which an AddressSanitizer build must be told to allow.
+NODE_ENV = dict(os.environ, ASAN_OPTIONS=":".join(filter(None, [os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0"])))
 
 
 def read(conn, size):
@@ -91,7 +96,7 @@ def main():
                     ["stdbuf", "-oL", kv, "--server", "--id", str(n), "--durable", "--membership-admin",
                      "--membership-admin-from", "127.0.0.1",
                      *[a for m in (1, 2, 3) for a in ("--node", f"127.0.0.1:{ports[m]}:{m}")]],
-                    cwd=root / f"node{n}", stdout=log, stderr=log, preexec_fn=no_core)
+                    cwd=root / f"node{n}", stdout=log, stderr=log, env=NODE_ENV, preexec_fn=no_core)
             wait_for(lambda: "configuration 0 1,2,3\n" in status() and "leader 0" not in status(), 60,
                      "a settled three-node cluster")
 

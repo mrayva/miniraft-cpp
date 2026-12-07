@@ -5,6 +5,7 @@ Nodes 1 and 2 still dial the old address until the committed membership target
 carries the new one; then they reach node 3 and it catches up. With a second
 argument "tls" the cluster runs over mutual TLS (needs openssl). With "leader" the
 node that moves is the current leader, found from its log."""
+import os
 import pathlib
 import re
 import shutil
@@ -16,6 +17,10 @@ import tempfile
 import signal
 
 from smoke_kv_tls import Authority, CLUSTER, call, free_port, no_core, tls_client, wait_for
+
+
+# stdbuf preloads a library, which an AddressSanitizer build must be told to allow.
+NODE_ENV = dict(os.environ, ASAN_OPTIONS=":".join(filter(None, [os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0"])))
 
 
 def main():
@@ -53,7 +58,7 @@ def main():
             children[n] = subprocess.Popen(
                 ["stdbuf", "-oL", binary, "--server", "--id", str(n), "--durable", "--membership-admin", *tls_flags(n),
                  *[a for m in (1, 2, 3) for a in ("--node", f"127.0.0.1:{node_ports[m]}:{m}")]],
-                cwd=directory, stdout=logs[n], stderr=logs[n], preexec_fn=no_core)
+                cwd=directory, stdout=logs[n], stderr=logs[n], env=NODE_ENV, preexec_fn=no_core)
 
         client = tls_client(ca.cert, client_identity) if use_tls else None
 
