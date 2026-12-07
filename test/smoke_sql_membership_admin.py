@@ -99,6 +99,21 @@ def main():
                 return "->" not in text and text.rstrip().endswith(voters)
             wait_for(lambda: settled("1,2,3,4"), 60, "the four-voter configuration to settle")
 
+            # SIGHUP rereads node 4's catalog: a new learner is registered, and a change
+            # that is not allowed (here, a new voter) is refused and changes nothing.
+            def log4_count(text):
+                return log4_path.read_text().count(text)
+            log4_path = directory4 / "output.log"
+            before = log4_count("Reloaded peer config")
+            config.write_text(config.read_text() + f"learner 127.0.0.1:{free_port()}:5\n")
+            children[4].send_signal(signal.SIGHUP)
+            wait_for(lambda: log4_count("Reloaded peer config") > before, 15, "node 4 to reload its catalog")
+            failed_before = log4_count("Peer config reload failed")
+            config.write_text(config.read_text() + f"voter 127.0.0.1:{free_port()}:6\n")
+            children[4].send_signal(signal.SIGHUP)
+            wait_for(lambda: log4_count("Peer config reload failed") > failed_before, 15, "a refused reload")
+            assert children[4].poll() is None
+
             # Remove node 3: a configuration of the others that keeps serving.
             removed = admin("remove", "3")
             assert removed.returncode == 0 and "accepted target 1 2 4" in removed.stdout, removed

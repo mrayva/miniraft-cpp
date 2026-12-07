@@ -357,13 +357,13 @@ int main(int argc, char** argv)
             const auto savedSnapshot = state->SnapshotIndex;
             TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
     #ifdef __linux__
-            if (reloadTls) {
+            if (reloadTls || !peerConfig.empty()) {
                 // Installed before listening: the default action of SIGHUP ends the process.
                 struct sigaction action{};
                 action.sa_handler = RequestTlsReload;
                 sigemptyset(&action.sa_mask);
                 if (sigaction(SIGHUP, &action, nullptr) != 0) {
-                    std::cerr << "Cannot install the TLS reload handler\n";
+                    std::cerr << "Cannot install the SIGHUP reload handler\n";
                     return 1;
                 }
             }
@@ -394,21 +394,30 @@ int main(int argc, char** argv)
             server.Serve();
             if (snapshotInterval) CompactLoop(loop.Poller(), server, rsm, snapshotInterval, savedSnapshot);
     #ifdef __linux__
-            if (reloadTls) {
+            if (reloadTls || !peerConfig.empty()) {
                 auto nextExpiryReport = std::chrono::steady_clock::now() +
                     std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
                 for (;;) {
                     loop.Step();
-                    tlsOptions.ReportExpiryIfDue(nextExpiryReport);
+                    if (reloadTls) tlsOptions.ReportExpiryIfDue(nextExpiryReport);
                     if (!TlsReloadRequested) continue;
                     TlsReloadRequested = 0;
-                    try {
-                        reloadTls();
-                        std::cerr << "TLS certificates reloaded\n";
-                        tlsOptions.ReportCertificateExpiry();
-                    } catch (const std::exception& error) {
-                        std::cerr << "TLS reload failed, keeping the current certificates: "
-                            << error.what() << "\n";
+                    if (!peerConfig.empty()) {
+                        try {
+                            ReloadPeerConfig(peerConfig, myHost.Id, hosts, learners, server, makeEndpoint);
+                        } catch (const std::exception& error) {
+                            std::cerr << "Peer config reload failed: " << error.what() << "\n";
+                        }
+                    }
+                    if (reloadTls) {
+                        try {
+                            reloadTls();
+                            std::cerr << "TLS certificates reloaded\n";
+                            tlsOptions.ReportCertificateExpiry();
+                        } catch (const std::exception& error) {
+                            std::cerr << "TLS reload failed, keeping the current certificates: "
+                                << error.what() << "\n";
+                        }
                     }
                 }
             }
