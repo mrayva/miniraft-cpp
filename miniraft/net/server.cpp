@@ -39,7 +39,19 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
         while (true) {
             co_await TJobSlotAwaiter{this, jobs.get()};
             if (client->IsRetired()) break;
-            auto mes = co_await TMessageReader(client->Sock(), {}, InboundMessageBudget).Read();
+            // Decided once the header is in, before the body is reserved: a TLS
+            // connection has finished its handshake by then.
+            auto untrusted = [&] {
+                if (clientOnly) return true;
+                if (!ResolvePeerIdentity) return false;
+                if (!peerIdentityResolved) {
+                    authenticatedPeerId = (*ResolvePeerIdentity)(client->Sock());
+                    peerIdentityResolved = true;
+                }
+                return !authenticatedPeerId;
+            };
+            auto mes = co_await TMessageReader(client->Sock(), {}, InboundMessageBudget,
+                std::function<bool()>(untrusted)).Read();
             // A shut down socket can still deliver what it had buffered.
             if (client->IsRetired()) break;
             InboundLastActivity[client] = CurrentTime();

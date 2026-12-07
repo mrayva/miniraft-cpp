@@ -46,6 +46,25 @@ notification; write outcomes may remain unknown.
   with `TInboundMessageBudgetLimits::MaxConnections`.
 * Idle accepted client connections expire after 60 seconds by default,
   configured with `TInboundMessageBudgetLimits::ConnectionIdleTimeout`.
+* Inbound frames held in memory: 256 MiB per server by default
+  (`TInboundMessageBudgetLimits::MaxBytes`), of which at most 128 MiB
+  (`MaxUntrustedBytes`) is held by connections that are not authenticated
+  peers: the client-only listener, and, when the server has a peer identity
+  resolver, connections without an authenticated identity. Without a resolver
+  every connection counts as a peer, because none can be told apart.
+
+The reader reserves and allocates a frame's buffer as its bytes arrive: 64 KiB
+first, doubling up to the length the header claims. A connection that sends a
+header and stops holds 64 KiB until the idle timeout closes it, not the up to
+16 MiB it claims; 1024 such connections hold at most 64 MiB. Before 2026-12-07
+the reader reserved the claimed length at once, so 16 header-only connections
+per node, about 400 bytes sent in all, refused every other frame including peer
+traffic, and a three-node cluster had no leader until the idle timeout
+(`test_kv_inbound_budget` holds that attack and checks that writes still
+commit). Whether a message is untrusted is decided after its header arrives,
+when a TLS connection has finished its handshake. A sender with the bandwidth
+to deliver real bytes can still fill an untrusted share, or, on a cluster
+without peer authentication, the whole budget, until the idle timeout.
 
 Raft log proposals are checked against the frame cap before mutating the log or
 the proposed entry's term. Batch construction now observes the same aggregate

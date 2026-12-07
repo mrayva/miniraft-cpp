@@ -424,6 +424,103 @@ void test_inbound_frame_budget_covers_append_entries_payload_arrays(void**) {
     auto recoveredTask = TMessageReader(recovered, {}, budget).Read();
     assert_true(recoveredTask.await_resume());
 }
+// Delivers its bytes, then waits forever: a peer that stops sending mid-frame.
+struct TStalledStream {
+    std::vector<char> Bytes;
+    size_t Position = 0;
+    NNet::TValueTask<ssize_t> ReadSome(void* out, size_t length) {
+        if (Position == Bytes.size()) co_await std::suspend_always{};
+        const auto count = std::min(length, Bytes.size() - Position);
+        memcpy(out, Bytes.data() + Position, count);
+        Position += count;
+        co_return count;
+    }
+    void AddHeader(uint32_t type, uint32_t length) {
+        TMessage header{type, length};
+        auto bytes = reinterpret_cast<const char*>(&header);
+        Bytes.insert(Bytes.end(), bytes, bytes + sizeof(header));
+    }
+};
+// Whether `bytes` more fit in the budget (released again at once).
+bool Fits(const std::shared_ptr<TInboundMessageBudget>& budget, uint64_t bytes, bool untrusted = false) {
+    return bool(budget->TryReserve(bytes, untrusted));
+}
+void test_header_only_frames_hold_the_initial_buffer_not_the_claimed_length(void**) {
+    const uint64_t maxBytes = 4 << 20;
+    const uint64_t initial = TMessageReader<TStalledStream>::InitialFrameBytes;
+    auto budget = std::make_shared<TInboundMessageBudget>(TInboundMessageBudgetLimits{.MaxBytes = maxBytes});
+    // Each claims 1 MiB: reserving claimed lengths would stop at the fourth.
+    std::vector<TStalledStream> streams(16);
+    std::vector<NNet::TValueTask<TMessageHolder<TMessage>>> reads;
+    std::vector<std::unique_ptr<TMessageReader<TStalledStream>>> readers;
+    for (auto& stream : streams) {
+        stream.AddHeader(uint32_t(EMessageType::COMMAND_REQUEST), 1 << 20);
+        readers.push_back(std::make_unique<TMessageReader<TStalledStream>>(stream, TMessageLimits{}, budget));
+        reads.push_back(readers.back()->Read());
+        assert_false(reads.back().done());
+    }
+    const auto held = streams.size() * initial;
+    assert_true(Fits(budget, maxBytes - held));
+    assert_false(Fits(budget, maxBytes - held + 1));
+    // A peer's message still gets through.
+    TStream peer;
+    peer.Add(NewHoldedMessage<TRequestVoteRequest>());
+    assert_true(TMessageReader(peer, {}, budget).Read().await_resume());
+    // Dropping the stalled reads (a closed connection) releases what they held.
+    reads.clear();
+    assert_true(Fits(budget, maxBytes));
+}
+void test_a_large_frame_grows_into_exactly_its_length(void**) {
+    const uint32_t length = 3 * 1024 * 1024 + 123;
+    auto original = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + length - sizeof(TCommandRequest));
+    for (uint32_t i = sizeof(TCommandRequest); i < length; ++i)
+        reinterpret_cast<unsigned char*>(original.Mes)[i] = uint8_t(i * 7);
+    // The budget is exactly the frame: growth must not reserve more in total.
+    auto budget = std::make_shared<TInboundMessageBudget>(TInboundMessageBudgetLimits{.MaxBytes = length});
+    TStream stream;
+    stream.Chunk = 10000;
+    stream.Add(original);
+    {
+        auto task = TMessageReader(stream, {}, budget).Read();
+        assert_true(task.done());
+        auto received = task.await_resume();
+        assert_int_equal(received->Len, length);
+        assert_memory_equal(received.Mes, original.Mes, length);
+        assert_false(Fits(budget, 1));
+    }
+    assert_true(Fits(budget, length));
+}
+void test_untrusted_frames_are_held_to_their_share(void**) {
+    auto budget = std::make_shared<TInboundMessageBudget>(TInboundMessageBudgetLimits{
+        .MaxBytes = 4 << 20, .MaxUntrustedBytes = 1 << 20});
+    const uint64_t initial = TMessageReader<TStalledStream>::InitialFrameBytes;
+    std::vector<TStalledStream> streams(1 + (1 << 20) / initial);
+    std::vector<std::unique_ptr<TMessageReader<TStalledStream>>> readers;
+    std::vector<NNet::TValueTask<TMessageHolder<TMessage>>> reads;
+    std::vector<size_t> askedAt;
+    for (auto& stream : streams) {
+        stream.AddHeader(uint32_t(EMessageType::COMMAND_REQUEST), 1 << 20);
+        auto* position = &stream.Position;
+        readers.push_back(std::make_unique<TMessageReader<TStalledStream>>(stream, TMessageLimits{}, budget,
+            [&askedAt, position] { askedAt.push_back(*position); return true; }));
+        reads.push_back(readers.back()->Read());
+    }
+    // Asked after the header and before any body byte.
+    assert_true(std::all_of(askedAt.begin(), askedAt.end(), [](size_t at) { return at == sizeof(TMessage); }));
+    // The share holds 16 stalled frames; the 17th is refused.
+    for (size_t i = 0; i + 1 < reads.size(); ++i) assert_false(reads[i].done());
+    bool refused = false;
+    try { (void)reads.back().await_resume(); } catch (const TMessageError&) { refused = true; }
+    assert_true(refused);
+    assert_false(Fits(budget, 1, true));
+    // Peers keep the rest.
+    assert_true(Fits(budget, 3 << 20));
+    TStream peer;
+    peer.Add(NewHoldedMessage<TRequestVoteRequest>());
+    assert_true(TMessageReader(peer, {}, budget, [] { return false; }).Read().await_resume());
+    reads.clear();
+    assert_true(Fits(budget, 1 << 20, true));
+}
 void test_failed_reader_cannot_resume_at_another_frame(void**) {
     TStream stream;
     stream.Add(10, sizeof(TMessage));
@@ -570,6 +667,9 @@ int main() {
         cmocka_unit_test(test_fragmented_roundtrip_keeps_consecutive_frame_boundaries),
         cmocka_unit_test(test_fragmented_snapshot_request_and_response_roundtrip),
         cmocka_unit_test(test_configuration_barrier_rpc_roundtrip),
+        cmocka_unit_test(test_header_only_frames_hold_the_initial_buffer_not_the_claimed_length),
+        cmocka_unit_test(test_a_large_frame_grows_into_exactly_its_length),
+        cmocka_unit_test(test_untrusted_frames_are_held_to_their_share),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

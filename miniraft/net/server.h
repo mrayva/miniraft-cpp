@@ -13,6 +13,8 @@
 #include <memory>
 #include <mutex>
 #include <coroutine>
+#include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -384,6 +386,11 @@ struct TInboundMessageBudgetLimits {
     uint64_t MaxBytes = 256ULL * 1024 * 1024;
     size_t MaxConnections = 1024;
     std::chrono::milliseconds ConnectionIdleTimeout = std::chrono::seconds(60);
+    // At most this much of MaxBytes is held by frames from connections that are
+    // not authenticated peers: the client-only listener, and connections without
+    // a peer identity when the server has a resolver. The rest stays free for
+    // authenticated peers. Without a resolver every connection counts as a peer.
+    uint64_t MaxUntrustedBytes = 128ULL * 1024 * 1024;
 };
 
 // Bounds serialized frame storage and AppendEntries payload-holder arrays while
@@ -401,12 +408,13 @@ class TInboundMessageBudget : public std::enable_shared_from_this<TInboundMessag
 
     class TReservation {
     public:
-        TReservation(std::shared_ptr<TInboundMessageBudget> budget, uint64_t bytes)
-            : Budget(std::move(budget)), Bytes(bytes) { }
-        ~TReservation() { Budget->Release(Bytes); }
+        TReservation(std::shared_ptr<TInboundMessageBudget> budget, uint64_t bytes, bool untrusted)
+            : Budget(std::move(budget)), Bytes(bytes), Untrusted(untrusted) { }
+        ~TReservation() { Budget->Release(Bytes, Untrusted); }
     private:
         std::shared_ptr<TInboundMessageBudget> Budget;
         uint64_t Bytes;
+        bool Untrusted;
     };
 
 public:
@@ -470,27 +478,31 @@ public:
         return Limits.ConnectionIdleTimeout;
     }
 
-    std::shared_ptr<void> TryReserve(uint64_t bytes) {
+    std::shared_ptr<void> TryReserve(uint64_t bytes, bool untrusted = false) {
         if (!bytes) return {};
-        if (!TryReserveBytes(bytes)) return {};
+        if (!TryReserveBytes(bytes, untrusted)) return {};
         try {
-            return std::make_shared<TReservation>(shared_from_this(), bytes);
+            return std::make_shared<TReservation>(shared_from_this(), bytes, untrusted);
         } catch (...) {
-            Release(bytes);
+            Release(bytes, untrusted);
             throw;
         }
     }
 
 private:
-    bool TryReserveBytes(uint64_t bytes) {
+    bool TryReserveBytes(uint64_t bytes, bool untrusted = false) {
         std::lock_guard lock(Mutex);
         if (UsedBytes > Limits.MaxBytes || bytes > Limits.MaxBytes - UsedBytes)
+            return false;
+        const auto untrustedLimit = std::min(Limits.MaxUntrustedBytes, Limits.MaxBytes);
+        if (untrusted && (UntrustedBytes > untrustedLimit || bytes > untrustedLimit - UntrustedBytes))
             return false;
         if (Aggregate && !Aggregate->TryReserveBytes(bytes)) return false;
         if (ProcessBudget && !ProcessBudget->TryReplace(
                 EProcessMemoryCategory::InboundNetwork, 0, 0, 0, bytes))
             return false;
         UsedBytes += bytes;
+        if (untrusted) UntrustedBytes += bytes;
         return true;
     }
 
@@ -500,10 +512,11 @@ private:
         --ActiveConnections;
     }
 
-    void Release(uint64_t bytes) noexcept {
+    void Release(uint64_t bytes, bool untrusted = false) noexcept {
         std::lock_guard lock(Mutex);
-        if (bytes > UsedBytes) std::terminate();
+        if (bytes > UsedBytes || (untrusted && bytes > UntrustedBytes)) std::terminate();
         UsedBytes -= bytes;
+        if (untrusted) UntrustedBytes -= bytes;
         if (Aggregate) Aggregate->Release(bytes);
         else if (ProcessBudget)
             ProcessBudget->Release(EProcessMemoryCategory::InboundNetwork, 0, bytes);
@@ -514,15 +527,22 @@ private:
     std::shared_ptr<TProcessMemoryBudget> ProcessBudget;
     mutable std::mutex Mutex;
     uint64_t UsedBytes = 0;
+    uint64_t UntrustedBytes = 0;
     size_t ActiveConnections = 0;
 };
 
 template<typename TSocket>
 class TMessageReader {
 public:
+    // `untrusted`, when given, is asked once per message after its header has
+    // arrived (a TLS peer's certificate is known by then) and says whether the
+    // message counts against the budget's untrusted share.
     TMessageReader(TSocket& socket, TMessageLimits limits = {},
-            std::shared_ptr<TInboundMessageBudget> budget = {})
-        : Socket(socket), Limits(limits), Budget(std::move(budget)) { ValidateMessageLimits(Limits); }
+            std::shared_ptr<TInboundMessageBudget> budget = {},
+            std::function<bool()> untrusted = {})
+        : Socket(socket), Limits(limits), Budget(std::move(budget)), Untrusted(std::move(untrusted)) {
+        ValidateMessageLimits(Limits);
+    }
 
     NNet::TValueTask<TMessageHolder<TMessage>> Read() {
         if (Failed) throw TMessageError("Cannot reuse a failed frame reader");
@@ -535,40 +555,59 @@ public:
         }
     }
 
+    // A frame's buffer starts at this size and doubles as its bytes arrive, so a
+    // connection that sends only a header holds this much, not what it claims.
+    static constexpr uint64_t InitialFrameBytes = 64 * 1024;
+
 private:
+    std::shared_ptr<void> Reserve(uint64_t bytes) {
+        if (!Budget || !bytes) return {};
+        auto reservation = Budget->TryReserve(bytes, UntrustedMessage);
+        if (!reservation) throw TMessageError("Aggregate inbound message byte limit exceeded");
+        return reservation;
+    }
+
     NNet::TValueTask<TMessageHolder<TMessage>> ReadFrame(bool logOnly, uint64_t& remaining) {
         TMessage header;
         co_await NNet::TByteReader(Socket).Read(&header, sizeof(header));
+        if (!logOnly) UntrustedMessage = Untrusted && Untrusted();
         ValidateMessageHeader(header.Type, header.Len, Limits);
         if (logOnly && header.Type != uint32_t(EMessageType::LOG_ENTRY))
             throw TMessageError("AppendEntries children must be log entries");
         if (header.Len > remaining) throw TMessageError("Message batch exceeds byte limit");
         remaining -= header.Len;
-        auto frameReservation = Budget ? Budget->TryReserve(header.Len) : std::shared_ptr<void>{};
-        if (Budget && !frameReservation)
-            throw TMessageError("Aggregate inbound message byte limit exceeded");
-        TMessageHolder<TMessage> message;
-        if (Budget) {
-            auto* rawMessage = NewMessage<TMessage>(header.Type, header.Len);
-            auto rawData = std::shared_ptr<char[]>(reinterpret_cast<char*>(rawMessage),
-                [reservation = std::move(frameReservation)](char* data) {
-                    (void)reservation;
-                    delete[] data;
-                });
-            message = TMessageHolder<TMessage>(rawMessage, rawData, 0, {}, header.Len);
-        } else {
-            message = NewHoldedMessage<TMessage>(header.Type, header.Len);
+        // Reserve and allocate as the body arrives. The reservations add up to
+        // the buffer's size; the old buffer is freed right after each copy.
+        std::vector<std::shared_ptr<void>> reservations;
+        uint64_t capacity = std::min<uint64_t>(header.Len, InitialFrameBytes);
+        if (auto reservation = Reserve(capacity)) reservations.push_back(std::move(reservation));
+        std::unique_ptr<char[]> data(new char[capacity]);
+        std::memcpy(data.get(), &header, sizeof(header));
+        uint64_t received = sizeof(header);
+        while (true) {
+            co_await NNet::TByteReader(Socket).Read(data.get() + received, capacity - received);
+            received = capacity;
+            if (received == header.Len) break;
+            const auto next = std::min<uint64_t>(header.Len, capacity * 2);
+            if (auto reservation = Reserve(next - capacity)) reservations.push_back(std::move(reservation));
+            std::unique_ptr<char[]> grown(new char[next]);
+            std::memcpy(grown.get(), data.get(), received);
+            data = std::move(grown);
+            capacity = next;
         }
-        co_await NNet::TByteReader(Socket).Read(message->Value, header.Len - sizeof(TMessage));
+        auto* rawMessage = std::launder(reinterpret_cast<TMessage*>(data.get()));
+        auto rawData = std::shared_ptr<char[]>(data.release(),
+            [reservations = std::move(reservations)](char* bytes) {
+                (void)reservations;
+                delete[] bytes;
+            });
+        TMessageHolder<TMessage> message(rawMessage, rawData, 0, {}, header.Len);
         if (header.Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST)) {
             const auto count = message.template Cast<TAppendEntriesRequest>()->Nentries;
             if (count > Limits.MaxEntries || uint64_t(count) * sizeof(TLogEntry) > remaining)
                 throw TMessageError("AppendEntries count exceeds limits");
             const auto payloadBytes = uint64_t(count) * sizeof(TMessageHolder<TMessage>);
-            auto payloadReservation = Budget && payloadBytes ? Budget->TryReserve(payloadBytes) : std::shared_ptr<void>{};
-            if (Budget && payloadBytes && !payloadReservation)
-                throw TMessageError("Aggregate inbound message byte limit exceeded");
-            message.InitPayload(count, std::move(payloadReservation));
+            message.InitPayload(count, Reserve(payloadBytes));
             for (uint32_t i = 0; i < count; ++i)
                 message.Payload[i] = co_await ReadFrame(true, remaining);
         }
@@ -577,6 +616,8 @@ private:
     TSocket& Socket;
     TMessageLimits Limits;
     std::shared_ptr<TInboundMessageBudget> Budget;
+    std::function<bool()> Untrusted;
+    bool UntrustedMessage = false;
     bool Failed = false;
 };
 
