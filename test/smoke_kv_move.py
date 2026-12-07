@@ -20,7 +20,10 @@ from smoke_kv_tls import Authority, CLUSTER, call, free_port, no_core, tls_clien
 def main():
     binary = str(pathlib.Path(sys.argv[1]).resolve())
     use_tls = "tls" in sys.argv[2:]
-    move_leader = "leader" in sys.argv[2:]
+    # "immediate" moves the leader at once, with no write in between: the move is asked for
+    # while the others have no leader, or a new one that has not committed in its own term.
+    immediate = "immediate" in sys.argv[2:]
+    move_leader = "leader" in sys.argv[2:] or immediate
     if use_tls and not shutil.which("openssl"):
         print("skipped: no openssl command")
         return
@@ -88,8 +91,9 @@ def main():
             children[moved].send_signal(signal.SIGTERM)
             children[moved].wait(timeout=10)
             start(moved, new_port)
-            wait_for(lambda: put(via, b"after", b"two", 2), 40, "a write while the moved node is unreachable")
-            assert refuses(lambda: get(new_port, b"after") == b"two"), "node 3 got the write without being moved"
+            if not immediate:
+                wait_for(lambda: put(via, b"after", b"two", 2), 40, "a write while the moved node is unreachable")
+                assert refuses(lambda: get(new_port, b"after") == b"two"), "node 3 got the write without being moved"
 
             tls_args = ["--tls-ca", str(ca.cert), "--tls-cert", str(admin_identity[0]),
                         "--tls-key", str(admin_identity[1])] if use_tls else []
@@ -103,6 +107,8 @@ def main():
                                     f"127.0.0.1:{new_port}", *tls_args],
                                    capture_output=True, text=True, timeout=120, cwd=root, preexec_fn=no_core)
             assert move_result.returncode == 0 and "accepted target 1 2 3" in move_result.stdout, move_result
+            if immediate:
+                wait_for(lambda: put(via, b"after", b"two", 2), 40, "a write after the move")
             wait_for(lambda: get(new_port, b"after") == b"two", 60, "node 3 to catch up at its new address")
             if move_leader:
                 # The old leader went down, so another node leads in a later term.
@@ -156,7 +162,7 @@ def main():
                     child.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     child.kill()
-    print("kv move" + (" of the leader" if move_leader else "") + (" over mutual TLS" if use_tls else "") + ": ok")
+    print("kv move" + (" of the leader at once" if immediate else " of the leader" if move_leader else "") + (" over mutual TLS" if use_tls else "") + ": ok")
 
 
 def refuses(action):

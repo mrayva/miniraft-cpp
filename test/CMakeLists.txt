@@ -81,6 +81,9 @@ set_tests_properties(test_kv_move_leader PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_move_leader_mutual_tls COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv> leader tls)
 set_tests_properties(test_kv_move_leader_mutual_tls PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_move_leader_immediately COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv> immediate)
+set_tests_properties(test_kv_move_leader_immediately PROPERTIES TIMEOUT 120)
 add_test(NAME test_sql_membership_admin COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_membership_admin.py $<TARGET_FILE:sql> $<TARGET_FILE:kv>)
 set_tests_properties(test_sql_membership_admin PROPERTIES TIMEOUT 120)

@@ -106,7 +106,8 @@ With TLS:
   uncommitted, and each new target carries forward the previous target's endpoints (for
   voters and known learners) and pending retirements, because only the newest target
   survives a restart or compaction; `kv --admin` rejects an unparsable address or node id
-  before proposing. Open: the moved node still restarts with its own new address by hand;
+  before proposing, and keeps retrying through a leader change (`test_kv_move_leader_immediately`
+  moves the leader at once: about 9 s, of a budget of about 30 s). Open: the moved node still restarts with its own new address by hand;
   learners cannot be moved from the admin client; the leader does not validate endpoint
   text (the library treats it as opaque, so a hand-built request can commit one no replica
   can parse); a replica that is far behind and sees only the newest target after the leader
