@@ -87,6 +87,9 @@ set_tests_properties(test_sql_membership_admin PROPERTIES TIMEOUT 120)
 add_test(NAME test_sql_membership_admin_mutual_tls COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_membership_admin.py $<TARGET_FILE:sql> $<TARGET_FILE:kv> tls)
 set_tests_properties(test_sql_membership_admin_mutual_tls PROPERTIES TIMEOUT 180)
+add_test(NAME test_sql_membership_admin_hardened COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_membership_admin.py $<TARGET_FILE:sql> $<TARGET_FILE:kv> hardened)
+set_tests_properties(test_sql_membership_admin_hardened PROPERTIES TIMEOUT 180)
 add_test(NAME test_kv_checkpoints_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_checkpoints.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_checkpoints_cli PROPERTIES TIMEOUT 35)

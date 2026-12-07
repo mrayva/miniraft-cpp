@@ -288,3 +288,9 @@ Limits:
 Tests: `test_kv_move` and `test_kv_move_mutual_tls` start three nodes, restart node 3
 on another port, check the others cannot reach it, run `move`, and check node 3
 catches up and follows later writes, including through a restarted node 2.
+
+`test_sql_membership_admin_hardened` runs the same flow with a client-only listener on its own CA,
+`--peers-only-main-port` and `--tls-crl`, the administrator and clients using the client port. At the
+end it revokes the removed node's certificate, sends `SIGHUP` to the remaining nodes, and checks that
+a peer connection with that certificate is accepted before and refused after, while the cluster keeps
+serving clients.

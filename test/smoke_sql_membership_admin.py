@@ -2,8 +2,12 @@
 
 The admin client speaks the generic membership protocol, so kv --admin works
 against sql servers. Usage: smoke_sql_membership_admin.py <sql> <kv> [tls]; with "tls"
-the cluster runs over mutual TLS and the administrator is named by certificate."""
+the cluster runs over mutual TLS and the administrator is named by certificate; with
+"hardened" it also has a client-only listener on its own CA, peers-only main ports and a
+revocation list, and a removed node's certificate is revoked at the end."""
 import shutil
+import socket
+import ssl
 import pathlib
 import re
 import signal
@@ -13,13 +17,14 @@ import tempfile
 import time
 
 from smoke_kv_checkpoints import snapshot_boundary
-from smoke_kv_tls import Authority, CLUSTER, free_port, no_core, wait_for
+from smoke_kv_tls import Authority, CLUSTER, free_port, no_core, refused, tls_client, wait_for
 
 
 def main():
     sql = str(pathlib.Path(sys.argv[1]).resolve())
     kv = str(pathlib.Path(sys.argv[2]).resolve())
-    use_tls = "tls" in sys.argv[3:]
+    hardened = "hardened" in sys.argv[3:]
+    use_tls = "tls" in sys.argv[3:] or hardened
     if use_tls and not shutil.which("openssl"):
         print("skipped: no openssl command")
         return
@@ -33,13 +38,37 @@ def main():
             certs = {n: ca.issue(f"node{n}", f"URI:miniraft://{CLUSTER}/node/{n}") for n in (1, 2, 3, 4)}
             client_identity = ca.issue("client", "DNS:client.example.com")
             admin_identity = ca.issue("ops", f"URI:miniraft://{CLUSTER}/admin/ops")
+            if hardened:
+                # Clients and the administrator use the client-only listener, with
+                # certificates from their own CA.
+                client_ca = Authority(root, "client-ca")
+                client_identity = client_ca.issue("app", "DNS:app.example.com")
+                admin_identity = client_ca.issue("ops", f"URI:miniraft://{CLUSTER}/admin/ops")
+                crl = root / "crl.pem"
+
+                def write_crls():
+                    ca.write_crl(root / "ca-crl.pem")
+                    client_ca.write_crl(root / "client-ca-crl.pem")
+                    crl.write_bytes((root / "ca-crl.pem").read_bytes() + (root / "client-ca-crl.pem").read_bytes())
+                write_crls()
+        # Where a client dials: the node's own port, or its client listener when hardened.
+        client_ports = {n: free_port() for n in (1, 2, 3, 4)}
+        front = {ports[n]: client_ports[n] for n in ports}
+        front[new_port] = client_ports[3]
+
+        def dial(port):
+            return front[port] if hardened else port
 
         def identity_flags(identity):
             return ["--tls-ca", str(ca.cert), "--tls-cert", str(identity[0]), "--tls-key", str(identity[1])] \
                 if use_tls else []
 
         def node_tls(n):
-            return [*identity_flags(certs[n]), "--tls-cluster-id", CLUSTER] if use_tls else []
+            if not use_tls:
+                return []
+            return [*identity_flags(certs[n]), "--tls-cluster-id", CLUSTER,
+                    *(["--tls-crl", str(crl), "--client-listen", f"127.0.0.1:{client_ports[n]}",
+                       "--client-tls-ca", str(client_ca.cert), "--peers-only-main-port"] if hardened else [])]
 
         def start(n, third_port, *extra):
             node_ports = {**ports, 3: third_port}
@@ -52,12 +81,12 @@ def main():
                 cwd=directory, stdout=log, stderr=log, preexec_fn=no_core)
 
         def client(port, script):
-            return subprocess.run([sql, "--client", "--node", f"127.0.0.1:{port}:1",
+            return subprocess.run([sql, "--client", "--node", f"127.0.0.1:{dial(port)}:1",
                                    *identity_flags(client_identity if use_tls else None)], input=script,
                                   capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
 
         def admin(*args, via=1):
-            return subprocess.run([kv, "--admin", f"127.0.0.1:{ports[via]}", *args,
+            return subprocess.run([kv, "--admin", f"127.0.0.1:{dial(ports[via])}", *args,
                                    *identity_flags(admin_identity if use_tls else None)],
                                   capture_output=True, text=True, timeout=120, cwd=root, preexec_fn=no_core)
 
@@ -77,7 +106,7 @@ def main():
             wait_for(lambda: re.search(r"(?m)^1$", rows(ports[3])), 30, "node 3 to replicate")
             if use_tls:
                 # Only the administrator's certificate may change membership.
-                other = subprocess.run([kv, "--admin", f"127.0.0.1:{ports[1]}", "move", "3",
+                other = subprocess.run([kv, "--admin", f"127.0.0.1:{dial(ports[1])}", "move", "3",
                                         f"127.0.0.1:{ports[3]}", *identity_flags(client_identity)],
                                        capture_output=True, text=True, timeout=60, cwd=root, preexec_fn=no_core)
                 assert other.returncode == 1 and "not authorized" in other.stderr, other
@@ -149,6 +178,32 @@ def main():
                      "a write after the removal")
             wait_for(lambda: re.search(r"(?m)^100$", rows(ports[4])), 30, "node 4 to follow after the removal")
 
+            if hardened:
+                # Node 3 is out of the configuration but its certificate is still valid:
+                # a peer connection with it is accepted, until the CA revokes it.
+                def peer_connection_stays_open(port):
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+                            with tls_client(ca.cert, certs[3]).wrap_socket(raw) as sock:
+                                sock.settimeout(1.5)
+                                try:
+                                    return sock.recv(1) != b""
+                                except socket.timeout:
+                                    return True
+                    except (OSError, ssl.SSLError):
+                        return False
+                assert peer_connection_stays_open(ports[1]), "a valid node certificate was refused before revocation"
+                ca.revoke(certs[3][0])
+                write_crls()
+                for n in (1, 2, 4):
+                    children[n].send_signal(signal.SIGHUP)
+                wait_for(lambda: not peer_connection_stays_open(ports[1]), 20, "the revoked certificate to be refused")
+                assert not peer_connection_stays_open(ports[4]), "node 4 still accepts the revoked certificate"
+                # The remaining cluster keeps serving its clients.
+                wait_for(lambda: "commitIndex" in client(ports[1], "insert into t values (200)\n").stdout, 30,
+                         "a write after the revocation")
+                wait_for(lambda: re.search(r"(?m)^200$", rows(ports[4])), 30, "node 4 to follow after the revocation")
+
             # The options are checked at startup.
             for bad in (["--membership-admin-from", "127.0.0.1"], ["--membership-admin-cert-name", "ops"],
                         ["--membership-admin", "--membership-admin-cert-name", "ops"]):
@@ -171,7 +226,7 @@ def main():
                     child.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     child.kill()
-    print("sql membership admin" + (" over mutual TLS" if use_tls else "") + ": ok")
+    print("sql membership admin" + (" hardened" if hardened else " over mutual TLS" if use_tls else "") + ": ok")
 
 
 if __name__ == "__main__":
