@@ -143,9 +143,13 @@ endif()
 
 # Text hygiene: the checker rejects invisible and reordering characters, and the
 # tracked files of this repository contain none. Skipped (exit 3) outside a git checkout.
+# Finds Python itself: the lookup above is skipped when networking is not built.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
 add_test(NAME test_check_text COMMAND ${Python3_EXECUTABLE} -I
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_check_text.py ${PROJECT_SOURCE_DIR}/tools/check_text.py)
 set_tests_properties(test_check_text PROPERTIES TIMEOUT 60)
 add_test(NAME test_repository_text COMMAND ${Python3_EXECUTABLE} -I
   ${PROJECT_SOURCE_DIR}/tools/check_text.py --root ${PROJECT_SOURCE_DIR})
 set_tests_properties(test_repository_text PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 3)
+endif()
