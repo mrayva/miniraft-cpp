@@ -4178,6 +4178,19 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         throw std::invalid_argument("Committed configuration entry is at index " +
             std::to_string(Configuration ? Configuration->Committed.ConfigurationIndex() : 0) +
             ", not the expected " + std::to_string(*target.ExpectedConfigurationIndex));
+    // The newest target entry still in the log, found at most once per proposal.
+    std::optional<std::pair<uint64_t, TMembershipTarget>> loggedTarget;
+    bool scanned = false;
+    const auto newestLogged = [&]() -> const std::optional<std::pair<uint64_t, TMembershipTarget>>& {
+        if (scanned) return loggedTarget;
+        scanned = true;
+        for (auto index = State->LastLogIndex; index > State->SnapshotIndex; --index) {
+            if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
+            loggedTarget.emplace(index, DecodeMembershipTargetLogEntry(State->Get(index)));
+            break;
+        }
+        return loggedTarget;
+    };
     if (target.ExpectedConfigurationIndex) {
         // An accepted target changes the configuration only once its joint
         // entry commits, so two requests built from the same configuration
@@ -4188,14 +4201,14 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         const auto& committed = Configuration->Committed;
         bool inFlight = Configuration->HasUncommittedConfiguration() || committed.IsJoint();
         std::optional<TMembershipTarget> newest;
-        for (auto index = State->LastLogIndex; !inFlight && index > State->SnapshotIndex; --index) {
-            if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
-            newest = DecodeMembershipTargetLogEntry(State->Get(index));
-            // A target that has not committed yet is in flight even when it
-            // keeps the voters (a move of an endpoint), which no configuration
-            // entry will ever follow.
-            if (index > VolatileState->CommitIndex) inFlight = true;
-            break;
+        if (!inFlight) {
+            if (const auto& logged = newestLogged()) {
+                newest = logged->second;
+                // A target that has not committed yet is in flight even when it
+                // keeps the voters (a move of an endpoint), which no configuration
+                // entry will ever follow.
+                if (logged->first > VolatileState->CommitIndex) inFlight = true;
+            }
         }
         if (!newest) {
             if (const auto known = GetCommittedMembershipTarget()) newest = known->second;
@@ -4211,11 +4224,7 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
     // replaces for members it still lists as voters and for peers that are still
     // known, unless it names that member itself or retires it.
     std::optional<TMembershipTarget> previous;
-    for (auto index = State->LastLogIndex; index > State->SnapshotIndex; --index) {
-        if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
-        previous = DecodeMembershipTargetLogEntry(State->Get(index));
-        break;
-    }
+    if (const auto& logged = newestLogged()) previous = logged->second;
     if (!previous) {
         if (const auto known = GetCommittedMembershipTarget()) previous = known->second;
     }

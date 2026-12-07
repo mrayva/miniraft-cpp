@@ -696,7 +696,15 @@ int Run(int argc, char** argv) {
         std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force]\n";
         return 2;
     }
-    const auto id = uint32_t(std::stoul(argv[4]));
+    uint32_t id = 0;
+    {
+        const std::string_view text = argv[4];
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), id);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !id) {
+            std::cerr << "kv --admin: invalid node id " << text << "\n";
+            return 2;
+        }
+    }
     if (command != "remove") {
         // Every replica parses the address the same way; a target nobody can parse would be
         // committed and then leave the node unreachable until another move replaced it.

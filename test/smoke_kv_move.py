@@ -94,7 +94,7 @@ def main():
             tls_args = ["--tls-ca", str(ca.cert), "--tls-cert", str(admin_identity[0]),
                         "--tls-key", str(admin_identity[1])] if use_tls else []
             # An address no replica could parse is refused by the client before anything is proposed.
-            for bad in (f"127.0.0.1:99999", "127.0.0.1", "nonsense:"):
+            for bad in ("127.0.0.1:99999", "127.0.0.1", "nonsense:"):
                 refused_move = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", str(moved),
                                                bad, *tls_args],
                                               capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
@@ -137,6 +137,12 @@ def main():
             wait_for(lambda: get(new_port, b"final") == b"four", 60, "the moved node to follow through the restart")
             wait_for(lambda: restarted_log.read_text().count(f"peer {moved} moved to") > moves_seen, 30,
                      "the restarted node to learn the moved address from the newest target")
+            # An id that is not a node number is refused by the client, not read as another node.
+            for bad_id in ("0", "abc", "4294967297"):
+                refused_id = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", bad_id,
+                                             "127.0.0.1:1", *tls_args],
+                                            capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
+                assert refused_id.returncode == 2 and "invalid node id" in refused_id.stderr, (bad_id, refused_id)
             # Moving a node that is not a voter is refused.
             refused = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", "9",
                                       "127.0.0.1:1", *tls_args],
