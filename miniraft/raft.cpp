@@ -4229,6 +4229,15 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         if (const auto known = GetCommittedMembershipTarget()) previous = known->second;
     }
     if (previous) {
+        // A retirement is carried while this node still has the peer, which is
+        // when it has not yet been applied; it never retires one of the voters.
+        for (auto id : previous->Retire) {
+            if (Nodes.contains(id) && !std::binary_search(logged.Voters.begin(), logged.Voters.end(), id) &&
+                !std::binary_search(logged.Retire.begin(), logged.Retire.end(), id) &&
+                logged.Retire.size() < TMembershipTarget::MaxMembers) {
+                logged.Retire.insert(std::lower_bound(logged.Retire.begin(), logged.Retire.end(), id), id);
+            }
+        }
         for (const auto& endpoint : previous->Endpoints) {
             const bool named = std::any_of(logged.Endpoints.begin(), logged.Endpoints.end(),
                 [&](const TMembershipEndpoint& own) { return own.Id == endpoint.Id; });

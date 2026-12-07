@@ -2692,6 +2692,14 @@ void test_membership_requests_through_request_processor(void**) {
             (TEndpoints{{1, "10.0.0.1:9"}, {3, "10.0.0.3:8"}, {9, "10.0.0.9:1"}}));
         assert_true(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {}}, 27) ==
             (TEndpoints{{1, "10.0.0.1:9"}, {3, "10.0.0.3:9"}}));
+        // A pending retirement is not cancelled by a later target while the node
+        // still has that peer; one for a peer it does not have is not carried.
+        const auto retired = [&] { return leader->GetCommittedMembershipTarget()->second.Retire; };
+        assert_true(retired() == (std::vector<uint32_t>{2}));  // Carried from the target that retired it.
+        propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {9}}, 28);
+        assert_true(retired() == (std::vector<uint32_t>{2, 9}));
+        propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {}}, 29);
+        assert_true(retired() == (std::vector<uint32_t>{2}));
 
         // Accepted: answered with the entry's index once it commits.
         auto expected = TMembershipTarget{{1, 2, 3}, {}, {}};

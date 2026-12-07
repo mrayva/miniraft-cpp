@@ -266,7 +266,10 @@ compare-and-set as `add` and `remove`.
 Only the newest target is kept (a restarted node and a log compaction see nothing older),
 so `ProposeMembershipTarget` carries forward the previous target's endpoints for members
 the new target still lists as voters and for peers the node still knows (a learner), unless
-the new target names that member itself or retires it.
+the new target names that member itself or retires it. A pending `Retire` is carried the same
+way for ids the node still has as peers (never for a voter of the new target), so a later
+target does not cancel a retirement the follower has not applied yet. `kv --admin` does not
+set `Retire`; it matters to targets built through the library API.
 Two moves in a row therefore leave both addresses in the newest target. A move is also
 a change in progress until its entry commits, so a second request built from the same
 configuration index is refused instead of replacing it unseen.
