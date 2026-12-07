@@ -239,6 +239,81 @@ and delay batches within the window; reconnect mid-window; leadership change
 with a full window; rejections arriving for several in-flight requests; queue
 rejection.
 
+### Code audit (2026-12-07)
+
+Stage 3 read against `HEAD` (`4c4bfa1`) before writing any code. Line numbers
+are `miniraft/raft.cpp` unless named.
+
+**Confirmed.** One entry-bearing batch per peer is in flight, but two gates
+hold it there, not one. `CreateAppendEntries` (2609) sends an empty probe while
+`MatchIndex + 1 < NextIndex` (2616), as the section above says, and
+`LeaderTimeout` (3525) sends only when `HeartbeatDue` has passed or
+`NextIndex <= LastLogIndex && RpcDue <= now` (3528). `RpcDue` is set to
+`now + RpcTimeout` on every send (3533) and cleared only by a response (2541,
+2551, 2567). Every inbound message runs `ProcessTimeout` (`net/server.cpp` 113),
+so the next batch leaves as soon as a response arrives, not on the 100 ms tick.
+Both gates must open in the Replicate state.
+
+**Must change, not in the section above:**
+
+1. **A success moves `NextIndex` back.** The success branch sets
+   `NextIndex = MatchIndex + 1` (2540). With an optimistic `NextIndex`, the
+   response to the first batch of a window would rewind it and resend the rest.
+   In Replicate it must be `max(NextIndex, MatchIndex + 1)`.
+2. **Rejections double the backoff once per in-flight request.** A response
+   erases its own and all older pending requests (2529), but newer ones stay,
+   so each later rejection in the same window backs off again (2561-2570). The
+   fix the section above describes is cheap here: on the first rejection clear
+   the peer's whole `PendingAppendRpcs` deque. Later responses then match no
+   pending sequence number and are ignored by the existing check (2491). Reads
+   waiting on cleared requests get a fresh probe through the existing
+   `ReadBarrierSeqno` path (2574).
+3. **Every send site discards `TrySend`'s result** (3537, 3775, 3809, 4604),
+   and `CreateAppendEntries` records the pending request and `LastSentSeqno`
+   before the send is attempted (2659-2662). Advancing `NextIndex` only when the
+   transport accepts needs one helper that creates, sends, and then either
+   advances or drops the pending record.
+
+**Transport.** `TNode::TrySend` replaces any queued message of the same class
+(`net/node_impl.h`), and AppendEntries and snapshot chunks share the
+Replication class, bounded at four control messages
+(`MaxQueuedRaftMessages`, `net/server.h` 746). The windowed snapshot transfer
+already solved the same problem: its ranges have their own class that is never
+coalesced, bounded at 256 messages and sharing the 64 MiB Raft byte bound
+(`SnapshotWindow`, `MaxQueuedWindowMessages`). Entry-bearing AppendEntries
+(`Nentries > 0`) can take a class of that kind while empty heartbeats and
+probes keep coalescing. A single batch may be up to 64 MiB (`MaxBatchBytes`),
+the whole Raft byte bound, so the window must be bounded in bytes (8 MiB, at
+least one batch) as well as in requests.
+
+**Not forced, contrary to the section above.** `TRaft` does not need to learn
+of peer disconnects for correctness. `TNode` drops its queue on disconnect, and
+the next heartbeat (2.5 s by default) carries an optimistic `PrevLogIndex`
+that the follower rejects, which resets the peer to Probe. `RpcTimeout`
+(10 s by default) bounds it if that is lost too. A disconnect hook only shortens
+that recovery; add it after measuring.
+
+**Still to verify before relying on it:**
+
+- Followers keep requests in order: a connection runs up to 64 jobs at once
+  (`MaxConnectionJobs`), queued in read order on the FIFO Raft worker, and a
+  failed job stops the rest. Replies held for durability (`DurableOutbox`,
+  asynchronous publication) must also leave in order. A test should prove both.
+- The simulator delivers in-flight messages in any order (`docs/simulation.md`),
+  unlike TCP. Reordered windows are safe with the rules above (the follower
+  rejects a gap, the leader resets, the late success matches nothing), but they
+  will churn between Replicate and Probe. The simulation should run with
+  pipelining on, and its delivery model may need a per-link order option to say
+  anything about throughput.
+
+**Order of work.** (1) A baseline under latency: `tools/bench/kv_write_bench.py`
+on a cluster behind `tc netem` at 10 and 50 ms (the fault harness's `--netem`
+already builds a private network namespace). Without a measured gap there is
+nothing to win. (2) The send helper and the `TrySend` result, with no behaviour
+change. (3) The queue class. (4) The Probe and Replicate state with the window,
+the success and rejection rules above, and unit tests from the Tests section.
+(5) Measure again, and keep it only if it pays, as the section above says.
+
 ## Decisions
 
 1. **Group commit is on by default in `TRaftServer`.** It adds no delay and keeps
