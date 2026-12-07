@@ -478,6 +478,9 @@ std::shared_ptr<TNode<TSocket>> TRaftServer<TSocket>::UnregisterPeerTargetImpl(
     RequestProcessor->RemovePeerEndpoint(id, endpoint);
     Nodes.erase(endpoint);
     PeerNodes.erase(peer);
+    // A peer registered again later is looked at afresh by the membership follower.
+    AppliedEndpointText.erase(id);
+    FailedEndpointText.erase(id);
     endpoint->DetachQueueBudget(OutboundQueueBudget);
     if (readerStarted) endpoint->Retire();
     RequestProcessor->OnPeerDisconnected(endpoint);
