@@ -90,6 +90,9 @@ set_tests_properties(test_kv_move_leader_immediately_mutual_tls PROPERTIES TIMEO
 add_test(NAME test_kv_admin_timeout COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_admin_timeout.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_admin_timeout PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_admin_lost_reply COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_admin_lost_reply.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_admin_lost_reply PROPERTIES TIMEOUT 180)
 add_test(NAME test_sql_membership_admin COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_membership_admin.py $<TARGET_FILE:sql> $<TARGET_FILE:kv>)
 set_tests_properties(test_sql_membership_admin PROPERTIES TIMEOUT 120)
