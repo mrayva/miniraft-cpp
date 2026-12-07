@@ -548,8 +548,33 @@ window first; a shorter hold still queues partial batches behind a running
 publication, only fewer. So the best fixed hold depends on the disk's
 publication time (20 ms now, 40-70 ms earlier today, when 10 ms matched
 window 1), and it must stay well under the network round trip to keep the
-pipelining gain. The default stays 10 ms. Not yet measured: a 10 ms one-way
-delay, where a 20 ms hold would equal the round trip and give up the gain.
+pipelining gain.
+
+At 10 ms one way (a 20 ms round trip), same sweep, no errors or skips:
+
+| Offered/s, measure | Window 1 | Hold 0 | Hold 5 | Hold 10 | Hold 20 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10, p50 | 51.8 | 51.7 | 52.0 | 51.6 | 51.9 |
+| 50, p50 | 71.3 | 63.7 | 65.8 | 65.8 | 68.9 |
+| 50, p99 | 95.1 | 79.6 | 93.2 | 91.3 | 95.2 |
+| 200, p50 | 73.9 | 70.0 | 69.8 | 75.0 | 70.6 |
+| 400, p50 | 70.6 | 72.8 | 71.8 | 73.7 | 69.9 |
+
+Pipelining gains little at this delay: up to 8 ms of p50 at 50/s, and
+nothing outside the run-to-run spread at 200 and 400/s. At 50/s a 20 ms hold
+gives up most of the gain, as expected (2 ms against 6 ms for 10 ms and 8 ms
+for none).
+
+**Decision: the default stays 10 ms.** No fixed hold wins everywhere: 20 ms
+matched window 1 at 0 ms on the fast disk but loses the gain on a 20 ms round
+trip; 10 ms keeps part of that gain but was the worst hold at 0 ms on the fast
+disk, while matching window 1 on the slow one; at 50 ms one way all holds are
+equal. The differences are a few milliseconds either way. Deployments that
+know their link can tune it: `PipelineHold = 0` over long links with fast
+disks, about one follower publication time on a LAN, or `MaxInflightAppends =
+1` to turn pipelining off. A hold that adapted to the follower's publication
+time, which the follower could report, would remove the guess; not planned
+until a deployment needs it.
 
 ## Decisions
 
