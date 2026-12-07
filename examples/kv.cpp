@@ -545,10 +545,15 @@ int TimeoutSeconds = 30;
 std::chrono::steady_clock::time_point Deadline;
 
 // A step that ran out of time, as opposed to one that failed.
-struct TTimedOut : std::runtime_error { using std::runtime_error::runtime_error; };
+// Sent is set once the request may have reached the node, so that it may have been applied.
+struct TTimedOut : std::runtime_error {
+    TTimedOut(const std::string& message, bool sent) : std::runtime_error(message), Sent(sent) {}
+    bool Sent;
+};
 
-[[noreturn]] void TimedOut(const std::string& what, const std::string& server) {
-    throw TTimedOut("timed out after " + std::to_string(TimeoutSeconds) + " s waiting for " + what + " from " + server);
+[[noreturn]] void TimedOut(const std::string& what, const std::string& server, bool sent = false) {
+    throw TTimedOut("timed out after " + std::to_string(TimeoutSeconds) + " s waiting for " + what + " from " + server,
+                    sent);
 }
 
 // What is left of the budget, at least a second so that one last exchange can finish.
@@ -633,7 +638,7 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
     const ssize_t sent = ssl ? SSL_write(ssl.get(), frame.data(), int(frame.size()))
         : ::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL);
     if (sent != ssize_t(frame.size())) {
-        if (sent < 0 && WouldBlock()) TimedOut("the request to be accepted", server);
+        if (WouldBlock()) TimedOut("the request to be accepted", server, sent > 0);
         throw std::runtime_error("send failed");
     }
     auto readAll = [&](size_t size) {
@@ -643,7 +648,7 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
             const ssize_t got = ssl ? SSL_read(ssl.get(), bytes.data() + done, int(size - done))
                 : ::recv(fd, bytes.data() + done, size - done, 0);
             if (got <= 0) {
-                if (got < 0 && WouldBlock()) TimedOut("a reply", server);
+                if (got < 0 && WouldBlock()) TimedOut("a reply", server, true);
                 throw std::runtime_error("connection closed");
             }
             done += size_t(got);
@@ -805,7 +810,15 @@ int Run(int argc, char** argv) {
             target.Voters.erase(std::remove(target.Voters.begin(), target.Voters.end(), id), target.Voters.end());
         }
         if (!force) target.ExpectedConfigurationIndex = status.Index;
-        const auto reply = Exchange(server, TCommandRequest::EMembership, EncodeMembershipTarget(target), ++cookie);
+        TReply reply;
+        try {
+            reply = Exchange(server, TCommandRequest::EMembership, EncodeMembershipTarget(target), ++cookie);
+        } catch (const TTimedOut& error) {
+            // The leader may have logged the target before the reply was lost.
+            if (!error.Sent) throw;
+            throw std::runtime_error(std::string(error.what()) + "; the request may still have been applied, "
+                "check with: kv --admin " + server + " status");
+        }
         if (!reply.Error) {
             std::cout << "accepted target";
             for (auto voter : target.Voters) std::cout << ' ' << voter;

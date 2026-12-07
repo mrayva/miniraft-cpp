@@ -111,7 +111,7 @@ With TLS:
   `gave up after N s (M attempts): <last reason>`; the same budget bounds the whole command, so
   a node that accepts and never answers, a stuck TLS handshake or an unreachable address ends with
   `timed out after N s waiting for a reply | the TLS handshake | a connection`, tested by
-  `test_kv_admin_timeout`). Open: the moved node still restarts with its own new address by hand;
+  `test_kv_admin_timeout`; when the change itself was sent and no reply came, it adds that the request may still have been applied and names the `status` command to check). Open: the moved node still restarts with its own new address by hand;
   learners cannot be moved from the admin client; the leader does not validate endpoint
   text (the library treats it as opaque, so a hand-built request can commit one no replica
   can parse); a replica that is far behind and sees only the newest target after the leader
