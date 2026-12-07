@@ -415,4 +415,13 @@ jitter or loss limit these figures.
    gap, and open-loop load showed independent writes waiting up to about one
    replication round trip (38-77 ms of p50 at 50 ms one way). Stage 3 stays
    unimplemented unless clusters over high-latency links become a target.
+   **Update 2026-12-07: they are** (replicas tens of milliseconds apart), so
+   stage 3 goes ahead in the order the audit gives. Step 2 is done:
+   `TRaft::SendAppendEntries` is the one send path for AppendEntries; it
+   records the request before `TrySend` (an in-process transport may answer
+   at once) and undoes the pending record and `LastSentSeqno` if the
+   transport refuses. The only behaviour change: a refused request no longer
+   leaves a pending record that no reply can match, so a read waiting on that
+   peer gets a fresh probe on its next reply instead of being skipped
+   (`test_refused_append_entries_is_not_recorded_as_sent`).
 3. **Stage 1 is Linux only.** Other platforms keep polling.

@@ -1171,8 +1171,17 @@ private:
     void StartPreVote(ITimeSource::Time now);
     void StartElection(ITimeSource::Time now);
     bool AppendLeaderNoopIfNeeded();
-    TMessageHolder<TAppendEntriesRequest> CreateAppendEntries(
-        uint32_t nodeId, bool snapshotBoundaryProbe = false);
+    struct TOutgoingAppend {
+        TMessageHolder<TAppendEntriesRequest> Message;
+        TVolatileState::TAppendRpc Rpc;
+    };
+    // Builds a request without recording it; SendAppendEntries records it.
+    TOutgoingAppend CreateAppendEntries(uint32_t nodeId, bool snapshotBoundaryProbe = false);
+    // Sends an AppendEntries request to `node`. Its pending record and
+    // LastSentSeqno are kept only if the transport accepts it: a refused
+    // request never reaches the peer, so no reply can match it. Returns
+    // whether it was accepted.
+    bool SendAppendEntries(uint32_t nodeId, INode& node, bool snapshotBoundaryProbe = false);
     ITimeSource::Time MakeElection(ITimeSource::Time now);
     uint64_t NextSeqno();
     // A stable one-voter configuration naming this replica.

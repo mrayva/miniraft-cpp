@@ -1709,6 +1709,52 @@ void test_refused_entries_do_not_reset_follower_progress(void**) {
     assert_int_equal(progress.MatchIndex.at(3), last);
     assert_true(progress.NextIndex.at(3) > last);
 }
+// A heartbeat or batch the transport refuses never reaches the peer, so the
+// leader must not wait for its reply: no pending request and no LastSentSeqno.
+void test_refused_append_entries_is_not_recorded_as_sent(void**) {
+    struct TGate : INode {
+        std::deque<TMessageHolder<TMessage>>* Packets;
+        bool Accept = false;
+        unsigned Refused = 0;
+        void Send(TMessageHolder<TMessage> message) override { Packets->push_back(std::move(message)); }
+        bool TrySend(TMessageHolder<TMessage> message) override {
+            if (!Accept) { ++Refused; return false; }
+            Send(std::move(message));
+            return true;
+        }
+        void Drain() override {}
+    };
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto& leader = *cluster.Nodes[0];
+    auto& progress = *const_cast<TVolatileState*>(leader.GetVolatileState());
+    auto gate = std::make_shared<TGate>();
+    gate->Packets = &cluster.Packets;
+    leader.ReplacePeerTarget(2, gate);
+    const auto lastSent = progress.LastSentSeqno[2];
+    const auto pending = progress.PendingAppendRpcs[2].size();
+    const auto otherLastSent = progress.LastSentSeqno[3];
+
+    cluster.Now += leader.HeartbeatInterval() + std::chrono::milliseconds(1);
+    leader.ProcessTimeout(cluster.Now);
+    assert_true(gate->Refused > 0);
+    assert_int_equal(progress.LastSentSeqno[2], lastSent);
+    assert_int_equal(progress.PendingAppendRpcs[2].size(), pending);
+    assert_true(progress.LastSentSeqno[3] > otherLastSent); // The other peer's went out.
+    cluster.Drain();
+
+    // Accepted again: recorded, and the reply matches it.
+    gate->Accept = true;
+    const auto match = progress.MatchIndex[2];
+    leader.Append(NewHoldedMessage<TLogEntry>());
+    cluster.Now += leader.HeartbeatInterval() + std::chrono::milliseconds(1);
+    leader.ProcessTimeout(cluster.Now);
+    assert_true(progress.LastSentSeqno[2] > lastSent);
+    assert_false(progress.PendingAppendRpcs[2].empty());
+    cluster.Drain();
+    assert_true(progress.MatchIndex[2] > match);
+}
 // An application write that throws leaves its entry unapplied:
 // ProcessCommitted reports it and applies it again on the next call, and the
 // client is answered once it succeeds.
@@ -2225,6 +2271,7 @@ int main() {
         cmocka_unit_test(test_even_cluster_partition_requires_majority),
         cmocka_unit_test(test_default_leader_read_is_stale_on_a_deposed_leader),
         cmocka_unit_test(test_reordered_append_replies_keep_follower_progress),
+        cmocka_unit_test(test_refused_append_entries_is_not_recorded_as_sent),
         cmocka_unit_test(test_failed_application_write_is_reported_and_retried),
         cmocka_unit_test(test_follower_restarted_without_storage_catches_up),
         cmocka_unit_test(test_refused_entries_do_not_reset_follower_progress),

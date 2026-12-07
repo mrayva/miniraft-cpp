@@ -2606,7 +2606,7 @@ TMessageHolder<TPreVoteRequest> TRaft::CreatePreVote(uint32_t nodeId) {
         });
 }
 
-TMessageHolder<TAppendEntriesRequest> TRaft::CreateAppendEntries(uint32_t nodeId, bool snapshotBoundaryProbe) {
+TRaft::TOutgoingAppend TRaft::CreateAppendEntries(uint32_t nodeId, bool snapshotBoundaryProbe) {
     int batchSize = std::max(1, VolatileState->BatchSize[nodeId]);
     // A capability probe uses the local boundary and carries no entries; the
     // leader no longer has storage for indexes below its snapshot.
@@ -2656,11 +2656,41 @@ TMessageHolder<TAppendEntriesRequest> TRaft::CreateAppendEntries(uint32_t nodeId
         mes.InitPayload(entries.size());
         for (uint32_t i = 0; i < entries.size(); ++i) mes.Payload[i] = entries[i];
     }
-    VolatileState->LastSentSeqno[nodeId] = mes->Seqno;
-    auto& pending = VolatileState->PendingAppendRpcs[nodeId];
-    pending.push_back({mes->Seqno, prevIndex, lastIndex, leaderCommit});
-    if (pending.size() > TVolatileState::MaxPendingAppendRpcs) pending.pop_front();
-    return mes;
+    const TVolatileState::TAppendRpc rpc{mes->Seqno, prevIndex, lastIndex, leaderCommit};
+    return {std::move(mes), rpc};
+}
+
+bool TRaft::SendAppendEntries(uint32_t nodeId, INode& node, bool snapshotBoundaryProbe) {
+    auto [message, rpc] = CreateAppendEntries(nodeId, snapshotBoundaryProbe);
+    // Recorded before sending: an in-process transport may answer before
+    // TrySend returns, and the reply must find its request.
+    const auto previousLastSent = VolatileState->LastSentSeqno[nodeId];
+    VolatileState->LastSentSeqno[nodeId] = rpc.Seqno;
+    std::optional<TVolatileState::TAppendRpc> evicted;
+    {
+        auto& pending = VolatileState->PendingAppendRpcs[nodeId];
+        pending.push_back(rpc);
+        if (pending.size() > TVolatileState::MaxPendingAppendRpcs) {
+            evicted = pending.front();
+            pending.pop_front();
+        }
+    }
+    if (node.TrySend(std::move(message))) return true;
+    // Refused: undo, looking the peer up again in case the transport changed it.
+    auto pending = VolatileState->PendingAppendRpcs.find(nodeId);
+    if (pending != VolatileState->PendingAppendRpcs.end()) {
+        auto& requests = pending->second;
+        auto request = std::find_if(requests.begin(), requests.end(),
+            [&](const auto& queued) { return queued.Seqno == rpc.Seqno; });
+        if (request != requests.end()) {
+            requests.erase(request);
+            if (evicted) requests.push_front(*evicted);
+        }
+    }
+    auto lastSent = VolatileState->LastSentSeqno.find(nodeId);
+    if (lastSent != VolatileState->LastSentSeqno.end() && lastSent->second == rpc.Seqno)
+        lastSent->second = previousLastSent;
+    return false;
 }
 
 void TRaft::Follower(ITimeSource::Time now, TMessageHolder<TMessage> message) {
@@ -3534,7 +3564,7 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
             if (VolatileState->NextIndex[id] <= State->SnapshotIndex) {
                 SendSnapshotOrProbe(id, *node);
             } else {
-                (void)node->TrySend(CreateAppendEntries(id));
+                (void)SendAppendEntries(id, *node);
             }
         }
     }
@@ -3770,9 +3800,9 @@ void TRaft::SendReadProbe(uint32_t nodeId, INode& node) {
         const auto oversized = VolatileState->OversizedSnapshotIndex.find(nodeId);
         if (PeerAcceptsSnapshot(nodeId) && (oversized == VolatileState->OversizedSnapshotIndex.end() ||
                 oversized->second != State->SnapshotIndex)) return;
-        (void)node.TrySend(CreateAppendEntries(nodeId, true));
+        (void)SendAppendEntries(nodeId, node, true);
     } else {
-        (void)node.TrySend(CreateAppendEntries(nodeId));
+        (void)SendAppendEntries(nodeId, node);
     }
 }
 
@@ -3806,7 +3836,7 @@ void TRaft::SendSnapshotOrProbe(uint32_t nodeId, INode& node) {
     }
     // Without leader contact the peer would start elections it cannot win, and
     // its response is how the leader learns about a raised limit.
-    (void)node.TrySend(CreateAppendEntries(nodeId, true));
+    (void)SendAppendEntries(nodeId, node, true);
 }
 
 uint64_t TRaft::CommitSeqno() const {
@@ -4601,7 +4631,7 @@ void TRaft::ProgressDrainingTransfer(ITimeSource::Time now) {
             VolatileState->HeartbeatDue[target] > now) {
             VolatileState->HeartbeatDue[target] = now + LogLimits.HeartbeatInterval;
             VolatileState->RpcDue[target] = now + LogLimits.RpcTimeout;
-            (void)node->second->TrySend(CreateAppendEntries(target));
+            (void)SendAppendEntries(target, *node->second);
         }
     }
 }
