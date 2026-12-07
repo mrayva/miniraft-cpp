@@ -1,5 +1,6 @@
 #include <miniraft/net/server.h>
 #include <algorithm>
+#include <unordered_map>
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
@@ -402,6 +403,42 @@ void test_idle_inbound_connection_expiry_uses_activity_deadline(void**) {
     assert_true(activity.contains(2));
     assert_true(activity.contains(3));
 }
+void test_eviction_picks_the_longest_idle_eligible_connection(void**) {
+    using namespace std::chrono_literals;
+    const auto start = ITimeSource::Time{} + 100s;
+    std::unordered_map<uint32_t, ITimeSource::Time> activity{
+        {1, start - 5s}, {2, start - 9s}, {3, start - 7s}, {4, start - 500ms}, {5, start + 1s}};
+    auto pick = [&](auto eligible) {
+        auto it = NNet::TDetail::LeastRecentlyActive(activity, start, 1s, eligible);
+        return it == activity.end() ? 0u : it->first;
+    };
+    assert_int_equal(pick([](uint32_t) { return true; }), 2);
+    // An authenticated peer (here 2) is skipped; the next oldest goes.
+    assert_int_equal(pick([](uint32_t id) { return id != 2; }), 3);
+    // Active within the minimum idle time, or ahead of the clock: never chosen.
+    assert_int_equal(pick([](uint32_t id) { return id >= 4; }), 0);
+    assert_int_equal(NNet::TDetail::LeastRecentlyActive(activity, start, 10s,
+        [](uint32_t) { return true; }) == activity.end(), 1);
+}
+void test_connection_headroom_admits_one_replacement_per_eviction(void**) {
+    auto budget = std::make_shared<TInboundMessageBudget>(
+        TInboundMessageBudgetLimits{.MaxBytes = 1024, .MaxConnections = 2});
+    auto a = budget->TryReserveConnection(), b = budget->TryReserveConnection();
+    assert_true(a && b);
+    assert_false(bool(budget->TryReserveConnection()));
+    // One connection is being evicted: one newcomer may take its place now.
+    auto replacement = budget->TryReserveConnection(1);
+    assert_true(bool(replacement));
+    assert_false(bool(budget->TryReserveConnection(1)));
+    // Once the evicted one unwinds, the table is back at its limit.
+    a.reset();
+    assert_false(bool(budget->TryReserveConnection()));
+    bool rejected = false;
+    try {
+        TInboundMessageBudget invalid(TInboundMessageBudgetLimits{.EvictionMinimumIdle = std::chrono::milliseconds(-1)});
+    } catch (const std::invalid_argument&) { rejected = true; }
+    assert_true(rejected);
+}
 void test_inbound_frame_budget_covers_append_entries_payload_arrays(void**) {
     auto append = NewHoldedMessage(TAppendEntriesRequest{.Nentries = 1});
     const auto payloadArrayBytes = sizeof(TMessageHolder<TMessage>);
@@ -670,6 +707,8 @@ int main() {
         cmocka_unit_test(test_header_only_frames_hold_the_initial_buffer_not_the_claimed_length),
         cmocka_unit_test(test_a_large_frame_grows_into_exactly_its_length),
         cmocka_unit_test(test_untrusted_frames_are_held_to_their_share),
+        cmocka_unit_test(test_eviction_picks_the_longest_idle_eligible_connection),
+        cmocka_unit_test(test_connection_headroom_admits_one_replacement_per_eviction),
     };
     return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

@@ -79,6 +79,20 @@ void ExpireIdleConnections(TConnections& connections, ITimeSource::Time now,
             it = connections.erase(it);
     }
 }
+
+// The connection that has gone longest without a complete message, idle at
+// least `minimumIdle`, among those `eligible` accepts; connections.end() if none.
+template<typename TConnections, typename TEligible>
+auto LeastRecentlyActive(TConnections& connections, ITimeSource::Time now,
+        std::chrono::milliseconds minimumIdle, TEligible eligible) {
+    auto best = connections.end();
+    for (auto it = connections.begin(); it != connections.end(); ++it) {
+        if (now < it->second || now - it->second < minimumIdle) continue;
+        if (best != connections.end() && !(it->second < best->second)) continue;
+        if (eligible(it->first)) best = it;
+    }
+    return best;
+}
 }
 
 class TNodeQueueFull : public std::runtime_error {
@@ -391,6 +405,11 @@ struct TInboundMessageBudgetLimits {
     // a peer identity when the server has a resolver. The rest stays free for
     // authenticated peers. Without a resolver every connection counts as a peer.
     uint64_t MaxUntrustedBytes = 128ULL * 1024 * 1024;
+    // When all MaxConnections are taken, the server closes the connection that
+    // has gone longest without a complete message, if that is at least this
+    // long, and accepts the newcomer instead of refusing it. Authenticated peers
+    // are never closed this way.
+    std::chrono::milliseconds EvictionMinimumIdle = std::chrono::seconds(1);
 };
 
 // Bounds serialized frame storage and AppendEntries payload-holder arrays while
@@ -426,6 +445,8 @@ public:
         , ProcessBudget(std::move(processBudget)) {
         if (Limits.ConnectionIdleTimeout.count() < 0)
             throw std::invalid_argument("Inbound connection idle timeout cannot be negative");
+        if (Limits.EvictionMinimumIdle.count() < 0)
+            throw std::invalid_argument("Inbound connection eviction idle time cannot be negative");
         if (Aggregate && Aggregate->Aggregate)
             throw std::invalid_argument("Inbound message aggregate must be a root budget");
         if (Aggregate && ProcessBudget)
@@ -460,10 +481,12 @@ public:
         return true;
     }
 
-    std::shared_ptr<void> TryReserveConnection() {
+    // `headroom`: connections being closed to make room, still counted until
+    // they unwind; each may be replaced at once.
+    std::shared_ptr<void> TryReserveConnection(size_t headroom = 0) {
         {
             std::lock_guard lock(Mutex);
-            if (ActiveConnections >= Limits.MaxConnections) return {};
+            if (ActiveConnections >= Limits.MaxConnections + headroom) return {};
             ++ActiveConnections;
         }
         try {
@@ -476,6 +499,10 @@ public:
 
     std::chrono::milliseconds ConnectionIdleTimeout() const {
         return Limits.ConnectionIdleTimeout;
+    }
+
+    std::chrono::milliseconds EvictionMinimumIdle() const {
+        return Limits.EvictionMinimumIdle;
     }
 
     std::shared_ptr<void> TryReserve(uint64_t bytes, bool untrusted = false) {
@@ -1565,6 +1592,11 @@ private:
     std::unordered_set<uint32_t> PeerResponseReaders;
     std::unordered_set<std::shared_ptr<TNode<TSocket>>> RetiredPeerNodes;
     std::unordered_map<std::shared_ptr<TNode<TSocket>>, ITimeSource::Time> InboundLastActivity;
+    // Inbound connections with an authenticated peer identity: never evicted.
+    std::unordered_set<std::shared_ptr<TNode<TSocket>>> AuthenticatedInbound;
+    // Evicted inbound connections that have not unwound yet (and still hold a slot).
+    std::unordered_set<std::shared_ptr<TNode<TSocket>>> EvictingInbound;
+    bool EvictLeastRecentlyActiveInbound();
     std::shared_ptr<const TPeerIdentityResolver> ResolvePeerIdentity;
     bool Serving = false;
     bool Stopping = false;

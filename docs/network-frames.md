@@ -43,7 +43,11 @@ notification; write outcomes may remain unknown.
 * Maximum complete AppendEntries batch: 64 MiB, including root and child headers.
 * Maximum AppendEntries child count: 4096.
 * Maximum accepted client connections per server: 1024 by default, configured
-  with `TInboundMessageBudgetLimits::MaxConnections`.
+  with `TInboundMessageBudgetLimits::MaxConnections`. When all are taken, the
+  server closes the connection that has gone longest without a complete
+  message, if that is at least `EvictionMinimumIdle` (1 s by default), and
+  accepts the newcomer. Authenticated peers and sockets that cannot be retired
+  are never closed this way; if nothing qualifies, the newcomer is refused.
 * Idle accepted client connections expire after 60 seconds by default,
   configured with `TInboundMessageBudgetLimits::ConnectionIdleTimeout`.
 * Inbound frames held in memory: 256 MiB per server by default
@@ -65,6 +69,19 @@ commit). Whether a message is untrusted is decided after its header arrives,
 when a TLS connection has finished its handshake. A sender with the bandwidth
 to deliver real bytes can still fill an untrusted share, or, on a cluster
 without peer authentication, the whole budget, until the idle timeout.
+
+Before 2026-12-07 a full connection table refused every newcomer instead. An
+attacker that kept all 1024 slots of two of three `kv` nodes taken, reopening
+any that closed and never sending a byte, made those nodes refuse every client,
+stopped a restarted node from forwarding writes, and delayed electing a new
+leader after the old one died from under 15 s to 30-45 s. With eviction the same
+attack changes none of these (`test_kv_connection_slots`). What remains: an
+attacker that sends a complete message on each of its sockets at least once a
+second keeps them from being chosen, and then newcomers are refused as before.
+Under pressure an idle client, or a follower's idle connection to the leader
+(it carries forwarded writes and votes; replication uses the leader's own
+connection), can be closed and must reconnect. On a cluster with peer
+authentication, peers are never closed.
 
 Raft log proposals are checked against the frame cap before mutating the log or
 the proposed entry's term. Batch construction now observes the same aggregate

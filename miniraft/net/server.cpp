@@ -55,6 +55,7 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
             // A shut down socket can still deliver what it had buffered.
             if (client->IsRetired()) break;
             InboundLastActivity[client] = CurrentTime();
+            if (authenticatedPeerId) AuthenticatedInbound.insert(client);
             if (clientOnly) {
                 const auto messageType = EMessageType(mes->Type);
                 // An allowlist: anything but a client request is peer traffic.
@@ -218,6 +219,8 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
         std::cerr << "Exception: " << ex.what() << "\n";
     }
     InboundLastActivity.erase(client);
+    AuthenticatedInbound.erase(client);
+    EvictingInbound.erase(client);
     Nodes.erase(client);
     try {
         co_await RunOnRaftWorker([this, client] { RequestProcessor->CleanUp(client); });
@@ -672,6 +675,21 @@ NNet::TVoidTask TRaftServer<TSocket>::FinishPipelinedJob(std::future<bool> resul
 }
 
 template<typename TSocket>
+bool TRaftServer<TSocket>::EvictLeastRecentlyActiveInbound() {
+    auto victim = NNet::TDetail::LeastRecentlyActive(InboundLastActivity, CurrentTime(),
+        InboundMessageBudget->EvictionMinimumIdle(), [this](const auto& client) {
+            return client->SupportsRetirement() && !client->IsRetired() &&
+                !AuthenticatedInbound.contains(client);
+        });
+    if (victim == InboundLastActivity.end()) return false;
+    auto client = victim->first;
+    InboundLastActivity.erase(victim);
+    EvictingInbound.insert(client);
+    client->Retire();
+    return true;
+}
+
+template<typename TSocket>
 NNet::TVoidTask TRaftServer<TSocket>::InboundServe(TSocket* listener, bool clientOnly) {
     TTaskGuard taskGuard(*this);
     while (!Stopping) {
@@ -679,7 +697,11 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundServe(TSocket* listener, bool clien
         try {
             auto client = co_await AcceptWithDeadline(*listener);
             if (Stopping) break;
-            auto connectionReservation = InboundMessageBudget->TryReserveConnection();
+            auto connectionReservation = InboundMessageBudget->TryReserveConnection(EvictingInbound.size());
+            // A full table would otherwise let connections that never finish a
+            // message (one attacker, many sockets) lock out peers and clients.
+            if (!connectionReservation && EvictLeastRecentlyActiveInbound())
+                connectionReservation = InboundMessageBudget->TryReserveConnection(EvictingInbound.size());
             if (!connectionReservation) continue;
             std::cout << "Accepted\n";
             InboundConnection(std::move(client), std::move(connectionReservation), clientOnly);
