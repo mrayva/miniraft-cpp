@@ -117,13 +117,26 @@ def main():
             wait_for(lambda: put(via, b"later", b"three", 3), 30, "a write after the move")
             wait_for(lambda: get(new_port, b"later") == b"three", 30, "node 3 to get the later write")
             assert f"peer {moved} moved to" in (root / f"node{via}" / "output.log").read_text()
+            # A second target, about another node, replaces the first as the newest. It must
+            # still carry the moved node's address, which a restarted node learns from it.
+            saved = root / f"node{restarted}" / f"state.membership-target.{restarted}"
+            saved_before = saved.read_bytes()
+            same = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", str(restarted),
+                                   f"127.0.0.1:{ports[restarted]}", *tls_args],
+                                  capture_output=True, text=True, timeout=120, cwd=root, preexec_fn=no_core)
+            assert same.returncode == 0 and "accepted target 1 2 3" in same.stdout, same
+            # The node keeps the newest committed target on disk and reads it first when it restarts.
+            wait_for(lambda: saved.read_bytes() != saved_before, 30, "the restarted node to save the newest target")
+            restarted_log = root / f"node{restarted}" / "output.log"
+            moves_seen = restarted_log.read_text().count(f"peer {moved} moved to")
             # A restarted node applies the saved target to its own configuration.
             children[restarted].send_signal(signal.SIGTERM)
             children[restarted].wait(timeout=10)
             start(restarted, ports[moved])  # Its configuration still names the old port.
             wait_for(lambda: put(via, b"final", b"four", 4), 40, "a write after a node restarted")
             wait_for(lambda: get(new_port, b"final") == b"four", 60, "the moved node to follow through the restart")
-            assert f"peer {moved} moved to" in (root / f"node{restarted}" / "output.log").read_text()
+            wait_for(lambda: restarted_log.read_text().count(f"peer {moved} moved to") > moves_seen, 30,
+                     "the restarted node to learn the moved address from the newest target")
             # Moving a node that is not a voter is refused.
             refused = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", "9",
                                       "127.0.0.1:1", *tls_args],

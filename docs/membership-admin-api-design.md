@@ -263,6 +263,13 @@ needs no new format: `kv --admin ip:port move <id> <ip:port>` commits a target w
 the current voters and one endpoint for a current voter, using the same
 compare-and-set as `add` and `remove`.
 
+Only the newest target is kept (a restarted node and a log compaction see nothing older),
+so `ProposeMembershipTarget` carries forward the previous target's endpoints for members
+the new target still lists as voters, unless the new target names that member itself.
+Two moves in a row therefore leave both addresses in the newest target. A move is also
+a change in progress until its entry commits, so a second request built from the same
+configuration index is refused instead of replacing it unseen.
+
 On every replica `FollowMembershipTarget` handles an endpoint for a peer it already
 has: when the committed text differs from the one it last applied, it builds an
 endpoint through the factory and, if its address differs from the live peer's,

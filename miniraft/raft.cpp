@@ -4206,6 +4206,29 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
     // The expectation belongs to the request; the log keeps the target.
     auto logged = target;
     logged.ExpectedConfigurationIndex.reset();
+    // Only the newest target is kept (a restarted node and a log compaction see
+    // nothing older), so a target carries forward the endpoints of the one it
+    // replaces, unless it names that member itself or retires it.
+    std::optional<TMembershipTarget> previous;
+    for (auto index = State->LastLogIndex; index > State->SnapshotIndex; --index) {
+        if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
+        previous = DecodeMembershipTargetLogEntry(State->Get(index));
+        break;
+    }
+    if (!previous) {
+        if (const auto known = GetCommittedMembershipTarget()) previous = known->second;
+    }
+    if (previous) {
+        for (const auto& endpoint : previous->Endpoints) {
+            const bool named = std::any_of(logged.Endpoints.begin(), logged.Endpoints.end(),
+                [&](const TMembershipEndpoint& own) { return own.Id == endpoint.Id; });
+            const bool member = std::binary_search(logged.Voters.begin(), logged.Voters.end(), endpoint.Id);
+            if (!named && member && logged.Endpoints.size() < TMembershipTarget::MaxMembers)
+                logged.Endpoints.push_back(endpoint);
+        }
+        std::sort(logged.Endpoints.begin(), logged.Endpoints.end(),
+            [](const TMembershipEndpoint& left, const TMembershipEndpoint& right) { return left.Id < right.Id; });
+    }
     return Append(EncodeMembershipTargetLogEntry(logged, State->CurrentTerm));
 }
 

@@ -2657,6 +2657,18 @@ void test_membership_requests_through_request_processor(void**) {
         // Once committed, a request from the same configuration is accepted again.
         const auto afterMove = leader->GetCommittedMembershipTarget();
         assert_true(afterMove && afterMove->second.Endpoints == moveA.Endpoints);
+        // A later target about another member keeps that endpoint: the log holds
+        // only the newest target, and a restarted node reads nothing older.
+        auto moveC = TMembershipTarget{{1, 3}, {{1, "10.0.0.1:9"}}, {}};
+        moveC.ExpectedConfigurationIndex = 0;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveC), 22);
+        for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
+        assert_int_equal(replies.size(), 3);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+        replies.pop_back();
+        const auto afterSecond = leader->GetCommittedMembershipTarget();
+        assert_true(afterSecond && afterSecond->second.Endpoints ==
+            (std::vector<TMembershipEndpoint>{{1, "10.0.0.1:9"}, {3, "10.0.0.3:1"}}));
 
         // Accepted: answered with the entry's index once it commits.
         auto expected = TMembershipTarget{{1, 2, 3}, {}, {}};
