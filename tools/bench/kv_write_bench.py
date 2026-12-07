@@ -23,6 +23,13 @@ instead of sending it. Closed-loop clients send in step with the leader's
 batches; independent arrivals show how long a write waits behind a batch in
 flight.
 
+--variant NAME=ARGS (repeatable) runs every measurement once per variant, with
+ARGS added to each server's command line, alternating within each repeat so
+the variants see the same disk conditions; a Variant column names them:
+
+  tools/bench/kv_write_bench.py --modes async --open-loop 50,400 --repeats 2 \\
+      --variant "w1=--max-inflight-appends 1" --variant "h10=--pipeline-hold-ms 10"
+
 --first-write N instead starts a single-node cluster N times per mode, with a
 300 ms election timeout, and reports how long the first write takes to be
 acknowledged after the server starts: mostly the election timeout, plus the
@@ -33,6 +40,7 @@ import asyncio
 import os
 import random
 import re
+import shlex
 import shutil
 import socket
 import struct
@@ -208,11 +216,12 @@ async def measure_open(port, rate, connections, warmup, seconds, max_outstanding
     return latencies, errors, offered, skipped + len(pending)
 
 
-def run_open(binary, workdir, mode, rate, connections, warmup, seconds, max_outstanding, seed):
-    directory = os.path.join(workdir, f"{mode}-open-{rate:g}")
+def run_open(binary, workdir, mode, rate, connections, warmup, seconds, max_outstanding, seed,
+             server_args=(), name=""):
+    directory = os.path.join(workdir, f"{mode}-open-{rate:g}{'-' + name if name else ''}")
     shutil.rmtree(directory, ignore_errors=True)
     os.makedirs(directory)
-    servers = Servers(binary, directory, ["--sync-storage"] if mode == "sync" else [])
+    servers = Servers(binary, directory, [*(["--sync-storage"] if mode == "sync" else []), *server_args])
     try:
         deadline = time.monotonic() + 20
         leader = None
@@ -238,11 +247,11 @@ def percentile(values, fraction):
     return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
 
 
-def run(binary, workdir, mode, clients, in_flight, warmup, seconds):
-    directory = os.path.join(workdir, f"{mode}-{clients}x{in_flight}")
+def run(binary, workdir, mode, clients, in_flight, warmup, seconds, server_args=(), name=""):
+    directory = os.path.join(workdir, f"{mode}-{clients}x{in_flight}{'-' + name if name else ''}")
     shutil.rmtree(directory, ignore_errors=True)
     os.makedirs(directory)
-    servers = Servers(binary, directory, ["--sync-storage"] if mode == "sync" else [])
+    servers = Servers(binary, directory, [*(["--sync-storage"] if mode == "sync" else []), *server_args])
     try:
         deadline = time.monotonic() + 20
         leader = None
@@ -326,8 +335,22 @@ def main():
     parser.add_argument("--seed", type=int, default=1, help="arrival process seed for --open-loop")
     parser.add_argument("--first-write", type=int, metavar="N",
                         help="measure a single node's first acknowledged write N times per mode")
+    parser.add_argument("--variant", action="append", default=[], metavar="NAME=ARGS",
+                        help="server arguments to compare, e.g. w1='--max-inflight-appends 1'; "
+                             "repeatable; variants run alternately within each repeat")
     args = parser.parse_args()
     binary = os.path.abspath(args.binary)
+    variants = []
+    for spec in args.variant:
+        name, sep, server_args = spec.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            parser.error(f"--variant needs NAME=ARGS with a plain name: {spec!r}")
+        variants.append((name, shlex.split(server_args)))
+    if not variants:
+        variants = [("", [])]
+    named = bool(args.variant)
+    column = "| Variant " if named else ""
+    rule = "| --- " if named else ""
     if args.first_write:
         print("| Storage | Runs | Mean ms | Median ms | Min ms | Max ms |")
         print("| --- | ---: | ---: | ---: | ---: | ---: |")
@@ -338,27 +361,31 @@ def main():
                   flush=True)
         return 0
     if args.open_loop:
-        print("| Storage | Offered/s | Writes/s | p50 ms | p99 ms | Errors | Skipped or unanswered |")
-        print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        print(f"{column}| Storage | Offered/s | Writes/s | p50 ms | p99 ms | Errors | Skipped or unanswered |")
+        print(f"{rule}| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         for rate in (float(part) for part in args.open_loop.split(",")):
             for repeat in range(args.repeats):
                 for mode in args.modes.split(","):
-                    offered, done, p50, p99, errors, lost = run_open(
-                        binary, args.workdir, mode, rate, args.connections, args.warmup, args.seconds,
-                        args.max_outstanding, args.seed + repeat)
-                    print(f"| {mode} | {offered:,.0f} | {done:,.0f} | {p50 * 1000:.1f} | {p99 * 1000:.1f} | "
-                          f"{errors} | {lost} |", flush=True)
+                    for name, server_args in variants:
+                        offered, done, p50, p99, errors, lost = run_open(
+                            binary, args.workdir, mode, rate, args.connections, args.warmup, args.seconds,
+                            args.max_outstanding, args.seed + repeat, server_args, name)
+                        label = f"| {name} " if named else ""
+                        print(f"{label}| {mode} | {offered:,.0f} | {done:,.0f} | {p50 * 1000:.1f} | "
+                              f"{p99 * 1000:.1f} | {errors} | {lost} |", flush=True)
         return 0
-    print("| Storage | Clients x in flight | Writes/s | p50 ms | p99 ms | Errors |")
-    print("| --- | --- | ---: | ---: | ---: | ---: |")
+    print(f"{column}| Storage | Clients x in flight | Writes/s | p50 ms | p99 ms | Errors |")
+    print(f"{rule}| --- | --- | ---: | ---: | ---: | ---: |")
     for shape in args.shapes.split(","):
         clients, in_flight = (int(part) for part in shape.split("x"))
         for repeat in range(args.repeats):
             for mode in args.modes.split(","):
-                rate, p50, p99, errors = run(binary, args.workdir, mode, clients, in_flight,
-                                             args.warmup, args.seconds)
-                print(f"| {mode} | {clients}x{in_flight} | {rate:,.0f} | {p50 * 1000:.1f} | "
-                      f"{p99 * 1000:.1f} | {errors} |", flush=True)
+                for name, server_args in variants:
+                    rate, p50, p99, errors = run(binary, args.workdir, mode, clients, in_flight,
+                                                 args.warmup, args.seconds, server_args, name)
+                    label = f"| {name} " if named else ""
+                    print(f"{label}| {mode} | {clients}x{in_flight} | {rate:,.0f} | {p50 * 1000:.1f} | "
+                          f"{p99 * 1000:.1f} | {errors} |", flush=True)
     return 0
 
 

@@ -504,6 +504,8 @@ void usage(const char* prog) {
         "[--compaction-certificate-max-term-age terms (0 disables)] "
         "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
+        "[--max-inflight-appends batches (1..128; 1 sends one batch per round trip)] "
+        "[--pipeline-hold-ms n (0 sends every write at once)] "
         "[--idempotent [--client-state path]] [--stale] [--consistent] "
         "[--membership-file path (target voter IDs, reread on SIGUSR1) | --membership-admin "
         "(follow replicated membership targets from admin requests) "
@@ -932,6 +934,7 @@ int main(int argc, char** argv) {
     logLimits.TrustLocalSnapshotImages = true;
     // Zero keeps the default, or derives it from --election-timeout-ms.
     uint32_t electionMs = 0, heartbeatMs = 0, rpcMs = 0, expirationMs = 0;
+    bool pipelineOptions = false;
     std::string clientStatePath;
     uint64_t snapshotInterval = 0;
     std::optional<uint64_t> certificateMaxTermAge;
@@ -1032,6 +1035,20 @@ int main(int argc, char** argv) {
                 return 1;
             }
             snapshotHeapBytes = bytes; ++i;
+        } else if (!strcmp(argv[i], "--max-inflight-appends")) {
+            char* end = nullptr;
+            const auto batches = i + 1 < argc ? strtoul(argv[i + 1], &end, 10) : 0;
+            if (i + 1 >= argc || end == argv[i + 1] || *end || batches < 1 || batches > 128) {
+                std::cerr << "--max-inflight-appends requires 1..128 batches\n"; return 1;
+            }
+            logLimits.MaxInflightAppends = uint32_t(batches); pipelineOptions = true; ++i;
+        } else if (!strcmp(argv[i], "--pipeline-hold-ms")) {
+            char* end = nullptr;
+            const auto hold = i + 1 < argc ? strtoul(argv[i + 1], &end, 10) : 0;
+            if (i + 1 >= argc || end == argv[i + 1] || *end || argv[i + 1][0] == '-' || hold > 60000) {
+                std::cerr << "--pipeline-hold-ms requires 0..60000 milliseconds\n"; return 1;
+            }
+            logLimits.PipelineHold = std::chrono::milliseconds(hold); pipelineOptions = true; ++i;
         } else if (!strcmp(argv[i], "--snapshot-transfer-window")) {
             char* end = nullptr;
             const auto window = i + 1 < argc ? strtoul(argv[i + 1], &end, 10) : 0;
@@ -1160,6 +1177,7 @@ int main(int argc, char** argv) {
         if (!server) { std::cerr << "--compaction-certificate-max-term-age requires --server\n"; return 1; }
         logLimits.CompactionCertificateMaxTermAge = *certificateMaxTermAge;
     }
+    if (pipelineOptions && !server) { std::cerr << "Replication pipeline options require --server\n"; return 1; }
     if (electionMs || heartbeatMs || rpcMs || expirationMs) {
         if (!server) { std::cerr << "Timing options require --server\n"; return 1; }
         using std::chrono::milliseconds;

@@ -520,6 +520,37 @@ the hold were within noise of each other.
 Replicas on separate disks were not measured; there the follower's queueing
 should be smaller and the hold matters less.
 
+**Hold sweep (2026-12-07).** `kv --pipeline-hold-ms` and
+`--max-inflight-appends` now set these limits, and `kv_write_bench.py
+--variant NAME=ARGS` runs server variants alternately in one invocation. One
+build, two repeats, 400 writes/s unless noted; the disk was fast this time
+(0 ms p50 around 25-30 ms, as in the morning baseline). Medians of the two
+repeats, in ms:
+
+| Delay, measure | Window 1 | Hold 0 | Hold 5 | Hold 10 | Hold 20 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0, p50 | 29.1 | 31.0 | 31.7 | 34.9 | 29.2 |
+| 0, p99 | 39.3 | 56.5 | 46.2 | 49.9 | 45.9 |
+| 0, 50/s p50 | 24.4 | 24.7 | 25.3 | 25.9 | 23.9 |
+| 50 ms, 10/s p50 | 252.7 | 211.7 | 211.4 | 211.7 | 211.8 |
+| 50 ms, 10/s p99 | 326.3 | 232.1 | 252.1 | 274.2 | 282.6 |
+| 50 ms, 200/s p50 | 272.1 | 234.9 | 232.6 | 234.5 | 229.7 |
+| 50 ms, 400/s p50 | 258.5 | 235.0 | 232.6 | 235.2 | 229.3 |
+| 50 ms, 400/s p99 | 327.2 | 254.0 | 248.1 | 259.1 | 244.9 |
+
+At 50 ms one way every hold keeps the whole gain: p50 at 10/s is the
+lone-write floor (211 ms, against 253 for window 1), and only p99 at low
+rates grows with the hold. At 0 ms the result is not monotonic, the same in
+both repeats: 10 ms was the worst and 20 ms matched window 1. A batch's round
+trip there is about one follower publication (roughly 20 ms on this disk), and
+a hold at least that long behaves like window 1, since the reply empties the
+window first; a shorter hold still queues partial batches behind a running
+publication, only fewer. So the best fixed hold depends on the disk's
+publication time (20 ms now, 40-70 ms earlier today, when 10 ms matched
+window 1), and it must stay well under the network round trip to keep the
+pipelining gain. The default stays 10 ms. Not yet measured: a 10 ms one-way
+delay, where a 20 ms hold would equal the round trip and give up the gain.
+
 ## Decisions
 
 1. **Group commit is on by default in `TRaftServer`.** It adds no delay and keeps
