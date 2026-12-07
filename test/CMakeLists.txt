@@ -45,6 +45,7 @@ endif()
 if(MINIRAFT_BUILD_NETWORK)
 ut(test_read_write test_read_write.cpp miniraft.net)
 ut(test_network_frames test_network_frames.cpp miniraft.net)
+ut(test_peer_identity test_peer_identity.cpp miniraft.net)
 ut(test_node_lifecycle test_node_lifecycle.cpp miniraft.net)
 add_test(NAME test_server_rejects_unknown_argument COMMAND $<TARGET_FILE:debug_server> --bogus)
 set_tests_properties(test_server_rejects_unknown_argument PROPERTIES TIMEOUT 10
@@ -62,6 +63,45 @@ set_tests_properties(test_install_package PROPERTIES TIMEOUT 180)
 add_test(NAME test_membership_admin_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_membership_admin.py $<TARGET_FILE:kv>)
 set_tests_properties(test_membership_admin_cli PROPERTIES TIMEOUT 60)
+add_test(NAME test_kv_mutual_tls COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_tls.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_mutual_tls PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_mutual_tls_join COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_tls_join.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_mutual_tls_join PROPERTIES TIMEOUT 180)
+add_test(NAME test_kv_move COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_move PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_move_mutual_tls COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv> tls)
+set_tests_properties(test_kv_move_mutual_tls PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_move_leader COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv> leader)
+set_tests_properties(test_kv_move_leader PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_move_leader_mutual_tls COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv> leader tls)
+set_tests_properties(test_kv_move_leader_mutual_tls PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_move_leader_immediately COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv> immediate)
+set_tests_properties(test_kv_move_leader_immediately PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_move_leader_immediately_mutual_tls COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_move.py $<TARGET_FILE:kv> immediate tls)
+set_tests_properties(test_kv_move_leader_immediately_mutual_tls PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_admin_timeout COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_admin_timeout.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_admin_timeout PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_admin_lost_reply COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_admin_lost_reply.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_admin_lost_reply PROPERTIES TIMEOUT 180)
+add_test(NAME test_sql_membership_admin COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_membership_admin.py $<TARGET_FILE:sql> $<TARGET_FILE:kv>)
+set_tests_properties(test_sql_membership_admin PROPERTIES TIMEOUT 120)
+add_test(NAME test_sql_membership_admin_mutual_tls COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_membership_admin.py $<TARGET_FILE:sql> $<TARGET_FILE:kv> tls)
+set_tests_properties(test_sql_membership_admin_mutual_tls PROPERTIES TIMEOUT 180)
+add_test(NAME test_sql_membership_admin_hardened COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_membership_admin.py $<TARGET_FILE:sql> $<TARGET_FILE:kv> hardened)
+set_tests_properties(test_sql_membership_admin_hardened PROPERTIES TIMEOUT 180)
 add_test(NAME test_kv_checkpoints_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_checkpoints.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_checkpoints_cli PROPERTIES TIMEOUT 35)
@@ -78,6 +118,9 @@ if(SQLite3_FOUND)
 add_test(NAME test_sql_snapshots_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_snapshots.py $<TARGET_FILE:sql>)
 set_tests_properties(test_sql_snapshots_cli PROPERTIES TIMEOUT 60)
+add_test(NAME test_sql_mutual_tls COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_tls.py $<TARGET_FILE:sql>)
+set_tests_properties(test_sql_mutual_tls PROPERTIES TIMEOUT 120)
 add_test(NAME test_sql_certificate_outage_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_certificate_outage.py $<TARGET_FILE:sql>)
 set_tests_properties(test_sql_certificate_outage_cli PROPERTIES TIMEOUT 180)

@@ -20,6 +20,10 @@
 
 #include <miniraft/membership_reconciler.h>
 #include <miniraft/membership_target.h>
+#include <miniraft/net/peer_identity.h>
+#include "membership_admin.h"
+#include "peer_config.h"
+#include "tls_options.h"
 #include <miniraft/net/server.h>
 #include <miniraft/persist.h>
 #include <miniraft/durable.h>
@@ -70,15 +74,35 @@ void ReportIdempotentReply(const TMessageHolder<TIdempotentCommandResponse>& res
     if (size) std::cout << std::string_view(response->Data, size) << "\n";
 }
 
+// Idempotent writes reconnect through sockets they build themselves, which a
+// TLS socket (it needs a context) cannot do yet. main refuses the combination;
+// this stands in so the client still compiles for TLS sockets.
+struct TUnsupportedIdempotentTransport {
+    struct TState { bool HasPending = false; std::string PendingPayload; };
+    template<typename... TArgs> explicit TUnsupportedIdempotentTransport(TArgs&&...) {}
+    const TState& State() const { static const TState state; return state; }
+    NNet::TFuture<TMessageHolder<TIdempotentCommandResponse>> RetryPending() {
+        throw std::logic_error("Idempotent writes are not supported over TLS");
+        co_return TMessageHolder<TIdempotentCommandResponse>{};
+    }
+    NNet::TFuture<TMessageHolder<TIdempotentCommandResponse>> Write(const std::string&) {
+        throw std::logic_error("Idempotent writes are not supported over TLS");
+        co_return TMessageHolder<TIdempotentCommandResponse>{};
+    }
+};
+
 template<typename TPoller, typename TSocket>
 NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
         NNet::TAddress address, uint32_t flags,
-        std::shared_ptr<TIdempotentClientSession> idempotentClient) {
+        std::shared_ptr<TIdempotentClientSession> idempotentClient,
+        std::function<std::unique_ptr<TSocket>()> makeSocket,
+        std::function<void(TSocket&)> verifyServer = {}) {
     using TFileHandle = typename TPoller::TFileHandle;
     TFileHandle input{0, poller}; // stdin
     bool socketConnected = false;
     try {
         co_await socket->Connect(NNet::TClock::now() + std::chrono::seconds(2));
+        if (verifyServer) verifyServer(*socket);
         socketConnected = true;
         std::cout << "Connected\n";
     } catch (const std::exception& error) {
@@ -87,7 +111,8 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                   << error.what() << "\n";
     }
 
-    using TIdempotentTransport = NNet::TIdempotentClient<TPoller, TSocket>;
+    using TIdempotentTransport = std::conditional_t<std::is_same_v<TSocket, typename TPoller::TSocket>,
+        NNet::TIdempotentClient<TPoller, TSocket>, TUnsupportedIdempotentTransport>;
     std::unique_ptr<TIdempotentTransport> idempotentTransport;
     if (idempotentClient) {
         idempotentTransport = std::make_unique<TIdempotentTransport>(
@@ -233,8 +258,9 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                 }
             } else {
                 if (!socketConnected) {
-                    socket = std::make_unique<TSocket>(address, poller);
-                    co_await socket->Connect();
+                    socket = makeSocket();
+                    co_await socket->Connect(NNet::TClock::now() + std::chrono::seconds(2));
+                    if (verifyServer) verifyServer(*socket);
                     socketConnected = true;
                 }
                 co_await TMessageWriter(*socket).Write(std::move(req));
@@ -379,39 +405,6 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
     }
 }
 
-static void LoadPeerConfig(const std::string& path, std::vector<THost>& hosts,
-        std::vector<uint32_t>& learners) {
-    std::ifstream file(path);
-    if (!file) throw std::runtime_error("Cannot open peer config: " + path);
-    std::unordered_set<uint32_t> ids;
-    std::set<std::pair<std::string, int>> addresses;
-    std::string line;
-    size_t lineNumber = 0;
-    bool hasVoter = false;
-    while (std::getline(file, line)) {
-        ++lineNumber;
-        std::istringstream fields(line);
-        std::string role, endpoint, extra;
-        if (!(fields >> role) || role.starts_with('#')) continue;
-        try {
-            if (line.find('\0') != std::string::npos || (role != "voter" && role != "learner") || !(fields >> endpoint) ||
-                (fields >> extra && !extra.starts_with('#')))
-                throw std::invalid_argument("Expected voter or learner followed by address:port:id");
-            THost host(endpoint);
-            if (!ids.insert(host.Id).second) throw std::invalid_argument("Duplicate node ID");
-            if (!addresses.emplace(host.Address, host.Port).second)
-                throw std::invalid_argument("Duplicate node address and port");
-            if (role == "learner") learners.push_back(host.Id);
-            else hasVoter = true;
-            hosts.push_back(std::move(host));
-        } catch (const std::invalid_argument& error) {
-            throw std::invalid_argument(path + ":" + std::to_string(lineNumber) + ": " + error.what());
-        }
-    }
-    if (!file.eof() || file.bad()) throw std::runtime_error("Cannot read peer config: " + path);
-    if (!hasVoter) throw std::invalid_argument("Peer config requires at least one voter: " + path);
-}
-
 #ifdef __linux__
 static volatile std::sig_atomic_t PeerConfigReloadRequested = 0;
 // Read the membership file at startup and again on SIGUSR1.
@@ -494,92 +487,6 @@ static void RequestPeerConfigReload(int) {
     PeerConfigReloadRequested = 1;
 }
 
-template<typename TSocket, typename TMakeEndpoint>
-static void ReloadPeerConfig(const std::string& path, uint32_t localId,
-        std::vector<THost>& hosts, std::vector<uint32_t>& learners,
-        TRaftServer<TSocket>& server, TMakeEndpoint makeEndpoint) {
-    std::vector<THost> requested;
-    std::vector<uint32_t> requestedLearners;
-    LoadPeerConfig(path, requested, requestedLearners);
-    const std::unordered_set<uint32_t> learnerIds(learners.begin(), learners.end());
-    const std::unordered_set<uint32_t> newLearnerIds(requestedLearners.begin(), requestedLearners.end());
-    std::unordered_set<uint32_t> requestedIds;
-    std::unordered_map<uint32_t, size_t> currentById;
-    std::map<std::pair<std::string, int>, uint32_t> currentByAddress;
-    for (size_t i = 0; i < hosts.size(); ++i) {
-        currentById.emplace(hosts[i].Id, i);
-        currentByAddress.emplace(std::pair{hosts[i].Address, hosts[i].Port}, hosts[i].Id);
-    }
-
-    struct TChange {
-        size_t Requested;
-        std::optional<size_t> Current;
-        std::shared_ptr<TNode<TSocket>> Endpoint;
-    };
-    std::vector<TChange> changes;
-    requestedIds.reserve(requested.size());
-    for (size_t i = 0; i < requested.size(); ++i) {
-        const auto& host = requested[i];
-        requestedIds.insert(host.Id);
-        std::optional<size_t> current;
-        if (const auto it = currentById.find(host.Id); it != currentById.end()) {
-            current = it->second;
-            const auto& previous = hosts[*current];
-            if (learnerIds.contains(host.Id) != newLearnerIds.contains(host.Id))
-                throw std::invalid_argument("Peer config reload cannot change bootstrap roles");
-            if (previous.Address == host.Address && previous.Port == host.Port) continue;
-            if (host.Id == localId)
-                throw std::invalid_argument("Peer config reload cannot change the local listener");
-        } else if (!newLearnerIds.contains(host.Id)) {
-            throw std::invalid_argument("Peer config reload can only add learners");
-        }
-        const auto owner = currentByAddress.find({host.Address, host.Port});
-        if (owner != currentByAddress.end() && owner->second != host.Id)
-            throw std::invalid_argument("Peer config reload cannot reassign an existing address to another node ID");
-        changes.push_back({i, current, {}});
-    }
-    if (!requestedIds.contains(localId))
-        throw std::invalid_argument("Peer config reload cannot remove the local listener");
-
-    std::vector<uint32_t> removals;
-    for (const auto& host : hosts)
-        if (!requestedIds.contains(host.Id) && host.Id != localId)
-            removals.push_back(host.Id);
-    // GetVoterIds includes both sides of an active joint configuration, so
-    // endpoint retirement stays blocked until the stable successor is active.
-    const auto activeVoters = server.WithSerializedRaft(
-        [](TRaft& raft) { return raft.GetVoterIds(); });
-    for (auto removed : removals)
-        if (std::binary_search(activeVoters.begin(), activeVoters.end(), removed))
-            throw std::invalid_argument("Peer config reload cannot remove active voter " +
-                std::to_string(removed));
-
-    // Resolve and allocate every new endpoint before changing any live routes.
-    for (auto& change : changes) change.Endpoint = makeEndpoint(requested[change.Requested]);
-    hosts.reserve(requested.size());
-    learners.reserve(requestedLearners.size());
-    for (auto& change : changes) {
-        auto& host = requested[change.Requested];
-        if (change.Current) {
-            server.ReplacePeerTarget(host.Id, std::move(change.Endpoint));
-            hosts[*change.Current] = std::move(host);
-        } else {
-            server.RegisterPeerTarget(host.Id, std::move(change.Endpoint));
-            learners.push_back(host.Id);
-            hosts.push_back(std::move(host));
-        }
-    }
-    for (auto removed : removals) {
-        server.UnregisterPeerTarget(removed);
-        const auto host = std::find_if(hosts.begin(), hosts.end(),
-            [removed](const THost& candidate) { return candidate.Id == removed; });
-        if (host == hosts.end()) throw std::logic_error("Removed peer is absent from local configuration");
-        hosts.erase(host);
-        learners.erase(std::remove(learners.begin(), learners.end(), removed), learners.end());
-    }
-    std::cerr << "Reloaded peer config (" << changes.size() + removals.size()
-              << " endpoint changes)\n";
-}
 #endif
 
 void usage(const char* prog) {
@@ -587,6 +494,10 @@ void usage(const char* prog) {
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
         "[--persist|--durable [--sync-storage|--sync-compaction]] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
+        "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
+        "[--tls-expiry-warn-days n (7; 0: no early warning)] "
+        "[--tls-expiry-report-seconds n (86400)] [--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
+        "[--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
         "[--validate-local-snapshots (decode each checkpoint's own image before publishing it)] "
@@ -596,7 +507,8 @@ void usage(const char* prog) {
         "[--idempotent [--client-state path]] [--stale] [--consistent] "
         "[--membership-file path (target voter IDs, reread on SIGUSR1) | --membership-admin "
         "(follow replicated membership targets from admin requests) "
-        "[--membership-admin-from ip ...] (clients allowed to send them)]\n";
+        "[--membership-admin-from ip ... | --membership-admin-cert-name name ... (TLS: clients whose "
+        "certificate has the name miniraft://<cluster>/admin/<name>)]\n";
     exit(0);
 }
 
@@ -604,6 +516,8 @@ void usage(const char* prog) {
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 // kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]
@@ -617,6 +531,41 @@ namespace NAdmin {
 
 struct TReply { uint64_t Index = 0; uint32_t Error = 0; std::string Text; };
 
+// --tls-ca, --tls-cert and --tls-key: mutual TLS with the cluster's CA. The
+// server's certificate is checked against that CA only, not for which node it
+// names, so the CA is the root of trust for who receives admin requests.
+struct TTls {
+    std::string Ca, Cert, Key, ClusterId, Identity, ExpectNode, Crl;
+    bool Enabled() const { return !Ca.empty(); }
+};
+TTls Tls;
+
+// The whole command, retries included, must end by this time (--admin-timeout).
+int TimeoutSeconds = 30;
+std::chrono::steady_clock::time_point Deadline;
+
+// A step that ran out of time, as opposed to one that failed.
+// Sent is set once the request may have reached the node, so that it may have been applied.
+struct TTimedOut : std::runtime_error {
+    TTimedOut(const std::string& message, bool sent) : std::runtime_error(message), Sent(sent) {}
+    bool Sent;
+};
+
+[[noreturn]] void TimedOut(const std::string& what, const std::string& server, bool sent = false) {
+    throw TTimedOut("timed out after " + std::to_string(TimeoutSeconds) + " s waiting for " + what + " from " + server,
+                    sent);
+}
+
+// What is left of the budget, at least a second so that one last exchange can finish.
+timeval Remaining() {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Deadline - std::chrono::steady_clock::now()).count();
+    const auto ms = std::max<long long>(left, 1000);
+    return timeval{time_t(ms / 1000), suseconds_t((ms % 1000) * 1000)};
+}
+
+bool WouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS; }
+
 TReply Exchange(const std::string& server, uint32_t flags, const std::string& data, uint32_t cookie) {
     const auto colon = server.rfind(':');
     if (colon == std::string::npos) throw std::invalid_argument("--admin requires ip:port");
@@ -627,22 +576,81 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
         throw std::invalid_argument("--admin requires an IPv4 ip:port");
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "socket");
-    timeval timeout{10, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     struct TCloser { int Fd; ~TCloser() { ::close(Fd); } } closer{fd};
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
-        throw std::system_error(errno, std::generic_category(), "connect");
+    {
+        // Connect without blocking past the deadline, then read and write with what is left.
+        const int flagsBefore = ::fcntl(fd, F_GETFL, 0);
+        ::fcntl(fd, F_SETFL, flagsBefore | O_NONBLOCK);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+            if (errno != EINPROGRESS) throw std::system_error(errno, std::generic_category(), "connect");
+            const auto wait = Remaining();
+            pollfd waiting{fd, POLLOUT, 0};
+            const int ready = ::poll(&waiting, 1, int(wait.tv_sec * 1000 + wait.tv_usec / 1000));
+            if (ready == 0) TimedOut("a connection", server);
+            int failure = 0;
+            socklen_t length = sizeof(failure);
+            if (ready < 0 || ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length) != 0)
+                throw std::system_error(errno, std::generic_category(), "connect");
+            if (failure) throw std::system_error(failure, std::generic_category(), "connect");
+        }
+        ::fcntl(fd, F_SETFL, flagsBefore);
+        const auto left = Remaining();
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &left, sizeof(left));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &left, sizeof(left));
+    }
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(nullptr, &SSL_CTX_free);
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl(nullptr, &SSL_free);
+    if (Tls.Enabled()) {
+        context.reset(SSL_CTX_new(TLS_client_method()));
+        if (!context) throw std::runtime_error("cannot create a TLS context");
+        if (SSL_CTX_load_verify_locations(context.get(), Tls.Ca.c_str(), nullptr) != 1)
+            throw std::runtime_error("cannot load --tls-ca");
+        if (SSL_CTX_use_certificate_chain_file(context.get(), Tls.Cert.c_str()) != 1 ||
+            SSL_CTX_use_PrivateKey_file(context.get(), Tls.Key.c_str(), SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_check_private_key(context.get()) != 1)
+            throw std::runtime_error("cannot load --tls-cert and --tls-key");
+        if (!Tls.Crl.empty()) NPeerIdentity::LoadCrl(context.get(), Tls.Crl);
+        SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
+        ssl.reset(SSL_new(context.get()));
+        if (!ssl || SSL_set_fd(ssl.get(), fd) != 1) throw std::runtime_error("TLS handshake failed");
+        errno = 0;
+        if (SSL_connect(ssl.get()) != 1) {
+            if (WouldBlock()) TimedOut("the TLS handshake", server);
+            throw std::runtime_error("TLS handshake failed");
+        }
+        if (!Tls.ExpectNode.empty()) {
+            TTlsOptions expect;
+            expect.ExpectNode = *NPeerIdentity::ParseNodeId(Tls.ExpectNode);
+            NPeerIdentity::TPolicy policy;
+            policy.Source = Tls.Identity == "cn" ? NPeerIdentity::ESource::CommonName
+                : NPeerIdentity::ESource::SanUri;
+            policy.ClusterId = Tls.ClusterId;
+            NPeerIdentity::ValidatePolicy(policy);
+            std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(ssl.get()),
+                &X509_free);
+            expect.VerifyServerNode(certificate.get(), policy);
+        }
+    }
     std::string frame(16, '\0');
     const uint32_t header[4] = {uint32_t(EMessageType::COMMAND_REQUEST), uint32_t(16 + data.size()), flags, cookie};
     memcpy(frame.data(), header, sizeof(header));
     frame += data;
-    if (::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL) != ssize_t(frame.size()))
+    const ssize_t sent = ssl ? SSL_write(ssl.get(), frame.data(), int(frame.size()))
+        : ::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL);
+    if (sent != ssize_t(frame.size())) {
+        if (WouldBlock()) TimedOut("the request to be accepted", server, sent > 0);
         throw std::runtime_error("send failed");
+    }
     auto readAll = [&](size_t size) {
         std::string bytes(size, '\0');
         for (size_t done = 0; done < size;) {
-            const auto got = ::recv(fd, bytes.data() + done, size - done, 0);
-            if (got <= 0) throw std::runtime_error("connection closed");
+            errno = 0;
+            const ssize_t got = ssl ? SSL_read(ssl.get(), bytes.data() + done, int(size - done))
+                : ::recv(fd, bytes.data() + done, size - done, 0);
+            if (got <= 0) {
+                if (got < 0 && WouldBlock()) TimedOut("a reply", server, true);
+                throw std::runtime_error("connection closed");
+            }
             done += size_t(got);
         }
         return bytes;
@@ -663,31 +671,125 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
 
 // The committed configuration from a status report: its index, voters, and
 // whether it is settled (stable, nothing pending).
-struct TStatus { uint64_t Index = 0; std::vector<uint32_t> Voters; bool Settled = false; };
+struct TStatus {
+    uint64_t Index = 0; std::vector<uint32_t> Voters; bool Settled = false;
+    uint64_t TargetIndex = 0; std::vector<uint32_t> TargetVoters;  // The committed target, if any.
+};
+
+std::vector<uint32_t> ParseIds(const std::string& list) {
+    std::vector<uint32_t> ids;
+    std::istringstream stream(list);
+    for (std::string id; std::getline(stream, id, ',');) ids.push_back(uint32_t(std::stoul(id)));
+    return ids;
+}
 
 TStatus ParseStatus(const std::string& report) {
     std::istringstream lines(report);
     std::string line;
+    TStatus status;
+    bool found = false;
     while (std::getline(lines, line)) {
-        if (line.rfind("configuration ", 0) != 0) continue;
-        std::istringstream fields(line.substr(14));
-        TStatus status;
-        std::string voters, pending;
-        fields >> status.Index >> voters >> pending;
-        status.Settled = voters.find("->") == std::string::npos && pending.empty();
-        std::istringstream ids(voters.substr(0, voters.find("->")));
-        for (std::string id; std::getline(ids, id, ',');) status.Voters.push_back(uint32_t(std::stoul(id)));
-        return status;
+        if (line.rfind("configuration ", 0) == 0) {
+            std::istringstream fields(line.substr(14));
+            std::string voters, pending;
+            fields >> status.Index >> voters >> pending;
+            status.Settled = voters.find("->") == std::string::npos && pending.empty();
+            status.Voters = ParseIds(voters.substr(0, voters.find("->")));
+            found = true;
+        } else if (line.rfind("target ", 0) == 0) {
+            std::istringstream fields(line.substr(7));
+            std::string voters;
+            fields >> status.TargetIndex >> voters;
+            status.TargetVoters = ParseIds(voters);
+        }
     }
-    throw std::runtime_error("status report without a configuration");
+    if (!found) throw std::runtime_error("status report without a configuration");
+    return status;
+}
+
+// The change was sent and no reply came. Asks once more, with a short fresh budget, whether a
+// newer target with the requested voters is committed (the report names the voters, not the
+// endpoints). Exits 3 when it is, 4 when none is committed (yet: a leader that still holds the
+// request can commit it later) and 1 when the node cannot be asked.
+int CheckAfterTimeout(const std::string& timedOut, const std::string& server,
+        const std::vector<uint32_t>& voters, uint64_t targetBefore, uint32_t& cookie) {
+    TimeoutSeconds = std::min(TimeoutSeconds, 5);
+    Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(TimeoutSeconds);
+    TStatus after;
+    try {
+        after = ParseStatus(Exchange(server, TCommandRequest::EMembershipStatus, "", ++cookie).Text);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(timedOut + "; the request may still have been applied, and checking failed: " +
+            error.what());
+    }
+    const bool committed = after.TargetIndex > targetBefore && after.TargetVoters == voters;
+    std::cerr << "kv --admin: " << timedOut << "; ";
+    if (committed) std::cerr << "the change is committed (target index " << after.TargetIndex << ")\n";
+    else std::cerr << "no such change is committed yet (it may still commit later)\n";
+    return committed ? 3 : 4;
 }
 
 int Run(int argc, char** argv) {
+    // The TLS options can come anywhere after --admin; the rest keeps its order.
+    std::vector<char*> kept{argv[0], argv[1]};
+    int& timeoutSeconds = TimeoutSeconds;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option == "--admin-timeout") {
+            const std::string_view text = i + 1 < argc ? argv[i + 1] : "";
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), timeoutSeconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+                    timeoutSeconds < 1 || timeoutSeconds > 3600) {
+                std::cerr << "--admin-timeout takes a number of seconds from 1 to 3600\n"; return 2;
+            }
+            ++i;
+            continue;
+        }
+        std::string* target = option == "--tls-ca" ? &Tls.Ca : option == "--tls-cert" ? &Tls.Cert
+            : option == "--tls-key" ? &Tls.Key : option == "--tls-cluster-id" ? &Tls.ClusterId
+            : option == "--tls-identity" ? &Tls.Identity : option == "--tls-expect-node" ? &Tls.ExpectNode
+            : option == "--tls-crl" ? &Tls.Crl
+            : nullptr;
+        if (!target) { kept.push_back(argv[i]); continue; }
+        if (i + 1 >= argc || !argv[i + 1][0] || !target->empty()) {
+            std::cerr << option << " requires one path\n"; return 2;
+        }
+        *target = argv[++i];
+    }
+    if (!Tls.Ca.empty() != !Tls.Cert.empty() || !Tls.Ca.empty() != !Tls.Key.empty()) {
+        std::cerr << "TLS requires --tls-ca, --tls-cert and --tls-key\n"; return 2;
+    }
+    if (!Tls.ExpectNode.empty() && (!Tls.Enabled() || !NPeerIdentity::ParseNodeId(Tls.ExpectNode))) {
+        std::cerr << "--tls-expect-node takes a positive node ID and needs TLS\n"; return 2;
+    }
+    if (Tls.ExpectNode.empty() && (!Tls.ClusterId.empty() || !Tls.Identity.empty())) {
+        std::cerr << "--tls-cluster-id and --tls-identity need --tls-expect-node\n"; return 2;
+    }
+    if (!Tls.Identity.empty() && Tls.Identity != "san" && Tls.Identity != "cn") {
+        std::cerr << "--tls-identity must be san or cn\n"; return 2;
+    }
+    if (Tls.Identity == "cn" && !Tls.ClusterId.empty()) {
+        std::cerr << "--tls-cluster-id applies to --tls-identity san only\n"; return 2;
+    }
+    if (!Tls.Crl.empty() && !Tls.Enabled()) {
+        std::cerr << "--tls-crl needs TLS\n"; return 2;
+    }
+    if (!Tls.ExpectNode.empty()) {
+        NPeerIdentity::TPolicy policy;
+        policy.Source = Tls.Identity == "cn" ? NPeerIdentity::ESource::CommonName : NPeerIdentity::ESource::SanUri;
+        policy.ClusterId = Tls.ClusterId;
+        try { NPeerIdentity::ValidatePolicy(policy); }
+        catch (const std::invalid_argument& error) { std::cerr << error.what() << " (--tls-cluster-id)\n"; return 2; }
+    }
+    argc = int(kept.size());
+    argv = kept.data();
     if (argc < 4) {
-        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]\n";
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force] "
+                     "[--admin-timeout seconds] [--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
+    Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
     uint32_t cookie = 1;
     if (command == "status") {
         const auto reply = Exchange(server, TCommandRequest::EMembershipStatus, "", cookie);
@@ -696,18 +798,49 @@ int Run(int argc, char** argv) {
     }
     const bool force = argc >= 5 && !strcmp(argv[argc - 1], "--force");
     const int arguments = argc - (force ? 1 : 0);
-    if ((command != "add" || arguments != 6) && (command != "remove" || arguments != 5)) {
-        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]\n";
+    if ((command != "add" || arguments != 6) && (command != "move" || arguments != 6) &&
+            (command != "remove" || arguments != 5)) {
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force]\n";
         return 2;
     }
-    const auto id = uint32_t(std::stoul(argv[4]));
-    for (int attempt = 0; attempt < 60; ++attempt) {
-        if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    uint32_t id = 0;
+    {
+        const std::string_view text = argv[4];
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), id);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !id) {
+            std::cerr << "kv --admin: invalid node id " << text << "\n";
+            return 2;
+        }
+    }
+    if (command != "remove") {
+        // Catches an address no replica could parse (shape, port range, id) before it is
+        // committed. A host name that fails to resolve is only found by the replicas.
+        try {
+            (void)THost(std::string(argv[5]) + ":" + std::to_string(id));
+        } catch (const std::exception& error) {
+            std::cerr << "kv --admin: invalid address " << argv[5] << ": " << error.what() << "\n";
+            return 2;
+        }
+    }
+    // Retried until the deadline: a change in flight, a leader election and a busy
+    // leader all pass; the last reason is reported if the time runs out.
+    const auto deadline = Deadline;
+    std::string reason = "no attempt completed";
+    int attempts = 0;
+    for (;;) {
+        if (attempts && std::chrono::steady_clock::now() >= deadline) break;
+        if (attempts++) std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const auto status = ParseStatus(Exchange(server, TCommandRequest::EMembershipStatus, "", ++cookie).Text);
-        if (!status.Settled && !force) continue;  // A change is in progress.
+        if (!status.Settled && !force) { reason = "a membership change is already in progress"; continue; }
         TMembershipTarget target;
         target.Voters = status.Voters;
-        if (command == "add") {
+        if (command == "move") {
+            // The same voters, with a new address for one of them.
+            if (std::find(target.Voters.begin(), target.Voters.end(), id) == target.Voters.end()) {
+                std::cerr << "kv --admin: move needs a current voter\n"; return 1;
+            }
+            target.Endpoints = {{id, argv[5]}};
+        } else if (command == "add") {
             if (std::find(target.Voters.begin(), target.Voters.end(), id) == target.Voters.end())
                 target.Voters.push_back(id);
             std::sort(target.Voters.begin(), target.Voters.end());
@@ -716,7 +849,14 @@ int Run(int argc, char** argv) {
             target.Voters.erase(std::remove(target.Voters.begin(), target.Voters.end(), id), target.Voters.end());
         }
         if (!force) target.ExpectedConfigurationIndex = status.Index;
-        const auto reply = Exchange(server, TCommandRequest::EMembership, EncodeMembershipTarget(target), ++cookie);
+        TReply reply;
+        try {
+            reply = Exchange(server, TCommandRequest::EMembership, EncodeMembershipTarget(target), ++cookie);
+        } catch (const TTimedOut& error) {
+            // The leader may have logged the target before the reply was lost.
+            if (!error.Sent) throw;
+            return CheckAfterTimeout(error.what(), server, target.Voters, status.TargetIndex, cookie);
+        }
         if (!reply.Error) {
             std::cout << "accepted target";
             for (auto voter : target.Voters) std::cout << ' ' << voter;
@@ -725,6 +865,9 @@ int Run(int argc, char** argv) {
         }
         // Another change committed first, or is still in flight: read the
         // status again.
+        if (!reply.Text.empty()) reason = reply.Text;
+        else reason = reply.Error == TCommandResponse::Overloaded ? "the leader is overloaded"
+                                                                  : "no leader answered";
         if (reply.Text.find("not the expected") != std::string::npos ||
             reply.Text.find("in progress") != std::string::npos)
             continue;
@@ -733,7 +876,7 @@ int Run(int argc, char** argv) {
             return 1;
         }
     }
-    std::cerr << "gave up after 60 attempts\n";
+    std::cerr << "gave up after " << timeoutSeconds << " s (" << attempts << " attempts): " << reason << "\n";
     return 1;
 }
 
@@ -771,6 +914,18 @@ int main(int argc, char** argv) {
     bool membershipAdmin = false;  // Follow replicated membership targets.
     // Client addresses allowed to send membership requests; none: refused.
     std::vector<std::string> membershipAdminFrom;
+    // With TLS: certificate names (miniraft://<cluster>/admin/<name>) allowed to
+    // send membership requests.
+    std::vector<std::string> membershipAdminCertNames;
+    // Mutual TLS for peer and client connections (docs/peer-authentication-design.md).
+    TTlsOptions tlsOptions;
+    auto& tlsCert = tlsOptions.Cert;
+    auto& tlsKey = tlsOptions.Key;
+    auto& tlsCa = tlsOptions.Ca;
+    std::string clientListen, clientTlsCa, clientTlsCert, clientTlsKey;
+    bool peersOnly = false;
+    auto& tlsClusterId = tlsOptions.ClusterId;
+    auto& tlsIdentity = tlsOptions.Identity;
     TRaft::TLogLimits logLimits;
     // This KV's encoder writes the images it captures; followers and restarts
     // still validate what they install.
@@ -788,6 +943,24 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::cerr << "--node requires address:port:id\n"; return 1; }
             try { hosts.emplace_back(argv[++i]); }
             catch (const std::invalid_argument& error) { std::cerr << error.what() << "\n"; return 1; }
+        } else if (std::string tlsError; tlsOptions.Take(argc, argv, i, tlsError)) {
+            if (!tlsError.empty()) { std::cerr << tlsError << "\n"; return 1; }
+        } else if (!strcmp(argv[i], "--peers-only-main-port")) {
+            peersOnly = true;
+        } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca") ||
+                   !strcmp(argv[i], "--client-tls-cert") || !strcmp(argv[i], "--client-tls-key")) {
+            std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen
+                : !strcmp(argv[i], "--client-tls-ca") ? clientTlsCa
+                : !strcmp(argv[i], "--client-tls-cert") ? clientTlsCert : clientTlsKey;
+            if (i + 1 >= argc || !argv[i + 1][0] || !target.empty()) {
+                std::cerr << argv[i] << " requires one value\n"; return 1;
+            }
+            target = argv[++i];
+        } else if (!strcmp(argv[i], "--membership-admin-cert-name")) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                std::cerr << "--membership-admin-cert-name requires a name\n"; return 1;
+            }
+            membershipAdminCertNames.push_back(argv[++i]);
         } else if (!strcmp(argv[i], "--membership-admin")) {
             membershipAdmin = true;
         } else if (!strcmp(argv[i], "--membership-admin-from")) {
@@ -1023,181 +1196,350 @@ int main(int argc, char** argv) {
         std::cerr << "--client-state is only valid in client mode\n"; return 1;
     }
     if (hosts.empty()) { std::cerr << "No node endpoints configured\n"; return 1; }
+    const bool tls = tlsOptions.Enabled();
+    NPeerIdentity::TPolicy tlsPolicy;
+    if (clientListen.empty() != clientTlsCa.empty()) {
+        std::cerr << "--client-listen and --client-tls-ca go together\n"; return 1;
+    }
+    if (clientTlsCert.empty() != clientTlsKey.empty() || (!clientTlsCert.empty() && clientListen.empty())) {
+        std::cerr << "--client-tls-cert and --client-tls-key go together and need --client-listen\n"; return 1;
+    }
+    if (peersOnly && clientListen.empty()) {
+        std::cerr << "--peers-only-main-port needs --client-listen\n"; return 1;
+    }
+    if (!clientListen.empty()) {
+        if (!server || !tls) { std::cerr << "--client-listen needs --server and TLS\n"; return 1; }
+        try { THost{clientListen + ":1"}; }
+        catch (const std::invalid_argument&) { std::cerr << "--client-listen requires ip:port\n"; return 1; }
+    }
+    if (!membershipAdminCertNames.empty() && !tls) {
+        std::cerr << "--membership-admin-cert-name requires TLS\n"; return 1;
+    }
+    if (tls) {
+        if (tlsCert.empty() || tlsKey.empty() || tlsCa.empty()) {
+            std::cerr << "TLS requires --tls-cert, --tls-key and --tls-ca\n"; return 1;
+        }
+        if (server && tlsOptions.ExpectNode) {
+            std::cerr << "--tls-expect-node applies to clients only\n"; return 1;
+        }
+        if (!server) {
+            if (!membershipAdminCertNames.empty() ||
+                    (!tlsOptions.ExpectNode && (!tlsClusterId.empty() || !tlsIdentity.empty()))) {
+                std::cerr << "--membership-admin-cert-name applies to --server only, and --tls-cluster-id and "
+                    "--tls-identity to --server or --tls-expect-node\n";
+                return 1;
+            }
+            if (idempotent) { std::cerr << "--idempotent does not support TLS yet\n"; return 1; }
+        }
+        if (!tlsIdentity.empty() && tlsIdentity != "san" && tlsIdentity != "cn") {
+            std::cerr << "--tls-identity must be san or cn\n"; return 1;
+        }
+        tlsPolicy.Source = tlsIdentity == "cn" ? NPeerIdentity::ESource::CommonName
+            : NPeerIdentity::ESource::SanUri;
+        tlsPolicy.ClusterId = tlsClusterId;
+        if (tlsPolicy.Source == NPeerIdentity::ESource::CommonName && !tlsClusterId.empty()) {
+            std::cerr << "--tls-cluster-id applies to --tls-identity san only\n"; return 1;
+        }
+        if (server || tlsOptions.ExpectNode) {
+            try { NPeerIdentity::ValidatePolicy(tlsPolicy); }
+            catch (const std::invalid_argument& error) {
+                std::cerr << error.what() << " (--tls-cluster-id)\n"; return 1;
+            }
+            if (!membershipAdminCertNames.empty() && tlsPolicy.Source != NPeerIdentity::ESource::SanUri) {
+                std::cerr << "--membership-admin-cert-name needs the san identity and a cluster id\n"; return 1;
+            }
+            for (const auto& name : membershipAdminCertNames)
+                if (!NPeerIdentity::IsValidClusterId(name)) {
+                    std::cerr << "--membership-admin-cert-name takes letters, digits, '.', '_' and '-'\n"; return 1;
+                }
+        }
+    }
+    if (tls) tlsOptions.ReportCertificateExpiry();
     using TPoller = NNet::TDefaultPoller;
     std::shared_ptr<ITimeSource> timeSource = std::make_shared<TTimeSource>();
     NNet::TLoop<TPoller> loop;
 
     if (server) {
-        const auto makeEndpoint = [&](const THost& host) {
-            return std::make_shared<TNode<TPoller::TSocket>>(
-                [&](const NNet::TAddress& addr) { return TPoller::TSocket(addr, loop.Poller()); },
-                std::to_string(host.Id), NNet::TAddress{host.Address, host.Port}, timeSource);
-        };
-        std::unordered_set<uint32_t> hostIds;
-        for (auto& host : hosts) {
-            if (!hostIds.insert(host.Id).second) { std::cerr << "Duplicate node ID\n"; return 1; }
-            if (!host) {
-                std::cerr << "Empty host\n"; return 1;
-            }
-            if (host.Id == id) {
-                myHost = host;
-            } else {
-                nodes[host.Id] = makeEndpoint(host);
-            }
-        }
-
-        if (!myHost) {
-            std::cerr << "Host not found\n"; return 1;
-        }
-
-        std::shared_ptr<IRsm> rsm = idempotent
-            ? std::static_pointer_cast<IRsm>(std::make_shared<TIdempotentKvRsm>())
-            : std::static_pointer_cast<IRsm>(std::make_shared<TStreamingKv>());
-        // Large images with background compaction: a capture keeps a frozen
-        // image in memory, charged to the snapshot heap budget, rather than
-        // writing it to staging on the Raft worker; durable storage writes
-        // its payload file in the background and then reads from that file.
-        const bool asyncCompactionOn = durable && asyncStorage.value_or(true) && asyncCompaction.value_or(true);
-        if (logLimits.MaxLargeSnapshotImageBytes && asyncCompactionOn && !idempotent) {
-            std::static_pointer_cast<TStreamingKv>(rsm)->EnableRetainedSnapshotSources();
-            // Room for one image at the full limit, on top of the default
-            // process limits; a capture the budget cannot hold falls back to
-            // staging (--snapshot-heap-bytes lowers it).
-            const auto heapBytes = snapshotHeapBytes.value_or(logLimits.MaxLargeSnapshotImageBytes);
-            if (!logLimits.ProcessMemoryBudget) {
-                TProcessMemoryBudgetLimits limits;
-                limits.MaxSnapshotHeapBytes = std::max(heapBytes, limits.MaxSnapshotHeapBytes);
-                limits.MaxBytes += limits.MaxSnapshotHeapBytes;
-                logLimits.ProcessMemoryBudget = std::make_shared<TProcessMemoryBudget>(limits);
-            }
-            logLimits.SnapshotInstallBudget = std::make_shared<TSnapshotInstallBudget>(
-                heapBytes, logLimits.ProcessMemoryBudget);
-        } else if (snapshotHeapBytes) {
-            std::cerr << "--snapshot-heap-bytes requires --large-snapshot-image-bytes with asynchronous "
-                "compaction, and not --idempotent\n";
-            return 1;
-        }
-        std::shared_ptr<IState> state = std::make_shared<TState>();
-        if (persist) {
-            // With a staging directory, captured snapshot payloads are
-            // linked into the state directory rather than copied and hashed.
-            if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
-                TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
-                    .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
-                    .AsyncCompaction = asyncCompactionOn});
-            else state = std::make_shared<TDiskState>("state", myHost.Id);
-        }
-        // A server that was down while a voter was removed may restart with a
-        // peer config that no longer lists it while its own log still has the
-        // removal pending. Give such voters an unreachable placeholder so the
-        // server starts and learns the newer configuration by replication.
-        std::shared_ptr<TRaft> raft;
-        for (;;) {
-            try {
-                raft = std::make_shared<TRaft>(state, myHost.Id, nodes, learners, logLimits);
-                break;
-            } catch (const TMissingReplicationTargets& missing) {
-                bool added = false;
-                for (const auto voter : missing.Ids) {
-                    if (nodes.contains(voter)) continue;
-                    nodes[voter] = std::make_shared<TUnreachableNode>();
-                    added = true;
-                    std::cerr << "Peer config has no endpoint for voter " << voter
-                              << " of the local configuration; it stays unreachable\n";
+        // One body for plain TCP and for mutual TLS: TSock is the socket type
+        // of every peer and of the listener.
+        auto serve = [&]<typename TSock>(
+                std::function<TSock(const NNet::TAddress&)> makeSocket,
+                std::function<TSock(TPoller::TSocket&&)> makeListener,
+                std::function<std::optional<uint32_t>(const TSock&)> resolver,
+                std::function<void()> reloadTls,
+                std::function<TSock(TPoller::TSocket&&)> makeClientListener) -> int {
+            const auto makeEndpoint = [&](const THost& host) {
+                return std::make_shared<TNode<TSock>>(
+                    [&](const NNet::TAddress& addr) { return makeSocket(addr); },
+                    std::to_string(host.Id), NNet::TAddress{host.Address, host.Port}, timeSource);
+            };
+            std::unordered_set<uint32_t> hostIds;
+            for (auto& host : hosts) {
+                if (!hostIds.insert(host.Id).second) { std::cerr << "Duplicate node ID\n"; return 1; }
+                if (!host) {
+                    std::cerr << "Empty host\n"; return 1;
                 }
-                if (!added) throw;
-            }
-        }
-        std::shared_ptr<TSnapshotStore> snapshots;
-        uint64_t savedSnapshot = state->SnapshotIndex;
-        if (snapshotInterval) {
-            snapshots = std::make_shared<TSnapshotStore>("state", myHost.Id);
-            if (auto snapshot = snapshots->Load()) {
-                // With background compaction a checkpoint is exported before
-                // durable storage switches to it, so after a crash it can be
-                // ahead of the commit index durable storage recovered. It is
-                // only a shortcut: skip it and rebuild from durable state.
-                const auto commitIndex = raft->GetVolatileState()->CommitIndex;
-                if (snapshot->Index > state->SnapshotIndex && snapshot->Index > commitIndex) {
-                    std::cerr << "Checkpoint " << snapshot->Index << " is ahead of the recovered commit index "
-                              << commitIndex << "; recovering from durable state instead\n";
-                } else if (snapshot->Index > state->SnapshotIndex) {
-                    RestoreSnapshot(*snapshot, *raft, *rsm);
-                    savedSnapshot = snapshot->Index;
+                if (host.Id == id) {
+                    myHost = host;
+                } else {
+                    nodes[host.Id] = makeEndpoint(host);
                 }
             }
-        }
-        TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
-#ifdef __linux__
-        if (!peerConfig.empty()) {
-            struct sigaction action{};
-            action.sa_handler = RequestPeerConfigReload;
-            sigemptyset(&action.sa_mask);
-            if (sigaction(SIGHUP, &action, nullptr) != 0) {
-                std::cerr << "Cannot install peer config reload handler\n";
+
+            if (!myHost) {
+                std::cerr << "Host not found\n"; return 1;
+            }
+            tlsOptions.WarnIfUnauthenticated(myHost.Address);
+
+            std::shared_ptr<IRsm> rsm = idempotent
+                ? std::static_pointer_cast<IRsm>(std::make_shared<TIdempotentKvRsm>())
+                : std::static_pointer_cast<IRsm>(std::make_shared<TStreamingKv>());
+            // Large images with background compaction: a capture keeps a frozen
+            // image in memory, charged to the snapshot heap budget, rather than
+            // writing it to staging on the Raft worker; durable storage writes
+            // its payload file in the background and then reads from that file.
+            const bool asyncCompactionOn = durable && asyncStorage.value_or(true) && asyncCompaction.value_or(true);
+            if (logLimits.MaxLargeSnapshotImageBytes && asyncCompactionOn && !idempotent) {
+                std::static_pointer_cast<TStreamingKv>(rsm)->EnableRetainedSnapshotSources();
+                // Room for one image at the full limit, on top of the default
+                // process limits; a capture the budget cannot hold falls back to
+                // staging (--snapshot-heap-bytes lowers it).
+                const auto heapBytes = snapshotHeapBytes.value_or(logLimits.MaxLargeSnapshotImageBytes);
+                if (!logLimits.ProcessMemoryBudget) {
+                    TProcessMemoryBudgetLimits limits;
+                    limits.MaxSnapshotHeapBytes = std::max(heapBytes, limits.MaxSnapshotHeapBytes);
+                    limits.MaxBytes += limits.MaxSnapshotHeapBytes;
+                    logLimits.ProcessMemoryBudget = std::make_shared<TProcessMemoryBudget>(limits);
+                }
+                logLimits.SnapshotInstallBudget = std::make_shared<TSnapshotInstallBudget>(
+                    heapBytes, logLimits.ProcessMemoryBudget);
+            } else if (snapshotHeapBytes) {
+                std::cerr << "--snapshot-heap-bytes requires --large-snapshot-image-bytes with asynchronous "
+                    "compaction, and not --idempotent\n";
                 return 1;
             }
-        }
-#endif
-        socket.Bind();
-        socket.Listen();
-        // Raft's process memory budget: kv's own in large-image mode.
-        TRaftServer server(loop.Poller(), std::move(socket), raft, rsm, nodes, timeSource,
-            {}, {}, {}, {}, {}, {}, raft->ProcessMemoryBudget());
-        if (membershipAdmin) {
-            // Addresses in membership targets are "ip:port".
-            server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {
-                return makeEndpoint(THost(address + ":" + std::to_string(id)));
-            });
-            server.SetMembershipTargetFile("state.membership-target." + std::to_string(myHost.Id));
-            if (!membershipAdminFrom.empty()) {
-                server.SetMembershipAdminAuthorizer([membershipAdminFrom](const auto& socket) {
-                    if constexpr (requires { socket.Addr().ToString(); }) {
-                        // ToString() is "address:port" ("[address]:port" for IPv6).
-                        auto address = socket.Addr().ToString();
-                        address = address.substr(0, address.rfind(':'));
-                        if (address.size() > 2 && address.front() == '[') address = address.substr(1, address.size() - 2);
-                        return std::find(membershipAdminFrom.begin(), membershipAdminFrom.end(), address) !=
-                            membershipAdminFrom.end();
-                    } else {
-                        return false;
-                    }
-                });
+            std::shared_ptr<IState> state = std::make_shared<TState>();
+            if (persist) {
+                // With a staging directory, captured snapshot payloads are
+                // linked into the state directory rather than copied and hashed.
+                if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
+                    TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
+                        .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
+                        .AsyncCompaction = asyncCompactionOn});
+                else state = std::make_shared<TDiskState>("state", myHost.Id);
             }
-        }
-        server.Serve();
-        if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
-            logLimits.TrustLocalSnapshotImages, std::dynamic_pointer_cast<TDurableState>(state));
-#ifdef __linux__
-        if (!membershipFile.empty()) {
-            struct sigaction action{};
-            action.sa_handler = RequestMembershipReload;
-            sigemptyset(&action.sa_mask);
-            if (sigaction(SIGUSR1, &action, nullptr) != 0) {
-                std::cerr << "Cannot install membership reload handler\n";
-                return 1;
-            }
-            MembershipLoop(loop.Poller(), server, membershipFile);
-        }
-#endif
-#ifdef __linux__
-        if (!peerConfig.empty()) {
+            // A server that was down while a voter was removed may restart with a
+            // peer config that no longer lists it while its own log still has the
+            // removal pending. Give such voters an unreachable placeholder so the
+            // server starts and learns the newer configuration by replication.
+            std::shared_ptr<TRaft> raft;
             for (;;) {
-                loop.Step();
-                if (!PeerConfigReloadRequested) continue;
-                PeerConfigReloadRequested = 0;
                 try {
-                    ReloadPeerConfig(peerConfig, myHost.Id, hosts, learners, server, makeEndpoint);
-                } catch (const std::exception& error) {
-                    std::cerr << "Peer config reload failed: " << error.what() << "\n";
+                    raft = std::make_shared<TRaft>(state, myHost.Id, nodes, learners, logLimits);
+                    break;
+                } catch (const TMissingReplicationTargets& missing) {
+                    bool added = false;
+                    for (const auto voter : missing.Ids) {
+                        if (nodes.contains(voter)) continue;
+                        nodes[voter] = std::make_shared<TUnreachableNode>();
+                        added = true;
+                        std::cerr << "Peer config has no endpoint for voter " << voter
+                                  << " of the local configuration; it stays unreachable\n";
+                    }
+                    if (!added) throw;
                 }
             }
+            std::shared_ptr<TSnapshotStore> snapshots;
+            uint64_t savedSnapshot = state->SnapshotIndex;
+            if (snapshotInterval) {
+                snapshots = std::make_shared<TSnapshotStore>("state", myHost.Id);
+                if (auto snapshot = snapshots->Load()) {
+                    // With background compaction a checkpoint is exported before
+                    // durable storage switches to it, so after a crash it can be
+                    // ahead of the commit index durable storage recovered. It is
+                    // only a shortcut: skip it and rebuild from durable state.
+                    const auto commitIndex = raft->GetVolatileState()->CommitIndex;
+                    if (snapshot->Index > state->SnapshotIndex && snapshot->Index > commitIndex) {
+                        std::cerr << "Checkpoint " << snapshot->Index << " is ahead of the recovered commit index "
+                                  << commitIndex << "; recovering from durable state instead\n";
+                    } else if (snapshot->Index > state->SnapshotIndex) {
+                        RestoreSnapshot(*snapshot, *raft, *rsm);
+                        savedSnapshot = snapshot->Index;
+                    }
+                }
+            }
+            TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
+    #ifdef __linux__
+            if (!peerConfig.empty() || reloadTls) {
+                struct sigaction action{};
+                action.sa_handler = RequestPeerConfigReload;
+                sigemptyset(&action.sa_mask);
+                if (sigaction(SIGHUP, &action, nullptr) != 0) {
+                    std::cerr << "Cannot install peer config reload handler\n";
+                    return 1;
+                }
+            }
+    #endif
+            socket.Bind();
+            socket.Listen();
+            std::optional<TPoller::TSocket> clientSocket;
+            if (makeClientListener) {
+                const THost clientHost{clientListen + ":1"};
+                clientSocket.emplace(NNet::TAddress{clientHost.Address, clientHost.Port}, loop.Poller());
+                clientSocket->Bind();
+                clientSocket->Listen();
+            }
+            // Raft's process memory budget: kv's own in large-image mode.
+            TRaftServer server(loop.Poller(), makeListener(std::move(socket)), raft, rsm, nodes, timeSource,
+                {}, {}, {}, resolver, {}, {}, raft->ProcessMemoryBudget(),
+                tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
+            if (clientSocket) server.SetClientListener(makeClientListener(std::move(*clientSocket)));
+            if (peersOnly) server.SetPeersOnlyOnMainListener();
+            if (membershipAdmin) {
+                // Addresses in membership targets are "ip:port".
+                server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {
+                    return makeEndpoint(THost(address + ":" + std::to_string(id)));
+                });
+                server.SetMembershipTargetFile("state.membership-target." + std::to_string(myHost.Id));
+                if (!membershipAdminFrom.empty() || !membershipAdminCertNames.empty()) {
+                    server.SetMembershipAdminAuthorizer(MakeMembershipAdminAuthorizer<TSock>(
+                        membershipAdminFrom, membershipAdminCertNames, tlsPolicy.ClusterId));
+                }
+            }
+            server.Serve();
+            if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
+                logLimits.TrustLocalSnapshotImages, std::dynamic_pointer_cast<TDurableState>(state));
+    #ifdef __linux__
+            if (!membershipFile.empty()) {
+                struct sigaction action{};
+                action.sa_handler = RequestMembershipReload;
+                sigemptyset(&action.sa_mask);
+                if (sigaction(SIGUSR1, &action, nullptr) != 0) {
+                    std::cerr << "Cannot install membership reload handler\n";
+                    return 1;
+                }
+                MembershipLoop(loop.Poller(), server, membershipFile);
+            }
+    #endif
+    #ifdef __linux__
+            if (!peerConfig.empty() || reloadTls) {
+                auto nextExpiryReport = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
+                for (;;) {
+                    loop.Step();
+                    if (tls) tlsOptions.ReportExpiryIfDue(nextExpiryReport);
+                    if (!PeerConfigReloadRequested) continue;
+                    PeerConfigReloadRequested = 0;
+                    if (!peerConfig.empty()) {
+                        try {
+                            ReloadPeerConfig(peerConfig, myHost.Id, hosts, learners, server, makeEndpoint);
+                        } catch (const std::exception& error) {
+                            std::cerr << "Peer config reload failed: " << error.what() << "\n";
+                        }
+                    }
+                    if (reloadTls) {
+                        try {
+                            reloadTls();
+                            std::cerr << "TLS certificates reloaded\n";
+                            tlsOptions.ReportCertificateExpiry();
+                        } catch (const std::exception& error) {
+                            std::cerr << "TLS reload failed, keeping the current certificates: "
+                                << error.what() << "\n";
+                        }
+                    }
+                }
+            }
+    #endif
+            loop.Loop();
+        return 0;
+        };
+        if (!tls) {
+            return serve.template operator()<TPoller::TSocket>(
+                [&](const NNet::TAddress& addr) { return TPoller::TSocket(addr, loop.Poller()); },
+                [](TPoller::TSocket&& listener) { return std::move(listener); }, {}, {}, {});
         }
-#endif
-        loop.Loop();
+        using TTlsSocket = NNet::TRetirableSslSocket<TPoller::TSocket>;
+        std::shared_ptr<NNet::TSslContext> clientContext, serverContext, clientListenContext;
+        try {
+            const auto log = [](const char* message) { std::cerr << message << "\n"; };
+            clientContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsClient(
+                tlsCa.c_str(), tlsCert.c_str(), tlsKey.c_str(), log));
+            serverContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsServer(
+                tlsCert.c_str(), tlsKey.c_str(), tlsCa.c_str(), log));
+            tlsOptions.ApplyCrl(clientContext->Ctx);
+            tlsOptions.ApplyCrl(serverContext->Ctx);
+            if (!clientListen.empty()) {
+                // Same certificate and key, a different CA for the clients.
+                clientListenContext = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsServer(
+                    (clientTlsCert.empty() ? tlsCert : clientTlsCert).c_str(),
+                    (clientTlsKey.empty() ? tlsKey : clientTlsKey).c_str(), clientTlsCa.c_str(), log));
+                tlsOptions.ApplyCrl(clientListenContext->Ctx);
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
+        }
+        return serve.template operator()<TTlsSocket>(
+            [&](const NNet::TAddress& addr) {
+                return TTlsSocket(TPoller::TSocket(addr, loop.Poller()), *clientContext);
+            },
+            [&](TPoller::TSocket&& listener) { return TTlsSocket(std::move(listener), *serverContext); },
+            NPeerIdentity::MakeResolver<TTlsSocket>(tlsPolicy),
+            // SIGHUP: load the certificate, key and CA files again. New
+            // connections use them; established ones keep the SSL contexts
+            // they started with. Both contexts are built before either is
+            // replaced, so a bad file changes nothing. Sockets read the context
+            // when they create a connection, on this thread.
+            [&] {
+                const auto log = [](const char* message) { std::cerr << message << "\n"; };
+                auto freshClient = NNet::TSslContext::MutualTlsClient(
+                    tlsCa.c_str(), tlsCert.c_str(), tlsKey.c_str(), log);
+                auto freshServer = NNet::TSslContext::MutualTlsServer(
+                    tlsCert.c_str(), tlsKey.c_str(), tlsCa.c_str(), log);
+                tlsOptions.ApplyCrl(freshClient.Ctx);
+                tlsOptions.ApplyCrl(freshServer.Ctx);
+                std::optional<NNet::TSslContext> freshClientListen;
+                if (clientListenContext) {
+                    freshClientListen.emplace(NNet::TSslContext::MutualTlsServer(
+                        (clientTlsCert.empty() ? tlsCert : clientTlsCert).c_str(),
+                        (clientTlsKey.empty() ? tlsKey : clientTlsKey).c_str(), clientTlsCa.c_str(), log));
+                    tlsOptions.ApplyCrl(freshClientListen->Ctx);
+                }
+                std::swap(clientContext->Ctx, freshClient.Ctx);
+                std::swap(serverContext->Ctx, freshServer.Ctx);
+                if (freshClientListen) std::swap(clientListenContext->Ctx, freshClientListen->Ctx);
+            },
+            clientListenContext
+                ? std::function<TTlsSocket(TPoller::TSocket&&)>([&](TPoller::TSocket&& listener) {
+                      return TTlsSocket(std::move(listener), *clientListenContext);
+                  })
+                : std::function<TTlsSocket(TPoller::TSocket&&)>());
     } else {
         NNet::TAddress addr{hosts[0].Address, hosts[0].Port};
-        auto socket = std::make_unique<TPoller::TSocket>(addr, loop.Poller());
+        if (tls) {
+            using TTlsSocket = NNet::TRetirableSslSocket<TPoller::TSocket>;
+            std::shared_ptr<NNet::TSslContext> context;
+            try {
+                context = std::make_shared<NNet::TSslContext>(NNet::TSslContext::MutualTlsClient(
+                    tlsCa.c_str(), tlsCert.c_str(), tlsKey.c_str(),
+                    [](const char* message) { std::cerr << message << "\n"; }));
+                tlsOptions.ApplyCrl(context->Ctx);
+            } catch (const std::exception& error) {
+                std::cerr << "Cannot set up TLS: " << error.what() << "\n"; return 1;
+            }
+            auto makeSocket = [addr, context, &loop]() {
+                return std::make_unique<TTlsSocket>(TPoller::TSocket(addr, loop.Poller()), *context);
+            };
+            auto h = Client<TPoller, TTlsSocket>(loop.Poller(), makeSocket(), addr, flags, nullptr, makeSocket,
+                [&](TTlsSocket& connected) {
+                    tlsOptions.VerifyServerNode(connected.GetPeerCertificate().get(), tlsPolicy);
+                });
+            while (!h.done()) loop.Step();
+            try { h.await_resume(); }
+            catch (const std::exception& error) { std::cerr << "TLS client: " << error.what() << "\n"; return 1; }
+            return 0;
+        }
+        auto makePlainSocket = [addr, &loop]() { return std::make_unique<TPoller::TSocket>(addr, loop.Poller()); };
+        auto socket = makePlainSocket();
 
         std::shared_ptr<TIdempotentClientSession> idempotentClient;
         if (idempotent) {
@@ -1208,8 +1550,8 @@ int main(int argc, char** argv) {
                 idempotentClient->StartSession(1, high, low);
             }
         }
-        auto h = Client(loop.Poller(), std::move(socket), std::move(addr), flags,
-            std::move(idempotentClient));
+        auto h = Client<TPoller, TPoller::TSocket>(loop.Poller(), std::move(socket), std::move(addr), flags,
+            std::move(idempotentClient), makePlainSocket);
         while (!h.done()) {
             loop.Step();
         }

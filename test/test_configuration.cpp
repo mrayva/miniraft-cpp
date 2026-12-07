@@ -2634,6 +2634,77 @@ void test_membership_requests_through_request_processor(void**) {
         assert_true(text(replies.back()).find("not the expected 5") != std::string::npos);
         replies.pop_back();
 
+        // A move keeps the voters, so the configuration never changes: a second
+        // request built from the same configuration is still in conflict with
+        // the first until that target's entry commits.
+        auto moveA = TMembershipTarget{{1, 3}, {{3, "10.0.0.3:1"}}, {}};
+        moveA.ExpectedConfigurationIndex = 0;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveA), 20);
+        assert_int_equal(replies.size(), 2);
+        auto moveB = TMembershipTarget{{1, 3}, {{3, "10.0.0.3:2"}}, {}};
+        moveB.ExpectedConfigurationIndex = 0;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveB), 21);
+        assert_int_equal(replies.size(), 3);
+        assert_int_equal(replies.back()->Cookie, 21);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        assert_true(text(replies.back()).find("in progress") != std::string::npos);
+        replies.pop_back();
+        for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
+        assert_int_equal(replies.size(), 3);
+        assert_int_equal(replies.back()->Cookie, 20);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+        replies.pop_back();
+        // Once committed, a request from the same configuration is accepted again.
+        const auto afterMove = leader->GetCommittedMembershipTarget();
+        assert_true(afterMove && afterMove->second.Endpoints == moveA.Endpoints);
+        // A later target about another member keeps that endpoint: the log holds
+        // only the newest target, and a restarted node reads nothing older.
+        auto moveC = TMembershipTarget{{1, 3}, {{1, "10.0.0.1:9"}}, {}};
+        moveC.ExpectedConfigurationIndex = 0;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveC), 22);
+        for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
+        assert_int_equal(replies.size(), 3);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+        replies.pop_back();
+        const auto afterSecond = leader->GetCommittedMembershipTarget();
+        assert_true(afterSecond && afterSecond->second.Endpoints ==
+            (std::vector<TMembershipEndpoint>{{1, "10.0.0.1:9"}, {3, "10.0.0.3:1"}}));
+        // A learner that is still a known peer keeps its endpoint through later
+        // targets, until a target retires it.
+        auto propose = [&](TMembershipTarget next, uint32_t cookie) {
+            next.ExpectedConfigurationIndex = 0;
+            request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(next), cookie);
+            for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
+            assert_int_equal(replies.size(), 3);
+            assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+            replies.pop_back();
+            return leader->GetCommittedMembershipTarget()->second.Endpoints;
+        };
+        using TEndpoints = std::vector<TMembershipEndpoint>;
+        assert_true(propose(TMembershipTarget{{1, 3}, {{2, "10.0.0.2:5"}}, {}}, 23) ==
+            (TEndpoints{{1, "10.0.0.1:9"}, {2, "10.0.0.2:5"}, {3, "10.0.0.3:1"}}));
+        assert_true(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:7"}}, {}}, 24) ==
+            (TEndpoints{{1, "10.0.0.1:9"}, {2, "10.0.0.2:5"}, {3, "10.0.0.3:7"}}));
+        assert_true(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:8"}}, {2}}, 25) ==
+            (TEndpoints{{1, "10.0.0.1:9"}, {3, "10.0.0.3:8"}}));
+        // An endpoint for an unknown node that is not a voter is not carried.
+        assert_true(propose(TMembershipTarget{{1, 3}, {{9, "10.0.0.9:1"}}, {}}, 26) ==
+            (TEndpoints{{1, "10.0.0.1:9"}, {3, "10.0.0.3:8"}, {9, "10.0.0.9:1"}}));
+        assert_true(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {}}, 27) ==
+            (TEndpoints{{1, "10.0.0.1:9"}, {3, "10.0.0.3:9"}}));
+        // A pending retirement is not cancelled by a later target while the node
+        // still has that peer; one for a peer it does not have is not carried.
+        const auto retired = [&] { return leader->GetCommittedMembershipTarget()->second.Retire; };
+        assert_true(retired() == (std::vector<uint32_t>{2}));  // Carried from the target that retired it.
+        propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {9}}, 28);
+        assert_true(retired() == (std::vector<uint32_t>{2, 9}));
+        propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {}}, 29);
+        assert_true(retired() == (std::vector<uint32_t>{2}));
+        // A target that names the peer's endpoint again (a re-add) does not inherit its retirement.
+        assert_true(propose(TMembershipTarget{{1, 3}, {{2, "10.0.0.2:6"}, {3, "10.0.0.3:9"}}, {}}, 30) ==
+            (TEndpoints{{1, "10.0.0.1:9"}, {2, "10.0.0.2:6"}, {3, "10.0.0.3:9"}}));
+        assert_true(retired().empty());
+
         // Accepted: answered with the entry's index once it commits.
         auto expected = TMembershipTarget{{1, 2, 3}, {}, {}};
         expected.ExpectedConfigurationIndex = 0;

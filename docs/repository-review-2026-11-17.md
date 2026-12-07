@@ -155,9 +155,18 @@ capacity changes before proposing.
   without an authenticated identity and rejects ID-bearing messages whose
   `Src` differs from the resolved identity. The resolver must use credentials
   supplied by the transport, not the message's claimed ID. It remains opt-in
-  for compatibility, and the built-in TLS contexts do not yet configure
-  mutual certificate verification or identity mapping. Deployments without a
-  resolver retain the legacy unauthenticated peer behavior.
+  for compatibility. Deployments without a resolver retain the legacy
+  unauthenticated peer behavior.
+  Update (2026-12-06): coroio has mutual-TLS contexts, `NPeerIdentity` maps a
+  verified certificate to a node ID (a cluster-scoped URI name or the Common
+  Name), `EPeerAuthMode::Required` refuses to start without a resolver, and the
+  KV and SQL examples take `--tls-*` options. Forwarding messages are refused
+  from connections that are not configured peers, and membership requests can be
+  authorized by certificate. Since then: SIGHUP reload of certificates for
+  `kv` and `sql`, expiry warnings, `--tls-crl` revocation lists, a startup warning for
+  non-loopback servers without TLS, `--tls-expect-node` for clients, an optional
+  client-only listener with its own CA, and `--peers-only-main-port`. See
+  [peer authentication](peer-authentication-design.md) for what remains.
 - No replicated client deduplication/session protocol. Retrying a write after
   an uncertain outcome can execute it again. Correlation cookies do not provide
   durable operation identity. Forwarding uses negotiated sessionized
@@ -221,11 +230,19 @@ In particular:
 
 Current production gaps include hardware power-cut and filesystem fault
 coverage, synchronous durable I/O that can block the event loop, required peer
-identity authentication (the resolver is opt-in), cluster-wide endpoint
-rollout, and broader generated partition/crash schedules, fuzzing and workload
+identity authentication (the resolver is opt-in), endpoint rollout beyond
+`kv --admin move` of voters (learners; leader-side address validation), and broader generated partition/crash schedules, fuzzing and workload
 testing. Legacy split stores still require independently trusted voter and
 commit baselines. No
 independent reviewer approval is claimed.
+
+Update 2026-12-06: `kv --admin move` commits a new address for a voter and replicas
+switch with `ReplacePeerTarget`; a move in flight blocks a second compare-and-set
+request, and each new target carries the previous endpoints and pending retirements
+forward. `sql --server` takes `--membership-admin*` and `--peer-config` (reloaded on
+`SIGHUP`), and the `sql` join, move and remove flows are covered with and without mutual
+TLS, a client-only listener, peers-only main ports and a revoked certificate. Details
+and the remaining open items are in the [capability matrix](capability-matrix.md).
 
 ## Comparison with NuRaft
 

@@ -695,6 +695,9 @@ public:
         , TimeSource(ts)
     { }
 
+    // "ip:port" of an outbound node, or an empty string for an accepted connection.
+    std::string AddressText() const { return Address ? Address->ToString() : std::string(); }
+
     ~TNode() {
         // Completed suspended tasks own their coroutine frames until destroyed.
         // The server normally reaps them from Drain(), but standalone nodes can
@@ -1034,6 +1037,12 @@ private:
     std::shared_ptr<TOutboundQueueBudget> QueueBudget;
 };
 
+// Whether a server may run without authenticating its peers. Required makes the
+// constructor throw unless a peer identity resolver is supplied, so a missing
+// resolver cannot silently leave connections trusted by their claimed IDs.
+// Disabled is the legacy behavior: with no resolver, claimed IDs are trusted.
+enum class EPeerAuthMode { Disabled, Required };
+
 template<typename TSocket>
 class TRaftServer {
 public:
@@ -1059,7 +1068,8 @@ public:
         TPeerIdentityResolver peerIdentityResolver = {},
         std::shared_ptr<TOutboundQueueBudget> processOutboundQueueBudget = {},
         std::shared_ptr<TInboundMessageBudget> processInboundMessageBudget = {},
-        std::shared_ptr<TProcessMemoryBudget> processMemoryBudget = {})
+        std::shared_ptr<TProcessMemoryBudget> processMemoryBudget = {},
+        EPeerAuthMode peerAuthMode = EPeerAuthMode::Disabled)
         : Poller(poller)
         , Socket(std::move(socket))
         , Raft(raft)
@@ -1092,6 +1102,8 @@ public:
         , Completion(CreateCompletion(poller))
         , RaftWorker(RaftAccessMutex, 1024, CompletionSignal())
     {
+        if (peerAuthMode == EPeerAuthMode::Required && !ResolvePeerIdentity)
+            throw std::invalid_argument("Required peer authentication needs a peer identity resolver");
         Raft->EnableGroupCommitByDefault();
         if ((processOutboundQueueBudget &&
                 !processOutboundQueueBudget->BindProcessMemoryBudget(ProcessMemoryBudget)) ||
@@ -1251,6 +1263,23 @@ public:
     void SetMembershipAdminAuthorizer(TMembershipAdminAuthorizer authorizer) {
         MembershipAdminAuthorizer = std::move(authorizer);
     }
+    // A second listener for clients only, typically one that verifies clients
+    // against a different CA than the peer listener. Its connections may send
+    // client requests only: Raft messages, capability probes and forwarded
+    // requests are refused, and a request's EForwarded flag is never trusted.
+    // Set before Serve().
+    void SetClientListener(TSocket socket) {
+        if (Serving) throw std::logic_error("Set the client listener before serving");
+        ClientSocket.emplace(std::move(socket));
+    }
+    // Makes the main listener serve peers only: a connection whose identity the
+    // resolver does not resolve to a node ID is closed on its first message, so
+    // clients must use the client listener. Needs a peer identity resolver.
+    void SetPeersOnlyOnMainListener() {
+        if (Serving) throw std::logic_error("Set peers-only before serving");
+        if (!ResolvePeerIdentity) throw std::invalid_argument("Peers-only needs a peer identity resolver");
+        PeersOnly = true;
+    }
     // Save the newest committed membership target in this file and reload it
     // on restart: snapshots do not carry targets, and endpoints registered
     // from one are otherwise lost with the process. Set before Serve().
@@ -1340,8 +1369,9 @@ private:
         }
         TRaftServer* Server;
     };
-    NNet::TVoidTask InboundServe();
-    NNet::TVoidTask InboundConnection(TSocket socket, std::shared_ptr<void> connectionReservation);
+    NNet::TVoidTask InboundServe(TSocket* listener, bool clientOnly);
+    NNet::TVoidTask InboundConnection(TSocket socket, std::shared_ptr<void> connectionReservation,
+        bool clientOnly = false);
     NNet::TVoidTask FinishPipelinedJob(std::future<bool> result,
         std::shared_ptr<TNode<TSocket>> client, std::shared_ptr<TConnectionJobs> jobs,
         uint64_t bytes);
@@ -1353,6 +1383,11 @@ private:
     std::string MembershipTargetFile;
     TMembershipAdminAuthorizer MembershipAdminAuthorizer;
     bool MembershipTargetFileLoaded = false;
+    // The endpoint text of each peer that the committed target was last applied
+    // for, so an unchanged address costs nothing on later ticks; and the one
+    // whose failure was already logged.
+    std::unordered_map<uint32_t, std::string> AppliedEndpointText;
+    std::unordered_map<uint32_t, std::string> FailedEndpointText;
     uint64_t SavedMembershipTargetIndex = 0;
     // Group commit: flush staged entries in a worker job queued behind the work
     // already submitted, so that one flush covers all of it.
@@ -1450,7 +1485,7 @@ private:
             co_return co_await AwaitRaftWorker(std::move(future));
         }
     }
-    NNet::TValueTask<TSocket> AcceptWithDeadline();
+    NNet::TValueTask<TSocket> AcceptWithDeadline(TSocket& listener);
     void RequestStop();
     bool HasPendingRetirement() const;
     void ReconcilePeerReadersBestEffort() noexcept;
@@ -1472,6 +1507,8 @@ private:
 
     typename TSocket::TPoller& Poller;
     TSocket Socket;
+    std::optional<TSocket> ClientSocket;
+    bool PeersOnly = false;
     std::shared_ptr<TRaft> Raft;
     std::shared_ptr<ITimeSource> TimeSource;
     std::shared_ptr<TCachedTimeSource> WorkerTimeSource;

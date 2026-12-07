@@ -11,6 +11,7 @@ import time
 import zlib
 
 EMEMBERSHIP, EMEMBERSHIP_STATUS = 16, 32
+EFORWARDED = 8
 UNSUPPORTED = 5
 
 
@@ -50,6 +51,22 @@ def request(sock, flags, data, cookie):
     return index, error, body[16:].decode(errors="replace")
 
 
+def forwarded_membership(sock, kind, data, cookie):
+    """Send an extended-forwarding envelope carrying a membership request.
+    Returns True when the server answered it, False when it closed the
+    connection instead."""
+    flags = EMEMBERSHIP | EFORWARDED
+    if kind == 15:  # TForwardedCommandRequest: ForwardCookie, Flags, ClientCookie
+        body = struct.pack("<QII", (1 << 32) + cookie, flags, cookie) + data
+    else:  # 19, TSessionForwardedCommandRequest: SessionId, ForwardCookie, Flags, ClientCookie
+        body = struct.pack("<QQII", 1, cookie, flags, cookie) + data
+    sock.sendall(struct.pack("<II", kind, 8 + len(body)) + body)
+    try:
+        return bool(sock.recv(8))
+    except (ConnectionResetError, socket.timeout):
+        return False
+
+
 def main():
     binary = str(pathlib.Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="miniraft-membership-admin-") as directory:
@@ -83,8 +100,22 @@ def main():
                 assert error == UNSUPPORTED and "not authorized" in reason, (error, reason)
                 _, error, report = request(sock, EMEMBERSHIP_STATUS, b"", 2)
                 assert error == 0 and "configuration" in report, (error, report)
+                # A client cannot claim to be a forwarding peer: EForwarded is
+                # a field of the message, so it must not skip the authorizer.
+                _, error, reason = request(sock, EMEMBERSHIP | EFORWARDED, encode_target([1]), 8)
+                assert error == UNSUPPORTED and "not authorized" in reason, (error, reason)
             finally:
                 stop(child, sock)
+
+            # The extended forwarding envelopes carry the same flags, so a
+            # client must not reach the leader's membership path through them.
+            for kind in (15, 19):
+                child, sock = run([])
+                try:
+                    assert not forwarded_membership(sock, kind, encode_target([1]), 20 + kind), \
+                        f"unauthorized client's forwarded membership request (type {kind}) was answered"
+                finally:
+                    stop(child, sock)
 
             # Another address allowed: still refused for this client.
             child, sock = run(["--membership-admin-from", "10.9.9.9"])

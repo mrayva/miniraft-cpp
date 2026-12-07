@@ -215,10 +215,12 @@ judges the inbound connection's socket (for example its remote address or a
 TLS certificate) before a membership request reaches the request processor;
 without an authorizer, membership requests are refused with `Unsupported` and
 "membership requests are not authorized". A request forwarded by a follower
-(`EForwarded`) was authorized there and is not checked again, so a deployment
-that cannot trust every inbound connection must also authenticate peers (the
-peer identity resolver with TLS), as it must for forwarded writes and Raft
-messages. Status requests stay open. The KV example's
+(`EForwarded`) skips the authorizer only when its connection authenticated as a
+configured peer (the peer identity resolver with TLS); `EForwarded` is a field
+of the message, so without a resolver the authorizer judges forwarded requests
+like any other, and must allow the peers' addresses. A deployment that cannot
+trust every inbound connection must also authenticate peers, as it must for
+forwarded writes and Raft messages. Status requests stay open. The KV example's
 `--membership-admin-from <ip>` allows clients from those addresses; the KV
 harness allows 127.0.0.1, and `test_membership_admin_cli` checks refusal
 without an authorizer, refusal from another address and acceptance.
@@ -253,3 +255,60 @@ harness covers forwarding).
   `Retire` list drops endpoints.
 - The endpoint factory is a `TRaftServer` option that turns an address into
   an endpoint, as `--peer-config` already does for host and port.
+
+## Moving a voter to a new address
+
+Added 2026-12-06. A target already carries endpoints (id and `ip:port`), so a move
+needs no new format: `kv --admin ip:port move <id> <ip:port>` commits a target with
+the current voters and one endpoint for a current voter, using the same
+compare-and-set as `add` and `remove`.
+
+Only the newest target is kept (a restarted node and a log compaction see nothing older),
+so `ProposeMembershipTarget` carries forward the previous target's endpoints for members
+the new target still lists as voters and for peers the node still knows (a learner), unless
+the new target names that member itself or retires it. A pending `Retire` is carried the same
+way for ids the node still has as peers (never for a voter of the new target, and not for an id the new target names an endpoint for,
+which is a re-add), so a later
+target does not cancel a retirement the follower has not applied yet. `kv --admin` does not
+set `Retire`; it matters to targets built through the library API.
+Two moves in a row therefore leave both addresses in the newest target. A move is also
+a change in progress until its entry commits, so a second request built from the same
+configuration index is refused instead of replacing it unseen.
+
+On every replica `FollowMembershipTarget` handles an endpoint for a peer it already
+has: when the committed text differs from the one it last applied, it builds an
+endpoint through the factory and, if its address differs from the live peer's,
+calls `ReplacePeerTarget`. That call checks the new endpoint's identity under TLS,
+keeps the old endpoint until its reader unwinds, and resets the peer's replication
+progress so the leader resends from its match point. A failure is logged once per
+address and retried on later ticks. An unchanged endpoint costs a string comparison.
+
+Limits:
+
+- The node that moves restarts at its new address with its own configuration; the
+  target skips a replica's own ID. Move order: start it at the new address, then
+  commit the move (it is unreachable by the others until then, which a majority
+  tolerates). A replica restarted with the old address in its configuration applies
+  the saved committed target and moves too.
+- `sql --server` has the same options and shares the authorizer (`examples/membership_admin.h`);
+  `sql` also takes `--peer-config` (reread on `SIGHUP` with the shared `ReloadPeerConfig`), and `test_sql_membership_admin` and `test_sql_membership_admin_mutual_tls` (certificate-named administrator) run `add` of a real node that installs a snapshot, `move` and `remove` against it and `test_sql_mutual_tls`
+  the certificate-based authorization.
+- The admin client moves voters only (the status report lists voters), though the
+  replicas handle any known peer, learners included.
+- Moving the leader works: it restarts, another node wins a later term, and the old leader rejoins at its new address (`test_kv_move_leader`, `test_kv_move_leader_mutual_tls`).
+
+Tests: `test_kv_move` and `test_kv_move_mutual_tls` start three nodes, restart node 3
+on another port, check the others cannot reach it, run `move`, and check node 3
+catches up and follows later writes, including through a restarted node 2.
+
+`test_sql_membership_admin_hardened` runs the same flow with a client-only listener on its own CA,
+`--peers-only-main-port` and `--tls-crl`, the administrator and clients using the client port. At the
+end it revokes the removed node's certificate, sends `SIGHUP` to the remaining nodes, and checks that
+a peer connection with that certificate is accepted before and refused after, while the cluster keeps
+serving clients.
+
+`kv --admin add|move|remove` exit codes: 0 accepted, 1 refused, failed or could not ask, 2 usage,
+3 timed out after sending but a newer committed target with the requested voters is visible, 4 timed
+out after sending and none is committed yet (it may still commit). A script that sees 3 should treat
+the change as made; one that sees 4 should read `status` again before retrying, because retrying
+a change that later commits would be refused by the compare-and-set or repeated by `--force`.

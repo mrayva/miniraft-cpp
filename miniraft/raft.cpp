@@ -4178,6 +4178,19 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         throw std::invalid_argument("Committed configuration entry is at index " +
             std::to_string(Configuration ? Configuration->Committed.ConfigurationIndex() : 0) +
             ", not the expected " + std::to_string(*target.ExpectedConfigurationIndex));
+    // The newest target entry still in the log, found at most once per proposal.
+    std::optional<std::pair<uint64_t, TMembershipTarget>> loggedTarget;
+    bool scanned = false;
+    const auto newestLogged = [&]() -> const std::optional<std::pair<uint64_t, TMembershipTarget>>& {
+        if (scanned) return loggedTarget;
+        scanned = true;
+        for (auto index = State->LastLogIndex; index > State->SnapshotIndex; --index) {
+            if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
+            loggedTarget.emplace(index, DecodeMembershipTargetLogEntry(State->Get(index)));
+            break;
+        }
+        return loggedTarget;
+    };
     if (target.ExpectedConfigurationIndex) {
         // An accepted target changes the configuration only once its joint
         // entry commits, so two requests built from the same configuration
@@ -4188,10 +4201,14 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         const auto& committed = Configuration->Committed;
         bool inFlight = Configuration->HasUncommittedConfiguration() || committed.IsJoint();
         std::optional<TMembershipTarget> newest;
-        for (auto index = State->LastLogIndex; !inFlight && index > State->SnapshotIndex; --index) {
-            if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
-            newest = DecodeMembershipTargetLogEntry(State->Get(index));
-            break;
+        if (!inFlight) {
+            if (const auto& entry = newestLogged()) {
+                newest = entry->second;
+                // A target that has not committed yet is in flight even when it
+                // keeps the voters (a move of an endpoint), which no configuration
+                // entry will ever follow.
+                if (entry->first > VolatileState->CommitIndex) inFlight = true;
+            }
         }
         if (!newest) {
             if (const auto known = GetCommittedMembershipTarget()) newest = known->second;
@@ -4202,6 +4219,40 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
     // The expectation belongs to the request; the log keeps the target.
     auto logged = target;
     logged.ExpectedConfigurationIndex.reset();
+    // Only the newest target is kept (a restarted node and a log compaction see
+    // nothing older), so a target carries forward the endpoints of the one it
+    // replaces for members it still lists as voters and for peers that are still
+    // known, unless it names that member itself or retires it.
+    std::optional<TMembershipTarget> previous;
+    if (const auto& entry = newestLogged()) previous = entry->second;
+    if (!previous) {
+        if (const auto known = GetCommittedMembershipTarget()) previous = known->second;
+    }
+    if (previous) {
+        // A retirement is carried while this node still has the peer, which is
+        // when it has not yet been applied; it never retires one of the voters.
+        // An endpoint the new target names for the id is a re-add, which cancels it.
+        for (auto id : previous->Retire) {
+            const bool readded = std::any_of(logged.Endpoints.begin(), logged.Endpoints.end(),
+                [&](const TMembershipEndpoint& own) { return own.Id == id; });
+            if (!readded && Nodes.contains(id) && !std::binary_search(logged.Voters.begin(), logged.Voters.end(), id) &&
+                !std::binary_search(logged.Retire.begin(), logged.Retire.end(), id) &&
+                logged.Retire.size() < TMembershipTarget::MaxMembers) {
+                logged.Retire.insert(std::lower_bound(logged.Retire.begin(), logged.Retire.end(), id), id);
+            }
+        }
+        for (const auto& endpoint : previous->Endpoints) {
+            const bool named = std::any_of(logged.Endpoints.begin(), logged.Endpoints.end(),
+                [&](const TMembershipEndpoint& own) { return own.Id == endpoint.Id; });
+            const bool retired = std::binary_search(logged.Retire.begin(), logged.Retire.end(), endpoint.Id);
+            const bool member = std::binary_search(logged.Voters.begin(), logged.Voters.end(), endpoint.Id) ||
+                (!retired && Nodes.contains(endpoint.Id));
+            if (!named && member && logged.Endpoints.size() < TMembershipTarget::MaxMembers)
+                logged.Endpoints.push_back(endpoint);
+        }
+        std::sort(logged.Endpoints.begin(), logged.Endpoints.end(),
+            [](const TMembershipEndpoint& left, const TMembershipEndpoint& right) { return left.Id < right.Id; });
+    }
     return Append(EncodeMembershipTargetLogEntry(logged, State->CurrentTerm));
 }
 

@@ -16,7 +16,7 @@
 
 template<typename TSocket>
 NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
-        TSocket socket, std::shared_ptr<void> connectionReservation) {
+        TSocket socket, std::shared_ptr<void> connectionReservation, bool clientOnly) {
     TTaskGuard taskGuard(*this);
     (void)connectionReservation;
     std::shared_ptr<TNode<TSocket>> client;
@@ -43,11 +43,19 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
             // A shut down socket can still deliver what it had buffered.
             if (client->IsRetired()) break;
             InboundLastActivity[client] = CurrentTime();
-            if (ResolvePeerIdentity && !peerIdentityResolved) {
+            if (clientOnly) {
+                const auto messageType = EMessageType(mes->Type);
+                // An allowlist: anything but a client request is peer traffic.
+                if (messageType != EMessageType::COMMAND_REQUEST &&
+                    messageType != EMessageType::IDEMPOTENT_COMMAND_REQUEST)
+                    throw TMessageError("Peer message on the client listener");
+            } else if (ResolvePeerIdentity && !peerIdentityResolved) {
                 authenticatedPeerId = (*ResolvePeerIdentity)(client->Sock());
                 peerIdentityResolved = true;
             }
-            if (ResolvePeerIdentity) {
+            if (PeersOnly && !clientOnly && !authenticatedPeerId)
+                throw TMessageError("Connection is not a peer on the peer-only listener");
+            if (ResolvePeerIdentity && !clientOnly) {
                 const auto messageType = EMessageType(mes->Type);
                 if (messageType == EMessageType::PEER_CAPABILITIES_REQUEST && !authenticatedPeerId)
                     throw TMessageError("Unauthenticated peer capability request");
@@ -109,8 +117,36 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                      type == EMessageType::FORWARDED_COMMAND_REQUEST ||
                      type == EMessageType::SESSION_FORWARDED_COMMAND_REQUEST);
                 const uint64_t bytes = mes->Len;
+                // EForwarded is a field of the message, so it only exempts a
+                // request from the admin authorizer when the connection
+                // authenticated as a configured peer. Without a resolver no
+                // connection can claim that, and the authorizer judges it.
+                const bool trustedPeer = !clientOnly && ResolvePeerIdentity && authenticatedPeerId &&
+                    PeerNodes.contains(*authenticatedPeerId);
+                const auto messageKind = EMessageType(mes->Type);
+                const bool forwardedKind =
+                    messageKind == EMessageType::FORWARDED_COMMAND_REQUEST ||
+                    messageKind == EMessageType::FORWARDED_COMMAND_RESPONSE ||
+                    messageKind == EMessageType::SESSION_FORWARDED_COMMAND_REQUEST ||
+                    messageKind == EMessageType::SESSION_FORWARDED_COMMAND_RESPONSE;
+                // Forwarding is a peer protocol. With a resolver, only a
+                // configured peer may use it.
+                if (ResolvePeerIdentity && forwardedKind && !trustedPeer)
+                    throw TMessageError("Forwarded message from a connection that is not a configured peer");
+                // The envelopes carry the command flags, so a membership
+                // request in one needs the same authorization as a direct one.
+                if (forwardedKind && !trustedPeer) {
+                    uint32_t forwardedFlags = 0;
+                    if (auto maybe = mes.template Maybe<TForwardedCommandRequest>())
+                        forwardedFlags = maybe.Cast()->Flags;
+                    else if (auto maybe = mes.template Maybe<TSessionForwardedCommandRequest>())
+                        forwardedFlags = maybe.Cast()->Flags;
+                    if ((forwardedFlags & TCommandRequest::EMembership) &&
+                            !(MembershipAdminAuthorizer && client->SocketSatisfies(MembershipAdminAuthorizer)))
+                        throw TMessageError("Forwarded membership request from an unauthorized connection");
+                }
                 auto job = [this, request = std::move(mes), client, jobs,
-                        now, processTick = std::move(processTick)]() mutable {
+                        now, processTick = std::move(processTick), trustedPeer]() mutable {
                     if (jobs->Failed) return false;
                     try {
                         if (auto maybe = request.template Maybe<TSessionForwardedCommandRequest>()) {
@@ -129,7 +165,7 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                         } else if (auto maybe = request.template Maybe<TCommandRequest>()) {
                             auto command = std::move(maybe.Cast());
                             const bool admin = (command->Flags & TCommandRequest::EMembership) &&
-                                !(command->Flags & TCommandRequest::EForwarded);
+                                !((command->Flags & TCommandRequest::EForwarded) && trustedPeer);
                             if (admin && !(MembershipAdminAuthorizer &&
                                     client->SocketSatisfies(MembershipAdminAuthorizer))) {
                                 static constexpr std::string_view reason = "membership requests are not authorized";
@@ -213,7 +249,8 @@ void TRaftServer<TSocket>::Serve() {
             });
         FollowDurability();
     }
-    InboundServe();
+    InboundServe(&Socket, false);
+    if (ClientSocket) InboundServe(&*ClientSocket, true);
 }
 
 template<typename TSocket>
@@ -286,6 +323,7 @@ void TRaftServer<TSocket>::RequestStop() {
         if (DurabilityCompletion) DurabilityCompletion->Signal();  // Wakes FollowDurability.
 #endif
         Socket.Close();
+        if (ClientSocket) ClientSocket->Close();
         for (const auto& node : Nodes)
             if (auto realNode = std::dynamic_pointer_cast<TNode<TSocket>>(node))
                 realNode->Retire();
@@ -308,11 +346,11 @@ bool TRaftServer<TSocket>::HasPendingRetirement() const {
 }
 
 template<typename TSocket>
-NNet::TValueTask<TSocket> TRaftServer<TSocket>::AcceptWithDeadline() {
+NNet::TValueTask<TSocket> TRaftServer<TSocket>::AcceptWithDeadline(TSocket& listener) {
     if constexpr (requires(TSocket& socket, NNet::TTime deadline) { socket.Accept(deadline); }) {
-        co_return co_await Socket.Accept(NNet::TClock::now() + AcceptPollInterval);
+        co_return co_await listener.Accept(NNet::TClock::now() + AcceptPollInterval);
     } else {
-        co_return co_await Socket.Accept();
+        co_return co_await listener.Accept();
     }
 }
 
@@ -440,6 +478,9 @@ std::shared_ptr<TNode<TSocket>> TRaftServer<TSocket>::UnregisterPeerTargetImpl(
     RequestProcessor->RemovePeerEndpoint(id, endpoint);
     Nodes.erase(endpoint);
     PeerNodes.erase(peer);
+    // A peer registered again later is looked at afresh by the membership follower.
+    AppliedEndpointText.erase(id);
+    FailedEndpointText.erase(id);
     endpoint->DetachQueueBudget(OutboundQueueBudget);
     if (readerStarted) endpoint->Retire();
     RequestProcessor->OnPeerDisconnected(endpoint);
@@ -619,17 +660,17 @@ NNet::TVoidTask TRaftServer<TSocket>::FinishPipelinedJob(std::future<bool> resul
 }
 
 template<typename TSocket>
-NNet::TVoidTask TRaftServer<TSocket>::InboundServe() {
+NNet::TVoidTask TRaftServer<TSocket>::InboundServe(TSocket* listener, bool clientOnly) {
     TTaskGuard taskGuard(*this);
     while (!Stopping) {
         bool failed = false;
         try {
-            auto client = co_await AcceptWithDeadline();
+            auto client = co_await AcceptWithDeadline(*listener);
             if (Stopping) break;
             auto connectionReservation = InboundMessageBudget->TryReserveConnection();
             if (!connectionReservation) continue;
             std::cout << "Accepted\n";
-            InboundConnection(std::move(client), std::move(connectionReservation));
+            InboundConnection(std::move(client), std::move(connectionReservation), clientOnly);
         } catch (const std::system_error& ex) {
             if (Stopping) break;
             if (ex.code() == std::make_error_code(std::errc::timed_out)) continue;
@@ -840,13 +881,36 @@ NNet::TValueTask<void> TRaftServer<TSocket>::FollowMembershipTarget(ITimeSource:
     // itself. A failure leaves readiness reporting the missing target.
     const auto& retire = target->second.Retire;
     for (const auto& endpoint : target->second.Endpoints) {
-        if (endpoint.Id == Raft->GetId() || PeerNodes.contains(endpoint.Id) ||
-            std::binary_search(retire.begin(), retire.end(), endpoint.Id))
+        if (endpoint.Id == Raft->GetId() || std::binary_search(retire.begin(), retire.end(), endpoint.Id))
             continue;
+        if (!PeerNodes.contains(endpoint.Id)) {
+            try {
+                RegisterPeerTarget(endpoint.Id, MembershipEndpointFactory(endpoint.Id, endpoint.Address));
+                AppliedEndpointText[endpoint.Id] = endpoint.Address;
+            } catch (const std::exception& ex) {
+                std::cerr << "Membership target: cannot register peer " << endpoint.Id << ": " << ex.what() << "\n";
+            }
+            continue;
+        }
+        // A known peer whose committed address differs from the one in use moves
+        // to it: the same node ID at a new address. Looked at once per change.
+        auto applied = AppliedEndpointText.find(endpoint.Id);
+        if (applied != AppliedEndpointText.end() && applied->second == endpoint.Address) continue;
         try {
-            RegisterPeerTarget(endpoint.Id, MembershipEndpointFactory(endpoint.Id, endpoint.Address));
+            auto replacement = MembershipEndpointFactory(endpoint.Id, endpoint.Address);
+            if (replacement->AddressText() != PeerNodes.at(endpoint.Id)->AddressText()) {
+                ReplacePeerTarget(endpoint.Id, replacement);
+                std::cerr << "Membership: peer " << endpoint.Id << " moved to " << endpoint.Address << "\n";
+            }
+            AppliedEndpointText[endpoint.Id] = endpoint.Address;
+            FailedEndpointText.erase(endpoint.Id);
         } catch (const std::exception& ex) {
-            std::cerr << "Membership target: cannot register peer " << endpoint.Id << ": " << ex.what() << "\n";
+            auto& failed = FailedEndpointText[endpoint.Id];
+            if (failed != endpoint.Address) {
+                failed = endpoint.Address;
+                std::cerr << "Membership target: cannot move peer " << endpoint.Id << " to " << endpoint.Address
+                          << ": " << ex.what() << "\n";
+            }
         }
     }
     auto status = co_await RunOnRaftWorker([this, voters = target->second.Voters, now] {
