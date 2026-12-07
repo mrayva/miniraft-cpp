@@ -230,11 +230,19 @@ In particular:
 
 Current production gaps include hardware power-cut and filesystem fault
 coverage, synchronous durable I/O that can block the event loop, required peer
-identity authentication (the resolver is opt-in), cluster-wide endpoint
-rollout, and broader generated partition/crash schedules, fuzzing and workload
+identity authentication (the resolver is opt-in), endpoint rollout beyond
+`kv --admin move` of voters (learners; leader-side address validation), and broader generated partition/crash schedules, fuzzing and workload
 testing. Legacy split stores still require independently trusted voter and
 commit baselines. No
 independent reviewer approval is claimed.
+
+Update 2026-12-06: `kv --admin move` commits a new address for a voter and replicas
+switch with `ReplacePeerTarget`; a move in flight blocks a second compare-and-set
+request, and each new target carries the previous endpoints and pending retirements
+forward. `sql --server` takes `--membership-admin*` and `--peer-config` (reloaded on
+`SIGHUP`), and the `sql` join, move and remove flows are covered with and without mutual
+TLS, a client-only listener, peers-only main ports and a revoked certificate. Details
+and the remaining open items are in the [capability matrix](capability-matrix.md).
 
 ## Comparison with NuRaft
 

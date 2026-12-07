@@ -102,14 +102,27 @@ With TLS:
 - Cluster-wide endpoint changes for existing peers: `kv --admin move <id> <ip:port>`
   commits a new address for a voter and every replica switches to it with
   `ReplacePeerTarget` (see [the membership admin design](membership-admin-api-design.md)).
-  The moved node still restarts with its own new address by hand, and learners cannot be
-  moved from the admin client.
+  The leader refuses a second request built from the same configuration while a move is
+  uncommitted, and each new target carries forward the previous target's endpoints (for
+  voters and known learners) and pending retirements, because only the newest target
+  survives a restart or compaction; `kv --admin` rejects an unparsable address or node id
+  before proposing. Open: the moved node still restarts with its own new address by hand;
+  learners cannot be moved from the admin client; the leader does not validate endpoint
+  text (the library treats it as opaque, so a hand-built request can commit one no replica
+  can parse); a replica that is far behind and sees only the newest target after the leader
+  retired a peer does not retire it (best-effort cleanup); a hand-moved peer
+  (`SIGHUP` peer-config reload) is not reconciled with the committed target.
 - `sql --server` takes `--membership-admin`, `--membership-admin-from` and
   `--membership-admin-cert-name` like `kv`, and `kv --admin` administers it (the protocol is
   not application specific). `sql --server --peer-config <file>` reads the same voter/learner
   catalog as `kv` at start and again on `SIGHUP` (new learners, changed addresses and retired endpoints; a new
-  voter is refused), so a new node can start as a learner. `test_sql_membership_admin` adds a fourth node that installs a
-  snapshot, moves a voter, and removes one.
+  voter is refused), so a new node can start as a learner. `test_sql_membership_admin` adds a
+  fourth node that installs a snapshot, moves a voter, and removes one;
+  `test_sql_membership_admin_mutual_tls` does the same with peer authentication and a
+  certificate-named administrator; `test_sql_membership_admin_hardened` adds the client-only
+  listener, `--peers-only-main-port` and a CRL, and revokes the removed node's certificate.
+  Not covered: a `kv` equivalent of revoking a removed node, and the same flows under
+  fault injection.
 - End-to-end streaming or logical-object snapshots for large application state,
   plus allocator-wide accounting for application-owned state and untracked
   callback allocations. Tracked snapshot and server transport buffers now share
