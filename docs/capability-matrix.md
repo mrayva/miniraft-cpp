@@ -107,7 +107,8 @@ With TLS:
   voters and known learners) and pending retirements, because only the newest target
   survives a restart or compaction; `kv --admin` rejects an unparsable address or node id
   before proposing, and keeps retrying through a leader change (`test_kv_move_leader_immediately`
-  moves the leader at once: 7 to 10.4 s over 17 runs, 12 of them with every core busy, of a retry budget of about 30 s). Open: the moved node still restarts with its own new address by hand;
+  moves the leader at once: 7 to 10.4 s over 17 runs, 12 of them with every core busy, of a retry budget of about 30 s, set with `--admin-timeout <seconds>`; when it runs out the client says
+  `gave up after N s (M attempts): <last reason>`). Open: the moved node still restarts with its own new address by hand;
   learners cannot be moved from the admin client; the leader does not validate endpoint
   text (the library treats it as opaque, so a hand-built request can commit one no replica
   can parse); a replica that is far behind and sees only the newest target after the leader

@@ -6,6 +6,7 @@ carries the new one; then they reach node 3 and it catches up. With a second
 argument "tls" the cluster runs over mutual TLS (needs openssl). With "leader" the
 node that moves is the current leader, found from its log."""
 import pathlib
+import re
 import shutil
 import socket
 import ssl
@@ -103,6 +104,12 @@ def main():
                                                bad, *tls_args],
                                               capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
                 assert refused_move.returncode == 2 and "invalid address" in refused_move.stderr, (bad, refused_move)
+            if immediate:
+                # With no leader yet, a short budget runs out and the client says why; nothing is proposed.
+                short = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", str(moved),
+                                        f"127.0.0.1:{new_port}", "--admin-timeout", "1", *tls_args],
+                                       capture_output=True, text=True, timeout=60, cwd=root, preexec_fn=no_core)
+                assert short.returncode == 1 and re.search(r"gave up after 1 s \(\d+ attempts\): \S", short.stderr), short
             move_result = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", str(moved),
                                     f"127.0.0.1:{new_port}", *tls_args],
                                    capture_output=True, text=True, timeout=120, cwd=root, preexec_fn=no_core)

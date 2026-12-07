@@ -637,8 +637,19 @@ TStatus ParseStatus(const std::string& report) {
 int Run(int argc, char** argv) {
     // The TLS options can come anywhere after --admin; the rest keeps its order.
     std::vector<char*> kept{argv[0], argv[1]};
+    int timeoutSeconds = 30;
     for (int i = 2; i < argc; ++i) {
         const std::string_view option(argv[i]);
+        if (option == "--admin-timeout") {
+            const std::string_view text = i + 1 < argc ? argv[i + 1] : "";
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), timeoutSeconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+                    timeoutSeconds < 1 || timeoutSeconds > 3600) {
+                std::cerr << "--admin-timeout takes a number of seconds from 1 to 3600\n"; return 2;
+            }
+            ++i;
+            continue;
+        }
         std::string* target = option == "--tls-ca" ? &Tls.Ca : option == "--tls-cert" ? &Tls.Cert
             : option == "--tls-key" ? &Tls.Key : option == "--tls-cluster-id" ? &Tls.ClusterId
             : option == "--tls-identity" ? &Tls.Identity : option == "--tls-expect-node" ? &Tls.ExpectNode
@@ -679,7 +690,7 @@ int Run(int argc, char** argv) {
     argv = kept.data();
     if (argc < 4) {
         std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force] "
-                     "[--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
+                     "[--admin-timeout seconds] [--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
@@ -715,10 +726,16 @@ int Run(int argc, char** argv) {
             return 2;
         }
     }
-    for (int attempt = 0; attempt < 60; ++attempt) {
-        if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    // Retried until the deadline: a change in flight, a leader election and a busy
+    // leader all pass; the last reason is reported if the time runs out.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
+    std::string reason = "no attempt completed";
+    int attempts = 0;
+    for (;;) {
+        if (attempts && std::chrono::steady_clock::now() >= deadline) break;
+        if (attempts++) std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const auto status = ParseStatus(Exchange(server, TCommandRequest::EMembershipStatus, "", ++cookie).Text);
-        if (!status.Settled && !force) continue;  // A change is in progress.
+        if (!status.Settled && !force) { reason = "a membership change is already in progress"; continue; }
         TMembershipTarget target;
         target.Voters = status.Voters;
         if (command == "move") {
@@ -745,6 +762,9 @@ int Run(int argc, char** argv) {
         }
         // Another change committed first, or is still in flight: read the
         // status again.
+        if (!reply.Text.empty()) reason = reply.Text;
+        else reason = reply.Error == TCommandResponse::Overloaded ? "the leader is overloaded"
+                                                                  : "no leader answered";
         if (reply.Text.find("not the expected") != std::string::npos ||
             reply.Text.find("in progress") != std::string::npos)
             continue;
@@ -753,7 +773,7 @@ int Run(int argc, char** argv) {
             return 1;
         }
     }
-    std::cerr << "gave up after 60 attempts\n";
+    std::cerr << "gave up after " << timeoutSeconds << " s (" << attempts << " attempts): " << reason << "\n";
     return 1;
 }
 
