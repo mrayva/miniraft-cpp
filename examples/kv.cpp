@@ -706,8 +706,8 @@ int Run(int argc, char** argv) {
         }
     }
     if (command != "remove") {
-        // Every replica parses the address the same way; a target nobody can parse would be
-        // committed and then leave the node unreachable until another move replaced it.
+        // Catches an address no replica could parse (shape, port range, id) before it is
+        // committed. A host name that fails to resolve is only found by the replicas.
         try {
             (void)THost(std::string(argv[5]) + ":" + std::to_string(id));
         } catch (const std::exception& error) {

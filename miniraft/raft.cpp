@@ -4202,12 +4202,12 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         bool inFlight = Configuration->HasUncommittedConfiguration() || committed.IsJoint();
         std::optional<TMembershipTarget> newest;
         if (!inFlight) {
-            if (const auto& logged = newestLogged()) {
-                newest = logged->second;
+            if (const auto& entry = newestLogged()) {
+                newest = entry->second;
                 // A target that has not committed yet is in flight even when it
                 // keeps the voters (a move of an endpoint), which no configuration
                 // entry will ever follow.
-                if (logged->first > VolatileState->CommitIndex) inFlight = true;
+                if (entry->first > VolatileState->CommitIndex) inFlight = true;
             }
         }
         if (!newest) {
@@ -4224,15 +4224,18 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
     // replaces for members it still lists as voters and for peers that are still
     // known, unless it names that member itself or retires it.
     std::optional<TMembershipTarget> previous;
-    if (const auto& logged = newestLogged()) previous = logged->second;
+    if (const auto& entry = newestLogged()) previous = entry->second;
     if (!previous) {
         if (const auto known = GetCommittedMembershipTarget()) previous = known->second;
     }
     if (previous) {
         // A retirement is carried while this node still has the peer, which is
         // when it has not yet been applied; it never retires one of the voters.
+        // An endpoint the new target names for the id is a re-add, which cancels it.
         for (auto id : previous->Retire) {
-            if (Nodes.contains(id) && !std::binary_search(logged.Voters.begin(), logged.Voters.end(), id) &&
+            const bool readded = std::any_of(logged.Endpoints.begin(), logged.Endpoints.end(),
+                [&](const TMembershipEndpoint& own) { return own.Id == id; });
+            if (!readded && Nodes.contains(id) && !std::binary_search(logged.Voters.begin(), logged.Voters.end(), id) &&
                 !std::binary_search(logged.Retire.begin(), logged.Retire.end(), id) &&
                 logged.Retire.size() < TMembershipTarget::MaxMembers) {
                 logged.Retire.insert(std::lower_bound(logged.Retire.begin(), logged.Retire.end(), id), id);

@@ -2700,6 +2700,10 @@ void test_membership_requests_through_request_processor(void**) {
         assert_true(retired() == (std::vector<uint32_t>{2, 9}));
         propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {}}, 29);
         assert_true(retired() == (std::vector<uint32_t>{2}));
+        // A target that names the peer's endpoint again (a re-add) does not inherit its retirement.
+        assert_true(propose(TMembershipTarget{{1, 3}, {{2, "10.0.0.2:6"}, {3, "10.0.0.3:9"}}, {}}, 30) ==
+            (TEndpoints{{1, "10.0.0.1:9"}, {2, "10.0.0.2:6"}, {3, "10.0.0.3:9"}}));
+        assert_true(retired().empty());
 
         // Accepted: answered with the entry's index once it commits.
         auto expected = TMembershipTarget{{1, 2, 3}, {}, {}};
