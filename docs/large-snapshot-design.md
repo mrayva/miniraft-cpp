@@ -1,6 +1,6 @@
 # Snapshots beyond 256 MiB: design
 
-Status: proposed (2026-12-03); phase 1 measured (see "Phase 1 results"); phase 2 started (see "Phase 2 progress"); phase 3 started (see "Phase 3 progress"). Closes the remaining NuRaft parity gap for large
+Status (2026-12-07): phases 1 to 3 done; phase 4 (large-image mode, opt-in, up to 255 GiB) implemented and run nightly with a 300 MiB image, but its exit test, a 64 GiB image, has not been run; phase 5 (logical objects) not started. Proposed 2026-12-03; the sections below record each phase as it went. Closes the remaining NuRaft parity gap for large
 application state listed in the [capability matrix](capability-matrix.md):
 "end-to-end streaming or logical-object snapshots for large application
 state".
@@ -22,9 +22,11 @@ Most of the streaming machinery exists ([streamed snapshot design](snapshot-stre
 - `IStagedSnapshotRsm` validates and installs from the received source without
   materializing it (the SQL example does).
 
-What remains is a **hard 256 MiB ceiling** (`TSnapshot::MaxStreamedBytes`, the
-default per-node limit being 128 MiB) and a set of costs that grow with the
-image and are paid on the Raft worker or on the wire. NuRaft has no fixed
+When this design was written, what remained was a **hard 256 MiB ceiling**
+(`TSnapshot::MaxStreamedBytes`, the default per-node limit being 128 MiB) and a
+set of costs that grow with the image and are paid on the Raft worker or on the
+wire. (Update 2026-12-07: outside large-image mode that ceiling still holds;
+the opt-in large-image mode of phase 4 lifts it to 255 GiB, `TSnapshot::MaxLargeBytes`.) NuRaft has no fixed
 ceiling: its snapshots are sequences of application-defined logical objects
 (`read_logical_snp_obj` / `save_logical_snp_obj`), so a large store such as a
 RocksDB checkpoint ships as its files.

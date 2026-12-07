@@ -244,6 +244,26 @@ forward. `sql --server` takes `--membership-admin*` and `--peer-config` (reloade
 TLS, a client-only listener, peers-only main ports and a revoked certificate. Details
 and the remaining open items are in the [capability matrix](capability-matrix.md).
 
+Update 2026-12-07: a re-review of the transport found two ways for an
+unauthenticated sender to take a cluster down, both reproduced against a
+three-node `kv` cluster and fixed:
+
+- The frame reader reserved the length a header claims (up to 16 MiB) before
+  any body arrived, so 16 connections per node that sent only a header (about
+  400 bytes in all) used up the 256 MiB inbound budget; peer traffic was
+  refused too and the cluster had no leader until the 60 s idle timeout. The
+  reader now reserves as bytes arrive, and frames from connections that are not
+  authenticated peers are held to 128 MiB of the budget.
+- A full connection table (1024) refused every newcomer. Holding every slot of
+  two nodes with silent sockets made them refuse all clients, stopped a
+  restarted node from forwarding writes, and delayed electing a new leader from
+  under 15 s to 30-45 s. A full table now closes the connection that has gone
+  longest without a complete message; authenticated peers are never closed.
+
+Both are covered by `test_kv_inbound_budget` and `test_kv_connection_slots`;
+what they leave open is in [network frames](network-frames.md) and the
+[capability matrix](capability-matrix.md).
+
 ## Comparison with NuRaft
 
 NuRaft's current README documents core replication, snapshots, dynamic
@@ -286,6 +306,18 @@ What remains for parity is mostly throughput and scale rather than safety:
   out of scope;
 - NuRaft's production track record, which only long-running real-world use
   can match.
+
+Update (2026-12-07). Two of those items have moved, checked against the code:
+`TDurableState::TOptions::AsyncPublication` publishes on an I/O thread (off by
+default in the library, on in `kv` and `sql`), and leader group commit sends
+entries to followers while the leader's own sync runs
+([replication pipeline](replication-pipeline-design.md), stage 2). Opt-in
+large-image mode lifts the snapshot ceiling to 255 GiB, run nightly with a
+300 MiB image but not yet at the design's 64 GiB exit size. Still missing
+against NuRaft: pipelined replication (one entry batch in flight per peer;
+stage 3 of that design), logical-object snapshots (phase 5 of the
+[large-snapshot design](large-snapshot-design.md)), and a statistics or
+metrics API.
 
 Sources consulted:
 
