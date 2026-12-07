@@ -671,23 +671,62 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
 
 // The committed configuration from a status report: its index, voters, and
 // whether it is settled (stable, nothing pending).
-struct TStatus { uint64_t Index = 0; std::vector<uint32_t> Voters; bool Settled = false; };
+struct TStatus {
+    uint64_t Index = 0; std::vector<uint32_t> Voters; bool Settled = false;
+    uint64_t TargetIndex = 0; std::vector<uint32_t> TargetVoters;  // The committed target, if any.
+};
+
+std::vector<uint32_t> ParseIds(const std::string& list) {
+    std::vector<uint32_t> ids;
+    std::istringstream stream(list);
+    for (std::string id; std::getline(stream, id, ',');) ids.push_back(uint32_t(std::stoul(id)));
+    return ids;
+}
 
 TStatus ParseStatus(const std::string& report) {
     std::istringstream lines(report);
     std::string line;
+    TStatus status;
+    bool found = false;
     while (std::getline(lines, line)) {
-        if (line.rfind("configuration ", 0) != 0) continue;
-        std::istringstream fields(line.substr(14));
-        TStatus status;
-        std::string voters, pending;
-        fields >> status.Index >> voters >> pending;
-        status.Settled = voters.find("->") == std::string::npos && pending.empty();
-        std::istringstream ids(voters.substr(0, voters.find("->")));
-        for (std::string id; std::getline(ids, id, ',');) status.Voters.push_back(uint32_t(std::stoul(id)));
-        return status;
+        if (line.rfind("configuration ", 0) == 0) {
+            std::istringstream fields(line.substr(14));
+            std::string voters, pending;
+            fields >> status.Index >> voters >> pending;
+            status.Settled = voters.find("->") == std::string::npos && pending.empty();
+            status.Voters = ParseIds(voters.substr(0, voters.find("->")));
+            found = true;
+        } else if (line.rfind("target ", 0) == 0) {
+            std::istringstream fields(line.substr(7));
+            std::string voters;
+            fields >> status.TargetIndex >> voters;
+            status.TargetVoters = ParseIds(voters);
+        }
     }
-    throw std::runtime_error("status report without a configuration");
+    if (!found) throw std::runtime_error("status report without a configuration");
+    return status;
+}
+
+// The change was sent and no reply came. Asks once more, with a short fresh budget, whether a
+// newer target with the requested voters is committed (the report names the voters, not the
+// endpoints). Exits 3 when it is, 4 when none is committed (yet: a leader that still holds the
+// request can commit it later) and 1 when the node cannot be asked.
+int CheckAfterTimeout(const std::string& timedOut, const std::string& server,
+        const std::vector<uint32_t>& voters, uint64_t targetBefore, uint32_t& cookie) {
+    TimeoutSeconds = std::min(TimeoutSeconds, 5);
+    Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(TimeoutSeconds);
+    TStatus after;
+    try {
+        after = ParseStatus(Exchange(server, TCommandRequest::EMembershipStatus, "", ++cookie).Text);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(timedOut + "; the request may still have been applied, and checking failed: " +
+            error.what());
+    }
+    const bool committed = after.TargetIndex > targetBefore && after.TargetVoters == voters;
+    std::cerr << "kv --admin: " << timedOut << "; ";
+    if (committed) std::cerr << "the change is committed (target index " << after.TargetIndex << ")\n";
+    else std::cerr << "no such change is committed yet (it may still commit later)\n";
+    return committed ? 3 : 4;
 }
 
 int Run(int argc, char** argv) {
@@ -816,8 +855,7 @@ int Run(int argc, char** argv) {
         } catch (const TTimedOut& error) {
             // The leader may have logged the target before the reply was lost.
             if (!error.Sent) throw;
-            throw std::runtime_error(std::string(error.what()) + "; the request may still have been applied, "
-                "check with: kv --admin " + server + " status");
+            return CheckAfterTimeout(error.what(), server, target.Voters, status.TargetIndex, cookie);
         }
         if (!reply.Error) {
             std::cout << "accepted target";

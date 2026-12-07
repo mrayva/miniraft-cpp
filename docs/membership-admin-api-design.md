@@ -306,3 +306,9 @@ catches up and follows later writes, including through a restarted node 2.
 end it revokes the removed node's certificate, sends `SIGHUP` to the remaining nodes, and checks that
 a peer connection with that certificate is accepted before and refused after, while the cluster keeps
 serving clients.
+
+`kv --admin add|move|remove` exit codes: 0 accepted, 1 refused, failed or could not ask, 2 usage,
+3 timed out after sending but a newer committed target with the requested voters is visible, 4 timed
+out after sending and none is committed yet (it may still commit). A script that sees 3 should treat
+the change as made; one that sees 4 should read `status` again before retrying, because retrying
+a change that later commits would be refused by the compare-and-set or repeated by `--force`.

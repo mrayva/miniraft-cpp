@@ -23,8 +23,12 @@ def run(kv, *args):
     return result, time.monotonic() - started
 
 
-def fake_node(listener, held):
-    """Answers a membership status request, reads a membership change and never replies to it."""
+def fake_node(listener, held, after):
+    """Answers a membership status request, reads a membership change and never replies to it.
+
+    After the change arrives, status shows `after`: a target line, "" for no change, or None
+    for no answer at all."""
+    state = {"changed": False}
     def read(conn, size):
         data = b""
         while len(data) < size:
@@ -43,10 +47,15 @@ def fake_node(listener, held):
             except (OSError, ConnectionError):
                 return
             if flags & 32:  # EMembershipStatus
-                text = b"leader 1\nconfiguration 5 1,2,3\n"
+                if state["changed"] and after is None:
+                    held.append(conn)
+                    continue
+                target = after if state["changed"] and after else "target 5 1,2,3"
+                text = f"leader 1\nconfiguration 5 1,2,3\n{target}\n".encode()
                 conn.sendall(struct.pack("<2IQ2I", 9, 24 + len(text), 0, cookie, 0) + text)
                 conn.close()
             else:
+                state["changed"] = True
                 held.append(conn)  # EMembership: the request arrived whole, and nothing comes back.
     threading.Thread(target=serve, daemon=True).start()
 
@@ -68,18 +77,35 @@ def main():
                 # Nothing was proposed, so there is nothing that might have been applied.
                 assert "may still have been applied" not in result.stderr, result
 
-            # The request arrives whole and no reply comes: it may have been applied.
+            # The request arrives whole and no reply comes. The client asks once more whether a newer
+            # target with the requested voters is committed: 3 yes, 4 not yet, 1 it could not ask.
             held = []
+            cases = (
+                ("applied", ["remove", "3"], "target 7 1,2", 3, "the change is committed (target index 7)"),
+                ("applied", ["add", "4", "127.0.0.1:9"], "target 7 1,2,3,4", 3, "the change is committed"),
+                ("unchanged", ["remove", "3"], "", 4, "no such change is committed yet"),
+                ("same voters, older target", ["move", "2", "127.0.0.1:9"], "target 5 1,2,3", 4, "no such change"),
+                ("a newer target for other voters", ["remove", "3"], "target 7 1,3", 4, "no such change"),
+                ("a node that stops answering", ["remove", "3"], None, 1, "checking failed"),
+            )
+            for name, args, after, code, message in cases:
+                lost = socket.socket()
+                lost.bind(("127.0.0.1", 0))
+                lost.listen(8)
+                fake_node(lost, held, after)
+                lost_server = f"127.0.0.1:{lost.getsockname()[1]}"
+                result, took = run(kv, lost_server, *args, "--admin-timeout", "2")
+                assert result.returncode == code and "timed out after 2 s waiting for a reply" in result.stderr \
+                    and message in result.stderr, (name, result)
+                assert 1.5 <= took < 14, (name, took)
+                lost.close()
+            # A move that is committed: the target is newer and has the same voters.
             lost = socket.socket()
             lost.bind(("127.0.0.1", 0))
             lost.listen(8)
-            fake_node(lost, held)
-            lost_server = f"127.0.0.1:{lost.getsockname()[1]}"
-            for args in (["move", "2", "127.0.0.1:9"], ["remove", "3"], ["add", "4", "127.0.0.1:9"]):
-                result, took = run(kv, lost_server, *args, "--admin-timeout", "2")
-                assert result.returncode == 1 and "timed out after 2 s waiting for a reply" in result.stderr, (args, result)
-                assert f"may still have been applied, check with: kv --admin {lost_server} status" in result.stderr, result
-                assert 1.5 <= took < 8, (args, took)
+            fake_node(lost, held, "target 6 1,2,3")
+            result, _ = run(kv, f"127.0.0.1:{lost.getsockname()[1]}", "move", "2", "127.0.0.1:9", "--admin-timeout", "2")
+            assert result.returncode == 3 and "the change is committed (target index 6)" in result.stderr, result
             lost.close()
 
             if shutil.which("openssl"):
