@@ -570,7 +570,7 @@ public:
 };
 
 struct TVolatileState {
-    struct TAppendRpc { uint64_t Seqno, PrevIndex, LastIndex, LeaderCommit; };
+    struct TAppendRpc { uint64_t Seqno, PrevIndex, LastIndex, LeaderCommit, Bytes = 0; };
     static constexpr size_t MaxPendingAppendRpcs = 256;
     // Reads stop adding probes to a peer's window at this size. The rest of the
     // window is left to replication and heartbeats, so that reads cannot evict
@@ -587,6 +587,11 @@ struct TVolatileState {
     // was full gets one as soon as it answers.
     uint64_t ReadBarrierSeqno = 0;
     std::unordered_map<uint32_t, std::deque<TAppendRpc>> PendingAppendRpcs;
+    // Peers in the Replicate state: their last reply was a success, so the
+    // leader sends batches back to back (up to TLogLimits::MaxInflightAppends)
+    // and NextIndex runs ahead of MatchIndex. A peer not listed is probed one
+    // batch per round trip; any rejection returns it there.
+    std::unordered_set<uint32_t> Replicating;
     struct TSnapshotRpc {
         // Pinned for this transfer even if the local store compacts again.
         std::shared_ptr<const TSnapshot> Snapshot;
@@ -848,6 +853,13 @@ public:
         // MaxQueuedWindowMessages (256) ranges per peer; a larger window
         // loses the excess of each burst and recovers it by resending.
         uint32_t SnapshotTransferWindow = 128;
+        // AppendEntries batches a leader keeps in flight to a peer in the
+        // Replicate state, and their total entry bytes (at least one batch is
+        // always allowed). 1 sends one batch per round trip, as before
+        // pipelining. TNode queues up to MaxQueuedWindowMessages (256)
+        // batches per peer.
+        uint32_t MaxInflightAppends = 16;
+        uint64_t MaxInflightAppendBytes = 8 << 20;
         // Optional process root for accounted transport buffers and snapshot
         // heap. Without one, Raft reuses the snapshot budget's root or the
         // process default. Pass this same root to TRaftServer when overriding
@@ -1176,12 +1188,18 @@ private:
         TVolatileState::TAppendRpc Rpc;
     };
     // Builds a request without recording it; SendAppendEntries records it.
-    TOutgoingAppend CreateAppendEntries(uint32_t nodeId, bool snapshotBoundaryProbe = false);
+    TOutgoingAppend CreateAppendEntries(uint32_t nodeId, bool snapshotBoundaryProbe = false,
+        bool pipelineBatch = false);
     // Sends an AppendEntries request to `node`. Its pending record and
     // LastSentSeqno are kept only if the transport accepts it: a refused
-    // request never reaches the peer, so no reply can match it. Returns
-    // whether it was accepted.
-    bool SendAppendEntries(uint32_t nodeId, INode& node, bool snapshotBoundaryProbe = false);
+    // request never reaches the peer, so no reply can match it. For a peer in
+    // the Replicate state an accepted batch also moves NextIndex past it.
+    // Returns whether it was accepted.
+    bool SendAppendEntries(uint32_t nodeId, INode& node, bool snapshotBoundaryProbe = false,
+        bool pipelineBatch = false);
+    bool AppendBatchesInFlight(uint32_t nodeId) const;
+    // Whether another batch fits in the peer's Replicate window.
+    bool AppendWindowOpen(uint32_t nodeId) const;
     ITimeSource::Time MakeElection(ITimeSource::Time now);
     uint64_t NextSeqno();
     // A stable one-voter configuration naming this replica.

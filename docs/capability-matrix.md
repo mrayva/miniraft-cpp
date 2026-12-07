@@ -167,8 +167,10 @@ With TLS:
   thread (off by default in the library; `kv` and `sql` turn it on unless
   `--sync-storage` is given). A follower publishes each state-changing
   `AppendEntries` request, with any commit advance it carries, as one
-  operation; requests are not merged. The leader has one entry-bearing batch in
-  flight per peer (no pipelining: stage 3 of that design). `TDurableState`
+  operation; requests are not merged. The leader pipelines: a peer whose last
+  reply was a success gets up to `TLogLimits::MaxInflightAppends` (16) batches
+  and `MaxInflightAppendBytes` (8 MiB) in flight; after a rejection or an RPC
+  timeout it is probed one batch per round trip (stage 3 of that design). `TDurableState`
   appends ordinary tail records to the selected log generation and publishes a
   small manifest. Suffix replacement and compaction publish a copy-on-write log
   generation.

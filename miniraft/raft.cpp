@@ -1949,6 +1949,10 @@ TRaft::TRaft(std::shared_ptr<IState> state, uint32_t node, const TNodeDict& node
         LogLimits.ReservedControlBytes > LogLimits.MaxUncommittedBytes ||
         LogLimits.ReservedControlEntries > LogLimits.MaxUncommittedEntries)
         throw std::invalid_argument("Raft uncommitted-log limits must be positive");
+    // Half the pending-request record, so heartbeats and read probes still fit.
+    if (!LogLimits.MaxInflightAppends || !LogLimits.MaxInflightAppendBytes ||
+        LogLimits.MaxInflightAppends > TVolatileState::MaxPendingAppendRpcs / 2)
+        throw std::invalid_argument("Raft in-flight AppendEntries limits must be between 1 and 128");
     LogLimits.ValidateTiming();
     // Equal seeds make simultaneously started voters campaign in lockstep.
     // An odd multiplier gives every nonzero node ID a distinct stream.
@@ -2535,21 +2539,42 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
         auto matchIndex = std::max(VolatileState->MatchIndex[nodeId], message->MatchIndex);
         auto commitAckIndex = std::max(VolatileState->CommitAckIndex[nodeId],
             std::min(acknowledgedLeaderCommit, message->MatchIndex));
+        // In the Replicate state NextIndex is past the batches still in
+        // flight; a success for an earlier one must not rewind it.
+        const bool replicating = VolatileState->Replicating.contains(nodeId);
         (*VolatileState)
             .SetMatchIndex(nodeId, matchIndex)
-            .SetNextIndex(nodeId, matchIndex+1)
+            .SetNextIndex(nodeId, replicating
+                ? std::max(VolatileState->NextIndex[nodeId], matchIndex + 1) : matchIndex + 1)
+            // Probe: send the next batch at once. Replicate: the next reply
+            // is due within an RPC timeout (see LeaderTimeout).
             .SetRpcDue(nodeId, ITimeSource::Time{})
             .SetBatchSize(nodeId, 1024)
             .SetBackOff(nodeId, 1);
         VolatileState->CommitAckIndex[nodeId] = commitAckIndex;
         VolatileState->AppendSuccessTime[nodeId] = now;
+        if (LogLimits.MaxInflightAppends > 1) {
+            VolatileState->Replicating.insert(nodeId);
+            VolatileState->RpcDue[nodeId] = now + LogLimits.RpcTimeout;
+        }
         AdvanceLeaderCommit();
     } else if (message->MatchIndex > 0) {
+        VolatileState->Replicating.erase(nodeId);
         // A compacted-prefix hint is not replication evidence. Probe its boundary
         // with AppendEntries before advancing MatchIndex or confirming reads.
         (*VolatileState).SetNextIndex(nodeId, std::max(VolatileState->MatchIndex[nodeId] + 1, message->MatchIndex + 1))
             .SetRpcDue(nodeId, ITimeSource::Time{}).SetBatchSize(nodeId, 1).SetBackOff(nodeId, 1);
+    } else if (!VolatileState->Replicating.contains(nodeId) &&
+        requestPrevIndex + 1 > VolatileState->NextIndex[nodeId])
+    {
+        // Stale: sent from beyond where the leader now probes, before an
+        // earlier rejection moved NextIndex back. It was already backed off
+        // for; a window of batches backs off once.
     } else {
+        // Back off from this request's position, not from the end of the
+        // window still in flight.
+        if (VolatileState->Replicating.erase(nodeId))
+            VolatileState->NextIndex[nodeId] = std::min(VolatileState->NextIndex[nodeId], requestPrevIndex + 1);
         if (VolatileState->MatchIndex[nodeId] && requestPrevIndex <= VolatileState->MatchIndex[nodeId]) {
             // The follower no longer has an entry it acknowledged in this
             // term: it restarted without stable storage. Forget its progress,
@@ -2606,14 +2631,19 @@ TMessageHolder<TPreVoteRequest> TRaft::CreatePreVote(uint32_t nodeId) {
         });
 }
 
-TRaft::TOutgoingAppend TRaft::CreateAppendEntries(uint32_t nodeId, bool snapshotBoundaryProbe) {
+TRaft::TOutgoingAppend TRaft::CreateAppendEntries(uint32_t nodeId, bool snapshotBoundaryProbe,
+    bool pipelineBatch)
+{
     int batchSize = std::max(1, VolatileState->BatchSize[nodeId]);
     // A capability probe uses the local boundary and carries no entries; the
     // leader no longer has storage for indexes below its snapshot.
     auto prevIndex = snapshotBoundaryProbe ? State->SnapshotIndex : VolatileState->NextIndex[nodeId] - 1;
     auto lastIndex = snapshotBoundaryProbe ? prevIndex :
         std::min<uint64_t>(prevIndex + batchSize, State->LastLogIndex);
-    if (!snapshotBoundaryProbe && VolatileState->MatchIndex[nodeId] + 1 < VolatileState->NextIndex[nodeId]) {
+    // With a batch in flight, only a pipelined batch carries entries; a
+    // heartbeat or read probe follows the batches without repeating them.
+    if (!snapshotBoundaryProbe && !pipelineBatch &&
+        VolatileState->MatchIndex[nodeId] + 1 < VolatileState->NextIndex[nodeId]) {
         lastIndex = prevIndex;
     }
 
@@ -2656,12 +2686,42 @@ TRaft::TOutgoingAppend TRaft::CreateAppendEntries(uint32_t nodeId, bool snapshot
         mes.InitPayload(entries.size());
         for (uint32_t i = 0; i < entries.size(); ++i) mes.Payload[i] = entries[i];
     }
-    const TVolatileState::TAppendRpc rpc{mes->Seqno, prevIndex, lastIndex, leaderCommit};
+    const TVolatileState::TAppendRpc rpc{mes->Seqno, prevIndex, lastIndex, leaderCommit,
+        entries.empty() ? 0 : bytes};
     return {std::move(mes), rpc};
 }
 
-bool TRaft::SendAppendEntries(uint32_t nodeId, INode& node, bool snapshotBoundaryProbe) {
-    auto [message, rpc] = CreateAppendEntries(nodeId, snapshotBoundaryProbe);
+bool TRaft::AppendBatchesInFlight(uint32_t nodeId) const {
+    const auto pending = VolatileState->PendingAppendRpcs.find(nodeId);
+    return pending != VolatileState->PendingAppendRpcs.end() &&
+        std::any_of(pending->second.begin(), pending->second.end(),
+            [](const auto& rpc) { return rpc.LastIndex > rpc.PrevIndex; });
+}
+
+bool TRaft::AppendWindowOpen(uint32_t nodeId) const {
+    const auto pending = VolatileState->PendingAppendRpcs.find(nodeId);
+    if (pending == VolatileState->PendingAppendRpcs.end()) return true;
+    size_t batches = 0;
+    uint64_t bytes = 0;
+    for (const auto& rpc : pending->second) {
+        if (rpc.LastIndex == rpc.PrevIndex) continue;
+        ++batches;
+        bytes += rpc.Bytes;
+    }
+    return batches == 0 ||
+        (batches < LogLimits.MaxInflightAppends && bytes < LogLimits.MaxInflightAppendBytes);
+}
+
+bool TRaft::SendAppendEntries(uint32_t nodeId, INode& node, bool snapshotBoundaryProbe,
+    bool pipelineBatch)
+{
+    auto [message, rpc] = CreateAppendEntries(nodeId, snapshotBoundaryProbe, pipelineBatch);
+    // A batch to a peer in the Replicate state moves NextIndex past it; the
+    // next batch follows without waiting for this one's reply.
+    const auto previousNext = VolatileState->NextIndex[nodeId];
+    const bool advance = rpc.LastIndex > rpc.PrevIndex && !snapshotBoundaryProbe &&
+        VolatileState->Replicating.contains(nodeId);
+    if (advance) VolatileState->NextIndex[nodeId] = rpc.LastIndex + 1;
     // Recorded before sending: an in-process transport may answer before
     // TrySend returns, and the reply must find its request.
     const auto previousLastSent = VolatileState->LastSentSeqno[nodeId];
@@ -2690,6 +2750,9 @@ bool TRaft::SendAppendEntries(uint32_t nodeId, INode& node, bool snapshotBoundar
     auto lastSent = VolatileState->LastSentSeqno.find(nodeId);
     if (lastSent != VolatileState->LastSentSeqno.end() && lastSent->second == rpc.Seqno)
         lastSent->second = previousLastSent;
+    auto next = VolatileState->NextIndex.find(nodeId);
+    if (advance && next != VolatileState->NextIndex.end() && next->second == rpc.LastIndex + 1)
+        next->second = previousNext;
     return false;
 }
 
@@ -3555,6 +3618,34 @@ void TRaft::StartElection(ITimeSource::Time now) {
 void TRaft::LeaderTimeout(ITimeSource::Time now) {
     MaybeAppendCompactionCertificate();
     for (auto& [id, node] : Nodes) {
+        if (VolatileState->Replicating.contains(id) && AppendBatchesInFlight(id) &&
+            VolatileState->RpcDue[id] <= now)
+        {
+            // No reply for a whole RPC timeout: the batches or their replies
+            // were lost. Probe again from the last acknowledged entry.
+            VolatileState->Replicating.erase(id);
+            VolatileState->NextIndex[id] = VolatileState->MatchIndex[id] + 1;
+        }
+        if (VolatileState->Replicating.contains(id) && VolatileState->NextIndex[id] > State->SnapshotIndex) {
+            // Replicate state: fill the window, then a heartbeat if none went.
+            // RpcDue is the deadline for a reply while batches are in flight.
+            const bool idle = !AppendBatchesInFlight(id);
+            bool sent = false;
+            while (VolatileState->NextIndex[id] <= State->LastLogIndex && AppendWindowOpen(id)) {
+                const auto before = VolatileState->NextIndex[id];
+                if (!SendAppendEntries(id, *node, false, true)) break;
+                sent = true;
+                // Nothing to carry (a configuration entry not yet durable
+                // here), or an in-process reply ended the Replicate state.
+                if (VolatileState->NextIndex[id] == before || !VolatileState->Replicating.contains(id)) break;
+            }
+            if (sent && idle) VolatileState->RpcDue[id] = now + LogLimits.RpcTimeout;
+            if (sent || VolatileState->HeartbeatDue[id] <= now) {
+                if (!sent) (void)SendAppendEntries(id, *node);
+                VolatileState->HeartbeatDue[id] = now + LogLimits.HeartbeatInterval;
+            }
+            continue;
+        }
         if (VolatileState->HeartbeatDue[id] <= now
             || (VolatileState->NextIndex[id] <= State->LastLogIndex &&
             VolatileState->RpcDue[id] <= now))
@@ -3630,6 +3721,7 @@ void TRaft::ExpireLeadership(ITimeSource::Time now) {
     VolatileState->LeadershipTransfer.reset();
     VolatileState->SnapshotRpcs.clear();
     VolatileState->PendingAppendRpcs.clear();
+    VolatileState->Replicating.clear();
     VolatileState->ConfigurationBarrierRpcs.clear();
     EncodedSnapshot.reset();
     EncodedSnapshotIndex = 0;
@@ -4665,6 +4757,7 @@ void TRaft::HandOverLeadership(uint32_t target, ITimeSource::Time now) {
     };
     VolatileState->SnapshotRpcs.clear();
     VolatileState->PendingAppendRpcs.clear();
+    VolatileState->Replicating.clear();
     VolatileState->ConfigurationBarrierRpcs.clear();
     DiscardIncomingSnapshot();
     EncodedSnapshot.reset();
@@ -4913,6 +5006,7 @@ void TRaft::ReplacePeerTarget(uint32_t id, std::shared_ptr<INode> node) {
     VolatileState->ReadAckSeqno.erase(id);
     VolatileState->LastSentSeqno.erase(id);
     VolatileState->PendingAppendRpcs.erase(id);
+    VolatileState->Replicating.erase(id);
     VolatileState->SnapshotRpcs.erase(id);
     VolatileState->ConfigurationBarrierRpcs.erase(id);
     VolatileState->ConfigurationBarrierAckIndex.erase(id);
@@ -4950,6 +5044,7 @@ std::shared_ptr<INode> TRaft::UnregisterPeerTarget(uint32_t id) {
     VolatileState->ReadAckSeqno.erase(id); VolatileState->LastSentSeqno.erase(id);
     VolatileState->QuorumResponseTime.erase(id);
     VolatileState->PendingAppendRpcs.erase(id); VolatileState->SnapshotRpcs.erase(id);
+    VolatileState->Replicating.erase(id);
     VolatileState->ConfigurationBarrierRpcs.erase(id);
     VolatileState->ConfigurationBarrierAckIndex.erase(id);
     VolatileState->ConfigurationBarrierAckDue.erase(id);
@@ -5274,6 +5369,7 @@ TMessageHolder<TMessage> TRaft::CreateInstallSnapshot(uint32_t nodeId) {
         rpc.Manifest = PrepareSnapshotTransferManifest(*snapshot, *rpc.Encoding);
         rpc.LastProgress = LastRaftTime;
         VolatileState->PendingAppendRpcs[nodeId].clear();
+        VolatileState->Replicating.erase(nodeId);
     }
     // Pin one immutable image until this peer finishes. Periodic compaction
     // must not restart every chunk; after completion a still-lagging peer can
@@ -5499,6 +5595,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         VolatileState->PeerCapabilities[response->Src] = {.Term = State->CurrentTerm};
     } else if (response->Installed) {
         const auto index = std::max(VolatileState->MatchIndex[response->Src], response->SnapshotIndex);
+        VolatileState->Replicating.erase(response->Src);
         (*VolatileState).SetMatchIndex(response->Src, index).SetNextIndex(response->Src, index + 1)
             .SetBatchSize(response->Src, 1024).SetBackOff(response->Src, 1);
         VolatileState->CommitAckIndex[response->Src] = std::max(

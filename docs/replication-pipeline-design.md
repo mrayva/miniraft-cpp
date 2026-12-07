@@ -406,6 +406,65 @@ the work; a prototype should be judged by this open-loop benchmark at 50 ms.
 One run per point, one shared disk under WSL2, and uniform netem delay without
 jitter or loss limit these figures.
 
+### Step 4: the Replicate window (2026-12-07)
+
+Each peer is in one of two states (`TVolatileState::Replicating`):
+
+- **Probe** (initially, and after a rejection, a compacted-prefix hint, a
+  snapshot install or an RPC timeout): as before pipelining, one batch per
+  round trip, resent from `NextIndex` after `RpcTimeout`.
+- **Replicate** (after any success, when `TLogLimits::MaxInflightAppends` is
+  above 1): `LeaderTimeout` sends batches back to back while fewer than
+  `MaxInflightAppends` (16) batches and `MaxInflightAppendBytes` (8 MiB) of
+  entries are unanswered; `SendAppendEntries` moves `NextIndex` past each
+  accepted batch. A success sets `NextIndex` to
+  `max(NextIndex, MatchIndex + 1)`, so an early reply does not rewind it.
+  Heartbeats and read probes follow the batches without entries. If batches
+  stay unanswered for `RpcTimeout`, the peer returns to Probe from
+  `MatchIndex + 1`.
+
+A rejection backs off from its own request's position
+(`min(NextIndex, PrevIndex + 1)`), not from the end of the window. A later
+rejection whose request starts beyond the current `NextIndex` is stale and
+changes nothing, so a window backs off once; this also stops two Probe-state
+heartbeats with the same position from doubling the backoff twice. Pending
+requests are not cleared on a rejection: a success for any of them is still
+proof of the follower's log.
+
+Tests: `test_replicate_window_sends_batches_without_waiting` (the window
+bound, no rewind on an early success) and
+`test_rejection_in_a_window_backs_off_once` (a lost batch in the middle, then
+a stale rejection, then recovery); each fails under its mutation. One existing
+test changed: `test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin`
+now asserts the offline voter's `MatchIndex`, not its `NextIndex`, is behind
+the snapshot (pipelining moves `NextIndex` over batches lost in the outage
+until the RPC timeout). The randomized simulation ran 1,757 seeds over four
+fault mixes (plain; clients and group commit; transfers and clock skew; admin
+and priority) with `SIM_STRICT_LIVENESS=1`: no safety failures, every cluster
+recovered.
+
+**Result.** The open-loop benchmark, same setup as above, with the window
+build (16) and a build with `MaxInflightAppends = 1` run alternately, two runs
+each (the disk was slower than for the baseline above, so only the
+side-by-side numbers compare):
+
+| One-way delay | Offered/s | p50 ms, window 1 | p50 ms, window 16 | p99 ms, window 1 | p99 ms, window 16 |
+| --- | ---: | --- | --- | --- | --- |
+| 50 ms | 10 | 291, 312 | 244, 246 | 405, 414 | 303, 315 |
+| 50 ms | 50 | 318, 310 | 264, 271 | 630, 381 | 330, 331 |
+| 50 ms | 198 | 322, 301 | 277, 280 | 1554, 382 | 364, 378 |
+| 50 ms | 398 | 289, 346 | 295, 266 | 399, 1879 | 426, 375 |
+| 0 | 50 | 78, 62 | 67, 63 | 256, 150 | 340, 225 |
+| 0 | 398 | 73, 72 | 85, 85 | 387, 268 | 303, 328 |
+
+At 50 ms one way, pipelining takes 38-65 ms off p50 at 10-50 writes/s and
+21-45 ms at 200/s, close to the estimate, and 50-100 ms off p99; both
+window-1 runs at a 100 ms round trip also had a p99 above 1.5 s, which
+window 16 did not. At 400/s batches are already full every tick and the
+difference is within noise. With no delay the two builds match at 50/s; at
+398/s window 16 was about 12 ms higher at p50 in both runs, probably more and
+smaller follower writes. Not investigated yet.
+
 ## Decisions
 
 1. **Group commit is on by default in `TRaftServer`.** It adds no delay and keeps
@@ -416,7 +475,8 @@ jitter or loss limit these figures.
    replication round trip (38-77 ms of p50 at 50 ms one way). Stage 3 stays
    unimplemented unless clusters over high-latency links become a target.
    **Update 2026-12-07: they are** (replicas tens of milliseconds apart), so
-   stage 3 goes ahead in the order the audit gives. Step 2 is done:
+   stage 3 goes ahead in the order the audit gives; steps 2 to 4 are done
+   (step 4: "Step 4: the Replicate window" above). Step 2:
    `TRaft::SendAppendEntries` is the one send path for AppendEntries; it
    records the request before `TrySend` (an in-process transport may answer
    at once) and undoes the pending record and `LastSentSeqno` if the
@@ -428,9 +488,11 @@ jitter or loss limit these figures.
    (`EQueueClass::AppendWindow`), delivered in order and never coalesced,
    sharing `MaxQueuedWindowMessages` (256) and the 64 MiB Raft byte bound with
    windowed snapshot ranges; empty heartbeats and probes still coalesce
-   (`test_queued_append_batches_all_reach_the_socket`). Until step 4, a
-   heartbeat sent while a batch is still queued on a stalled or connecting
-   link adds a second copy instead of replacing it; the bounds above cap that,
-   the queue is dropped on disconnect, and followers ignore entries they
-   already hold. Step 4's Probe state (one request at a time) removes it.
+   (`test_queued_append_batches_all_reach_the_socket`). A heartbeat to a peer
+   in the Probe state, sent while its one batch is still queued on a stalled
+   or connecting link, repeats that batch and now adds a second copy instead
+   of replacing it; the bounds above cap that, the queue is dropped on
+   disconnect, and followers ignore entries they already hold. In the
+   Replicate state heartbeats carry no entries. Step 4 is done; see "Step 4:
+   the Replicate window" below.
 3. **Stage 1 is Linux only.** Other platforms keep polling.

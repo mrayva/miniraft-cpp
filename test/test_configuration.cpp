@@ -3174,7 +3174,9 @@ void test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin(voi
     assert_true(snapshot.Voters == (std::vector<uint32_t>{1, 2}));
     assert_int_equal(snapshot.ConfigurationIndex, stableIndex);
     assert_int_equal(states[1]->SnapshotIndex, stableIndex);
-    assert_true(rafts[1]->GetVolatileState()->NextIndex.at(3) <= snapshot.Index);
+    // Voter 3 needs the snapshot. (NextIndex may still be past it, over
+    // batches pipelined into the outage, until the RPC timeout resets it.)
+    assert_true(rafts[1]->GetVolatileState()->MatchIndex.at(3) < snapshot.Index);
 
     // The retired process comes back only after compaction. The proven stable
     // transition installs it as a learner while preserving its original

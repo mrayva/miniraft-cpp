@@ -1755,6 +1755,126 @@ void test_refused_append_entries_is_not_recorded_as_sent(void**) {
     cluster.Drain();
     assert_true(progress.MatchIndex[2] > match);
 }
+// Takes the AppendEntries requests from `src` to `dst`, oldest first.
+std::vector<TMessageHolder<TAppendEntriesRequest>> TakeAppends(TCluster& cluster, uint32_t src, uint32_t dst) {
+    std::vector<TMessageHolder<TAppendEntriesRequest>> taken;
+    std::deque<TMessageHolder<TMessage>> rest;
+    for (auto& packet : cluster.Packets) {
+        const auto header = packet.Cast<TMessageEx>();
+        if (header->Src == src && header->Dst == dst &&
+                header->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST))
+            taken.push_back(packet.Cast<TAppendEntriesRequest>());
+        else
+            rest.push_back(packet);
+    }
+    cluster.Packets = std::move(rest);
+    return taken;
+}
+// Delivers a request to follower `id` and returns its reply.
+TMessageHolder<TAppendEntriesResponse> ReplyFrom(TCluster& cluster, uint32_t id, TMessageHolder<TMessage> request) {
+    auto before = cluster.Packets.size();
+    cluster.Nodes[id - 1]->Process(cluster.Now, request);
+    assert_int_equal(cluster.Packets.size(), before + 1);
+    auto reply = cluster.Packets.back().Cast<TAppendEntriesResponse>();
+    cluster.Packets.pop_back();
+    return reply;
+}
+// After a success the peer is in the Replicate state: each tick with new
+// entries sends another batch without waiting for the last one's reply, up
+// to MaxInflightAppends, and every reply advances its progress.
+void test_replicate_window_sends_batches_without_waiting(void**) {
+    TRaft::TLogLimits limits;
+    limits.MaxInflightAppends = 3;
+    TCluster cluster(3, limits);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto& leader = *cluster.Nodes[0];
+    auto& progress = *const_cast<TVolatileState*>(leader.GetVolatileState());
+    assert_true(progress.Replicating.contains(2));
+    const auto start = leader.GetState()->LastLogIndex;
+    assert_int_equal(progress.MatchIndex.at(2), start);
+
+    for (int i = 0; i < 4; ++i) {
+        (void)leader.Append(NewHoldedMessage<TLogEntry>());
+        cluster.Now += std::chrono::milliseconds(1);
+        leader.ProcessTimeout(cluster.Now);
+    }
+    auto batches = TakeAppends(cluster, 1, 2);
+    assert_int_equal(batches.size(), 3); // The window: the fourth entry waits.
+    for (size_t i = 0; i < batches.size(); ++i) {
+        assert_int_equal(batches[i]->PrevLogIndex, start + i);
+        assert_int_equal(batches[i]->Nentries, 1);
+    }
+    assert_int_equal(progress.NextIndex.at(2), start + 4);
+    assert_int_equal(progress.MatchIndex.at(2), start);
+
+    // Each reply frees a slot; the waiting entry goes after the first.
+    leader.Process(cluster.Now, ReplyFrom(cluster, 2, batches[0]));
+    assert_int_equal(progress.MatchIndex.at(2), start + 1);
+    assert_int_equal(progress.NextIndex.at(2), start + 4); // Not rewound.
+    leader.ProcessTimeout(cluster.Now);
+    auto fourth = TakeAppends(cluster, 1, 2);
+    assert_int_equal(fourth.size(), 1);
+    assert_int_equal(fourth[0]->PrevLogIndex, start + 3);
+    for (size_t i = 1; i < batches.size(); ++i) leader.Process(cluster.Now, ReplyFrom(cluster, 2, batches[i]));
+    leader.Process(cluster.Now, ReplyFrom(cluster, 2, fourth[0]));
+    assert_int_equal(progress.MatchIndex.at(2), start + 4);
+    assert_int_equal(progress.NextIndex.at(2), start + 5);
+    assert_true(progress.Replicating.contains(2));
+}
+// A batch lost in the middle of a window: the follower rejects every later
+// request. The first rejection returns the peer to Probe and backs off once;
+// the rest are stale and change nothing. The probe then recovers the gap.
+void test_rejection_in_a_window_backs_off_once(void**) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto& leader = *cluster.Nodes[0];
+    auto& progress = *const_cast<TVolatileState*>(leader.GetVolatileState());
+    const auto start = leader.GetState()->LastLogIndex;
+    for (int i = 0; i < 3; ++i) {
+        (void)leader.Append(NewHoldedMessage<TLogEntry>());
+        cluster.Now += std::chrono::milliseconds(1);
+        leader.ProcessTimeout(cluster.Now);
+    }
+    cluster.Now += leader.HeartbeatInterval() + std::chrono::milliseconds(1);
+    leader.ProcessTimeout(cluster.Now); // A heartbeat after the window.
+    auto requests = TakeAppends(cluster, 1, 2);
+    assert_int_equal(requests.size(), 4);
+    assert_int_equal(requests[3]->Nentries, 0);
+    assert_int_equal(requests[3]->PrevLogIndex, start + 3);
+
+    // The second batch is lost.
+    auto first = ReplyFrom(cluster, 2, requests[0]);
+    auto third = ReplyFrom(cluster, 2, requests[2]);
+    auto heartbeat = ReplyFrom(cluster, 2, requests[3]);
+    assert_true(first->Success);
+    assert_false(third->Success);
+    assert_false(heartbeat->Success);
+    leader.Process(cluster.Now, first);
+    leader.Process(cluster.Now, third);
+    assert_false(progress.Replicating.contains(2));
+    const auto next = progress.NextIndex.at(2);
+    const auto backOff = progress.BackOff.at(2);
+    assert_int_equal(next, start + 2); // The lost batch's entry.
+    leader.Process(cluster.Now, heartbeat);
+    assert_int_equal(progress.NextIndex.at(2), next);
+    assert_int_equal(progress.BackOff.at(2), backOff);
+
+    leader.ProcessTimeout(cluster.Now);
+    auto probe = TakeAppends(cluster, 1, 2);
+    assert_int_equal(probe.size(), 1);
+    assert_int_equal(probe[0]->PrevLogIndex, start + 1);
+    assert_int_equal(probe[0]->Nentries, 1); // A rejection restarts the batch size at 1.
+    leader.Process(cluster.Now, ReplyFrom(cluster, 2, probe[0]));
+    assert_int_equal(progress.MatchIndex.at(2), start + 2);
+    assert_true(progress.Replicating.contains(2));
+    leader.ProcessTimeout(cluster.Now);
+    auto rest = TakeAppends(cluster, 1, 2);
+    assert_int_equal(rest.size(), 1);
+    leader.Process(cluster.Now, ReplyFrom(cluster, 2, rest[0]));
+    assert_int_equal(progress.MatchIndex.at(2), start + 3);
+}
 // An application write that throws leaves its entry unapplied:
 // ProcessCommitted reports it and applies it again on the next call, and the
 // client is answered once it succeeds.
@@ -2272,6 +2392,8 @@ int main() {
         cmocka_unit_test(test_default_leader_read_is_stale_on_a_deposed_leader),
         cmocka_unit_test(test_reordered_append_replies_keep_follower_progress),
         cmocka_unit_test(test_refused_append_entries_is_not_recorded_as_sent),
+        cmocka_unit_test(test_replicate_window_sends_batches_without_waiting),
+        cmocka_unit_test(test_rejection_in_a_window_backs_off_once),
         cmocka_unit_test(test_failed_application_write_is_reported_and_retried),
         cmocka_unit_test(test_follower_restarted_without_storage_catches_up),
         cmocka_unit_test(test_refused_entries_do_not_reset_follower_progress),
