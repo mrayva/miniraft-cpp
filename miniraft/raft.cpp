@@ -1854,6 +1854,8 @@ void TRaft::TLogLimits::ValidateTiming() const {
     }
     if (HeartbeatInterval >= ElectionTimeout)
         throw std::invalid_argument("Heartbeat interval must be shorter than the election timeout");
+    if (PipelineHold < std::chrono::milliseconds::zero() || PipelineHold > maximum)
+        throw std::invalid_argument("Pipeline hold must be between zero and 24 hours");
     if (SnapshotTransferIdle <= HeartbeatInterval)
         throw std::invalid_argument("Snapshot transfer idle limit must exceed the heartbeat interval");
     if (LeadershipExpiration <= HeartbeatInterval ||
@@ -3629,17 +3631,27 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
         if (VolatileState->Replicating.contains(id) && VolatileState->NextIndex[id] > State->SnapshotIndex) {
             // Replicate state: fill the window, then a heartbeat if none went.
             // RpcDue is the deadline for a reply while batches are in flight.
-            const bool idle = !AppendBatchesInFlight(id);
+            bool idle = !AppendBatchesInFlight(id);
+            const bool wasIdle = idle;
             bool sent = false;
             while (VolatileState->NextIndex[id] <= State->LastLogIndex && AppendWindowOpen(id)) {
+                // A partial batch behind others in flight waits out the hold.
+                const auto waiting = State->LastLogIndex - VolatileState->NextIndex[id] + 1;
+                const auto last = VolatileState->LastPipelinedBatch.find(id);
+                if (!idle && LogLimits.PipelineHold.count() && last != VolatileState->LastPipelinedBatch.end() &&
+                    waiting < uint64_t(std::max(1, VolatileState->BatchSize[id])) &&
+                    now < last->second + std::min(LogLimits.PipelineHold, LogLimits.HeartbeatInterval))
+                    break;
                 const auto before = VolatileState->NextIndex[id];
                 if (!SendAppendEntries(id, *node, false, true)) break;
+                VolatileState->LastPipelinedBatch[id] = now;
+                idle = false;
                 sent = true;
                 // Nothing to carry (a configuration entry not yet durable
                 // here), or an in-process reply ended the Replicate state.
                 if (VolatileState->NextIndex[id] == before || !VolatileState->Replicating.contains(id)) break;
             }
-            if (sent && idle) VolatileState->RpcDue[id] = now + LogLimits.RpcTimeout;
+            if (sent && wasIdle) VolatileState->RpcDue[id] = now + LogLimits.RpcTimeout;
             if (sent || VolatileState->HeartbeatDue[id] <= now) {
                 if (!sent) (void)SendAppendEntries(id, *node);
                 VolatileState->HeartbeatDue[id] = now + LogLimits.HeartbeatInterval;
@@ -5007,6 +5019,7 @@ void TRaft::ReplacePeerTarget(uint32_t id, std::shared_ptr<INode> node) {
     VolatileState->LastSentSeqno.erase(id);
     VolatileState->PendingAppendRpcs.erase(id);
     VolatileState->Replicating.erase(id);
+    VolatileState->LastPipelinedBatch.erase(id);
     VolatileState->SnapshotRpcs.erase(id);
     VolatileState->ConfigurationBarrierRpcs.erase(id);
     VolatileState->ConfigurationBarrierAckIndex.erase(id);
@@ -5044,7 +5057,7 @@ std::shared_ptr<INode> TRaft::UnregisterPeerTarget(uint32_t id) {
     VolatileState->ReadAckSeqno.erase(id); VolatileState->LastSentSeqno.erase(id);
     VolatileState->QuorumResponseTime.erase(id);
     VolatileState->PendingAppendRpcs.erase(id); VolatileState->SnapshotRpcs.erase(id);
-    VolatileState->Replicating.erase(id);
+    VolatileState->Replicating.erase(id); VolatileState->LastPipelinedBatch.erase(id);
     VolatileState->ConfigurationBarrierRpcs.erase(id);
     VolatileState->ConfigurationBarrierAckIndex.erase(id);
     VolatileState->ConfigurationBarrierAckDue.erase(id);

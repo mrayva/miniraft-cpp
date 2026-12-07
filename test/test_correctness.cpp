@@ -1796,7 +1796,7 @@ void test_replicate_window_sends_batches_without_waiting(void**) {
 
     for (int i = 0; i < 4; ++i) {
         (void)leader.Append(NewHoldedMessage<TLogEntry>());
-        cluster.Now += std::chrono::milliseconds(1);
+        cluster.Now += limits.PipelineHold;
         leader.ProcessTimeout(cluster.Now);
     }
     auto batches = TakeAppends(cluster, 1, 2);
@@ -1822,6 +1822,45 @@ void test_replicate_window_sends_batches_without_waiting(void**) {
     assert_int_equal(progress.NextIndex.at(2), start + 5);
     assert_true(progress.Replicating.contains(2));
 }
+// With a batch in flight, a partial batch waits out PipelineHold, so writes
+// arriving one at a time are sent together; a full batch goes at once, and an
+// empty window never waits.
+void test_partial_pipelined_batch_waits_out_the_hold(void**) {
+    TRaft::TLogLimits limits;
+    limits.PipelineHold = std::chrono::milliseconds(10);
+    TCluster cluster(3, limits);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto& leader = *cluster.Nodes[0];
+    auto& progress = *const_cast<TVolatileState*>(leader.GetVolatileState());
+    const auto start = leader.GetState()->LastLogIndex;
+
+    (void)leader.Append(NewHoldedMessage<TLogEntry>());
+    leader.ProcessTimeout(cluster.Now); // Empty window: sent at once.
+    assert_int_equal(TakeAppends(cluster, 1, 2).size(), 1);
+    for (int i = 0; i < 3; ++i) {
+        (void)leader.Append(NewHoldedMessage<TLogEntry>());
+        cluster.Now += std::chrono::milliseconds(3);
+        leader.ProcessTimeout(cluster.Now);
+        assert_int_equal(TakeAppends(cluster, 1, 2).size(), 0); // Held.
+    }
+    cluster.Now += std::chrono::milliseconds(1); // 10 ms after the first batch.
+    leader.ProcessTimeout(cluster.Now);
+    auto together = TakeAppends(cluster, 1, 2);
+    assert_int_equal(together.size(), 1);
+    assert_int_equal(together[0]->PrevLogIndex, start + 1);
+    assert_int_equal(together[0]->Nentries, 3);
+
+    // A full batch is not held.
+    progress.BatchSize[2] = 2;
+    (void)leader.Append(NewHoldedMessage<TLogEntry>());
+    (void)leader.Append(NewHoldedMessage<TLogEntry>());
+    cluster.Now += std::chrono::milliseconds(1);
+    leader.ProcessTimeout(cluster.Now);
+    auto full = TakeAppends(cluster, 1, 2);
+    assert_int_equal(full.size(), 1);
+    assert_int_equal(full[0]->Nentries, 2);
+}
 // A batch lost in the middle of a window: the follower rejects every later
 // request. The first rejection returns the peer to Probe and backs off once;
 // the rest are stale and change nothing. The probe then recovers the gap.
@@ -1834,7 +1873,7 @@ void test_rejection_in_a_window_backs_off_once(void**) {
     const auto start = leader.GetState()->LastLogIndex;
     for (int i = 0; i < 3; ++i) {
         (void)leader.Append(NewHoldedMessage<TLogEntry>());
-        cluster.Now += std::chrono::milliseconds(1);
+        cluster.Now += TRaft::TLogLimits{}.PipelineHold;
         leader.ProcessTimeout(cluster.Now);
     }
     cluster.Now += leader.HeartbeatInterval() + std::chrono::milliseconds(1);
@@ -2394,6 +2433,7 @@ int main() {
         cmocka_unit_test(test_refused_append_entries_is_not_recorded_as_sent),
         cmocka_unit_test(test_replicate_window_sends_batches_without_waiting),
         cmocka_unit_test(test_rejection_in_a_window_backs_off_once),
+        cmocka_unit_test(test_partial_pipelined_batch_waits_out_the_hold),
         cmocka_unit_test(test_failed_application_write_is_reported_and_retried),
         cmocka_unit_test(test_follower_restarted_without_storage_catches_up),
         cmocka_unit_test(test_refused_entries_do_not_reset_follower_progress),

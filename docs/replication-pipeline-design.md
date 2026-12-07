@@ -462,8 +462,63 @@ At 50 ms one way, pipelining takes 38-65 ms off p50 at 10-50 writes/s and
 window-1 runs at a 100 ms round trip also had a p99 above 1.5 s, which
 window 16 did not. At 400/s batches are already full every tick and the
 difference is within noise. With no delay the two builds match at 50/s; at
-398/s window 16 was about 12 ms higher at p50 in both runs, probably more and
-smaller follower writes. Not investigated yet.
+398/s window 16 was about 12 ms higher at p50 in both runs. The next section
+explains that and adds the hold that removes it.
+
+### The pipeline hold (2026-12-07)
+
+**Cause of the 0 ms slowdown.** Measured with a throwaway instrumented build
+(counters for fsyncs, publications and their duration, batches and entries
+sent, follower request-to-reply time, leader batch round trip), 400 writes/s,
+no delay, window 1 and 16 alternately:
+
+- The server runs `ProcessTimeout` after every inbound message
+  (`miniraft/net/server.cpp:113`), so in the Replicate state each client write
+  went out as its own batch: 1.2-3.5 entries per batch against 8-28 with
+  window 1, and 8-9 times as many requests to each follower. CPU per run rose
+  about 50 %, mostly system time.
+- Fsyncs and publications per second did not change: a follower's I/O thread
+  folds the queued requests into one publication (7-8 requests each).
+- The disk was saturated: a publication took 40-70 ms (three fsyncs, three
+  replicas sharing one WSL2 disk) and the publisher was busy nearly all the
+  time. With window 1 a batch reaches an idle publisher and the follower
+  replies after one publication (request to reply 40 ms, equal to its
+  publication time). With window 16 requests arrive while a publication runs
+  and wait for it and then their own: 74 ms request to reply at the same
+  40 ms publications, 131 ms in a slower run. The wait moved from the leader
+  to the follower's publication queue, where it costs more. So the slowdown
+  is not more disk writes; it is queueing behind a busy disk, and it grew
+  with disk latency (7 ms of p50 with the disk at 13 ms per fsync, 37-74 ms
+  when it was slower).
+
+**Change.** `TLogLimits::PipelineHold` (10 ms, capped at the heartbeat
+interval, 0 turns it off): while batches are in flight to a peer, a batch with
+fewer entries than the peer's batch size is sent at most once per hold; later
+writes wait for it or for the next tick after it. An empty window and a full
+batch never wait, so sparse writes still go at once.
+`test_partial_pipelined_batch_waits_out_the_hold` covers it and fails without
+the hold. The same 1,757 simulation seeds pass with strict liveness.
+
+**Result.** Prototype runs (two each, alternating) and then the real build
+against the window-1 build:
+
+| One-way delay | Offered/s | p50 ms, window 1 | p50 ms, window 16 + 10 ms hold |
+| --- | ---: | --- | --- |
+| 0 | 50 | 101, 100 | 107, 106 |
+| 0 | 398 | 99, 106 | 95, 115 |
+| 50 ms | 10 | 305, 254 | 234, 219 |
+| 50 ms | 50 | 324, 260 | 275, 241 |
+| 50 ms | 198 | 341, 290 | 275, 245 |
+| 50 ms | 398 | 322, 289 | 247, 288 |
+
+With no delay p50 is back to parity (within the run-to-run spread, which on
+this disk is larger than the difference); p99 was higher with the hold in
+three of four 0 ms runs and is not settled. At 50 ms one way the hold keeps
+the pipelining gain: p50 is 2-74 ms below window 1 in the table (20 ms or more
+in seven of eight cells), and in the prototype runs window 16 with and without
+the hold were within noise of each other.
+Replicas on separate disks were not measured; there the follower's queueing
+should be smaller and the hold matters less.
 
 ## Decisions
 

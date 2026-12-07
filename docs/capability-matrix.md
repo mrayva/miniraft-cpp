@@ -169,7 +169,8 @@ With TLS:
   `AppendEntries` request, with any commit advance it carries, as one
   operation; requests are not merged. The leader pipelines: a peer whose last
   reply was a success gets up to `TLogLimits::MaxInflightAppends` (16) batches
-  and `MaxInflightAppendBytes` (8 MiB) in flight; after a rejection or an RPC
+  and `MaxInflightAppendBytes` (8 MiB) in flight, sending a partial batch
+  behind others at most once per `PipelineHold` (10 ms); after a rejection or an RPC
   timeout it is probed one batch per round trip (stage 3 of that design). `TDurableState`
   appends ordinary tail records to the selected log generation and publishes a
   small manifest. Suffix replacement and compaction publish a copy-on-write log

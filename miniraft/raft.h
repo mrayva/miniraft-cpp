@@ -592,6 +592,8 @@ struct TVolatileState {
     // and NextIndex runs ahead of MatchIndex. A peer not listed is probed one
     // batch per round trip; any rejection returns it there.
     std::unordered_set<uint32_t> Replicating;
+    // When the last pipelined batch went to each peer (TLogLimits::PipelineHold).
+    std::unordered_map<uint32_t, ITimeSource::Time> LastPipelinedBatch;
     struct TSnapshotRpc {
         // Pinned for this transfer even if the local store compacts again.
         std::shared_ptr<const TSnapshot> Snapshot;
@@ -860,6 +862,17 @@ public:
         // batches per peer.
         uint32_t MaxInflightAppends = 16;
         uint64_t MaxInflightAppendBytes = 8 << 20;
+        // While batches are in flight to a peer, a batch with fewer entries
+        // than the peer's batch size goes at most once per this interval;
+        // later entries wait for it, or for the next tick after it. The
+        // server ticks on every inbound message, so the hold sets the batch
+        // cadence under load. Without it each client write is its own batch:
+        // with a saturated disk (or replicas sharing one) followers then
+        // queue requests behind a running publication, and at 400 writes/s
+        // on one machine p50 rose 7-70 ms. 10 ms keeps the gain over a
+        // 100 ms round trip (docs/replication-pipeline-design.md). Zero
+        // sends every write at once; capped at HeartbeatInterval.
+        std::chrono::milliseconds PipelineHold = std::chrono::milliseconds(10);
         // Optional process root for accounted transport buffers and snapshot
         // heap. Without one, Raft reuses the snapshot budget's root or the
         // process default. Pass this same root to TRaftServer when overriding
