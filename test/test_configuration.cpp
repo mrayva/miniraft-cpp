@@ -2634,6 +2634,30 @@ void test_membership_requests_through_request_processor(void**) {
         assert_true(text(replies.back()).find("not the expected 5") != std::string::npos);
         replies.pop_back();
 
+        // A move keeps the voters, so the configuration never changes: a second
+        // request built from the same configuration is still in conflict with
+        // the first until that target's entry commits.
+        auto moveA = TMembershipTarget{{1, 3}, {{3, "10.0.0.3:1"}}, {}};
+        moveA.ExpectedConfigurationIndex = 0;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveA), 20);
+        assert_int_equal(replies.size(), 2);
+        auto moveB = TMembershipTarget{{1, 3}, {{3, "10.0.0.3:2"}}, {}};
+        moveB.ExpectedConfigurationIndex = 0;
+        request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveB), 21);
+        assert_int_equal(replies.size(), 3);
+        assert_int_equal(replies.back()->Cookie, 21);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        assert_true(text(replies.back()).find("in progress") != std::string::npos);
+        replies.pop_back();
+        for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
+        assert_int_equal(replies.size(), 3);
+        assert_int_equal(replies.back()->Cookie, 20);
+        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+        replies.pop_back();
+        // Once committed, a request from the same configuration is accepted again.
+        const auto afterMove = leader->GetCommittedMembershipTarget();
+        assert_true(afterMove && afterMove->second.Endpoints == moveA.Endpoints);
+
         // Accepted: answered with the entry's index once it commits.
         auto expected = TMembershipTarget{{1, 2, 3}, {}, {}};
         expected.ExpectedConfigurationIndex = 0;

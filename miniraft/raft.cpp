@@ -4191,6 +4191,10 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         for (auto index = State->LastLogIndex; !inFlight && index > State->SnapshotIndex; --index) {
             if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
             newest = DecodeMembershipTargetLogEntry(State->Get(index));
+            // A target that has not committed yet is in flight even when it
+            // keeps the voters (a move of an endpoint), which no configuration
+            // entry will ever follow.
+            if (index > VolatileState->CommitIndex) inFlight = true;
             break;
         }
         if (!newest) {

@@ -50,7 +50,8 @@ inline void LoadPeerConfig(const std::string& path, std::vector<THost>& hosts,
 
 // Applies a changed catalog to a running server: new learners are registered, a changed
 // address replaces the endpoint, and an endpoint gone from the file is retired unless it
-// is an active voter. Throws, changing nothing, for anything else.
+// is an active voter. A catalog that is refused (a new voter, a changed role, an address
+// given to another ID) throws before any route changes.
 template<typename TSocket, typename TMakeEndpoint>
 void ReloadPeerConfig(const std::string& path, uint32_t localId,
         std::vector<THost>& hosts, std::vector<uint32_t>& learners,

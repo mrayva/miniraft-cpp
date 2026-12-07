@@ -93,6 +93,12 @@ def main():
 
             tls_args = ["--tls-ca", str(ca.cert), "--tls-cert", str(admin_identity[0]),
                         "--tls-key", str(admin_identity[1])] if use_tls else []
+            # An address no replica could parse is refused by the client before anything is proposed.
+            for bad in (f"127.0.0.1:99999", "127.0.0.1", "nonsense:"):
+                refused_move = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", str(moved),
+                                               bad, *tls_args],
+                                              capture_output=True, text=True, timeout=30, cwd=root, preexec_fn=no_core)
+                assert refused_move.returncode == 2 and "invalid address" in refused_move.stderr, (bad, refused_move)
             move_result = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[via]}", "move", str(moved),
                                     f"127.0.0.1:{new_port}", *tls_args],
                                    capture_output=True, text=True, timeout=120, cwd=root, preexec_fn=no_core)

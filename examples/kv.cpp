@@ -697,6 +697,16 @@ int Run(int argc, char** argv) {
         return 2;
     }
     const auto id = uint32_t(std::stoul(argv[4]));
+    if (command != "remove") {
+        // Every replica parses the address the same way; a target nobody can parse would be
+        // committed and then leave the node unreachable until another move replaced it.
+        try {
+            (void)THost(std::string(argv[5]) + ":" + std::to_string(id));
+        } catch (const std::exception& error) {
+            std::cerr << "kv --admin: invalid address " << argv[5] << ": " << error.what() << "\n";
+            return 2;
+        }
+    }
     for (int attempt = 0; attempt < 60; ++attempt) {
         if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const auto status = ParseStatus(Exchange(server, TCommandRequest::EMembershipStatus, "", ++cookie).Text);
