@@ -314,10 +314,65 @@ change. (3) The queue class. (4) The Probe and Replicate state with the window,
 the success and rejection rules above, and unit tests from the Tests section.
 (5) Measure again, and keep it only if it pays, as the section above says.
 
+### Baseline under latency (2026-12-07)
+
+`tools/bench/kv_write_bench.py` at `c9d945c`, RelWithDebInfo build, three
+`--durable` replicas on one machine (WSL2, ext4, 24 cores), 100-byte values,
+10 s measured after a 2 s warm-up, one run each. The cluster ran in a private
+network namespace (`unshare -rn`, no root needed) with
+`tc qdisc add dev lo root netem delay D`. The delay applies to every packet on
+loopback, so the round trip is 2D, and it also delays the clients.
+
+| One-way delay | Storage | Clients x in flight | Writes/s | p50 ms | p99 ms |
+| --- | --- | --- | ---: | ---: | ---: |
+| 0 | sync | 1x1 | 42 | 23.7 | 34.5 |
+| 0 | async | 1x1 | 52 | 18.8 | 23.7 |
+| 0 | sync | 32x1 | 580 | 54.5 | 82.1 |
+| 0 | async | 32x1 | 1,011 | 31.3 | 38.6 |
+| 0 | async | 1x100 | 2,880 | 34.5 | 46.7 |
+| 0 | async | 128x1 | 3,693 | 35.3 | 41.3 |
+| 10 ms | sync | 1x1 | 15 | 60.0 | 93.3 |
+| 10 ms | async | 1x1 | 19 | 53.1 | 71.8 |
+| 10 ms | sync | 32x1 | 387 | 82.0 | 95.0 |
+| 10 ms | async | 32x1 | 461 | 68.2 | 78.3 |
+| 10 ms | async | 1x100 | 1,391 | 70.9 | 87.0 |
+| 10 ms | async | 128x1 | 1,728 | 75.0 | 79.8 |
+| 50 ms | sync | 1x1 | 4 | 217.6 | 221.2 |
+| 50 ms | async | 1x1 | 5 | 211.2 | 215.4 |
+| 50 ms | sync | 32x1 | 128 | 243.5 | 250.4 |
+| 50 ms | async | 32x1 | 141 | 221.5 | 237.9 |
+| 50 ms | async | 1x100 | 420 | 233.6 | 235.6 |
+| 50 ms | async | 128x1 | 525 | 233.4 | 241.5 |
+
+**What it shows: no gap for pipelining to close under this benchmark.** A
+write needs at least the client's round trip and one replication round trip,
+4D: 40 ms at 10 ms, 200 ms at 50 ms. Under load, latency is that floor plus the
+same local cost as without delay (128x1: 75 ms = 40 + 35, 233 ms = 200 + 33),
+and throughput is in-flight writes over latency (128 / 0.233 s = 549, measured
+525). If entries waited behind a batch in flight, p50 at 50 ms would be near
+300 ms. They do not, because the benchmark's clients are closed-loop: each
+sends its next write when the last is answered, so a cycle's writes arrive
+together, leave in one batch as soon as the previous response is in, and come
+back together. Throughput is not capped by one batch per round trip either:
+a batch carries up to 4,096 entries (64 MiB), far above the measured rates.
+
+**Where pipelining would help:** writes that arrive independently (open-loop)
+while a batch is in flight wait for it to be answered, up to one replication
+round trip (2D), about half that on average. That is a latency gain for such
+writes, not a throughput gain. This benchmark cannot show it; an open-loop
+mode (a fixed arrival rate, latency measured from the arrival) would.
+
+**Recommendation:** do not implement stage 3 on this evidence. Revisit if
+latency of independent writes over high-latency links becomes a target, and
+measure it with an open-loop benchmark first.
+
 ## Decisions
 
 1. **Group commit is on by default in `TRaftServer`.** It adds no delay and keeps
    the same durability at the point of reply.
 2. **Stage 3 waits** until stage 2 has been measured and it is known whether
-   high-latency replication is a target.
+   high-latency replication is a target. Stage 2 is measured, and the 2026-12-07 baseline
+   under netem found no gap under closed-loop load (see "Baseline under
+   latency"); stage 3 stays unimplemented unless open-loop latency over slow
+   links becomes a target.
 3. **Stage 1 is Linux only.** Other platforms keep polling.
