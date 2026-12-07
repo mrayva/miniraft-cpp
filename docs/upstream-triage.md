@@ -36,7 +36,7 @@ a test of the same scenario exists.
 | 10 | `e9e2fd5` Preserve forwarded cookies (#6) | In HEAD | `eee8ddc03` |
 | 11 | `2fd82d7` Drop forwarding doc | N/A | |
 | 12 | `d2258b2` Bound network frames (#7) | In HEAD | `b36e5b195` |
-| 13 | `76c3c10` Leave outbound teardown out of the frame bounds change | See 36 | Upstream took the connection-lifecycle part out of #7 "until reworked separately". |
+| 13 | `76c3c10` Leave outbound teardown out of the frame bounds change | Covered (see 36) | Upstream took the connection-lifecycle part out of #7 "until reworked separately"; row 36 is that rework. |
 | 14 | `4d29ae3` Reject an unsendable message on its own | Covered | `SendableCommandReply` (`miniraft/raft.cpp:154`) turns a reply that fails `ValidateMessageTree` into a small failure with the same index and cookie. Other messages are bounded when created. |
 | 15 | `ec5f849` Validate consensus RPCs (#8) | In HEAD | `cbbbfa1d6` |
 | 16 | `51a4d7e` Drop consensus-validation doc | N/A | |
@@ -59,7 +59,7 @@ a test of the same scenario exists.
 | 33 | `cb4cff9` Drop proposal-admission doc | N/A | |
 | 34 | `3a3dea4` Snapshot catch-up starvation, reconnect use-after-free (#18) | In HEAD | partial cherry-pick of `049907d1f` ("network parts only") |
 | 35 | `fdac8dd` Snapshot compaction starvation, connect deadlines (#19) | In HEAD | partial cherry-pick of `eb16ab657` |
-| 36 | `1355afc` Retire connections without destroying suspended coroutines | **Investigate** | Upstream's message: `TNode::Disconnect` destroyed the drain coroutine and the socket after a failed outbound read, and the drain coroutine can be suspended in a write on that socket, so a write-ready event in the same poller batch resumes a destroyed frame. In this tree `TNode::Disconnect(generation)` (`miniraft/net/node_impl.h:298`) still calls `Drainer.destroy()` and rebuilds the socket. This tree also guards by generation and has `Retire()` for retirable sockets, so the hazard may not be reachable. Not reproduced. |
+| 36 | `1355afc` Retire connections without destroying suspended coroutines | Covered (tested) | Upstream's message: `TNode::Disconnect` destroyed the drain coroutine and the socket after a failed outbound read, and the drain coroutine can be suspended in a write on that socket, so a write-ready event in the same poller batch resumes a destroyed frame. In this tree `TNode::Disconnect(generation)` (`miniraft/net/node_impl.h:298`) does destroy `Drainer`, and then replaces the socket; `~TSocket` calls `RemoveEvent(fd)`, which clears the ready handles already queued for that descriptor (`coroio/coroio/poller.hpp:75`). `test_disconnect_while_the_drain_write_is_ready_in_the_same_batch` builds the case with a real `socketpair` and `NNet::TPoll` (a large write suspends the drainer, the peer closes, the read and the write are ready in one batch, the read first) and passes, also under ASan. With the socket replacement removed from `Disconnect` it fails with a heap-use-after-free in `TPollerBase::Wakeup`, so `Disconnect` is safe only because it replaces the socket right after destroying the coroutine. Tested for `NNet::TSocket` only; nodes over `TSslSocket` or a custom socket were not tested. |
 | 37 | `96da392` Drop the queue to a peer that fails instead of resending it | Covered | Outbound queues have byte budgets and are cleared on disconnect (`node_impl.h:235,266`); `docs/repository-review-2026-11-17.md` records unbounded queue growth as fixed. No test of the same scenario was run. |
 | 38 | `b67d97a` Snapshot interfaces, compaction, restart (#59) | Differs | Upstream's own snapshot API (`TInstallSnapshotRequest`, `GetSnapshot`, `InstallSnapshot` on the state). This fork's is `CompactShared`, range-readable capture, manifest transfer and durable resume. |
 | 39 | `6e0ae0f` Chunked InstallSnapshot (#60) | Differs | Different wire protocol from the fork's windowed manifest transfer. |
@@ -72,16 +72,16 @@ a test of the same scenario exists.
 ## Result
 
 - Of the 44 commits: 16 are this fork's own commits, cherry-picked into upstream, and are in
-  `HEAD`; 10 are documentation or CI removals (N/A); 7 are covered by equivalent code here; 9
-  differ by design (rows 1, 5, 23 and the snapshot and test-framework rows 38 to 43); and 2
-  concern one open question (row 36, with row 13 as its background).
-- There is nothing to merge. The one candidate to port is row 36, and only if a test shows
-  that a failed outbound read can resume a destroyed drain coroutine in this tree.
+  `HEAD`; 10 are documentation or CI removals (N/A); 9 are covered by equivalent code here
+  (rows 13, 14, 17, 19, 26, 27, 36, 37 and 44); and 9 differ by design (rows 1, 5, 23 and the
+  snapshot and test-framework rows 38 to 43).
+- There is nothing to merge and no fix to port. The one candidate, row 36, turned out to be
+  handled here, and a test now holds it in place.
+- Open limits: row 36 is tested for `NNet::TSocket` only; row 5 compared `TDiskState`, not
+  `TDurableState`; "covered" elsewhere means the code is present, not that a test of the same
+  scenario exists.
 
 ## Next
 
-1. Write a lifecycle test for row 36 (a fake socket whose read fails while the drain
-   coroutine is suspended in a write, with the write-ready event delivered after
-   `Disconnect`) and run it under ASan. If it fails, fix `TNode::Disconnect`; if it passes,
-   record that here.
-2. Decide whether to keep `upstream` as a reference remote only.
+Keep `upstream` as a reference remote only. If the snapshot designs are ever to be reconciled
+(rows 38 to 42), that is a design decision, not a port.

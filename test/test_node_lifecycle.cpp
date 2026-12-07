@@ -696,6 +696,47 @@ void test_socket_shutdown_wakes_a_real_pending_read(void**) {
         "tls-peer", NNet::TSslSocket<NNet::TSocket>{}, std::make_shared<TTimeSource>());
     assert_false(tlsNode.SupportsRetirement());
 }
+// The response reader of an outbound node fails and calls Disconnect while the
+// drain coroutine is suspended in a write on the same descriptor. Both events
+// are ready in one poller batch and the reader's is delivered first, so the
+// batch still holds the write event of a coroutine Disconnect has destroyed.
+// Destroying the socket must cancel it (TPollerBase::RemoveEvent clears the
+// queued handle); resuming it would run a destroyed frame.
+NNet::TVoidTask DisconnectWhenReadEnds(
+        std::shared_ptr<TNode<NNet::TSocket>> node, uint64_t generation, bool& disconnected) {
+    char byte = 0;
+    try {
+        co_await node->Sock().ReadSome(&byte, 1);
+    } catch (const std::exception&) {
+    }
+    node->Disconnect(generation);
+    disconnected = true;
+}
+void test_disconnect_while_the_drain_write_is_ready_in_the_same_batch(void**) {
+    int sockets[2]{};
+    assert_int_equal(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    NNet::TPoll poller;
+    NNet::TSocket socket(NNet::TAddress{}, sockets[0], poller);
+    auto node = std::make_shared<TNode<NNet::TSocket>>(
+        "peer", std::move(socket), std::make_shared<TTimeSource>());
+    bool disconnected = false;
+    DisconnectWhenReadEnds(node, node->GetConnectionGeneration(), disconnected);
+    // More than the socket buffers hold, so the write suspends until the peer reads.
+    const size_t size = 8 * 1024 * 1024;
+    node->Send(NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + size));
+    node->Drain();
+    assert_false(disconnected);
+
+    // The peer goes away: the read ends and the write becomes ready in one batch.
+    ::close(sockets[1]);
+    poller.Poll();
+    poller.WakeupReadyHandles();
+    assert_true(disconnected);
+    assert_false(node->IsConnected());
+    poller.Poll();
+    poller.WakeupReadyHandles();
+    node->Drain();
+}
 struct TConnectFailureResult {
     bool Completed = false;
     bool Succeeded = false;
@@ -1050,6 +1091,7 @@ int main() {
         cmocka_unit_test(test_retirement_wakes_reader_and_writer_before_socket_cleanup),
 #ifdef __linux__
         cmocka_unit_test(test_socket_shutdown_wakes_a_real_pending_read),
+        cmocka_unit_test(test_disconnect_while_the_drain_write_is_ready_in_the_same_batch),
         cmocka_unit_test(test_connect_readiness_reports_socket_error),
         cmocka_unit_test(test_write_failure_does_not_strand_the_response_reader),
         cmocka_unit_test(test_tls_handshake_obeys_connect_deadline),
