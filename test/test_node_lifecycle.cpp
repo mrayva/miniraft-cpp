@@ -1,7 +1,9 @@
 #include <miniraft/net/server.h>
 #include <cerrno>
+#include <cstring>
 #include <csignal>
 #include <optional>
+#include <tuple>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -737,6 +739,75 @@ void test_disconnect_while_the_drain_write_is_ready_in_the_same_batch(void**) {
     poller.WakeupReadyHandles();
     node->Drain();
 }
+// Reads every frame the peer end has received; children of AppendEntries are
+// skipped. Returns (type, Nentries or 0, Term) per top-level frame.
+std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> ReceivedFrames(int fd) {
+    std::vector<char> bytes;
+    char buffer[65536];
+    while (true) {
+        const auto got = ::recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (got <= 0) break;
+        bytes.insert(bytes.end(), buffer, buffer + got);
+    }
+    std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> frames;
+    size_t at = 0;
+    while (at + sizeof(TMessage) <= bytes.size()) {
+        TMessage header;
+        memcpy(&header, bytes.data() + at, sizeof(header));
+        assert_true(header.Len >= sizeof(TMessage) && at + header.Len <= bytes.size());
+        uint32_t entries = 0;
+        uint64_t term = 0;
+        if (header.Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST)) {
+            TAppendEntriesRequest request;
+            memcpy(&request, bytes.data() + at, sizeof(request));
+            entries = request.Nentries;
+            term = request.Term;
+        }
+        const auto type = header.Type;
+        at += header.Len;
+        for (uint32_t i = 0; i < entries; ++i) {
+            TMessage child;
+            memcpy(&child, bytes.data() + at, sizeof(child));
+            assert_int_equal(child.Type, uint32_t(EMessageType::LOG_ENTRY));
+            at += child.Len;
+        }
+        frames.emplace_back(type, entries, term);
+    }
+    assert_int_equal(at, bytes.size());
+    return frames;
+}
+TMessageHolder<TMessage> AppendBatch(uint64_t term, uint32_t entries) {
+    auto request = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 2, .Term = term},
+        TAppendEntriesRequest{.Nentries = entries});
+    if (entries) {
+        request.InitPayload(entries);
+        for (uint32_t i = 0; i < entries; ++i) request.Payload[i] = NewHoldedMessage<TLogEntry>();
+    }
+    return request;
+}
+// Pipelined replication queues several batches for one peer. Coalescing them
+// like retries would drop the earlier ones and leave the follower a gap; only
+// empty AppendEntries (heartbeats, probes) may replace one another.
+void test_queued_append_batches_all_reach_the_socket(void**) {
+    int sockets[2]{};
+    assert_int_equal(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    NNet::TPoll poller;
+    TNode<NNet::TSocket> node("peer", NNet::TSocket(NNet::TAddress{}, sockets[0], poller),
+        std::make_shared<TTimeSource>());
+    assert_true(node.TrySend(AppendBatch(1, 2)));
+    assert_true(node.TrySend(AppendBatch(2, 0)));
+    assert_true(node.TrySend(AppendBatch(3, 1)));
+    assert_true(node.TrySend(AppendBatch(4, 0))); // Replaces the heartbeat of term 2.
+    node.Drain();
+    for (int i = 0; i < 4; ++i) { poller.Poll(); poller.WakeupReadyHandles(); node.Drain(); }
+    const auto frames = ReceivedFrames(sockets[1]);
+    const auto append = uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
+    assert_int_equal(frames.size(), 3);
+    assert_true(frames[0] == std::make_tuple(append, 2u, uint64_t(1)));
+    assert_true(frames[1] == std::make_tuple(append, 1u, uint64_t(3)));
+    assert_true(frames[2] == std::make_tuple(append, 0u, uint64_t(4)));
+    ::close(sockets[1]);
+}
 struct TConnectFailureResult {
     bool Completed = false;
     bool Succeeded = false;
@@ -1092,6 +1163,7 @@ int main() {
 #ifdef __linux__
         cmocka_unit_test(test_socket_shutdown_wakes_a_real_pending_read),
         cmocka_unit_test(test_disconnect_while_the_drain_write_is_ready_in_the_same_batch),
+        cmocka_unit_test(test_queued_append_batches_all_reach_the_socket),
         cmocka_unit_test(test_connect_readiness_reports_socket_error),
         cmocka_unit_test(test_write_failure_does_not_strand_the_response_reader),
         cmocka_unit_test(test_tls_handshake_obeys_connect_deadline),

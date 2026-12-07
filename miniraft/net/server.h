@@ -742,10 +742,11 @@ public:
     // (1,024 requests by default) can come due before any is written.
     static constexpr size_t MaxQueuedReplyMessages = 4096;
     // Four pending control messages; queued retries are coalesced by traffic
-    // class. AppendEntries and snapshot chunks share the replication class.
+    // class. Empty AppendEntries and snapshot chunks share the replication
+    // class; AppendEntries with entries are windowed (EQueueClass::AppendWindow).
     static constexpr size_t MaxQueuedRaftMessages = 4;
     // At least TLogLimits::SnapshotTransferWindow (128 by default): a leader
-    // sends its whole window at once.
+    // sends its whole window at once. Also bounds queued AppendEntries batches.
     static constexpr size_t MaxQueuedWindowMessages = 256;
     static constexpr uint64_t MaxQueuedRaftBytes = 64 * 1024 * 1024 + 4096;
 
@@ -990,12 +991,21 @@ public:
     }
 
 private:
-    // Raft classes keep only their newest message, except SnapshotWindow:
-    // windowed snapshot ranges are all delivered, in order, up to
-    // MaxQueuedWindowMessages.
+    // Raft classes keep only their newest message, except the windowed ones
+    // (SnapshotWindow, AppendWindow): their messages are all delivered, in
+    // order, up to MaxQueuedWindowMessages.
     enum class EQueueClass : uint8_t {
-        Client, Vote, Replication, TimeoutNow, ConfigurationBarrier, SnapshotWindow
+        Client, Vote, Replication, TimeoutNow, ConfigurationBarrier, SnapshotWindow,
+        // AppendEntries carrying entries. Not coalesced: replacing a queued
+        // batch with a newer one would leave a gap the follower must reject.
+        // Empty heartbeats and probes stay in Replication and coalesce.
+        AppendWindow
     };
+    // Classes that are delivered in order rather than coalesced; they share
+    // MaxQueuedWindowMessages (a peer never sends both at once).
+    static bool IsWindowed(EQueueClass queueClass) {
+        return queueClass == EQueueClass::SnapshotWindow || queueClass == EQueueClass::AppendWindow;
+    }
     static EQueueClass QueueClassFor(const TMessageHolder<TMessage>& message);
     static bool TryGetMessageTreeBytes(const TMessageHolder<TMessage>& message, uint64_t& bytes);
     size_t PendingMessageCountLocked() const { return PendingDataMessages + PendingRaftMessages; }

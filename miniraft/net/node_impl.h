@@ -9,6 +9,10 @@ typename TNode<TSocket>::EQueueClass TNode<TSocket>::QueueClassFor(
         (reinterpret_cast<const TInstallSnapshotRangeRequest*>(message.Mes)->Flags &
             TInstallSnapshotRangeRequest::Windowed))
         return EQueueClass::SnapshotWindow;
+    if (message->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST) &&
+        message->Len >= sizeof(TAppendEntriesRequest) &&
+        reinterpret_cast<const TAppendEntriesRequest*>(message.Mes)->Nentries > 0)
+        return EQueueClass::AppendWindow;
     switch (EMessageType(message->Type)) {
     case EMessageType::REQUEST_VOTE_REQUEST:
     case EMessageType::PRE_VOTE_REQUEST: return EQueueClass::Vote;
@@ -51,7 +55,7 @@ void TNode<TSocket>::RecountPendingMessagesLocked() {
         uint64_t bytes = 0;
         if (!TryGetMessageTreeBytes(message, bytes)) throw std::logic_error("Outbound message size overflow");
         const auto queueClass = QueueClassFor(message);
-        if (queueClass == EQueueClass::SnapshotWindow) ++windowMessages;
+        if (IsWindowed(queueClass)) ++windowMessages;
         if (queueClass == EQueueClass::Client) {
             if (dataMessages == SIZE_MAX || bytes > UINT64_MAX - dataBytes)
                 throw std::logic_error("Outbound data queue accounting overflow");
@@ -87,7 +91,7 @@ void TNode<TSocket>::CompletePendingMessage(EQueueClass queueClass, uint64_t byt
     auto& count = queueClass == EQueueClass::Client ? PendingDataMessages : PendingRaftMessages;
     auto& totalBytes = queueClass == EQueueClass::Client ? PendingDataBytes : PendingRaftBytes;
     if (!count || totalBytes < bytes) throw std::logic_error("Outbound queue accounting underflow");
-    if (queueClass == EQueueClass::SnapshotWindow && !PendingWindowMessages)
+    if (IsWindowed(queueClass) && !PendingWindowMessages)
         throw std::logic_error("Outbound window queue accounting underflow");
     const auto& budget = QueueBudget;
     if (budget && !budget->TryReplace(PendingMessageCountLocked(), PendingMessageBytesLocked(),
@@ -95,7 +99,7 @@ void TNode<TSocket>::CompletePendingMessage(EQueueClass queueClass, uint64_t byt
         throw std::logic_error("Completion exceeds aggregate outbound queue budget");
     --count;
     totalBytes -= bytes;
-    if (queueClass == EQueueClass::SnapshotWindow) --PendingWindowMessages;
+    if (IsWindowed(queueClass)) --PendingWindowMessages;
 }
 
 template<typename TSocket>
@@ -125,7 +129,7 @@ bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
 
     size_t replacedMessages = 0;
     uint64_t replacedBytes = 0;
-    if (queueClass == EQueueClass::SnapshotWindow) {
+    if (IsWindowed(queueClass)) {
         if (PendingWindowMessages >= MaxQueuedWindowMessages ||
             PendingRaftBytes > MaxQueuedRaftBytes || bytes > MaxQueuedRaftBytes - PendingRaftBytes)
             return false;
@@ -176,7 +180,7 @@ bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
             throw;
         }
     }
-    if (queueClass == EQueueClass::SnapshotWindow) {
+    if (IsWindowed(queueClass)) {
         ++PendingRaftMessages;
         ++PendingWindowMessages;
         PendingRaftBytes += bytes;

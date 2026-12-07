@@ -423,5 +423,14 @@ jitter or loss limit these figures.
    transport refuses. The only behaviour change: a refused request no longer
    leaves a pending record that no reply can match, so a read waiting on that
    peer gets a fresh probe on its next reply instead of being skipped
-   (`test_refused_append_entries_is_not_recorded_as_sent`).
+   (`test_refused_append_entries_is_not_recorded_as_sent`). Step 3 is done:
+   AppendEntries carrying entries have their own queue class
+   (`EQueueClass::AppendWindow`), delivered in order and never coalesced,
+   sharing `MaxQueuedWindowMessages` (256) and the 64 MiB Raft byte bound with
+   windowed snapshot ranges; empty heartbeats and probes still coalesce
+   (`test_queued_append_batches_all_reach_the_socket`). Until step 4, a
+   heartbeat sent while a batch is still queued on a stalled or connecting
+   link adds a second copy instead of replacing it; the bounds above cap that,
+   the queue is dropped on disconnect, and followers ignore entries they
+   already hold. Step 4's Probe state (one request at a time) removes it.
 3. **Stage 1 is Linux only.** Other platforms keep polling.
