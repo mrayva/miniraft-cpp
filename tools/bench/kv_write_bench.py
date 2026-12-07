@@ -14,6 +14,15 @@ tmpfs).
 A shape is CLIENTSxIN_FLIGHT. --modes picks the storage: sync is --durable,
 async is its default (an I/O thread publishes durable state).
 
+--open-loop RATES instead offers writes at fixed total rates (writes/s,
+comma-separated), as a seeded Poisson process spread round-robin over
+--connections connections, without waiting for replies. Latency is measured
+from each write's scheduled arrival, so a late send cannot hide a delay. More
+than --max-outstanding writes unanswered counts the arrival as skipped
+instead of sending it. Closed-loop clients send in step with the leader's
+batches; independent arrivals show how long a write waits behind a batch in
+flight.
+
 --first-write N instead starts a single-node cluster N times per mode, with a
 300 ms election timeout, and reports how long the first write takes to be
 acknowledged after the server starts: mostly the election timeout, plus the
@@ -22,6 +31,7 @@ time the sole voter needs to become leader and commit.
 import argparse
 import asyncio
 import os
+import random
 import re
 import shutil
 import socket
@@ -138,6 +148,89 @@ async def measure(port, clients, in_flight, warmup, seconds):
     return latencies, errors
 
 
+async def measure_open(port, rate, connections, warmup, seconds, max_outstanding, seed):
+    """Offer `rate` writes/s as a Poisson process; latency from scheduled arrival."""
+    latencies, errors = [], []
+    pending = {}  # cookie -> scheduled arrival time
+    streams = await asyncio.gather(*(asyncio.open_connection("127.0.0.1", port) for _ in range(connections)))
+    # The clock starts once every connection is up: with added delay, opening
+    # them takes a round trip each.
+    start_at = time.monotonic() + warmup
+    stop_at = start_at + seconds
+
+    async def read_replies(reader):
+        while True:
+            _, length = struct.unpack("<II", await reader.readexactly(8))
+            body = await reader.readexactly(length - 8)
+            _, cookie, error = struct.unpack("<QII", body[:16])
+            arrival = pending.pop(cookie, None)
+            if arrival is None:
+                continue
+            if error:
+                errors.append(error)
+            elif start_at <= arrival < stop_at:
+                latencies.append(time.monotonic() - arrival)
+
+    readers = [asyncio.create_task(read_replies(reader)) for reader, _ in streams]
+    rng = random.Random(seed)
+    skipped = 0
+    offered = 0
+    arrival = time.monotonic()
+    cookie = 0
+    try:
+        while True:
+            arrival += rng.expovariate(rate)
+            if arrival >= stop_at:
+                break
+            delay = arrival - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            measured = start_at <= arrival
+            offered += measured
+            if len(pending) >= max_outstanding:
+                skipped += measured
+                continue
+            cookie = (cookie + 1) & 0xffffffff
+            key = f"o{cookie % 4096}".encode()
+            frame = (struct.pack("<IIIIHH", 8, 24 + len(key) + len(VALUE), 1, cookie, len(key), len(VALUE))
+                     + key + VALUE + bytes(4))
+            pending[cookie] = arrival
+            _, writer = streams[cookie % connections]
+            writer.write(frame)
+        drain_until = time.monotonic() + 10
+        while pending and time.monotonic() < drain_until:
+            await asyncio.sleep(0.01)
+    finally:
+        for task in readers:
+            task.cancel()
+        for _, writer in streams:
+            writer.close()
+    return latencies, errors, offered, skipped + len(pending)
+
+
+def run_open(binary, workdir, mode, rate, connections, warmup, seconds, max_outstanding, seed):
+    directory = os.path.join(workdir, f"{mode}-open-{rate:g}")
+    shutil.rmtree(directory, ignore_errors=True)
+    os.makedirs(directory)
+    servers = Servers(binary, directory, ["--sync-storage"] if mode == "sync" else [])
+    try:
+        deadline = time.monotonic() + 20
+        leader = None
+        while leader is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+            leader = servers.leader()
+        if leader is None:
+            raise RuntimeError("no leader within 20 s")
+        latencies, errors, offered, lost = asyncio.run(measure_open(
+            servers.ports[leader], rate, connections, warmup, seconds, max_outstanding, seed))
+        if not servers.alive():
+            raise RuntimeError("a server exited during the run")
+    finally:
+        servers.stop()
+    return (offered / seconds, len(latencies) / seconds, percentile(latencies, 0.5),
+            percentile(latencies, 0.99), len(errors), lost)
+
+
 def percentile(values, fraction):
     if not values:
         return float("nan")
@@ -225,6 +318,12 @@ def main():
     parser.add_argument("--warmup", type=float, default=2)
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--open-loop", metavar="RATES",
+                        help="offer writes at these total rates (writes/s) instead of the shapes")
+    parser.add_argument("--connections", type=int, default=32, help="connections for --open-loop")
+    parser.add_argument("--max-outstanding", type=int, default=4096,
+                        help="unanswered writes above which --open-loop skips an arrival")
+    parser.add_argument("--seed", type=int, default=1, help="arrival process seed for --open-loop")
     parser.add_argument("--first-write", type=int, metavar="N",
                         help="measure a single node's first acknowledged write N times per mode")
     args = parser.parse_args()
@@ -237,6 +336,18 @@ def main():
             print(f"| {mode} | {len(times)} | {1000 * sum(times) / len(times):.0f} | "
                   f"{1000 * times[len(times) // 2]:.0f} | {1000 * times[0]:.0f} | {1000 * times[-1]:.0f} |",
                   flush=True)
+        return 0
+    if args.open_loop:
+        print("| Storage | Offered/s | Writes/s | p50 ms | p99 ms | Errors | Skipped or unanswered |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for rate in (float(part) for part in args.open_loop.split(",")):
+            for repeat in range(args.repeats):
+                for mode in args.modes.split(","):
+                    offered, done, p50, p99, errors, lost = run_open(
+                        binary, args.workdir, mode, rate, args.connections, args.warmup, args.seconds,
+                        args.max_outstanding, args.seed + repeat)
+                    print(f"| {mode} | {offered:,.0f} | {done:,.0f} | {p50 * 1000:.1f} | {p99 * 1000:.1f} | "
+                          f"{errors} | {lost} |", flush=True)
         return 0
     print("| Storage | Clients x in flight | Writes/s | p50 ms | p99 ms | Errors |")
     print("| --- | --- | ---: | ---: | ---: | ---: |")

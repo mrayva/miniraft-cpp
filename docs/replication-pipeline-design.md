@@ -362,17 +362,57 @@ round trip (2D), about half that on average. That is a latency gain for such
 writes, not a throughput gain. This benchmark cannot show it; an open-loop
 mode (a fixed arrival rate, latency measured from the arrival) would.
 
-**Recommendation:** do not implement stage 3 on this evidence. Revisit if
-latency of independent writes over high-latency links becomes a target, and
-measure it with an open-loop benchmark first.
+### Open-loop baseline (2026-12-07)
+
+`kv_write_bench.py --open-loop` offers writes as a seeded Poisson process at a
+fixed total rate over 32 connections, without waiting for replies, and
+measures each write from its scheduled arrival. Same setup and namespace as
+above, asynchronous storage, 10 s after a 2 s warm-up, one run each; no errors
+and nothing skipped.
+
+| One-way delay | Offered/s | p50 ms | p99 ms |
+| --- | ---: | ---: | ---: |
+| 0 | 10 | 13.6 | 66.1 |
+| 0 | 50 | 29.8 | 65.1 |
+| 0 | 198 | 28.9 | 39.1 |
+| 0 | 398 | 33.4 | 74.2 |
+| 10 ms | 10 | 54.6 | 106.5 |
+| 10 ms | 50 | 78.2 | 122.2 |
+| 10 ms | 198 | 80.3 | 140.6 |
+| 10 ms | 398 | 76.9 | 109.0 |
+| 50 ms | 10 | 249.2 | 369.4 |
+| 50 ms | 50 | 287.7 | 386.2 |
+| 50 ms | 198 | 285.7 | 359.9 |
+| 50 ms | 398 | 268.4 | 337.2 |
+
+**What it shows: independent writes wait, by up to about one replication
+round trip.** Against a lone closed-loop write at the same delay (1x1 p50: 19,
+53 and 211 ms), open-loop p50 is up to 14 ms higher at 0, up to 27 ms at
+10 ms (a 20 ms round trip) and 38-77 ms at 50 ms (a 100 ms round trip); p99 is
+125-175 ms above the lone write at 50 ms. The excess grows with the round trip
+and stays within one replication round trip beyond what it is at 0 delay,
+which fits writes waiting for the batch in flight to be answered. That is
+consistent with the stage 3 premise, not a proof of it: the leader's flush job
+and the follower's sync also add waits, as the 0 ms rows show.
+
+**Estimate:** pipelining could take most of that excess off independent
+writes, at 50 ms one way roughly 40-75 ms off p50 (15-25 %) and more off p99,
+with no throughput change (see the closed-loop baseline). On a local network
+the gain is a few milliseconds.
+
+**Recommendation:** implement stage 3 only if clusters over high-latency links
+(tens of milliseconds between replicas) are a target. The audit above lists
+the work; a prototype should be judged by this open-loop benchmark at 50 ms.
+One run per point, one shared disk under WSL2, and uniform netem delay without
+jitter or loss limit these figures.
 
 ## Decisions
 
 1. **Group commit is on by default in `TRaftServer`.** It adds no delay and keeps
    the same durability at the point of reply.
 2. **Stage 3 waits** until stage 2 has been measured and it is known whether
-   high-latency replication is a target. Stage 2 is measured, and the 2026-12-07 baseline
-   under netem found no gap under closed-loop load (see "Baseline under
-   latency"); stage 3 stays unimplemented unless open-loop latency over slow
-   links becomes a target.
+   high-latency replication is a target. Stage 2 is measured. Under netem (2026-12-07) closed-loop load showed no
+   gap, and open-loop load showed independent writes waiting up to about one
+   replication round trip (38-77 ms of p50 at 50 ms one way). Stage 3 stays
+   unimplemented unless clusters over high-latency links become a target.
 3. **Stage 1 is Linux only.** Other platforms keep polling.
