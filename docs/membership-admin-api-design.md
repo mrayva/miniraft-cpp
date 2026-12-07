@@ -279,7 +279,7 @@ Limits:
   tolerates). A replica restarted with the old address in its configuration applies
   the saved committed target and moves too.
 - `sql --server` has the same options and shares the authorizer (`examples/membership_admin.h`);
-  `sql` also takes `--peer-config` (reread on `SIGHUP` with the shared `ReloadPeerConfig`), and `test_sql_membership_admin` runs `add` of a real node that installs a snapshot, `move` and `remove` against it and `test_sql_mutual_tls`
+  `sql` also takes `--peer-config` (reread on `SIGHUP` with the shared `ReloadPeerConfig`), and `test_sql_membership_admin` and `test_sql_membership_admin_mutual_tls` (certificate-named administrator) run `add` of a real node that installs a snapshot, `move` and `remove` against it and `test_sql_mutual_tls`
   the certificate-based authorization.
 - The admin client moves voters only (the status report lists voters), though the
   replicas handle any known peer, learners included.
