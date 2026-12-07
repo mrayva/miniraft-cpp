@@ -516,6 +516,8 @@ void usage(const char* prog) {
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 // kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]
@@ -538,6 +540,27 @@ struct TTls {
 };
 TTls Tls;
 
+// The whole command, retries included, must end by this time (--admin-timeout).
+int TimeoutSeconds = 30;
+std::chrono::steady_clock::time_point Deadline;
+
+// A step that ran out of time, as opposed to one that failed.
+struct TTimedOut : std::runtime_error { using std::runtime_error::runtime_error; };
+
+[[noreturn]] void TimedOut(const std::string& what, const std::string& server) {
+    throw TTimedOut("timed out after " + std::to_string(TimeoutSeconds) + " s waiting for " + what + " from " + server);
+}
+
+// What is left of the budget, at least a second so that one last exchange can finish.
+timeval Remaining() {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Deadline - std::chrono::steady_clock::now()).count();
+    const auto ms = std::max<long long>(left, 1000);
+    return timeval{time_t(ms / 1000), suseconds_t((ms % 1000) * 1000)};
+}
+
+bool WouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS; }
+
 TReply Exchange(const std::string& server, uint32_t flags, const std::string& data, uint32_t cookie) {
     const auto colon = server.rfind(':');
     if (colon == std::string::npos) throw std::invalid_argument("--admin requires ip:port");
@@ -548,11 +571,28 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
         throw std::invalid_argument("--admin requires an IPv4 ip:port");
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "socket");
-    timeval timeout{10, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     struct TCloser { int Fd; ~TCloser() { ::close(Fd); } } closer{fd};
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
-        throw std::system_error(errno, std::generic_category(), "connect");
+    {
+        // Connect without blocking past the deadline, then read and write with what is left.
+        const int flagsBefore = ::fcntl(fd, F_GETFL, 0);
+        ::fcntl(fd, F_SETFL, flagsBefore | O_NONBLOCK);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+            if (errno != EINPROGRESS) throw std::system_error(errno, std::generic_category(), "connect");
+            const auto wait = Remaining();
+            pollfd waiting{fd, POLLOUT, 0};
+            const int ready = ::poll(&waiting, 1, int(wait.tv_sec * 1000 + wait.tv_usec / 1000));
+            if (ready == 0) TimedOut("a connection", server);
+            int failure = 0;
+            socklen_t length = sizeof(failure);
+            if (ready < 0 || ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length) != 0)
+                throw std::system_error(errno, std::generic_category(), "connect");
+            if (failure) throw std::system_error(failure, std::generic_category(), "connect");
+        }
+        ::fcntl(fd, F_SETFL, flagsBefore);
+        const auto left = Remaining();
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &left, sizeof(left));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &left, sizeof(left));
+    }
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(nullptr, &SSL_CTX_free);
     std::unique_ptr<SSL, decltype(&SSL_free)> ssl(nullptr, &SSL_free);
     if (Tls.Enabled()) {
@@ -567,8 +607,12 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
         if (!Tls.Crl.empty()) NPeerIdentity::LoadCrl(context.get(), Tls.Crl);
         SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
         ssl.reset(SSL_new(context.get()));
-        if (!ssl || SSL_set_fd(ssl.get(), fd) != 1 || SSL_connect(ssl.get()) != 1)
+        if (!ssl || SSL_set_fd(ssl.get(), fd) != 1) throw std::runtime_error("TLS handshake failed");
+        errno = 0;
+        if (SSL_connect(ssl.get()) != 1) {
+            if (WouldBlock()) TimedOut("the TLS handshake", server);
             throw std::runtime_error("TLS handshake failed");
+        }
         if (!Tls.ExpectNode.empty()) {
             TTlsOptions expect;
             expect.ExpectNode = *NPeerIdentity::ParseNodeId(Tls.ExpectNode);
@@ -588,13 +632,20 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
     frame += data;
     const ssize_t sent = ssl ? SSL_write(ssl.get(), frame.data(), int(frame.size()))
         : ::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL);
-    if (sent != ssize_t(frame.size())) throw std::runtime_error("send failed");
+    if (sent != ssize_t(frame.size())) {
+        if (sent < 0 && WouldBlock()) TimedOut("the request to be accepted", server);
+        throw std::runtime_error("send failed");
+    }
     auto readAll = [&](size_t size) {
         std::string bytes(size, '\0');
         for (size_t done = 0; done < size;) {
+            errno = 0;
             const ssize_t got = ssl ? SSL_read(ssl.get(), bytes.data() + done, int(size - done))
                 : ::recv(fd, bytes.data() + done, size - done, 0);
-            if (got <= 0) throw std::runtime_error("connection closed");
+            if (got <= 0) {
+                if (got < 0 && WouldBlock()) TimedOut("a reply", server);
+                throw std::runtime_error("connection closed");
+            }
             done += size_t(got);
         }
         return bytes;
@@ -637,7 +688,7 @@ TStatus ParseStatus(const std::string& report) {
 int Run(int argc, char** argv) {
     // The TLS options can come anywhere after --admin; the rest keeps its order.
     std::vector<char*> kept{argv[0], argv[1]};
-    int timeoutSeconds = 30;
+    int& timeoutSeconds = TimeoutSeconds;
     for (int i = 2; i < argc; ++i) {
         const std::string_view option(argv[i]);
         if (option == "--admin-timeout") {
@@ -694,6 +745,7 @@ int Run(int argc, char** argv) {
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
+    Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
     uint32_t cookie = 1;
     if (command == "status") {
         const auto reply = Exchange(server, TCommandRequest::EMembershipStatus, "", cookie);
@@ -728,7 +780,7 @@ int Run(int argc, char** argv) {
     }
     // Retried until the deadline: a change in flight, a leader election and a busy
     // leader all pass; the last reason is reported if the time runs out.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
+    const auto deadline = Deadline;
     std::string reason = "no attempt completed";
     int attempts = 0;
     for (;;) {
