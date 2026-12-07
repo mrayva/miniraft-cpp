@@ -265,7 +265,8 @@ compare-and-set as `add` and `remove`.
 
 Only the newest target is kept (a restarted node and a log compaction see nothing older),
 so `ProposeMembershipTarget` carries forward the previous target's endpoints for members
-the new target still lists as voters, unless the new target names that member itself.
+the new target still lists as voters and for peers the node still knows (a learner), unless
+the new target names that member itself or retires it.
 Two moves in a row therefore leave both addresses in the newest target. A move is also
 a change in progress until its entry commits, so a second request built from the same
 configuration index is refused instead of replacing it unseen.

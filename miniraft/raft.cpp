@@ -4208,7 +4208,8 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
     logged.ExpectedConfigurationIndex.reset();
     // Only the newest target is kept (a restarted node and a log compaction see
     // nothing older), so a target carries forward the endpoints of the one it
-    // replaces, unless it names that member itself or retires it.
+    // replaces for members it still lists as voters and for peers that are still
+    // known, unless it names that member itself or retires it.
     std::optional<TMembershipTarget> previous;
     for (auto index = State->LastLogIndex; index > State->SnapshotIndex; --index) {
         if (State->RetainedLogFlags(int64_t(index)) != TLogEntry::EMembershipTarget) continue;
@@ -4222,7 +4223,9 @@ uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
         for (const auto& endpoint : previous->Endpoints) {
             const bool named = std::any_of(logged.Endpoints.begin(), logged.Endpoints.end(),
                 [&](const TMembershipEndpoint& own) { return own.Id == endpoint.Id; });
-            const bool member = std::binary_search(logged.Voters.begin(), logged.Voters.end(), endpoint.Id);
+            const bool retired = std::binary_search(logged.Retire.begin(), logged.Retire.end(), endpoint.Id);
+            const bool member = std::binary_search(logged.Voters.begin(), logged.Voters.end(), endpoint.Id) ||
+                (!retired && Nodes.contains(endpoint.Id));
             if (!named && member && logged.Endpoints.size() < TMembershipTarget::MaxMembers)
                 logged.Endpoints.push_back(endpoint);
         }
