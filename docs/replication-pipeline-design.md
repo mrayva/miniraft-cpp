@@ -336,9 +336,21 @@ connected"; the kernel logged no LazyFS crash then), and at n1's next power
 loss the harness opened the FIFO for writing, which blocks until a reader
 opens it, freezing the event loop. Fault commands now go through
 `Cluster.send_fault`, which fails the run at once, naming the node, when its
-LazyFS has exited or nothing reads the FIFO. Why the mount disconnected is not
-known. LazyFS also aborts (SIGABRT) when unmounted at the end of each run here,
-which the runs tolerate.
+LazyFS has exited or nothing reads the FIFO.
+
+The mounts disconnect because LazyFS itself crashes on this machine (WSL2,
+libfuse 3.18.2, workdirs on tmpfs). Rerunning seed 45751 with
+`--max-inflight-appends 1` and keeping `lazyfs.out`, the fifth run lost n5's
+mount with no fault aimed at n5: its LazyFS ended with "terminate called after
+throwing an instance of 'std::system_error' what(): Resource deadlock
+avoided", and the server then failed with "Transport endpoint is not
+connected". The fourth run's n3 LazyFS ended with "terminate called without an
+active exception" after FTRUNCATE calls, and n3 then refused its own log after
+a power loss ("Invalid durable log entry: record 1195 of 1291 ... length
+100664320"). LazyFS also aborts when unmounted at the end of every run here.
+So local LazyFS runs cannot tell a miniraft durability bug from a LazyFS
+failure; GitHub's runners have not shown these crashes. The invalid log entry
+is worth reproducing on a runner-like Ubuntu host before it is ruled out.
 
 ### Code audit (2026-12-07)
 
