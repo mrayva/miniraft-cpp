@@ -365,6 +365,10 @@ LazyFS at `3edad01` crashes on the runners too, in about one run in five
 here. The 6-hour hang most likely had the same cause: a LazyFS that died, and
 a harness that then blocked opening its fault FIFO, which `Cluster.send_fault`
 now refuses to do. That is likely, not shown: the hung run kept no logs.
+The crash is a race in LazyFS's page cache
+([lazyfs#19](https://github.com/dsrhaslab/lazyfs/issues/19)), so the harness
+now runs LazyFS single-threaded (`e340f3e`). Rerun the same way (run
+48092082218), all ten copies passed, in 4.5 to 5.5 minutes each, as before.
 
 ### Code audit (2026-12-07)
 
