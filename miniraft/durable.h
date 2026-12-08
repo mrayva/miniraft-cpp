@@ -83,6 +83,22 @@ public:
     // immutable range-readable source matching the reference.
     TDurableState(const std::string& name, uint32_t id, THook hook = {},
         TApplicationSnapshotGenerationResolver generationResolver = {});
+    // What to do about a store that does not exist yet. A voter whose
+    // storage is lost must not come back under its old ID with an empty
+    // store: it no longer knows whom it voted for or which entries it
+    // acknowledged, and its votes can elect a leader that lacks committed
+    // entries. Servers should open with OpenExisting and use CreateNew only
+    // when a node runs for the first time (docs/durable-state.md, "Lost
+    // storage").
+    enum class EOpen {
+        CreateIfMissing,  // Create an absent store, open an existing one.
+        OpenExisting,     // Throw if the store is absent; change nothing.
+        CreateNew,        // Throw if any file of the store exists.
+    };
+    // Whether any file of node id's store exists beside name: the manifest,
+    // its lock or temporary image, a snapshot sidecar, payload or log
+    // generation, or a legacy TDiskState file of the same base name.
+    static bool StoreExists(const std::string& name, uint32_t id);
     struct TOptions {
         // Publish on a dedicated I/O thread (docs/storage-off-event-loop-design.md,
         // phase 3): a mutation returns once its publication is prepared, and
@@ -119,6 +135,7 @@ public:
         // ready switches to the new one. Compactions with an application
         // generation reference, and received snapshots, stay synchronous.
         bool AsyncCompaction = false;
+        EOpen Open = EOpen::CreateIfMissing;
     };
     TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook = {},
         TApplicationSnapshotGenerationResolver generationResolver = {});
@@ -219,6 +236,8 @@ public:
     void BindVotersFromTrustedHistory(const std::vector<uint32_t>& voters,
         uint64_t commitIndex, const TConfigurationHistory& history);
 private:
+    TDurableState(const std::string& name, uint32_t id, EOpen openMode, THook hook,
+        TApplicationSnapshotGenerationResolver generationResolver);
     friend TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(
         const std::string&, const std::string&, uint32_t,
         const std::vector<uint32_t>&, uint64_t, TApplicationSnapshotGenerationResolver);

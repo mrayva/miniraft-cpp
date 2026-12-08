@@ -13,6 +13,7 @@
 #include "membership_admin.h"
 #include "payload_validation.h"
 #include "peer_config.h"
+#include "storage_intent.h"
 #include "tls_options.h"
 
 #include "sql_rsm.h"
@@ -102,7 +103,7 @@ NNet::TVoidTask CompactLoop(TPoller& poller, TRaftServer<TSocket>& server,
 }
 
 void usage(const char* prog) {
-    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-expiry-report-seconds n (86400)] [--tls-crl pem] [client: --tls-expect-node id (with --tls-cluster-id name or --tls-identity cn)] [--peer-config path] [--membership-admin [--membership-admin-from ip] [--membership-admin-cert-name name]] [--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port]]]" << "\n";
+    std::cerr << prog << "--client|--server --id myid --node ip:port:id [--node ip:port:id ...] [--durable [--sync-storage]] [--initialize (create the Raft storage: only the first time a node runs)] [--snapshots entries] [--snapshot-staging-dir path --snapshot-staging-namespace group] [--compaction-certificate-max-term-age terms (0 disables)] [--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] [--tls-expiry-warn-days n (7; 0: no early warning)] [--tls-expiry-report-seconds n (86400)] [--tls-crl pem] [client: --tls-expect-node id (with --tls-cluster-id name or --tls-identity cn)] [--peer-config path] [--membership-admin [--membership-admin-from ip] [--membership-admin-cert-name name]] [--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port]]]" << "\n";
     exit(0);
 }
 
@@ -115,6 +116,7 @@ int main(int argc, char** argv)
     uint32_t id = 0;
     bool server = false;
     bool durable = false;
+    bool initialize = false;
     // --durable publishes on an I/O thread unless --sync-storage is given
     // (docs/storage-off-event-loop-design.md).
     bool syncStorage = false;
@@ -148,6 +150,8 @@ int main(int argc, char** argv)
             id = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--durable")) {
             durable = true;
+        } else if (!strcmp(argv[i], "--initialize")) {
+            initialize = true;
         } else if (!strcmp(argv[i], "--sync-storage")) {
             syncStorage = true;
         } else if (!strcmp(argv[i], "--snapshots")) {
@@ -330,6 +334,7 @@ int main(int argc, char** argv)
             }
             tlsOptions.WarnIfUnauthenticated(myHost.Address);
 
+            if (!CheckStorageIntent("sql_state", myHost.Id, initialize)) return 1;
             auto sqlRsm = std::make_shared<TSql>("sql_file.db", myHost.Id);
             std::shared_ptr<IRsm> rsm = sqlRsm;
             TApplicationSnapshotGenerationResolver generationResolver;
@@ -341,7 +346,8 @@ int main(int argc, char** argv)
     #endif
             std::shared_ptr<IState> state = durable
                 ? std::static_pointer_cast<IState>(std::make_shared<TDurableState>(
-                    "sql_state", myHost.Id, TDurableState::TOptions{.AsyncPublication = !syncStorage},
+                    "sql_state", myHost.Id, TDurableState::TOptions{.AsyncPublication = !syncStorage,
+                        .Open = initialize ? TDurableState::EOpen::CreateNew : TDurableState::EOpen::OpenExisting},
                     TDurableState::THook{}, generationResolver))
                 : std::static_pointer_cast<IState>(std::make_shared<TDiskState>(
                     "sql_state", myHost.Id, TDiskState::TCommitHook{}, true, generationResolver));

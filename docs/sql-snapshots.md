@@ -15,7 +15,8 @@ Start each SQL server with its unchanged fixed voter list and add
   --durable --snapshots 1000
 ```
 
-`N` must be positive. The SQL CLI requires this option pair for periodic
+A new node also needs `--initialize` on its first start
+([lost storage](durable-state.md#lost-storage)). `N` must be positive. The SQL CLI requires this option pair for periodic
 compaction; snapshots remain off otherwise. Each node uses its own
 `sql_state.durable.<id>` Raft store and `sql_file.db.<id>` SQLite database.
 Every voter must run a binary that understands compacted durable images and

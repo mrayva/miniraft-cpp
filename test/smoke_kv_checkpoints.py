@@ -1,4 +1,5 @@
 """Real CLI restart smoke test; deterministic fault schedules live in test_snapshots."""
+from smoke_storage import initialize_if_new
 import pathlib
 import resource
 import shutil
@@ -80,7 +81,8 @@ def checkpoint_ahead_of_durable_state(binary):
         process = None
         with (root / "output.log").open("w+") as log:
             def run(extra):
-                child = subprocess.Popen(args + extra, cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
+                child = subprocess.Popen(args + initialize_if_new(root, 1) + extra, cwd=root, stdout=log, stderr=log,
+                                         preexec_fn=no_core)
                 end = time.monotonic() + 8
                 while time.monotonic() < end:
                     assert child.poll() is None, "server exited during startup"
@@ -150,7 +152,7 @@ def main():
         with (root / "output.log").open("w+") as log:
             def launch(extra=(), periodic=True):
                 endpoint = port()
-                args = [binary, "--server", "--id", "1", "--node", f"127.0.0.1:{endpoint}:1", "--durable", *(["--snapshots", "1"] if periodic else []), *extra]
+                args = [binary, "--server", "--id", "1", "--node", f"127.0.0.1:{endpoint}:1", "--durable", *initialize_if_new(root, 1), *(["--snapshots", "1"] if periodic else []), *extra]
                 child = subprocess.Popen(args, cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 return child, endpoint
 

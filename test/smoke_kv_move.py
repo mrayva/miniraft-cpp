@@ -5,6 +5,7 @@ Nodes 1 and 2 still dial the old address until the committed membership target
 carries the new one; then they reach node 3 and it catches up. With a second
 argument "tls" the cluster runs over mutual TLS (needs openssl). With "leader" the
 node that moves is the current leader, found from its log."""
+from smoke_storage import initialize_if_new
 import os
 import pathlib
 import re
@@ -56,7 +57,7 @@ def main():
             directory.mkdir(exist_ok=True)
             logs[n] = (directory / "output.log").open("a+")
             children[n] = subprocess.Popen(
-                ["stdbuf", "-oL", binary, "--server", "--id", str(n), "--durable", "--membership-admin", *tls_flags(n),
+                ["stdbuf", "-oL", binary, "--server", "--id", str(n), "--durable", *initialize_if_new(directory, n), "--membership-admin", *tls_flags(n),
                  *[a for m in (1, 2, 3) for a in ("--node", f"127.0.0.1:{node_ports[m]}:{m}")]],
                 cwd=directory, stdout=logs[n], stderr=logs[n], env=NODE_ENV, preexec_fn=no_core)
 

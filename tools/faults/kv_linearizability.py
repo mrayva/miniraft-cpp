@@ -366,6 +366,9 @@ class Cluster:
         self.paused = set()
         self.retired = set()  # Removed from the cluster during the run.
         self.held = set()  # Kept down; the nemesis must not restart them.
+        # Started at least once: later starts must find their storage, so a
+        # server never silently recreates lost state (docs/durable-state.md).
+        self.initialized = set()
         self.pending_reload = set()
         self.crashes = []
 
@@ -591,6 +594,9 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = ":".join(filter(None, [env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"]))
         command = self.args(i)
+        if i not in self.initialized:
+            command.append("--initialize")
+            self.initialized.add(i)
         if i in self.clock_rates:
             # Some stdbuf implementations replace LD_PRELOAD rather than add to
             # it, so add libfaketime after stdbuf; exec keeps the process id.

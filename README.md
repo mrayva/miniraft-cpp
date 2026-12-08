@@ -100,7 +100,10 @@ build/examples/kv --client --node 127.0.0.1:8001:1
 | `del <key>` | Delete a key |
 
 Add `--durable` to keep state across restarts and `--snapshots N` to compact
-every N entries. Run `build/examples/kv --help` for all options,
+every N entries. A durable server creates its storage only when started with
+`--initialize`, the first time it runs, and refuses `--initialize` once storage
+exists. A node whose storage is lost must rejoin under a new ID
+([lost storage](docs/durable-state.md#lost-storage)). Run `build/examples/kv --help` for all options,
 including learners, peer config files and snapshot staging.
 
 ### Log replication demo

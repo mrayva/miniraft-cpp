@@ -70,6 +70,9 @@ Use a separate storage directory for each replica.
 ./kv --server --durable --id 1 --peer-config /path/to/peers.conf
 ```
 
+Add `--initialize` on a replica's first start only
+([lost storage](durable-state.md#lost-storage)).
+
 `--peer-config` replaces `--node` and `--learner`. Blank lines and comments
 starting with `#` are accepted. Use brackets around IPv6 addresses. The parser
 rejects duplicate IDs, duplicate address and port pairs, a missing local ID,

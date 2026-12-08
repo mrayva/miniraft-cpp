@@ -5,6 +5,7 @@ against sql servers. Usage: smoke_sql_membership_admin.py <sql> <kv> [tls]; with
 the cluster runs over mutual TLS and the administrator is named by certificate; with
 "hardened" it also has a client-only listener on its own CA, peers-only main ports and a
 revocation list, and a removed node's certificate is revoked at the end."""
+from smoke_storage import initialize_if_new
 import shutil
 import socket
 import ssl
@@ -76,7 +77,7 @@ def main():
             directory.mkdir(exist_ok=True)
             log = (directory / "output.log").open("a+")
             children[n] = subprocess.Popen(
-                [sql, "--server", "--id", str(n), "--durable", *node_tls(n), *extra,
+                [sql, "--server", "--id", str(n), "--durable", *initialize_if_new(directory, n, "sql_state"), *node_tls(n), *extra,
                  *[a for m in (1, 2, 3) for a in ("--node", f"127.0.0.1:{node_ports[m]}:{m}")]],
                 cwd=directory, stdout=log, stderr=log, preexec_fn=no_core)
 
@@ -140,7 +141,9 @@ def main():
             directory4 = root / "node4"
             directory4.mkdir()
             log4 = (directory4 / "output.log").open("a+")
-            children[4] = subprocess.Popen([sql, "--server", "--id", "4", "--durable", *node_tls(4), "--peer-config", str(config)],
+            children[4] = subprocess.Popen([sql, "--server", "--id", "4", "--durable",
+                                            *initialize_if_new(directory4, 4, "sql_state"), *node_tls(4),
+                                            "--peer-config", str(config)],
                                            cwd=directory4, stdout=log4, stderr=log4, preexec_fn=no_core)
             added = admin("add", "4", f"127.0.0.1:{ports[4]}")
             assert added.returncode == 0 and "accepted target 1 2 3 4" in added.stdout, added

@@ -102,6 +102,9 @@ set_tests_properties(test_kv_connection_slots PROPERTIES TIMEOUT 180 SKIP_RETURN
 add_test(NAME test_kv_admin_lost_reply COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_admin_lost_reply.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_admin_lost_reply PROPERTIES TIMEOUT 180)
+add_test(NAME test_kv_lost_storage COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_lost_storage.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_lost_storage PROPERTIES TIMEOUT 300)
 add_test(NAME test_sql_membership_admin COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_sql_membership_admin.py $<TARGET_FILE:sql> $<TARGET_FILE:kv>)
 set_tests_properties(test_sql_membership_admin PROPERTIES TIMEOUT 120)

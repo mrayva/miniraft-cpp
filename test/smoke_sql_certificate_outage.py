@@ -8,6 +8,7 @@ boundary (MRFTD009) holds it, and other fault schedules, live in C++ tests.
 
 The same outage with --compaction-certificate-max-term-age 0 (certificates
 disabled) must leave the new leader refusing to compact."""
+from smoke_storage import initialize_if_new
 import os
 import pathlib
 import re
@@ -43,7 +44,8 @@ def run(binary, certificates):
             env = dict(os.environ)
             env["ASAN_OPTIONS"] = ":".join(filter(None, [env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"]))
             procs[i] = subprocess.Popen(["stdbuf", "-oL", "-eL", binary, "--server", "--id", str(i), *nodes,
-                "--durable", "--snapshots", "20", *age], cwd=directory(i), stdout=logs[i], stderr=logs[i],
+                "--durable", *initialize_if_new(directory(i), i, "sql_state"), "--snapshots", "20", *age],
+                cwd=directory(i), stdout=logs[i], stderr=logs[i],
                 env=env, preexec_fn=no_core)
 
         def stop(i):

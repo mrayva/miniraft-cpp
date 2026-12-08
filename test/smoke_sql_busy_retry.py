@@ -2,6 +2,7 @@
 running: the committed write is reported once and retried until the lock is
 released, then it applies and reads back without a restart
 (docs/application-payloads.md). Fault schedules live in C++ tests."""
+from smoke_storage import initialize_if_new
 import pathlib
 import re
 import socket
@@ -58,7 +59,8 @@ def main():
                     return False
 
             try:
-                server = subprocess.Popen([binary, "--server", "--id", "1", "--node", node, "--durable"],
+                server = subprocess.Popen([binary, "--server", "--id", "1", "--node", node, "--durable",
+                                           *initialize_if_new(root, 1, "sql_state")],
                     cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 wait("the server to listen", listening, 10)
                 wait("the table to be created",

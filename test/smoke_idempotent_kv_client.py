@@ -1,4 +1,5 @@
 """End-to-end idempotent KV client retry and snapshot restore smoke test."""
+from smoke_storage import initialize_if_new
 import pathlib
 import resource
 import socket
@@ -124,7 +125,8 @@ def main():
         process = None
         with log_path.open("w+") as log:
             def launch():
-                return subprocess.Popen(args, cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
+                return subprocess.Popen(args + initialize_if_new(root, 1), cwd=root, stdout=log, stderr=log,
+                                        preexec_fn=no_core)
 
             def wait_listening(child):
                 deadline = time.monotonic() + 8

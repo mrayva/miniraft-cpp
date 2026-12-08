@@ -27,7 +27,9 @@
 // leaders hand leadership to random voters, SIM_PRIORITY=1 gives nodes
 // election priorities, SIM_ADMIN=1 sends membership targets as admin requests,
 // SIM_PIPELINE=N gives leaders a window of N AppendEntries batches per peer
-// with no pipeline hold (default: the library's window and hold). Safety violations always fail the test. A cluster that does not
+// with no pipeline hold (default: the library's window and hold),
+// SIM_WIPE_PERCENT=N deletes a node's storage before N% of restarts (the node
+// must refuse to start). Safety violations always fail the test. A cluster that does not
 // recover is reported, and fails the test with SIM_STRICT_LIVENESS=1 (set in
 // CI). Seeds that found bugs since fixed always run, and must recover. A
 // failure prints the seed and the last actions; rerun it with
@@ -236,6 +238,11 @@ struct TSimulation {
     std::set<uint32_t> FrozenStorage;
     // Chance that a step completes some publication (SIM_ASYNC_COMPLETION_PERCENT).
     double AsyncCompletionChance = 0.05;
+    // With SIM_WIPE_PERCENT=N a restart deletes the node's storage first in N%
+    // of cases: a replaced disk or a lost data directory.
+    double WipeChance = 0;
+    // Wiped nodes, which refused to restart and stay down.
+    std::set<uint32_t> Lost;
     // With SIM_PRIORITY=1 every node has an election priority from 1 to 3.
     std::map<uint32_t, uint32_t> Priorities;
     struct TRequest {
@@ -262,6 +269,7 @@ struct TSimulation {
         , Admin(EnvNumber("SIM_ADMIN", 0) != 0)
         , AsyncStorage(EnvNumber("SIM_ASYNC_STORAGE", 0) != 0)
         , AsyncCompletionChance(double(EnvNumber("SIM_ASYNC_COMPLETION_PERCENT", 5)) / 100)
+        , WipeChance(double(EnvNumber("SIM_WIPE_PERCENT", 0)) / 100)
     {
         Client = std::make_shared<TClient>();
         Client->Simulation = this;
@@ -284,7 +292,7 @@ struct TSimulation {
                     endpoint->From = from; endpoint->To = to;
                     Endpoints[from][to] = endpoint;
                 }
-        for (uint32_t id = 1; id <= NodeCount; ++id) Start(id);
+        for (uint32_t id = 1; id <= NodeCount; ++id) Start(id, TDurableState::EOpen::CreateNew);
     }
 
     ~TSimulation() {
@@ -353,9 +361,12 @@ struct TSimulation {
             while (HasQueuedPublications(id) && !FrozenStorage.contains(id)) Complete(id);
     }
 
-    void Start(uint32_t id) {
+    // Servers open with OpenExisting after the first start, so a node whose
+    // storage was wiped cannot come back under its ID (SIM_WIPE_PERCENT).
+    void Start(uint32_t id, TDurableState::EOpen open = TDurableState::EOpen::OpenExisting) {
         auto& node = Nodes[id];
         TDurableState::TOptions options;
+        options.Open = open;
         options.AsyncPublication = options.ManualExecution = AsyncStorage;
         node.State = std::make_shared<TDurableState>((Dir / "raft").string(), id, options);
         auto peers = Peers(id);
@@ -392,9 +403,19 @@ struct TSimulation {
         }
     }
 
+    // Deletes every file of a stopped node's store.
+    void WipeStorage(uint32_t id) {
+        const auto file = "raft.durable." + std::to_string(id);
+        for (const auto& entry : std::filesystem::directory_iterator(Dir)) {
+            const auto name = entry.path().filename().string();
+            if (name == file || name.starts_with(file + ".")) std::filesystem::remove(entry.path());
+        }
+    }
+
     // A node that cannot start again is unavailable, not unsafe: report it
     // with the clusters that do not recover.
     void Restart(uint32_t id) {
+        if (Lost.contains(id)) return;
         try {
             Start(id);
         } catch (const std::exception& error) {
@@ -908,11 +929,25 @@ struct TSimulation {
             }
         } else if (roll < 860) {
             std::vector<uint32_t> down;
-            for (uint32_t id = 1; id <= NodeCount; ++id) if (!Nodes[id].Up) down.push_back(id);
+            for (uint32_t id = 1; id <= NodeCount; ++id) if (!Nodes[id].Up && !Lost.contains(id)) down.push_back(id);
             if (!down.empty()) {
                 const auto id = down[Random(down.size())];
-                Note("restart n" + std::to_string(id));
-                Restart(id);
+                // Draw only when wiping is on, so other modes keep their schedules.
+                if (WipeChance > 0 && Chance(WipeChance)) {
+                    Note("wipe and restart n" + std::to_string(id));
+                    WipeStorage(id);
+                    ++Stats["wipes"];
+                    // The node must refuse to start; it stays down for good.
+                    try {
+                        Start(id);
+                        Checker.Fail("node " + std::to_string(id) + " restarted under its ID after its storage was wiped");
+                    } catch (const std::exception&) {
+                        Lost.insert(id);
+                    }
+                } else {
+                    Note("restart n" + std::to_string(id));
+                    Restart(id);
+                }
                 ++Stats["restarts"];
             }
         } else if (roll < 880) {
@@ -961,6 +996,13 @@ struct TSimulation {
     // Heal everything, restart every node and require a new entry to reach
     // every node's application within a bounded simulated time.
     void Converge() {
+        // Bringing a wiped node back takes a membership change under a new
+        // ID, which the simulation does not model: only safety is checked.
+        if (!Lost.empty()) {
+            Note("final: skipped, storage lost on " + List({Lost.begin(), Lost.end()}));
+            ++Stats["seeds with lost storage (convergence not checked)"];
+            return;
+        }
         Note("final: heal, restart every node, wait for a new entry everywhere");
         Cut.clear();
         for (uint32_t id = 1; id <= NodeCount; ++id)

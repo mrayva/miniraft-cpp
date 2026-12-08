@@ -3,6 +3,7 @@
 A TCP proxy sits between the admin client and node 1. It can pass everything, forward a
 change and drop its reply (the change commits, the client times out: exit 3), or drop the
 change itself (nothing commits: exit 4). Usage: smoke_kv_admin_lost_reply.py <kv>."""
+from smoke_storage import initialize_if_new
 import os
 import pathlib
 import socket
@@ -93,7 +94,7 @@ def main():
                 (root / f"node{n}").mkdir()
                 log = (root / f"node{n}" / "output.log").open("a+")
                 children[n] = subprocess.Popen(
-                    ["stdbuf", "-oL", kv, "--server", "--id", str(n), "--durable", "--membership-admin",
+                    ["stdbuf", "-oL", kv, "--server", "--id", str(n), "--durable", *initialize_if_new(root / f"node{n}", n), "--membership-admin",
                      "--membership-admin-from", "127.0.0.1",
                      *[a for m in (1, 2, 3) for a in ("--node", f"127.0.0.1:{ports[m]}:{m}")]],
                     cwd=root / f"node{n}", stdout=log, stderr=log, env=NODE_ENV, preexec_fn=no_core)

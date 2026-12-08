@@ -4,6 +4,7 @@ Replication and forwarding run over certificate-authenticated peer connections.
 A client must present a certificate from the cluster CA. A certificate for a
 node of another cluster is refused the peer protocol, and plaintext is refused.
 Needs the openssl command line tool."""
+from smoke_storage import initialize_if_new
 import pathlib
 import re
 import resource
@@ -91,12 +92,16 @@ def tls_client(ca, identity=None):
     return context
 
 
-def startup_output(binary, cwd, address, *extra, wait=1.5):
-    """What a one-node server listening on `address` logs while it starts."""
+def startup_output(binary, cwd, address, *extra, wait=1.5, storage=None):
+    """What a one-node server listening on `address` logs while it starts.
+
+    `storage` names the base of the Raft storage a persistent server creates
+    (it then starts with --initialize)."""
     # Its own directory: a server may leave state behind that a later cluster
     # in `cwd` would find.
     probe = pathlib.Path(tempfile.mkdtemp(prefix="probe-", dir=cwd))
-    child = subprocess.Popen([binary, "--server", "--id", "1", "--node", f"{address}:{free_port()}:1", *extra],
+    child = subprocess.Popen([binary, "--server", "--id", "1", "--node", f"{address}:{free_port()}:1",
+                              *(initialize_if_new(probe, 1, storage) if storage else []), *extra],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=probe,
                              preexec_fn=no_core)
     time.sleep(wait)
@@ -298,7 +303,7 @@ def main():
                     cert, key = node_certs[n]
                     cert, key, trust = node_files.get(n, (cert, key, ca.cert))
                     children[n] = subprocess.Popen(
-                        [binary, "--server", "--id", str(n), *nodes, "--durable", "--membership-admin",
+                        [binary, "--server", "--id", str(n), *nodes, "--durable", *initialize_if_new(root, n), "--membership-admin",
                          "--membership-admin-cert-name", "ops", "--tls-crl", str(crl),
                          "--tls-cert", str(cert), "--tls-key", str(key),
                          "--tls-ca", str(trust), "--tls-cluster-id", CLUSTER,

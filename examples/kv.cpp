@@ -23,6 +23,7 @@
 #include <miniraft/net/peer_identity.h>
 #include "membership_admin.h"
 #include "peer_config.h"
+#include "storage_intent.h"
 #include "tls_options.h"
 #include <miniraft/net/server.h>
 #include <miniraft/persist.h>
@@ -492,7 +493,8 @@ static void RequestPeerConfigReload(int) {
 void usage(const char* prog) {
     std::cerr << prog << " --client|--server --id myid "
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
-        "[--persist|--durable [--sync-storage|--sync-compaction]] [--snapshots entries] "
+        "[--persist|--durable [--sync-storage|--sync-compaction]] "
+        "[--initialize (create the Raft storage: only the first time a node runs)] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
@@ -901,6 +903,7 @@ int main(int argc, char** argv) {
     bool server = false;
     bool persist = false;
     bool durable = false;
+    bool initialize = false;
     // --durable publishes on an I/O thread unless --sync-storage is given
     // (docs/storage-off-event-loop-design.md).
     std::optional<bool> asyncStorage;
@@ -993,6 +996,8 @@ int main(int argc, char** argv) {
         } else if (!strcmp(argv[i], "--durable")) {
             persist = true;
             durable = true;
+        } else if (!strcmp(argv[i], "--initialize")) {
+            initialize = true;
         } else if (!strcmp(argv[i], "--async-storage") || !strcmp(argv[i], "--sync-storage")) {
             const bool async = !strcmp(argv[i], "--async-storage");
             if (asyncStorage && *asyncStorage != async) {
@@ -1337,13 +1342,18 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::shared_ptr<IState> state = std::make_shared<TState>();
+            if (initialize && !persist) {
+                std::cerr << "--initialize requires --persist or --durable\n"; return 1;
+            }
+            if (persist && !CheckStorageIntent("state", myHost.Id, initialize)) return 1;
             if (persist) {
                 // With a staging directory, captured snapshot payloads are
                 // linked into the state directory rather than copied and hashed.
                 if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
                     TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
                         .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
-                        .AsyncCompaction = asyncCompactionOn});
+                        .AsyncCompaction = asyncCompactionOn,
+                        .Open = initialize ? TDurableState::EOpen::CreateNew : TDurableState::EOpen::OpenExisting});
                 else state = std::make_shared<TDiskState>("state", myHost.Id);
             }
             // A server that was down while a voter was removed may restart with a

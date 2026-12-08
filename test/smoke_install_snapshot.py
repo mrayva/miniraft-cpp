@@ -1,4 +1,5 @@
 """Real three-process durable catch-up smoke, separate from deterministic schedules."""
+from smoke_storage import initialize_if_new
 import pathlib
 import signal
 import socket
@@ -42,7 +43,8 @@ def main():
         staging_dir.mkdir()
 
         def start(index, use_role=True):
-            args = [binary, "--server", "--id", str(index + 1), "--durable"]
+            args = [binary, "--server", "--id", str(index + 1), "--durable",
+                    *initialize_if_new(directories[index], index + 1)]
             if learner_mode:
                 args += ["--peer-config", str(learner_config if use_role else voter_config)]
                 if index == 2:

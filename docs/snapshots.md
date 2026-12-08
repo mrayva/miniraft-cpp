@@ -19,6 +19,8 @@ On Linux, start a KV server with its existing fixed node list and add:
 ```
 
 Use the complete, identical voter-ID configuration on each node as before.
+A new node also needs `--initialize` on its first start
+([lost storage](durable-state.md#lost-storage)).
 `--snapshots N` requires a positive interval and `--server --durable`; it is off
 by default. A one-second polling coroutine schedules a checkpoint after at
 least N additional applied log indices, including internal no-ops, on the
