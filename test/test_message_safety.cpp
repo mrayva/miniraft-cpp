@@ -1,14 +1,9 @@
 #include <miniraft/raft.h>
 #include <functional>
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <gtest/gtest.h>
 
 namespace {
-void test_typed_allocations_reject_undersized_storage(void**) {
+TEST(MessageSafety, typed_allocations_reject_undersized_storage) {
     for (uint32_t size : {0u, 7u, 8u, uint32_t(sizeof(TRequestVoteRequest) - 1)}) {
         for (bool explicitType : {false, true}) {
             bool rejected = false;
@@ -16,25 +11,25 @@ void test_typed_allocations_reject_undersized_storage(void**) {
                 if (explicitType) NewHoldedMessage<TRequestVoteRequest>(uint32_t(EMessageType::REQUEST_VOTE_REQUEST), size);
                 else NewHoldedMessage<TRequestVoteRequest>(size);
             } catch (const std::invalid_argument&) { rejected = true; }
-            assert_true(rejected);
+            ASSERT_TRUE(rejected);
         }
     }
 }
-void test_short_wrong_type_and_empty_casts_are_rejected(void**) {
+TEST(MessageSafety, short_wrong_type_and_empty_casts_are_rejected) {
     auto shortFrame = NewHoldedMessage<TMessage>(uint32_t(EMessageType::REQUEST_VOTE_REQUEST), sizeof(TMessage));
     auto wrongType = NewHoldedMessage<TMessage>(uint32_t(EMessageType::LOG_ENTRY), sizeof(TRequestVoteRequest));
     for (auto message : {shortFrame, wrongType, TMessageHolder<TMessage>{}}) {
-        assert_false(message.IsEx());
-        assert_false(message.Maybe<TRequestVoteRequest>());
+        ASSERT_FALSE(message.IsEx());
+        ASSERT_FALSE(message.Maybe<TRequestVoteRequest>());
         bool rejected = false;
         try { message.Cast<TRequestVoteRequest>(); } catch (const std::bad_cast&) { rejected = true; }
-        assert_true(rejected);
+        ASSERT_TRUE(rejected);
     }
 }
-void test_snapshot_range_frames_have_bounded_variable_payloads(void**) {
+TEST(MessageSafety, snapshot_range_frames_have_bounded_variable_payloads) {
     auto range = NewHoldedMessage<TInstallSnapshotRangeRequest>(sizeof(TInstallSnapshotRangeRequest) + 1);
     range->Data[0] = 'x';
-    assert_true(range.IsEx());
+    ASSERT_TRUE(range.IsEx());
     ValidateMessageTree(TMessageHolder<TMessage>(range));
 
     auto shortRange = range;
@@ -42,16 +37,16 @@ void test_snapshot_range_frames_have_bounded_variable_payloads(void**) {
     bool rejected = false;
     try { ValidateMessageTree(TMessageHolder<TMessage>(shortRange)); }
     catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 
     rejected = false;
     try {
         ValidateMessageHeader(uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST),
             sizeof(TInstallSnapshotRangeRequest) + TInstallSnapshotRangeRequest::MaxChunkBytes + 1);
     } catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
-void test_idempotent_request_validation_is_strict_and_fail_closed(void**) {
+TEST(MessageSafety, idempotent_request_validation_is_strict_and_fail_closed) {
     auto request = NewHoldedMessage<TIdempotentCommandRequest>(sizeof(TIdempotentCommandRequest) + 3);
     request->Epoch = 1;
     request->SessionIdLow = 7;
@@ -63,7 +58,7 @@ void test_idempotent_request_validation_is_strict_and_fail_closed(void**) {
         bool rejected = false;
         try { ValidateIdempotentCommandRequest(candidate); }
         catch (const TMessageError&) { rejected = true; }
-        assert_true(rejected);
+        ASSERT_TRUE(rejected);
     };
     auto invalid = NewHoldedMessage<TIdempotentCommandRequest>();
     invalid->Epoch = 1; invalid->SessionIdLow = 7; invalid->Sequence = 1;
@@ -91,7 +86,7 @@ void test_idempotent_request_validation_is_strict_and_fail_closed(void**) {
     bool rejected = false;
     try { ValidateIdempotentCommandResponse(response); }
     catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected); // A success always identifies an applied log index.
+    ASSERT_TRUE(rejected); // A success always identifies an applied log index.
 }
 struct TEndpoint : INode {
     std::vector<TMessageHolder<TAppendEntriesRequest>> Sent;
@@ -107,45 +102,45 @@ struct TCountingState : TState {
         ++Reads; return TState::Get(index);
     }
 };
-void test_memory_term_lookup_avoids_copying_full_entry(void**) {
+TEST(MessageSafety, memory_term_lookup_avoids_copying_full_entry) {
     TCountingState state;
     auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 1024 * 1024);
     entry->Term = 1; entry->Data[0] = 'x'; state.Append(entry);
-    for (int i = 0; i < 20; ++i) assert_int_equal(state.LogTerm(1), 1);
-    assert_int_equal(state.Reads, 0);
+    for (int i = 0; i < 20; ++i) ASSERT_EQ(state.LogTerm(1), 1);
+    ASSERT_EQ(state.Reads, 0);
     auto copy = state.Get(1); copy->Term = 9; copy->Data[0] = 'y';
-    assert_int_equal(state.LogTerm(1), 1);
-    assert_int_equal(state.Get(1)->Data[0], 'x');
+    ASSERT_EQ(state.LogTerm(1), 1);
+    ASSERT_EQ(state.Get(1)->Data[0], 'x');
 }
-void test_memory_log_does_not_alias_proposed_or_read_entries(void**) {
+TEST(MessageSafety, memory_log_does_not_alias_proposed_or_read_entries) {
     auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 1);
     entry->Data[0] = 'a';
     TState state;
     state.Append(entry);
     entry->Term = 9; entry->Data[0] = 'b';
     auto read = state.Get(1);
-    assert_int_equal(read->Term, 1); assert_int_equal(read->Data[0], 'a');
+    ASSERT_EQ(read->Term, 1); ASSERT_EQ(read->Data[0], 'a');
     read->Term = 7; read->Data[0] = 'c';
-    assert_int_equal(state.Get(1)->Term, 1); assert_int_equal(state.Get(1)->Data[0], 'a');
-    assert_int_equal(state.LastLogTerm, 1);
+    ASSERT_EQ(state.Get(1)->Term, 1); ASSERT_EQ(state.Get(1)->Data[0], 'a');
+    ASSERT_EQ(state.LastLogTerm, 1);
 }
-void test_memory_log_constructor_owns_initial_entries(void**) {
+TEST(MessageSafety, memory_log_constructor_owns_initial_entries) {
     auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 1);
     entry->Data[0] = 'x';
     TState state(1, 0, {entry});
     entry->Data[0] = 'y'; entry->Term = 2;
-    assert_int_equal(state.Get(1)->Data[0], 'x'); assert_int_equal(state.LogTerm(1), 1);
+    ASSERT_EQ(state.Get(1)->Data[0], 'x'); ASSERT_EQ(state.LogTerm(1), 1);
 }
-void test_memory_state_copies_do_not_share_mutable_log_entries(void**) {
+TEST(MessageSafety, memory_state_copies_do_not_share_mutable_log_entries) {
     TState source; source.Append(NewHoldedMessage<TLogEntry>());
     TState copied(source), assigned; assigned = source;
     source.Log[0]->Term = 4;
-    assert_int_equal(copied.LogTerm(1), 1);
-    assert_int_equal(assigned.LogTerm(1), 1);
+    ASSERT_EQ(copied.LogTerm(1), 1);
+    ASSERT_EQ(assigned.LogTerm(1), 1);
     copied.Log[0]->Term = 5;
-    assert_int_equal(assigned.LogTerm(1), 1);
+    ASSERT_EQ(assigned.LogTerm(1), 1);
 }
-void test_raft_batches_respect_budget_and_continue_replication(void**) {
+TEST(MessageSafety, raft_batches_respect_budget_and_continue_replication) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 2;
     auto entry = NewHoldedMessage<TLogEntry>(1024 * 1024);
@@ -157,24 +152,24 @@ void test_raft_batches_respect_budget_and_continue_replication(void**) {
     auto* progress = const_cast<TVolatileState*>(raft.GetVolatileState());
     progress->BatchSize[2] = 1024;
     raft.ProcessTimeout(ITimeSource::Time{});
-    assert_int_equal(peer->Sent.size(), 1);
+    ASSERT_EQ(peer->Sent.size(), 1);
     auto first = peer->Sent[0];
     ValidateMessageTree(first);
-    assert_true(first->Nentries > 0);
-    assert_true(first->Nentries < 100);
-    assert_int_equal(first->Nentries, first.PayloadSize);
+    ASSERT_TRUE(first->Nentries > 0);
+    ASSERT_TRUE(first->Nentries < 100);
+    ASSERT_EQ(first->Nentries, first.PayloadSize);
     auto reply = NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = 2, .Seqno = first->Seqno},
                                  TAppendEntriesResponse{.MatchIndex = first->Nentries, .Success = 1});
     raft.Process(ITimeSource::Time{}, reply);
     raft.ProcessTimeout(ITimeSource::Time{});
-    assert_int_equal(peer->Sent.size(), 2);
+    ASSERT_EQ(peer->Sent.size(), 2);
     auto second = peer->Sent[1];
     ValidateMessageTree(second);
-    assert_int_equal(second->PrevLogIndex, first->Nentries);
-    assert_int_equal(first->Nentries + second->Nentries, 100);
-    assert_true(second->Nentries > 0);
+    ASSERT_EQ(second->PrevLogIndex, first->Nentries);
+    ASSERT_EQ(first->Nentries + second->Nentries, 100);
+    ASSERT_TRUE(second->Nentries > 0);
 }
-void test_invalid_proposal_does_not_mutate_persistent_state(void**) {
+TEST(MessageSafety, invalid_proposal_does_not_mutate_persistent_state) {
     auto state = std::make_shared<TState>();
     TRaft raft(state, 1, {});
     raft.Become(EState::LEADER);
@@ -184,9 +179,9 @@ void test_invalid_proposal_does_not_mutate_persistent_state(void**) {
         entry->Term = 99;
         bool rejected = false;
         try { raft.Append(entry); } catch (const TMessageError&) { rejected = true; }
-        assert_true(rejected);
-        assert_int_equal(state->LastLogIndex, 0);
-        assert_int_equal(entry->Term, 99);
+        ASSERT_TRUE(rejected);
+        ASSERT_EQ(state->LastLogIndex, 0);
+        ASSERT_EQ(entry->Term, 99);
     }
     for (uint64_t flags : {uint64_t(TLogEntry::EStub), uint64_t(TLogEntry::EConfiguration), uint64_t(1) << 40}) {
         auto entry = NewHoldedMessage<TLogEntry>();
@@ -194,54 +189,37 @@ void test_invalid_proposal_does_not_mutate_persistent_state(void**) {
         entry->Term = 99;
         bool rejected = false;
         try { raft.Append(entry); } catch (const TMessageError&) { rejected = true; }
-        assert_true(rejected);
-        assert_int_equal(state->LastLogIndex, 0);
-        assert_int_equal(entry->Term, 99);
+        ASSERT_TRUE(rejected);
+        ASSERT_EQ(state->LastLogIndex, 0);
+        ASSERT_EQ(entry->Term, 99);
     }
 }
-void test_declared_length_cannot_exceed_actual_proposal_buffer(void**) {
+TEST(MessageSafety, declared_length_cannot_exceed_actual_proposal_buffer) {
     auto state = std::make_shared<TState>();
     TRaft raft(state, 1, {}); raft.Become(EState::LEADER);
     auto entry = NewHoldedMessage<TLogEntry>();
     entry->Len = sizeof(TLogEntry) + 8;
     bool rejected = false;
     try { raft.Append(entry); } catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
-    assert_int_equal(state->LastLogIndex, 0);
+    ASSERT_TRUE(rejected);
+    ASSERT_EQ(state->LastLogIndex, 0);
 }
-void test_invalid_holder_extents_are_rejected_before_batch_access(void**) {
+TEST(MessageSafety, invalid_holder_extents_are_rejected_before_batch_access) {
     auto shortEntry = NewHoldedMessage<TLogEntry>();
     shortEntry->Len += 8;
-    assert_false(shortEntry.Maybe<TLogEntry>());
+    ASSERT_FALSE(shortEntry.Maybe<TLogEntry>());
     bool rejected = false;
     try { ValidateMessageTree(shortEntry); } catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
     auto append = NewHoldedMessage(TAppendEntriesRequest{.Nentries = 2});
     append.InitPayload(1); append.Payload[0] = NewHoldedMessage<TLogEntry>();
     append.PayloadSize = 2;
     rejected = false;
     try { ValidateMessageTree(append); } catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
     append.PayloadSize = 1; append->Nentries = 1; append.Payload[0] = shortEntry;
     rejected = false;
     try { ValidateMessageTree(append); } catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
-}
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_memory_term_lookup_avoids_copying_full_entry),
-        cmocka_unit_test(test_memory_log_does_not_alias_proposed_or_read_entries),
-        cmocka_unit_test(test_memory_log_constructor_owns_initial_entries),
-        cmocka_unit_test(test_memory_state_copies_do_not_share_mutable_log_entries),
-        cmocka_unit_test(test_typed_allocations_reject_undersized_storage),
-        cmocka_unit_test(test_short_wrong_type_and_empty_casts_are_rejected),
-        cmocka_unit_test(test_snapshot_range_frames_have_bounded_variable_payloads),
-        cmocka_unit_test(test_idempotent_request_validation_is_strict_and_fail_closed),
-        cmocka_unit_test(test_raft_batches_respect_budget_and_continue_replication),
-        cmocka_unit_test(test_invalid_proposal_does_not_mutate_persistent_state),
-        cmocka_unit_test(test_declared_length_cannot_exceed_actual_proposal_buffer),
-        cmocka_unit_test(test_invalid_holder_extents_are_rejected_before_batch_access),
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

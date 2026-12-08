@@ -4,43 +4,39 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <cstring>
+#include <gtest/gtest.h>
 namespace {
 template<class F> void Reject(F action) {
     bool rejected = false;
     try { action(); } catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
-void test_kv_prepare_rejects_inconsistent_lengths(void**) {
+TEST(AppPayloads, kv_prepare_rejects_inconsistent_lengths) {
     TKv kv;
     auto command = NewHoldedMessage<TWriteKv>();
     command->KeySize = UINT16_MAX;
     command->ValSize = UINT16_MAX;
     Reject([&] { kv.Prepare(command); });
-    assert_int_equal(kv.LastAppliedIndex, 0);
+    ASSERT_EQ(kv.LastAppliedIndex, 0);
 }
-void test_kv_read_rejects_short_key(void**) {
+TEST(AppPayloads, kv_read_rejects_short_key) {
     TKv kv;
     auto command = NewHoldedMessage<TReadKv>();
     command->KeySize = UINT16_MAX;
     Reject([&] { kv.Read(command, 0); });
 }
-void test_kv_apply_rejects_before_state_mutation(void**) {
+TEST(AppPayloads, kv_apply_rejects_before_state_mutation) {
     TKv kv;
     auto entry = NewHoldedMessage<TKvLogEntry>();
     entry->KeySize = 1;
     entry->ValSize = UINT16_MAX;
     Reject([&] { kv.Write(entry, 1); });
-    assert_int_equal(kv.LastAppliedIndex, 0);
+    ASSERT_EQ(kv.LastAppliedIndex, 0);
     auto list = NewHoldedMessage<TReadKv>();
-    assert_int_equal(kv.Read(list, 0)->Len, sizeof(TCommandResponse));
+    ASSERT_EQ(kv.Read(list, 0)->Len, sizeof(TCommandResponse));
 }
-void test_valid_kv_payload_roundtrip(void**) {
+TEST(AppPayloads, valid_kv_payload_roundtrip) {
     TKv kv;
     auto command = NewHoldedMessage<TWriteKv>(sizeof(TWriteKv) + 4);
     command->KeySize = 1;
@@ -51,14 +47,14 @@ void test_valid_kv_payload_roundtrip(void**) {
     read->KeySize = 1;
     read->Data[0] = 'k';
     auto reply = kv.Read(read, 1).Cast<TCommandResponse>();
-    assert_int_equal(reply->Len, sizeof(TCommandResponse) + 3);
-    assert_memory_equal(reply->Data, "abc", 3);
+    ASSERT_EQ(reply->Len, sizeof(TCommandResponse) + 3);
+    ASSERT_EQ(0, std::memcmp(reply->Data, "abc", 3));
     command->ValSize = 0;
     kv.Write(kv.Prepare(command), 2);
-    assert_int_equal(kv.Read(read, 2)->Len, sizeof(TCommandResponse));
+    ASSERT_EQ(kv.Read(read, 2)->Len, sizeof(TCommandResponse));
 }
 // An entry with a short payload is smaller than TKvLogEntry, which is padded.
-void test_short_kv_writes_apply(void**) {
+TEST(AppPayloads, short_kv_writes_apply) {
     TKv kv;
     uint64_t index = 0;
     const auto write = [&](const std::string& key, const std::string& value) {
@@ -68,7 +64,7 @@ void test_short_kv_writes_apply(void**) {
         memcpy(command->TKvEntry::Data, (key + value).data(), key.size() + value.size());
         kv.Validate(command);
         kv.Write(kv.Prepare(command), ++index);
-        assert_int_equal(kv.LastAppliedIndex, index);
+        ASSERT_EQ(kv.LastAppliedIndex, index);
     };
     const auto read = [&](char key) {
         auto command = NewHoldedMessage<TReadKv>(sizeof(TReadKv) + 1);
@@ -78,17 +74,17 @@ void test_short_kv_writes_apply(void**) {
         return std::string(reply->Data, reply->Len - sizeof(TCommandResponse));
     };
     write("a", "b");
-    assert_true(read('a') == "b");
+    ASSERT_TRUE(read('a') == "b");
     write("a", "");
-    assert_true(read('a').empty());
+    ASSERT_TRUE(read('a').empty());
     write("", "");
 }
-void test_dummy_read_rejects_missing_index(void**) {
+TEST(AppPayloads, dummy_read_rejects_missing_index) {
     TDummyRsm rsm;
     auto command = NewHoldedMessage<TCommandRequest>();
     Reject([&] { rsm.Read(command, 0); });
 }
-void test_dummy_read_copies_only_log_data(void**) {
+TEST(AppPayloads, dummy_read_copies_only_log_data) {
     TDummyRsm rsm;
     auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 3);
     memcpy(entry->Data, "abc", 3);
@@ -97,14 +93,14 @@ void test_dummy_read_copies_only_log_data(void**) {
     int64_t index = 1;
     memcpy(request->Data, &index, sizeof(index));
     auto reply = rsm.Read(request, 1).Cast<TCommandResponse>();
-    assert_int_equal(reply->Len, sizeof(TCommandResponse) + 3);
-    assert_memory_equal(reply->Data, "abc", 3);
+    ASSERT_EQ(reply->Len, sizeof(TCommandResponse) + 3);
+    ASSERT_EQ(0, std::memcmp(reply->Data, "abc", 3));
 }
 struct TEndpoint : INode {
     void Send(TMessageHolder<TMessage>) override {}
     void Drain() override {}
 };
-void test_invalid_request_is_rejected_before_queue_or_forward(void**) {
+TEST(AppPayloads, invalid_request_is_rejected_before_queue_or_forward) {
     for (bool write : {false, true}) {
         auto state = std::make_shared<TState>();
         auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
@@ -118,18 +114,18 @@ void test_invalid_request_is_rejected_before_queue_or_forward(void**) {
         command->KeySize = UINT16_MAX;
         Reject([&] { processor.OnCommandRequest(command, endpoint); });
         endpoint.reset();
-        assert_true(weak.expired());
-        assert_int_equal(state->LastLogIndex, 0);
+        ASSERT_TRUE(weak.expired());
+        ASSERT_EQ(state->LastLogIndex, 0);
     }
 }
-void test_oversized_factory_argument_is_not_truncated(void**) {
+TEST(AppPayloads, oversized_factory_argument_is_not_truncated) {
     if (sizeof(size_t) <= sizeof(uint32_t)) return;
     bool rejected = false;
     try { NewHoldedMessage<TCommandResponse>(size_t(UINT32_MAX) + 1); }
     catch (const std::invalid_argument&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
-void test_read_application_error_does_not_stop_completion(void**) {
+TEST(AppPayloads, read_application_error_does_not_stop_completion) {
     struct TFailRead : TKv {
         TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest>, uint64_t) override {
             throw TMessageError("read output too large");
@@ -139,7 +135,7 @@ void test_read_application_error_does_not_stop_completion(void**) {
         std::vector<uint32_t> Cookies;
         void Send(TMessageHolder<TMessage> message) override {
             auto reply = message.Cast<TCommandResponse>();
-            assert_int_equal(reply->ErrorCode, 2);
+            ASSERT_EQ(reply->ErrorCode, 2);
             Cookies.push_back(reply->Cookie);
         }
         void Drain() override {}
@@ -157,14 +153,14 @@ void test_read_application_error_does_not_stop_completion(void**) {
         processor.ProcessCommitted();
         processor.ProcessWaiting();
     }
-    assert_int_equal(endpoint->Cookies.size(), 2);
-    assert_int_equal(endpoint->Cookies[0], 7);
-    assert_int_equal(endpoint->Cookies[1], 11);
-    assert_int_equal(raft->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(endpoint->Cookies.size(), 2);
+    ASSERT_EQ(endpoint->Cookies[0], 7);
+    ASSERT_EQ(endpoint->Cookies[1], 11);
+    ASSERT_EQ(raft->CurrentStateName(), EState::LEADER);
 }
 // A committed entry the application rejects without applying it is reported
 // for a retry; nothing is counted as applied.
-void test_invalid_committed_application_is_reported(void**) {
+TEST(AppPayloads, invalid_committed_application_is_reported) {
     auto state = std::make_shared<TState>();
     auto entry = NewHoldedMessage<TKvLogEntry>();
     entry->KeySize = UINT16_MAX;
@@ -176,13 +172,13 @@ void test_invalid_committed_application_is_reported(void**) {
     bool reported = false;
     try { processor.ProcessCommitted(); }
     catch (const TApplicationWriteError& error) { reported = error.Index == 1; }
-    assert_true(reported);
-    assert_int_equal(kv->LastAppliedIndex, 0);
+    ASSERT_TRUE(reported);
+    ASSERT_EQ(kv->LastAppliedIndex, 0);
 }
 #ifndef _WIN32
 // An application that throws after advancing LastAppliedIndex may have half
 // applied the entry; that still terminates the process.
-void test_half_applied_committed_application_is_fatal(void**) {
+TEST(AppPayloads, half_applied_committed_application_is_fatal) {
     struct THalfApplyingKv : TKv {
         TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry>, uint64_t index) override {
             LastAppliedIndex = index;
@@ -190,7 +186,7 @@ void test_half_applied_committed_application_is_fatal(void**) {
         }
     };
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         auto state = std::make_shared<TState>();
@@ -202,28 +198,9 @@ void test_half_applied_committed_application_is_fatal(void**) {
         _exit(75);
     }
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 73);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 73);
 }
 #endif
-}
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_kv_prepare_rejects_inconsistent_lengths),
-        cmocka_unit_test(test_kv_read_rejects_short_key),
-        cmocka_unit_test(test_kv_apply_rejects_before_state_mutation),
-        cmocka_unit_test(test_valid_kv_payload_roundtrip),
-        cmocka_unit_test(test_short_kv_writes_apply),
-        cmocka_unit_test(test_dummy_read_rejects_missing_index),
-        cmocka_unit_test(test_dummy_read_copies_only_log_data),
-        cmocka_unit_test(test_invalid_request_is_rejected_before_queue_or_forward),
-        cmocka_unit_test(test_oversized_factory_argument_is_not_truncated),
-        cmocka_unit_test(test_read_application_error_does_not_stop_completion),
-        cmocka_unit_test(test_invalid_committed_application_is_reported),
-#ifndef _WIN32
-        cmocka_unit_test(test_half_applied_committed_application_is_fatal),
-#endif
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

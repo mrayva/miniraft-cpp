@@ -27,17 +27,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <gtest/gtest.h>
+#include "failure_format.h"
 namespace {
 template<class F> void Reject(F action) {
     bool rejected = false;
     try { action(); } catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
 struct TEndpoint : INode, ISnapshotTransferResumeNode {
     std::function<void(TMessageHolder<TMessage>)> SendTo;
@@ -415,9 +411,9 @@ struct TRetainableLargeSourceSnapshotApplication : TLargeSourceSnapshotApplicati
 };
 // The frozen source reads exactly SaveSnapshot's bytes, in ranges that cross
 // entry boundaries, and keeps them after the map changes.
-void test_kv_frozen_snapshot_source_matches_encoding(void**) {
+TEST(Compaction, kv_frozen_snapshot_source_matches_encoding) {
     TStreamingKv kv;
-    assert_false(bool(kv.OpenSnapshotSource(0)));
+    ASSERT_FALSE(bool(kv.OpenSnapshotSource(0)));
     kv.EnableRetainedSnapshotSources();
     const std::string binaryKey("a\0", 2), binaryValue("\0v", 2);
     kv.Write(kv.Prepare(Command("z", "last")), 1);
@@ -425,33 +421,33 @@ void test_kv_frozen_snapshot_source_matches_encoding(void**) {
     kv.Write(kv.Prepare(Command("m", std::string(300, 'x'))), 3);
     const auto expected = kv.SaveSnapshot();
     const auto source = kv.OpenSnapshotSource(3);
-    assert_non_null(dynamic_cast<const ISnapshotSourceRetainable*>(source.get()));
+    ASSERT_TRUE(dynamic_cast<const ISnapshotSourceRetainable*>(source.get()));
     kv.Write(kv.Prepare(Command("m", "changed")), 4);
     kv.Write(kv.Prepare(Command("n", "new")), 5);
-    assert_int_equal(source->Size(), expected.size());
+    ASSERT_EQ(source->Size(), expected.size());
     for (size_t step : {1, 3, 7, 64, 1000}) {
         std::string read;
         for (uint64_t offset = 0; offset < source->Size();) {
             std::string part(step, '\0');
             const auto count = source->Read(offset, std::span<char>(part.data(), part.size()));
-            assert_true(count > 0);
+            ASSERT_TRUE(count > 0);
             read.append(part.data(), count);
             offset += count;
         }
-        assert_true(read == expected);
+        ASSERT_TRUE(read == expected);
     }
 }
-void test_kv_snapshot_precomputes_size_without_changing_encoding(void**) {
+TEST(Compaction, kv_snapshot_precomputes_size_without_changing_encoding) {
     TKv source;
     const std::string binaryKey("a\0", 2), binaryValue("\0v", 2);
     source.Write(source.Prepare(Command("z", "last")), 1);
     source.Write(source.Prepare(Command(binaryKey, binaryValue)), 2);
 
     const auto bytes = source.SaveSnapshot();
-    assert_int_equal(source.SnapshotSizeUpperBound().value(), bytes.size());
+    ASSERT_EQ(source.SnapshotSizeUpperBound().value(), bytes.size());
     TCollectingSnapshotSink streamed;
     source.WriteSnapshot(source.LastAppliedIndex, streamed);
-    assert_true(streamed.Data == bytes);
+    ASSERT_TRUE(streamed.Data == bytes);
     std::string expected = "MRKV0001";
     NSnapshotCodec::Put(expected, 2, 8);
     NSnapshotCodec::Put(expected, binaryKey.size(), 4);
@@ -462,14 +458,14 @@ void test_kv_snapshot_precomputes_size_without_changing_encoding(void**) {
     NSnapshotCodec::Put(expected, 4, 4);
     NSnapshotCodec::Append(expected, "z");
     NSnapshotCodec::Append(expected, "last");
-    assert_true(bytes == expected);
+    ASSERT_TRUE(bytes == expected);
 
     TKv restored;
     restored.LoadSnapshot(bytes, source.LastAppliedIndex);
-    assert_true(Read(restored, binaryKey) == binaryValue);
-    assert_true(Read(restored, "z") == "last");
+    ASSERT_TRUE(Read(restored, binaryKey) == binaryValue);
+    ASSERT_TRUE(Read(restored, "z") == "last");
 }
-void test_snapshot_capture_preflights_application_size_bound(void**) {
+TEST(Compaction, snapshot_capture_preflights_application_size_bound) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1;
@@ -482,11 +478,11 @@ void test_snapshot_capture_preflights_application_size_bound(void**) {
     TRequestProcessor processor(raft, application, {});
 
     Reject([&] { raft->Compact(); });
-    assert_int_equal(application->SaveCalls, 0);
-    assert_int_equal(state->SnapshotIndex, 0);
-    assert_int_equal(state->LastLogIndex, 1);
+    ASSERT_EQ(application->SaveCalls, 0);
+    ASSERT_EQ(state->SnapshotIndex, 0);
+    ASSERT_EQ(state->LastLogIndex, 1);
 }
-void test_snapshot_capture_respects_raft_image_limit(void**) {
+TEST(Compaction, snapshot_capture_respects_raft_image_limit) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1;
@@ -500,11 +496,11 @@ void test_snapshot_capture_respects_raft_image_limit(void**) {
     TRequestProcessor processor(raft, application, {});
 
     Reject([&] { raft->Compact(); });
-    assert_int_equal(application->SaveCalls, 0);
-    assert_int_equal(state->SnapshotIndex, 0);
-    assert_int_equal(state->LastLogIndex, 1);
+    ASSERT_EQ(application->SaveCalls, 0);
+    ASSERT_EQ(state->SnapshotIndex, 0);
+    ASSERT_EQ(state->LastLogIndex, 1);
 }
-void test_snapshot_capture_reserves_declared_bound_before_materializing(void**) {
+TEST(Compaction, snapshot_capture_reserves_declared_bound_before_materializing) {
     auto makeState = [] {
         auto state = std::make_shared<TState>();
         auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1;
@@ -523,9 +519,9 @@ void test_snapshot_capture_reserves_declared_bound_before_materializing(void**) 
     rejectedApp->LastAppliedIndex = 1;
     TRequestProcessor rejectedProcessor(rejectedRaft, rejectedApp, {});
     Reject([&] { rejectedRaft->Compact(); });
-    assert_int_equal(rejectedApp->SaveCalls, 0);
-    assert_int_equal(rejectedBudget->UsedBytes(), 0);
-    assert_int_equal(rejectedState->SnapshotIndex, 0);
+    ASSERT_EQ(rejectedApp->SaveCalls, 0);
+    ASSERT_EQ(rejectedBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedState->SnapshotIndex, 0);
 
     auto invalidState = makeState();
     auto invalidBudget = std::make_shared<TSnapshotInstallBudget>(80);
@@ -538,9 +534,9 @@ void test_snapshot_capture_reserves_declared_bound_before_materializing(void**) 
     invalidApp->LastAppliedIndex = 1;
     TRequestProcessor invalidProcessor(invalidRaft, invalidApp, {});
     Reject([&] { invalidRaft->Compact(); });
-    assert_int_equal(invalidApp->SaveCalls, 1);
-    assert_int_equal(invalidBudget->UsedBytes(), 0);
-    assert_int_equal(invalidState->SnapshotIndex, 0);
+    ASSERT_EQ(invalidApp->SaveCalls, 1);
+    ASSERT_EQ(invalidBudget->UsedBytes(), 0);
+    ASSERT_EQ(invalidState->SnapshotIndex, 0);
 
     auto state = makeState();
     auto budget = std::make_shared<TSnapshotInstallBudget>(80);
@@ -553,16 +549,16 @@ void test_snapshot_capture_reserves_declared_bound_before_materializing(void**) 
         app->LastAppliedIndex = 1;
         TRequestProcessor processor(raft, app, {});
         auto snapshot = raft->CompactShared();
-        assert_int_equal(app->SaveCalls, 1);
-        assert_int_equal(snapshot->DataSize(), 40);
+        ASSERT_EQ(app->SaveCalls, 1);
+        ASSERT_EQ(snapshot->DataSize(), 40);
         // The 80-byte declared bound is held before SaveSnapshot, then shrunk
         // atomically to the 40-byte retained image.
-        assert_int_equal(budget->UsedBytes(), 40);
+        ASSERT_EQ(budget->UsedBytes(), 40);
     }
     state.reset();
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
-void test_unbounded_legacy_snapshot_precharges_before_callback(void**) {
+TEST(Compaction, unbounded_legacy_snapshot_precharges_before_callback) {
     auto state = std::make_shared<TState>();
     auto entry = NewHoldedMessage<TLogEntry>();
     entry->Term = 1;
@@ -576,21 +572,21 @@ void test_unbounded_legacy_snapshot_precharges_before_callback(void**) {
     auto insufficientBudget = std::make_shared<TSnapshotInstallBudget>(1024);
     application->Budget = insufficientBudget;
     Reject([&] { CaptureSnapshot(*raft, *application, insufficientBudget); });
-    assert_int_equal(application->SaveCalls, 0);
-    assert_int_equal(insufficientBudget->UsedBytes(), 0);
+    ASSERT_EQ(application->SaveCalls, 0);
+    ASSERT_EQ(insufficientBudget->UsedBytes(), 0);
 
     auto budget = std::make_shared<TSnapshotInstallBudget>(TSnapshot::MaxBytes);
     application->Budget = budget;
     {
         auto snapshot = CaptureSnapshot(*raft, *application, budget);
-        assert_int_equal(application->SaveCalls, 1);
-        assert_true(application->BudgetBytesDuringSave > TSnapshot::MaxBytes - 1024);
-        assert_int_equal(snapshot.DataSize(), application->PayloadBytes);
-        assert_int_equal(budget->UsedBytes(), snapshot.HeapBytes());
+        ASSERT_EQ(application->SaveCalls, 1);
+        ASSERT_TRUE(application->BudgetBytesDuringSave > TSnapshot::MaxBytes - 1024);
+        ASSERT_EQ(snapshot.DataSize(), application->PayloadBytes);
+        ASSERT_EQ(budget->UsedBytes(), snapshot.HeapBytes());
     }
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
-void test_snapshot_capture_charges_retained_string_capacity(void**) {
+TEST(Compaction, snapshot_capture_charges_retained_string_capacity) {
     struct TOverallocatedSnapshotApplication : TBoundedSnapshotApplication {
         std::optional<uint64_t> SnapshotSizeUpperBound() const override { return PayloadBytes; }
         std::string SaveSnapshot() const override {
@@ -611,17 +607,17 @@ void test_snapshot_capture_charges_retained_string_capacity(void**) {
 
     auto tooSmallBudget = std::make_shared<TSnapshotInstallBudget>(512);
     Reject([&] { CaptureSnapshot(*raft, *application, tooSmallBudget); });
-    assert_int_equal(tooSmallBudget->UsedBytes(), 0);
+    ASSERT_EQ(tooSmallBudget->UsedBytes(), 0);
 
     auto budget = std::make_shared<TSnapshotInstallBudget>(1024);
     auto snapshot = CaptureSnapshot(*raft, *application, budget);
-    assert_int_equal(snapshot.DataSize(), 40);
-    assert_true(snapshot.HeapBytes() >= 1024);
-    assert_int_equal(budget->UsedBytes(), snapshot.HeapBytes());
+    ASSERT_EQ(snapshot.DataSize(), 40);
+    ASSERT_TRUE(snapshot.HeapBytes() >= 1024);
+    ASSERT_EQ(budget->UsedBytes(), snapshot.HeapBytes());
     snapshot.HeapReservation.reset();
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
-void test_example_kv_streaming_install_validates_before_atomic_publish(void**) {
+TEST(Compaction, example_kv_streaming_install_validates_before_atomic_publish) {
     TStreamingKv source;
     source.Write(source.Prepare(Command("alpha", "one")), 1);
     source.Write(source.Prepare(Command("bravo", "two")), 2);
@@ -635,26 +631,26 @@ void test_example_kv_streaming_install_validates_before_atomic_publish(void**) {
     snapshot.DataSource = sourceBytes;
 
     auto installation = PrepareApplicationSnapshotInstallation(target, snapshot);
-    assert_true(bool(installation));
-    assert_int_equal(sourceBytes->BytesRead, encoded.size());
-    assert_int_equal(target.LastAppliedIndex, 1);
-    assert_true(Read(target, "stale") == "keep");
-    assert_true(Read(target, "alpha").empty());
+    ASSERT_TRUE(bool(installation));
+    ASSERT_EQ(sourceBytes->BytesRead, encoded.size());
+    ASSERT_EQ(target.LastAppliedIndex, 1);
+    ASSERT_TRUE(Read(target, "stale") == "keep");
+    ASSERT_TRUE(Read(target, "alpha").empty());
 
     InstallApplicationSnapshot(target, snapshot, std::move(installation));
-    assert_int_equal(target.LastAppliedIndex, 2);
-    assert_true(Read(target, "alpha") == "one");
-    assert_true(Read(target, "bravo") == "two");
-    assert_true(Read(target, "stale").empty());
+    ASSERT_EQ(target.LastAppliedIndex, 2);
+    ASSERT_TRUE(Read(target, "alpha") == "one");
+    ASSERT_TRUE(Read(target, "bravo") == "two");
+    ASSERT_TRUE(Read(target, "stale").empty());
 
     TSnapshot malformed;
     malformed.Index = 2;
     malformed.DataSource = std::make_shared<TStringSnapshotDataSource>(encoded + "x", 5);
     Reject([&] { PrepareApplicationSnapshotInstallation(target, malformed); });
-    assert_int_equal(target.LastAppliedIndex, 2);
-    assert_true(Read(target, "alpha") == "one");
+    ASSERT_EQ(target.LastAppliedIndex, 2);
+    ASSERT_TRUE(Read(target, "alpha") == "one");
 }
-void test_incremental_snapshot_capture_charges_each_growth_before_writing(void**) {
+TEST(Compaction, incremental_snapshot_capture_charges_each_growth_before_writing) {
     auto makeState = [] {
         auto state = std::make_shared<TState>();
         auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1;
@@ -674,10 +670,10 @@ void test_incremental_snapshot_capture_charges_each_growth_before_writing(void**
     rejectedApp->LastAppliedIndex = 1;
     TRequestProcessor rejectedProcessor(rejectedRaft, rejectedApp, {});
     Reject([&] { rejectedRaft->Compact(); });
-    assert_int_equal(rejectedApp->WriteCalls, 1);
-    assert_int_equal(rejectedApp->SaveCalls, 0);
-    assert_int_equal(rejectedBudget->UsedBytes(), 0);
-    assert_int_equal(rejectedState->SnapshotIndex, 0);
+    ASSERT_EQ(rejectedApp->WriteCalls, 1);
+    ASSERT_EQ(rejectedApp->SaveCalls, 0);
+    ASSERT_EQ(rejectedBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedState->SnapshotIndex, 0);
 
     auto state = makeState();
     auto budget = std::make_shared<TSnapshotInstallBudget>(1024);
@@ -692,16 +688,16 @@ void test_incremental_snapshot_capture_charges_each_growth_before_writing(void**
         TRequestProcessor processor(raft, app, {});
         snapshot = raft->CompactShared();
     }
-    assert_int_equal(app->WriteCalls, 1);
-    assert_int_equal(app->SaveCalls, 0);
-    assert_true(snapshot->MaterializeData() == app->Payload);
-    assert_int_equal(budget->UsedBytes(), snapshot->HeapBytes());
-    assert_true(snapshot->HeapBytes() >= snapshot->DataSize());
+    ASSERT_EQ(app->WriteCalls, 1);
+    ASSERT_EQ(app->SaveCalls, 0);
+    ASSERT_TRUE(snapshot->MaterializeData() == app->Payload);
+    ASSERT_EQ(budget->UsedBytes(), snapshot->HeapBytes());
+    ASSERT_TRUE(snapshot->HeapBytes() >= snapshot->DataSize());
     snapshot.reset();
     state.reset();
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
-void test_snapshot_source_can_report_non_heap_payload_storage(void**) {
+TEST(Compaction, snapshot_source_can_report_non_heap_payload_storage) {
     auto state = std::make_shared<TState>();
     auto entry = NewHoldedMessage<TLogEntry>();
     entry->Term = 1;
@@ -719,15 +715,15 @@ void test_snapshot_source_can_report_non_heap_payload_storage(void**) {
     TRequestProcessor processor(raft, app, {});
 
     const auto snapshot = raft->CompactShared();
-    assert_int_equal(snapshot->DataSize(), 40);
-    assert_int_equal(snapshot->HeapBytes(), 0);
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(snapshot->DataSize(), 40);
+    ASSERT_EQ(snapshot->HeapBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
 #ifdef __linux__
-void test_incremental_snapshot_capture_uses_disk_staging_quota(void**) {
+TEST(Compaction, incremental_snapshot_capture_uses_disk_staging_quota) {
     char directoryTemplate[] = "/tmp/miniraft-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -760,32 +756,32 @@ void test_incremental_snapshot_capture_uses_disk_staging_quota(void**) {
             std::vector<uint32_t>{}, limits);
         TRequestProcessor processor(raft, app, {});
         auto snapshot = raft->CompactShared();
-        assert_true(snapshot->Data.empty());
-        assert_true(bool(snapshot->DataSource));
-        assert_int_equal(snapshot->DataSize(), app->Payload.size());
-        assert_int_equal(app->RangePreparations, 1);
+        ASSERT_TRUE(snapshot->Data.empty());
+        ASSERT_TRUE(bool(snapshot->DataSource));
+        ASSERT_EQ(snapshot->DataSize(), app->Payload.size());
+        ASSERT_EQ(app->RangePreparations, 1);
         std::array<char, 11> chunk{};
         for (size_t offset = 0; offset < app->Payload.size();) {
             const auto count = std::min(chunk.size(), app->Payload.size() - offset);
-            assert_int_equal(snapshot->ReadDataRange(offset, std::span<char>(chunk.data(), count)), count);
-            assert_true(memcmp(chunk.data(), app->Payload.data() + offset, count) == 0);
+            ASSERT_EQ(snapshot->ReadDataRange(offset, std::span<char>(chunk.data(), count)), count);
+            ASSERT_TRUE(memcmp(chunk.data(), app->Payload.data() + offset, count) == 0);
             offset += count;
         }
-        assert_true(DecodeSnapshot(EncodeSnapshot(*snapshot)) == *snapshot);
+        ASSERT_TRUE(DecodeSnapshot(EncodeSnapshot(*snapshot)) == *snapshot);
         // The capture file checksums what it writes, so encoding need not
         // read it back; the value matches a checksum of the payload itself.
         const auto* known = dynamic_cast<const ISnapshotDataChecksum*>(snapshot->DataSource.get());
-        assert_non_null(known);
+        ASSERT_TRUE(known);
         TSnapshot copy = *snapshot;
         copy.DataSource.reset();
         copy.Data = app->Payload;
-        assert_int_equal(known->PayloadChecksum(), SnapshotPayloadChecksum(copy));
-        assert_int_equal(SnapshotPayloadChecksum(*snapshot), SnapshotPayloadChecksum(copy));
-        assert_int_equal(heapBudget->UsedBytes(), 0);
-        assert_int_equal(stagingBudget->UsedBytes(), app->Payload.size());
+        ASSERT_EQ(known->PayloadChecksum(), SnapshotPayloadChecksum(copy));
+        ASSERT_EQ(SnapshotPayloadChecksum(*snapshot), SnapshotPayloadChecksum(copy));
+        ASSERT_EQ(heapBudget->UsedBytes(), 0);
+        ASSERT_EQ(stagingBudget->UsedBytes(), app->Payload.size());
     }
     state.reset();
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 
     auto rejectedState = makeState();
     auto rejectedHeapBudget = std::make_shared<TSnapshotInstallBudget>(1);
@@ -801,14 +797,14 @@ void test_incremental_snapshot_capture_uses_disk_staging_quota(void**) {
         TRequestProcessor processor(raft, rejectedApp, {});
         Reject([&] { raft->Compact(); });
     }
-    assert_int_equal(rejectedState->SnapshotIndex, 0);
-    assert_int_equal(rejectedHeapBudget->UsedBytes(), 0);
-    assert_int_equal(rejectedStagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedState->SnapshotIndex, 0);
+    ASSERT_EQ(rejectedHeapBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedStagingBudget->UsedBytes(), 0);
 }
-void test_disk_staged_capture_becomes_durable_snapshot_across_restart(void**) {
+TEST(Compaction, disk_staged_capture_becomes_durable_snapshot_across_restart) {
     char directoryTemplate[] = "/tmp/miniraft-durable-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -842,33 +838,33 @@ void test_disk_staged_capture_becomes_durable_snapshot_across_restart(void**) {
             std::vector<uint32_t>{}, limits);
         TRequestProcessor processor(raft, app, {});
         captured = raft->CompactShared();
-        assert_true(bool(captured->DataSource));
-        assert_true(captured->Data.empty());
-        assert_int_equal(captured->DataSize(), app->Payload.size());
-        assert_int_equal(stagingBudget->UsedBytes(), app->Payload.size());
-        assert_int_equal(state->SnapshotIndex, 1);
+        ASSERT_TRUE(bool(captured->DataSource));
+        ASSERT_TRUE(captured->Data.empty());
+        ASSERT_EQ(captured->DataSize(), app->Payload.size());
+        ASSERT_EQ(stagingBudget->UsedBytes(), app->Payload.size());
+        ASSERT_EQ(state->SnapshotIndex, 1);
     }
     state.reset();
-    assert_int_equal(stagingBudget->UsedBytes(), app->Payload.size());
+    ASSERT_EQ(stagingBudget->UsedBytes(), app->Payload.size());
 
     {
         TDurableState recovered(name, 1);
         const auto snapshot = recovered.GetSnapshot();
-        assert_non_null(snapshot.get());
-        assert_int_equal(snapshot->Index, 1);
-        assert_int_equal(snapshot->DataSize(), app->Payload.size());
-        assert_true(snapshot->MaterializeData() == app->Payload);
-        assert_int_equal(recovered.CommitIndex, 1);
+        ASSERT_TRUE(snapshot.get());
+        ASSERT_EQ(snapshot->Index, 1);
+        ASSERT_EQ(snapshot->DataSize(), app->Payload.size());
+        ASSERT_TRUE(snapshot->MaterializeData() == app->Payload);
+        ASSERT_EQ(recovered.CommitIndex, 1);
     }
 
     captured.reset();
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 }
-void test_durable_application_snapshot_generation_is_published_before_raft_and_restored(void**) {
+TEST(Compaction, durable_application_snapshot_generation_is_published_before_raft_and_restored) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-application-generation-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -897,7 +893,7 @@ void test_durable_application_snapshot_generation_is_published_before_raft_and_r
     }
     const auto orphanedId = std::string("generation-1");
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         try {
             auto application = std::make_shared<TGenerationAwareSnapshotApplication>(catalog);
@@ -918,17 +914,17 @@ void test_durable_application_snapshot_generation_is_published_before_raft_and_r
         _exit(80);
     }
     int childStatus = 0;
-    assert_int_equal(waitpid(child, &childStatus, 0), child);
-    assert_true(WIFEXITED(childStatus));
-    assert_int_equal(WEXITSTATUS(childStatus), 77);
-    assert_true(std::filesystem::exists(catalog->Directory / orphanedId));
+    ASSERT_EQ(waitpid(child, &childStatus, 0), child);
+    ASSERT_TRUE(WIFEXITED(childStatus));
+    ASSERT_EQ(WEXITSTATUS(childStatus), 77);
+    ASSERT_TRUE(std::filesystem::exists(catalog->Directory / orphanedId));
     {
         TDurableState recovered(name, 1);
-        assert_int_equal(recovered.SnapshotIndex, 0);
-        assert_int_equal(recovered.CommitIndex, 2);
-        assert_int_equal(recovered.LastLogIndex, 2);
-        assert_true(std::string(recovered.Get(2)->Data, 6) == "suffix");
-        assert_true(!recovered.GetApplicationSnapshotGenerationReference());
+        ASSERT_EQ(recovered.SnapshotIndex, 0);
+        ASSERT_EQ(recovered.CommitIndex, 2);
+        ASSERT_EQ(recovered.LastLogIndex, 2);
+        ASSERT_TRUE(std::string(recovered.Get(2)->Data, 6) == "suffix");
+        ASSERT_TRUE(!recovered.GetApplicationSnapshotGenerationReference());
     }
 
     // The generation was durable but unreferenced when the process crashed.
@@ -943,7 +939,7 @@ void test_durable_application_snapshot_generation_is_published_before_raft_and_r
         auto state = std::make_shared<TDurableState>(name, 1, [catalog](TDurableState::EStage stage) {
             if (catalog->LastPreparedId.empty()) return;
             if (stage == TDurableState::EStage::TempCreated) {
-                assert_true(catalog->Images.count(catalog->LastPreparedId) == 1);
+                ASSERT_TRUE(catalog->Images.count(catalog->LastPreparedId) == 1);
                 catalog->Events.push_back("raft-manifest-start");
             } else if (stage == TDurableState::EStage::DirectorySynced) {
                 catalog->RaftManifestSynced = true;
@@ -954,37 +950,37 @@ void test_durable_application_snapshot_generation_is_published_before_raft_and_r
         TRequestProcessor processor(raft, application, {});
         snapshot = raft->CompactShared();
         const auto storedReference = state->GetApplicationSnapshotGenerationReference();
-        assert_true(storedReference.has_value());
+        ASSERT_TRUE(storedReference.has_value());
         reference = *storedReference;
-        assert_int_equal(reference.SnapshotIndex, snapshot->Index);
-        assert_int_equal(snapshot->Index, 1);
-        assert_true(reference.Id != orphanedId);
-        assert_true(catalog->ActiveId == reference.Id);
-        assert_true(catalog->RaftManifestSynced);
-        assert_int_equal(application->LastAppliedIndex, snapshot->Index);
+        ASSERT_EQ(reference.SnapshotIndex, snapshot->Index);
+        ASSERT_EQ(snapshot->Index, 1);
+        ASSERT_TRUE(reference.Id != orphanedId);
+        ASSERT_TRUE(catalog->ActiveId == reference.Id);
+        ASSERT_TRUE(catalog->RaftManifestSynced);
+        ASSERT_EQ(application->LastAppliedIndex, snapshot->Index);
     }
 
     const auto publish = std::find(catalog->Events.begin(), catalog->Events.end(), "publish");
     const auto manifest = std::find(catalog->Events.begin(), catalog->Events.end(), "raft-manifest-synced");
     const auto activate = std::find(catalog->Events.begin(), catalog->Events.end(), "activate");
-    assert_true(publish < manifest);
-    assert_true(manifest < activate);
+    ASSERT_TRUE(publish < manifest);
+    ASSERT_TRUE(manifest < activate);
 
     {
         auto recovered = std::make_shared<TDurableState>(name, 1);
         const auto recoveredReference = recovered->GetApplicationSnapshotGenerationReference();
-        assert_true(recoveredReference.has_value());
-        assert_true(*recoveredReference == reference);
-        assert_int_equal(recovered->SnapshotIndex, reference.SnapshotIndex);
-        assert_int_equal(recovered->CommitIndex, 2);
-        assert_int_equal(recovered->LastLogIndex, 2);
-        assert_true(std::string(recovered->Get(2)->Data, 6) == "suffix");
+        ASSERT_TRUE(recoveredReference.has_value());
+        ASSERT_TRUE(*recoveredReference == reference);
+        ASSERT_EQ(recovered->SnapshotIndex, reference.SnapshotIndex);
+        ASSERT_EQ(recovered->CommitIndex, 2);
+        ASSERT_EQ(recovered->LastLogIndex, 2);
+        ASSERT_TRUE(std::string(recovered->Get(2)->Data, 6) == "suffix");
         auto restoredApplication = std::make_shared<TGenerationAwareSnapshotApplication>(catalog);
         auto raft = std::make_shared<TRaft>(recovered, 1, TNodeDict{});
         TRequestProcessor processor(raft, restoredApplication, {});
-        assert_int_equal(restoredApplication->LastAppliedIndex, reference.SnapshotIndex);
-        assert_true(catalog->ActiveId == reference.Id);
-        assert_true(catalog->Images.at(reference.Id) == snapshot->MaterializeData());
+        ASSERT_EQ(restoredApplication->LastAppliedIndex, reference.SnapshotIndex);
+        ASSERT_TRUE(catalog->ActiveId == reference.Id);
+        ASSERT_TRUE(catalog->Images.at(reference.Id) == snapshot->MaterializeData());
     }
 
     // A crash after the Raft directory sync but before Activate must recover
@@ -993,7 +989,7 @@ void test_durable_application_snapshot_generation_is_published_before_raft_and_r
     catalog->LastPreparedId.clear();
     catalog->RaftManifestSynced = false;
     const auto activationCrash = fork();
-    assert_true(activationCrash >= 0);
+    ASSERT_TRUE(activationCrash >= 0);
     if (activationCrash == 0) {
         try {
             auto nextApplication = std::make_shared<TGenerationAwareSnapshotApplication>(catalog);
@@ -1014,30 +1010,30 @@ void test_durable_application_snapshot_generation_is_published_before_raft_and_r
         _exit(90);
     }
     childStatus = 0;
-    assert_int_equal(waitpid(activationCrash, &childStatus, 0), activationCrash);
-    assert_true(WIFEXITED(childStatus));
-    assert_int_equal(WEXITSTATUS(childStatus), 87);
+    ASSERT_EQ(waitpid(activationCrash, &childStatus, 0), activationCrash);
+    ASSERT_TRUE(WIFEXITED(childStatus));
+    ASSERT_EQ(WEXITSTATUS(childStatus), 87);
     {
         auto recovered = std::make_shared<TDurableState>(name, 1);
         const auto recoveredReference = recovered->GetApplicationSnapshotGenerationReference();
-        assert_true(recoveredReference.has_value());
-        assert_int_equal(recoveredReference->SnapshotIndex, 2);
-        assert_int_equal(recovered->SnapshotIndex, 2);
-        assert_int_equal(recovered->CommitIndex, 2);
+        ASSERT_TRUE(recoveredReference.has_value());
+        ASSERT_EQ(recoveredReference->SnapshotIndex, 2);
+        ASSERT_EQ(recovered->SnapshotIndex, 2);
+        ASSERT_EQ(recovered->CommitIndex, 2);
         auto restoredApplication = std::make_shared<TGenerationAwareSnapshotApplication>(catalog);
         auto raft = std::make_shared<TRaft>(recovered, 1, TNodeDict{});
         TRequestProcessor processor(raft, restoredApplication, {});
-        assert_int_equal(restoredApplication->LastAppliedIndex, 2);
-        assert_true(catalog->ActiveId == recoveredReference->Id);
-        assert_true(catalog->Images.at(recoveredReference->Id) == std::string(40, 'w'));
+        ASSERT_EQ(restoredApplication->LastAppliedIndex, 2);
+        ASSERT_TRUE(catalog->ActiveId == recoveredReference->Id);
+        ASSERT_TRUE(catalog->Images.at(recoveredReference->Id) == std::string(40, 'w'));
     }
 #endif
 }
-void test_versioned_disk_application_snapshot_generation_roundtrips(void**) {
+TEST(Compaction, versioned_disk_application_snapshot_generation_roundtrips) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-disk-application-generation-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1070,29 +1066,29 @@ void test_versioned_disk_application_snapshot_generation_roundtrips(void**) {
         TRequestProcessor processor(raft, application, {});
         const auto snapshot = raft->CompactShared();
         const auto storedReference = state->GetApplicationSnapshotGenerationReference();
-        assert_true(storedReference.has_value());
+        ASSERT_TRUE(storedReference.has_value());
         reference = *storedReference;
-        assert_int_equal(reference.SnapshotIndex, snapshot->Index);
-        assert_int_equal(state->SnapshotIndex, snapshot->Index);
+        ASSERT_EQ(reference.SnapshotIndex, snapshot->Index);
+        ASSERT_EQ(state->SnapshotIndex, snapshot->Index);
     }
     {
         auto recovered = std::make_shared<TDiskState>(name, 1);
         const auto recoveredReference = recovered->GetApplicationSnapshotGenerationReference();
-        assert_true(recoveredReference.has_value());
-        assert_true(*recoveredReference == reference);
+        ASSERT_TRUE(recoveredReference.has_value());
+        ASSERT_TRUE(*recoveredReference == reference);
         auto restoredApplication = std::make_shared<TGenerationAwareSnapshotApplication>(catalog);
         auto raft = std::make_shared<TRaft>(recovered, 1, TNodeDict{});
         TRequestProcessor processor(raft, restoredApplication, {});
-        assert_int_equal(restoredApplication->LastAppliedIndex, reference.SnapshotIndex);
-        assert_true(catalog->ActiveId == reference.Id);
+        ASSERT_EQ(restoredApplication->LastAppliedIndex, reference.SnapshotIndex);
+        ASSERT_TRUE(catalog->ActiveId == reference.Id);
     }
 #endif
 }
-void test_remote_snapshot_install_publishes_and_activates_local_generation(void**) {
+TEST(Compaction, remote_snapshot_install_publishes_and_activates_local_generation) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-remote-application-generation-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1140,38 +1136,38 @@ void test_remote_snapshot_install_publishes_and_activates_local_generation(void*
         memcpy(request->Data, encoded.data(), encoded.size());
         raft->Process(ITimeSource::Time{}, request);
 
-        assert_int_equal(state->SnapshotIndex, image.Index);
+        ASSERT_EQ(state->SnapshotIndex, image.Index);
         const auto storedReference = state->GetApplicationSnapshotGenerationReference();
-        assert_true(storedReference.has_value());
+        ASSERT_TRUE(storedReference.has_value());
         reference = *storedReference;
-        assert_int_equal(reference.SnapshotIndex, image.Index);
-        assert_true(catalog->ActiveId == reference.Id);
-        assert_true(catalog->RaftManifestSynced);
-        assert_int_equal(application->LastAppliedIndex, image.Index);
-        assert_int_equal(replies.size(), 1);
+        ASSERT_EQ(reference.SnapshotIndex, image.Index);
+        ASSERT_TRUE(catalog->ActiveId == reference.Id);
+        ASSERT_TRUE(catalog->RaftManifestSynced);
+        ASSERT_EQ(application->LastAppliedIndex, image.Index);
+        ASSERT_EQ(replies.size(), 1);
         const auto response = replies.back().Cast<TInstallSnapshotResponse>();
-        assert_true(response->Success && response->Installed);
-        assert_int_equal(response->NextOffset, encoded.size());
+        ASSERT_TRUE(response->Success && response->Installed);
+        ASSERT_EQ(response->NextOffset, encoded.size());
     }
     {
         auto recovered = std::make_shared<TDurableState>(name, 2);
         const auto recoveredReference = recovered->GetApplicationSnapshotGenerationReference();
-        assert_true(recoveredReference.has_value());
-        assert_true(*recoveredReference == reference);
+        ASSERT_TRUE(recoveredReference.has_value());
+        ASSERT_TRUE(*recoveredReference == reference);
         auto application = std::make_shared<TGenerationAwareSnapshotApplication>(catalog);
         auto raft = std::make_shared<TRaft>(recovered, 2, peers);
         TRequestProcessor processor(raft, application, peers);
-        assert_int_equal(application->LastAppliedIndex, reference.SnapshotIndex);
-        assert_true(catalog->ActiveId == reference.Id);
-        assert_true(catalog->Images.at(reference.Id) == std::string(40, 'r'));
+        ASSERT_EQ(application->LastAppliedIndex, reference.SnapshotIndex);
+        ASSERT_TRUE(catalog->ActiveId == reference.Id);
+        ASSERT_TRUE(catalog->Images.at(reference.Id) == std::string(40, 'r'));
     }
 #endif
 }
-void test_durable_application_generation_replaces_snapshot_sidecar_payload(void**) {
+TEST(Compaction, durable_application_generation_replaces_snapshot_sidecar_payload) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-durable-generation-source-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1182,7 +1178,7 @@ void test_durable_application_generation_replaces_snapshot_sidecar_payload(void*
 
     const auto root = std::filesystem::path(createdDirectory);
     const auto applicationDirectory = root / "application";
-    assert_true(std::filesystem::create_directory(applicationDirectory));
+    ASSERT_TRUE(std::filesystem::create_directory(applicationDirectory));
     const auto name = (root / "raft").string();
     auto resolver = [applicationDirectory](const TApplicationSnapshotGenerationReference& reference)
             -> std::shared_ptr<const TSnapshotDataSource> {
@@ -1220,16 +1216,16 @@ void test_durable_application_generation_replaces_snapshot_sidecar_payload(void*
         TRequestProcessor processor(raft, application, {});
         const auto snapshot = raft->CompactShared();
         const auto storedReference = state->GetApplicationSnapshotGenerationReference();
-        assert_true(storedReference.has_value());
+        ASSERT_TRUE(storedReference.has_value());
         reference = *storedReference;
-        assert_int_equal(reference.DataBytes, PayloadBytes);
-        assert_int_equal(snapshot->DataSize(), PayloadBytes);
+        ASSERT_EQ(reference.DataBytes, PayloadBytes);
+        ASSERT_EQ(snapshot->DataSize(), PayloadBytes);
         expectedWireImage = EncodeSnapshot(*snapshot);
         const auto sidecar = std::filesystem::path(name + ".durable.1.snapshot." +
             std::to_string(snapshot->Index) + "." + std::to_string(snapshot->Term));
         sidecarBytes = std::filesystem::file_size(sidecar);
-        assert_true(sidecarBytes < reference.DataBytes);
-        assert_true(catalog->ActiveId == reference.Id);
+        ASSERT_TRUE(sidecarBytes < reference.DataBytes);
+        ASSERT_TRUE(catalog->ActiveId == reference.Id);
     }
 
     // A generation-backed metadata-only sidecar must fail closed when opened
@@ -1242,27 +1238,27 @@ void test_durable_application_generation_replaces_snapshot_sidecar_payload(void*
         auto recovered = std::make_shared<TDurableState>(name, 1,
             TDurableState::THook{}, resolver);
         const auto snapshot = recovered->GetSnapshot();
-        assert_non_null(snapshot.get());
-        assert_int_equal(snapshot->DataSize(), reference.DataBytes);
-        assert_true(EncodeSnapshot(*snapshot) == expectedWireImage);
+        ASSERT_TRUE(snapshot.get());
+        ASSERT_EQ(snapshot->DataSize(), reference.DataBytes);
+        ASSERT_TRUE(EncodeSnapshot(*snapshot) == expectedWireImage);
         const auto sidecar = std::filesystem::path(name + ".durable.1.snapshot." +
             std::to_string(snapshot->Index) + "." + std::to_string(snapshot->Term));
-        assert_int_equal(std::filesystem::file_size(sidecar), sidecarBytes);
+        ASSERT_EQ(std::filesystem::file_size(sidecar), sidecarBytes);
 
         auto application = std::make_shared<TGenerationAwareSnapshotApplication>(recoveredCatalog);
         auto raft = std::make_shared<TRaft>(recovered, 1, TNodeDict{});
         TRequestProcessor processor(raft, application, {});
-        assert_int_equal(application->LastAppliedIndex, reference.SnapshotIndex);
-        assert_true(recoveredCatalog->ActiveId == reference.Id);
-        assert_true(recoveredCatalog->Images.at(reference.Id) == std::string(PayloadBytes, 'g'));
+        ASSERT_EQ(application->LastAppliedIndex, reference.SnapshotIndex);
+        ASSERT_TRUE(recoveredCatalog->ActiveId == reference.Id);
+        ASSERT_TRUE(recoveredCatalog->Images.at(reference.Id) == std::string(PayloadBytes, 'g'));
     }
 #endif
 }
-void test_versioned_disk_application_generation_replaces_snapshot_payload(void**) {
+TEST(Compaction, versioned_disk_application_generation_replaces_snapshot_payload) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-split-generation-source-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1273,7 +1269,7 @@ void test_versioned_disk_application_generation_replaces_snapshot_payload(void**
 
     const auto root = std::filesystem::path(createdDirectory);
     const auto applicationDirectory = root / "application";
-    assert_true(std::filesystem::create_directory(applicationDirectory));
+    ASSERT_TRUE(std::filesystem::create_directory(applicationDirectory));
     const auto name = (root / "raft").string();
     auto resolver = [applicationDirectory](const TApplicationSnapshotGenerationReference& reference)
             -> std::shared_ptr<const TSnapshotDataSource> {
@@ -1311,15 +1307,15 @@ void test_versioned_disk_application_generation_replaces_snapshot_payload(void**
         TRequestProcessor processor(raft, application, {});
         const auto snapshot = raft->CompactShared();
         const auto storedReference = state->GetApplicationSnapshotGenerationReference();
-        assert_true(storedReference.has_value());
+        ASSERT_TRUE(storedReference.has_value());
         reference = *storedReference;
-        assert_int_equal(reference.DataBytes, PayloadBytes);
-        assert_int_equal(snapshot->DataSize(), PayloadBytes);
+        ASSERT_EQ(reference.DataBytes, PayloadBytes);
+        ASSERT_EQ(snapshot->DataSize(), PayloadBytes);
         expectedWireImage = EncodeSnapshot(*snapshot);
         const auto sidecar = std::filesystem::path(name + ".state.1.snapshot.g1");
         sidecarBytes = std::filesystem::file_size(sidecar);
-        assert_true(sidecarBytes < reference.DataBytes);
-        assert_true(catalog->ActiveId == reference.Id);
+        ASSERT_TRUE(sidecarBytes < reference.DataBytes);
+        ASSERT_TRUE(catalog->ActiveId == reference.Id);
     }
 
     Reject([&] { TDiskState missingResolver(name, 1); });
@@ -1335,17 +1331,17 @@ void test_versioned_disk_application_generation_replaces_snapshot_payload(void**
         auto recovered = std::make_shared<TDiskState>(name, 1,
             TDiskState::TCommitHook{}, true, resolver);
         const auto snapshot = recovered->GetSnapshot();
-        assert_non_null(snapshot.get());
-        assert_int_equal(snapshot->DataSize(), reference.DataBytes);
-        assert_true(EncodeSnapshot(*snapshot) == expectedWireImage);
-        assert_int_equal(std::filesystem::file_size(name + ".state.1.snapshot.g1"), sidecarBytes);
+        ASSERT_TRUE(snapshot.get());
+        ASSERT_EQ(snapshot->DataSize(), reference.DataBytes);
+        ASSERT_TRUE(EncodeSnapshot(*snapshot) == expectedWireImage);
+        ASSERT_EQ(std::filesystem::file_size(name + ".state.1.snapshot.g1"), sidecarBytes);
 
         auto application = std::make_shared<TGenerationAwareSnapshotApplication>(recoveredCatalog);
         auto raft = std::make_shared<TRaft>(recovered, 1, TNodeDict{});
         TRequestProcessor processor(raft, application, {});
-        assert_int_equal(application->LastAppliedIndex, reference.SnapshotIndex);
-        assert_true(recoveredCatalog->ActiveId == reference.Id);
-        assert_true(recoveredCatalog->Images.at(reference.Id) == std::string(PayloadBytes, 'd'));
+        ASSERT_EQ(application->LastAppliedIndex, reference.SnapshotIndex);
+        ASSERT_TRUE(recoveredCatalog->ActiveId == reference.Id);
+        ASSERT_TRUE(recoveredCatalog->Images.at(reference.Id) == std::string(PayloadBytes, 'd'));
     }
 #endif
 }
@@ -1356,7 +1352,7 @@ void ExerciseGenerationMigration(size_t PayloadBytes) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-generation-migration-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1367,7 +1363,7 @@ void ExerciseGenerationMigration(size_t PayloadBytes) {
 
     const auto root = std::filesystem::path(createdDirectory);
     const auto applicationDirectory = root / "application";
-    assert_true(std::filesystem::create_directory(applicationDirectory));
+    ASSERT_TRUE(std::filesystem::create_directory(applicationDirectory));
     const auto legacy = (root / "legacy").string();
     const auto durable = (root / "durable").string();
     auto resolver = [applicationDirectory](const TApplicationSnapshotGenerationReference& reference)
@@ -1407,14 +1403,14 @@ void ExerciseGenerationMigration(size_t PayloadBytes) {
         expectedWireImage = EncodeSnapshot(*snapshot);
     }
 
-    assert_int_equal(reference.DataBytes, PayloadBytes);
+    ASSERT_EQ(reference.DataBytes, PayloadBytes);
     if (PayloadBytes) {
         // The payload cannot be read, so neither checking nor migrating succeeds.
         Reject([&] { CheckLegacyDiskStateMigration(legacy, 1, {1}, 1); });
         Reject([&] { MigrateLegacyDiskState(legacy, durable, 1, {1}, 1); });
-        assert_false(std::filesystem::exists(durable + ".durable.1"));
+        ASSERT_FALSE(std::filesystem::exists(durable + ".durable.1"));
         const auto info = CheckLegacyDiskStateMigration(legacy, 1, {1}, 1, resolver);
-        assert_int_equal(info.SnapshotIndex, reference.SnapshotIndex);
+        ASSERT_EQ(info.SnapshotIndex, reference.SnapshotIndex);
         MigrateLegacyDiskState(legacy, durable, 1, {1}, 1, resolver);
         Reject([&] { TDurableState missingResolver(durable, 1); });
     } else {
@@ -1422,18 +1418,18 @@ void ExerciseGenerationMigration(size_t PayloadBytes) {
     }
     {
         TDurableState recovered(durable, 1, {}, resolver);
-        assert_true(recovered.GetApplicationSnapshotGenerationReference() == reference);
+        ASSERT_TRUE(recovered.GetApplicationSnapshotGenerationReference() == reference);
         const auto snapshot = recovered.GetSnapshot();
-        assert_non_null(snapshot.get());
-        assert_int_equal(snapshot->DataSize(), PayloadBytes);
-        assert_true(EncodeSnapshot(*snapshot) == expectedWireImage);
+        ASSERT_TRUE(snapshot.get());
+        ASSERT_EQ(snapshot->DataSize(), PayloadBytes);
+        ASSERT_TRUE(EncodeSnapshot(*snapshot) == expectedWireImage);
         // Only metadata was written; the payload stays in the application generation.
         uint64_t snapshotFileBytes = 0;
         for (const auto& file : std::filesystem::directory_iterator(root))
             if (file.path().filename().string().starts_with("durable.durable.1.snapshot"))
                 snapshotFileBytes += file.file_size();
-        assert_true(snapshotFileBytes > 0);
-        if (PayloadBytes) assert_true(snapshotFileBytes < reference.DataBytes);
+        ASSERT_TRUE(snapshotFileBytes > 0);
+        if (PayloadBytes) ASSERT_TRUE(snapshotFileBytes < reference.DataBytes);
     }
 
     auto recoveredCatalog = std::make_shared<TApplicationGenerationCatalog>();
@@ -1442,21 +1438,21 @@ void ExerciseGenerationMigration(size_t PayloadBytes) {
     auto application = std::make_shared<TGenerationAwareSnapshotApplication>(recoveredCatalog);
     auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
     TRequestProcessor processor(raft, application, {});
-    assert_int_equal(application->LastAppliedIndex, reference.SnapshotIndex);
-    assert_true(recoveredCatalog->ActiveId == reference.Id);
+    ASSERT_EQ(application->LastAppliedIndex, reference.SnapshotIndex);
+    ASSERT_TRUE(recoveredCatalog->ActiveId == reference.Id);
 #endif
 }
-void test_legacy_migration_keeps_application_snapshot_generation(void**) {
+TEST(Compaction, legacy_migration_keeps_application_snapshot_generation) {
     ExerciseGenerationMigration(1024 * 1024);
 }
-void test_legacy_migration_keeps_empty_application_snapshot_generation(void**) {
+TEST(Compaction, legacy_migration_keeps_empty_application_snapshot_generation) {
     ExerciseGenerationMigration(0);
 }
-void test_split_application_snapshot_generation_crash_boundaries(void**) {
+TEST(Compaction, split_application_snapshot_generation_crash_boundaries) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-split-generation-crash-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1475,9 +1471,9 @@ void test_split_application_snapshot_generation_crash_boundaries(void**) {
     constexpr size_t PayloadBytes = 128 * 1024;
     for (size_t attempt = 0; attempt < stages.size(); ++attempt) {
         const auto root = std::filesystem::path(createdDirectory) / std::to_string(attempt);
-        assert_true(std::filesystem::create_directory(root));
+        ASSERT_TRUE(std::filesystem::create_directory(root));
         const auto applicationDirectory = root / "application";
-        assert_true(std::filesystem::create_directory(applicationDirectory));
+        ASSERT_TRUE(std::filesystem::create_directory(applicationDirectory));
         const auto name = (root / "raft").string();
         auto resolver = [applicationDirectory](const TApplicationSnapshotGenerationReference& reference)
                 -> std::shared_ptr<const TSnapshotDataSource> {
@@ -1499,7 +1495,7 @@ void test_split_application_snapshot_generation_crash_boundaries(void**) {
         }
 
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 auto catalog = std::make_shared<TApplicationGenerationCatalog>();
@@ -1527,47 +1523,47 @@ void test_split_application_snapshot_generation_crash_boundaries(void**) {
         }
 
         int childStatus = 0;
-        assert_int_equal(waitpid(child, &childStatus, 0), child);
-        assert_true(WIFEXITED(childStatus));
-        assert_int_equal(WEXITSTATUS(childStatus), 91);
+        ASSERT_EQ(waitpid(child, &childStatus, 0), child);
+        ASSERT_TRUE(WIFEXITED(childStatus));
+        ASSERT_EQ(WEXITSTATUS(childStatus), 91);
 
         const bool metadataSelected = stages[attempt] == TDiskState::ECommitStage::MetadataRenamed ||
             stages[attempt] == TDiskState::ECommitStage::DirectorySynced;
         if (!metadataSelected) {
             TDiskState recovered(name, 1);
-            assert_int_equal(recovered.SnapshotIndex, 0);
-            assert_int_equal(recovered.CommitIndex, 1);
-            assert_int_equal(recovered.LastLogIndex, 1);
-            assert_true(!recovered.GetApplicationSnapshotGenerationReference());
+            ASSERT_EQ(recovered.SnapshotIndex, 0);
+            ASSERT_EQ(recovered.CommitIndex, 1);
+            ASSERT_EQ(recovered.LastLogIndex, 1);
+            ASSERT_TRUE(!recovered.GetApplicationSnapshotGenerationReference());
             continue;
         }
 
         auto recovered = std::make_shared<TDiskState>(name, 1,
             TDiskState::TCommitHook{}, true, resolver);
-        assert_int_equal(recovered->SnapshotIndex, 1);
-        assert_int_equal(recovered->CommitIndex, 1);
-        assert_int_equal(recovered->LastLogIndex, 1);
+        ASSERT_EQ(recovered->SnapshotIndex, 1);
+        ASSERT_EQ(recovered->CommitIndex, 1);
+        ASSERT_EQ(recovered->LastLogIndex, 1);
         const auto reference = recovered->GetApplicationSnapshotGenerationReference();
-        assert_true(reference.has_value());
-        assert_int_equal(reference->DataBytes, PayloadBytes);
-        assert_int_equal(recovered->GetSnapshot()->DataSize(), PayloadBytes);
+        ASSERT_TRUE(reference.has_value());
+        ASSERT_EQ(reference->DataBytes, PayloadBytes);
+        ASSERT_EQ(recovered->GetSnapshot()->DataSize(), PayloadBytes);
 
         auto catalog = std::make_shared<TApplicationGenerationCatalog>();
         catalog->Directory = applicationDirectory;
         auto raft = std::make_shared<TRaft>(recovered, 1, TNodeDict{});
         auto application = std::make_shared<TGenerationAwareSnapshotApplication>(catalog);
         TRequestProcessor processor(raft, application, {});
-        assert_int_equal(application->LastAppliedIndex, reference->SnapshotIndex);
-        assert_true(catalog->ActiveId == reference->Id);
-        assert_true(catalog->Images.at(reference->Id) == std::string(PayloadBytes, 'c'));
+        ASSERT_EQ(application->LastAppliedIndex, reference->SnapshotIndex);
+        ASSERT_TRUE(catalog->ActiveId == reference->Id);
+        ASSERT_TRUE(catalog->Images.at(reference->Id) == std::string(PayloadBytes, 'c'));
     }
 #endif
 }
-void test_remote_application_snapshot_generation_crash_boundaries(void**) {
+TEST(Compaction, remote_application_snapshot_generation_crash_boundaries) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-remote-generation-crash-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1612,15 +1608,15 @@ void test_remote_application_snapshot_generation_crash_boundaries(void**) {
 
     const auto beforeRaft = root / "before-raft";
     const auto beforeApplication = root / "before-raft-application";
-    assert_true(std::filesystem::create_directory(beforeRaft));
-    assert_true(std::filesystem::create_directory(beforeApplication));
+    ASSERT_TRUE(std::filesystem::create_directory(beforeRaft));
+    ASSERT_TRUE(std::filesystem::create_directory(beforeApplication));
     const auto beforeName = (beforeRaft / "raft").string();
     auto beforeCatalog = std::make_shared<TApplicationGenerationCatalog>();
     beforeCatalog->Directory = beforeApplication;
     makeStore(beforeName).reset();
 
     const auto beforeCrash = fork();
-    assert_true(beforeCrash >= 0);
+    ASSERT_TRUE(beforeCrash >= 0);
     if (beforeCrash == 0) {
         try {
             auto state = std::make_shared<TDurableState>(beforeName, 2,
@@ -1637,29 +1633,29 @@ void test_remote_application_snapshot_generation_crash_boundaries(void**) {
         _exit(94);
     }
     int childStatus = 0;
-    assert_int_equal(waitpid(beforeCrash, &childStatus, 0), beforeCrash);
-    assert_true(WIFEXITED(childStatus));
-    assert_int_equal(WEXITSTATUS(childStatus), 91);
-    assert_true(std::filesystem::exists(beforeApplication / "generation-1"));
+    ASSERT_EQ(waitpid(beforeCrash, &childStatus, 0), beforeCrash);
+    ASSERT_TRUE(WIFEXITED(childStatus));
+    ASSERT_EQ(WEXITSTATUS(childStatus), 91);
+    ASSERT_TRUE(std::filesystem::exists(beforeApplication / "generation-1"));
     {
         TDurableState recovered(beforeName, 2);
-        assert_int_equal(recovered.SnapshotIndex, 0);
-        assert_int_equal(recovered.CommitIndex, 0);
-        assert_int_equal(recovered.LastLogIndex, 0);
-        assert_true(!recovered.GetApplicationSnapshotGenerationReference());
+        ASSERT_EQ(recovered.SnapshotIndex, 0);
+        ASSERT_EQ(recovered.CommitIndex, 0);
+        ASSERT_EQ(recovered.LastLogIndex, 0);
+        ASSERT_TRUE(!recovered.GetApplicationSnapshotGenerationReference());
     }
 
     const auto afterRaft = root / "after-raft";
     const auto afterApplication = root / "after-raft-application";
-    assert_true(std::filesystem::create_directory(afterRaft));
-    assert_true(std::filesystem::create_directory(afterApplication));
+    ASSERT_TRUE(std::filesystem::create_directory(afterRaft));
+    ASSERT_TRUE(std::filesystem::create_directory(afterApplication));
     const auto afterName = (afterRaft / "raft").string();
     auto afterCatalog = std::make_shared<TApplicationGenerationCatalog>();
     afterCatalog->Directory = afterApplication;
     makeStore(afterName).reset();
 
     const auto activationCrash = fork();
-    assert_true(activationCrash >= 0);
+    ASSERT_TRUE(activationCrash >= 0);
     if (activationCrash == 0) {
         try {
             auto state = std::make_shared<TDurableState>(afterName, 2,
@@ -1677,33 +1673,33 @@ void test_remote_application_snapshot_generation_crash_boundaries(void**) {
         _exit(98);
     }
     childStatus = 0;
-    assert_int_equal(waitpid(activationCrash, &childStatus, 0), activationCrash);
-    assert_true(WIFEXITED(childStatus));
-    assert_int_equal(WEXITSTATUS(childStatus), 95);
+    ASSERT_EQ(waitpid(activationCrash, &childStatus, 0), activationCrash);
+    ASSERT_TRUE(WIFEXITED(childStatus));
+    ASSERT_EQ(WEXITSTATUS(childStatus), 95);
     {
         auto recovered = std::make_shared<TDurableState>(afterName, 2);
-        assert_int_equal(recovered->SnapshotIndex, 1);
-        assert_int_equal(recovered->CommitIndex, 1);
+        ASSERT_EQ(recovered->SnapshotIndex, 1);
+        ASSERT_EQ(recovered->CommitIndex, 1);
         const auto reference = recovered->GetApplicationSnapshotGenerationReference();
-        assert_true(reference.has_value());
-        assert_int_equal(reference->SnapshotIndex, 1);
-        assert_true(std::filesystem::exists(afterApplication / reference->Id));
+        ASSERT_TRUE(reference.has_value());
+        ASSERT_EQ(reference->SnapshotIndex, 1);
+        ASSERT_TRUE(std::filesystem::exists(afterApplication / reference->Id));
 
         auto application = std::make_shared<TGenerationAwareSnapshotApplication>(afterCatalog);
         auto peer = std::make_shared<TEndpoint>([](auto) {});
         TNodeDict peers{{1, peer}, {3, peer}};
         auto raft = std::make_shared<TRaft>(recovered, 2, peers);
         TRequestProcessor processor(raft, application, peers);
-        assert_int_equal(application->LastAppliedIndex, reference->SnapshotIndex);
-        assert_true(afterCatalog->ActiveId == reference->Id);
-        assert_true(afterCatalog->Images.at(reference->Id) == std::string(40, 'r'));
+        ASSERT_EQ(application->LastAppliedIndex, reference->SnapshotIndex);
+        ASSERT_TRUE(afterCatalog->ActiveId == reference->Id);
+        ASSERT_TRUE(afterCatalog->Images.at(reference->Id) == std::string(40, 'r'));
     }
 #endif
 }
-void test_range_snapshot_source_uses_disk_staging_quota(void**) {
+TEST(Compaction, range_snapshot_source_uses_disk_staging_quota) {
     char directoryTemplate[] = "/tmp/miniraft-range-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1738,15 +1734,15 @@ void test_range_snapshot_source_uses_disk_staging_quota(void**) {
             std::vector<uint32_t>{}, limits);
         TRequestProcessor processor(raft, app, {});
         snapshot = raft->CompactShared();
-        assert_true(snapshot->Data.empty());
-        assert_true(bool(snapshot->DataSource));
-        assert_true(snapshot->MaterializeData() == std::string(40, 's'));
-        assert_int_equal(heapBudget->UsedBytes(), 0);
-        assert_int_equal(stagingBudget->UsedBytes(), 40);
+        ASSERT_TRUE(snapshot->Data.empty());
+        ASSERT_TRUE(bool(snapshot->DataSource));
+        ASSERT_TRUE(snapshot->MaterializeData() == std::string(40, 's'));
+        ASSERT_EQ(heapBudget->UsedBytes(), 0);
+        ASSERT_EQ(stagingBudget->UsedBytes(), 40);
     }
     snapshot.reset();
     state.reset();
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 
     auto rejectedState = makeState();
     auto rejectedHeapBudget = std::make_shared<TSnapshotInstallBudget>(1);
@@ -1762,14 +1758,14 @@ void test_range_snapshot_source_uses_disk_staging_quota(void**) {
         TRequestProcessor processor(raft, rejectedApp, {});
         Reject([&] { raft->Compact(); });
     }
-    assert_int_equal(rejectedState->SnapshotIndex, 0);
-    assert_int_equal(rejectedHeapBudget->UsedBytes(), 0);
-    assert_int_equal(rejectedStagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedState->SnapshotIndex, 0);
+    ASSERT_EQ(rejectedHeapBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedStagingBudget->UsedBytes(), 0);
 }
-void test_unmetered_range_source_is_retained_without_staging(void**) {
+TEST(Compaction, unmetered_range_source_is_retained_without_staging) {
     char directoryTemplate[] = "/tmp/miniraft-unmetered-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1799,23 +1795,23 @@ void test_unmetered_range_source_is_retained_without_staging(void**) {
         std::vector<uint32_t>{}, limits);
     TRequestProcessor processor(raft, app, {});
     const auto snapshot = raft->CompactShared();
-    assert_true(snapshot->Data.empty());
-    assert_true(bool(snapshot->DataSource));
-    assert_int_equal(snapshot->HeapBytes(), 0);
-    assert_true(snapshot->MaterializeData() == std::string(40, 's'));
-    assert_int_equal(heapBudget->UsedBytes(), 0);
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
-    assert_true(std::filesystem::is_empty(createdDirectory));
+    ASSERT_TRUE(snapshot->Data.empty());
+    ASSERT_TRUE(bool(snapshot->DataSource));
+    ASSERT_EQ(snapshot->HeapBytes(), 0);
+    ASSERT_TRUE(snapshot->MaterializeData() == std::string(40, 's'));
+    ASSERT_EQ(heapBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
+    ASSERT_TRUE(std::filesystem::is_empty(createdDirectory));
 }
 // A retainable source that the heap budget covers stays in memory, charged to
 // that budget, and writes no staging file. Async compaction then writes its
 // payload file off the Raft worker; at the switch the snapshot reads from that
 // file and the memory charge goes. Over budget, capture stages as before.
-void test_retainable_source_under_budget_skips_staging(void**) {
+TEST(Compaction, retainable_source_under_budget_skips_staging) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-retained-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1857,37 +1853,37 @@ void test_retainable_source_under_budget_skips_staging(void**) {
         std::shared_ptr<const TSnapshotDataSource> heldSource;
         {
             const auto snapshot = raft->CompactShared();
-            assert_true(bool(snapshot->DataSource));
+            ASSERT_TRUE(bool(snapshot->DataSource));
             heldSource = snapshot->DataSource;
         }
         const auto* held = dynamic_cast<const ISnapshotDataHeldCapture*>(heldSource.get());
-        assert_non_null(held);
+        ASSERT_TRUE(held);
         // Compaction left the checksum to the payload writer.
-        assert_false(held->KnownPayloadChecksum().has_value());
-        assert_true(std::filesystem::is_empty(directory / "staging"));
-        assert_int_equal(stagingBudget->UsedBytes(), 0);
-        assert_int_equal(heapBudget->UsedBytes(), 40);
-        assert_true(state->HasPendingCompaction());
+        ASSERT_FALSE(held->KnownPayloadChecksum().has_value());
+        ASSERT_TRUE(std::filesystem::is_empty(directory / "staging"));
+        ASSERT_EQ(stagingBudget->UsedBytes(), 0);
+        ASSERT_EQ(heapBudget->UsedBytes(), 40);
+        ASSERT_TRUE(state->HasPendingCompaction());
 
-        assert_true(state->ExecutePendingCompactionFiles());
+        ASSERT_TRUE(state->ExecutePendingCompactionFiles());
         TSnapshot expected;
         expected.Data = std::string(40, 's');
-        assert_true(held->KnownPayloadChecksum() == SnapshotPayloadChecksum(expected));
+        ASSERT_TRUE(held->KnownPayloadChecksum() == SnapshotPayloadChecksum(expected));
         heldSource.reset();
         state->Append(NewHoldedMessage<TLogEntry>());
         while (state->ExecuteQueuedPublication()) { }
-        assert_false(state->HasPendingCompaction());
+        ASSERT_FALSE(state->HasPendingCompaction());
         const auto switched = state->GetSnapshot();
-        assert_null(dynamic_cast<const ISnapshotDataHeldCapture*>(switched->DataSource.get()));
-        assert_non_null(dynamic_cast<const ISnapshotDataFile*>(switched->DataSource.get()));
-        assert_true(switched->MaterializeData() == std::string(40, 's'));
-        assert_int_equal(heapBudget->UsedBytes(), 0);
+        ASSERT_FALSE(dynamic_cast<const ISnapshotDataHeldCapture*>(switched->DataSource.get()));
+        ASSERT_TRUE(dynamic_cast<const ISnapshotDataFile*>(switched->DataSource.get()));
+        ASSERT_TRUE(switched->MaterializeData() == std::string(40, 's'));
+        ASSERT_EQ(heapBudget->UsedBytes(), 0);
     }
     // Recovery reads the payload file the writer thread wrote.
     state.reset();
     TDurableState recovered((directory / "raft" / "state").string(), 1);
-    assert_int_equal(recovered.SnapshotIndex, 1);
-    assert_true(recovered.GetSnapshot()->MaterializeData() == std::string(40, 's'));
+    ASSERT_EQ(recovered.SnapshotIndex, 1);
+    ASSERT_TRUE(recovered.GetSnapshot()->MaterializeData() == std::string(40, 's'));
 
     // A heap budget that cannot hold the image: the capture is staged.
     auto stagedState = std::make_shared<TState>();
@@ -1906,16 +1902,16 @@ void test_retainable_source_under_budget_skips_staging(void**) {
         std::vector<uint32_t>{}, limits);
     TRequestProcessor processor(raft, stagedApp, {});
     const auto staged = raft->CompactShared();
-    assert_null(dynamic_cast<const ISnapshotDataHeldCapture*>(staged->DataSource.get()));
-    assert_true(staged->MaterializeData() == std::string(40, 's'));
-    assert_int_equal(smallHeapBudget->UsedBytes(), 0);
-    assert_int_equal(largeStagingBudget->UsedBytes(), 40);
+    ASSERT_FALSE(dynamic_cast<const ISnapshotDataHeldCapture*>(staged->DataSource.get()));
+    ASSERT_TRUE(staged->MaterializeData() == std::string(40, 's'));
+    ASSERT_EQ(smallHeapBudget->UsedBytes(), 0);
+    ASSERT_EQ(largeStagingBudget->UsedBytes(), 40);
 #endif
 }
-void test_legacy_bounded_snapshot_uses_disk_staging_quota(void**) {
+TEST(Compaction, legacy_bounded_snapshot_uses_disk_staging_quota) {
     char directoryTemplate[] = "/tmp/miniraft-legacy-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1949,17 +1945,17 @@ void test_legacy_bounded_snapshot_uses_disk_staging_quota(void**) {
             std::vector<uint32_t>{}, limits);
         TRequestProcessor processor(raft, app, {});
         snapshot = raft->CompactShared();
-        assert_int_equal(app->SaveCalls, 1);
-        assert_true(snapshot->Data.empty());
-        assert_true(bool(snapshot->DataSource));
-        assert_true(snapshot->MaterializeData() == std::string(40, 's'));
-        assert_int_equal(heapBudget->UsedBytes(), 0);
-        assert_int_equal(stagingBudget->UsedBytes(), 40);
+        ASSERT_EQ(app->SaveCalls, 1);
+        ASSERT_TRUE(snapshot->Data.empty());
+        ASSERT_TRUE(bool(snapshot->DataSource));
+        ASSERT_TRUE(snapshot->MaterializeData() == std::string(40, 's'));
+        ASSERT_EQ(heapBudget->UsedBytes(), 0);
+        ASSERT_EQ(stagingBudget->UsedBytes(), 40);
     }
     state.reset();
     snapshot.reset();
-    assert_int_equal(heapBudget->UsedBytes(), 0);
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(heapBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 
     auto rejectedState = makeState();
     auto rejectedHeapBudget = std::make_shared<TSnapshotInstallBudget>(80);
@@ -1974,15 +1970,15 @@ void test_legacy_bounded_snapshot_uses_disk_staging_quota(void**) {
         TRequestProcessor processor(raft, rejectedApp, {});
         Reject([&] { raft->Compact(); });
     }
-    assert_int_equal(rejectedApp->SaveCalls, 1);
-    assert_int_equal(rejectedState->SnapshotIndex, 0);
-    assert_int_equal(rejectedHeapBudget->UsedBytes(), 0);
-    assert_int_equal(rejectedStagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedApp->SaveCalls, 1);
+    ASSERT_EQ(rejectedState->SnapshotIndex, 0);
+    ASSERT_EQ(rejectedHeapBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedStagingBudget->UsedBytes(), 0);
 }
-void test_legacy_unbounded_snapshot_uses_disk_staging_quota(void**) {
+TEST(Compaction, legacy_unbounded_snapshot_uses_disk_staging_quota) {
     char directoryTemplate[] = "/tmp/miniraft-legacy-unbounded-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -2016,17 +2012,17 @@ void test_legacy_unbounded_snapshot_uses_disk_staging_quota(void**) {
             std::vector<uint32_t>{}, limits);
         TRequestProcessor processor(raft, app, {});
         snapshot = raft->CompactShared();
-        assert_int_equal(app->SaveCalls, 1);
-        assert_true(snapshot->Data.empty());
-        assert_true(bool(snapshot->DataSource));
-        assert_true(snapshot->MaterializeData() == std::string(40, 's'));
-        assert_int_equal(heapBudget->UsedBytes(), 0);
-        assert_int_equal(stagingBudget->UsedBytes(), 40);
+        ASSERT_EQ(app->SaveCalls, 1);
+        ASSERT_TRUE(snapshot->Data.empty());
+        ASSERT_TRUE(bool(snapshot->DataSource));
+        ASSERT_TRUE(snapshot->MaterializeData() == std::string(40, 's'));
+        ASSERT_EQ(heapBudget->UsedBytes(), 0);
+        ASSERT_EQ(stagingBudget->UsedBytes(), 40);
     }
     state.reset();
     snapshot.reset();
-    assert_int_equal(heapBudget->UsedBytes(), 0);
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(heapBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 
     auto rejectedState = makeState();
     auto rejectedHeapBudget = std::make_shared<TSnapshotInstallBudget>(TSnapshot::MaxBytes);
@@ -2041,13 +2037,13 @@ void test_legacy_unbounded_snapshot_uses_disk_staging_quota(void**) {
         TRequestProcessor processor(raft, rejectedApp, {});
         Reject([&] { raft->Compact(); });
     }
-    assert_int_equal(rejectedApp->SaveCalls, 1);
-    assert_int_equal(rejectedState->SnapshotIndex, 0);
-    assert_int_equal(rejectedHeapBudget->UsedBytes(), 0);
-    assert_int_equal(rejectedStagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedApp->SaveCalls, 1);
+    ASSERT_EQ(rejectedState->SnapshotIndex, 0);
+    ASSERT_EQ(rejectedHeapBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedStagingBudget->UsedBytes(), 0);
 }
 #endif
-void test_recovered_snapshot_retains_heap_budget_lease(void**) {
+TEST(Compaction, recovered_snapshot_retains_heap_budget_lease) {
     auto state = std::make_shared<TState>();
     const TSnapshot image{1, 1, {1}, std::string(40, 's')};
     state->InstallSnapshot(image);
@@ -2056,22 +2052,22 @@ void test_recovered_snapshot_retains_heap_budget_lease(void**) {
     TRaft::TLogLimits limits;
     limits.SnapshotInstallBudget = tooSmallBudget;
     Reject([&] { TRaft raft(state, 1, TNodeDict{}, {}, limits); });
-    assert_int_equal(tooSmallBudget->UsedBytes(), 0);
-    assert_false(bool(state->GetSnapshot()->HeapReservation));
+    ASSERT_EQ(tooSmallBudget->UsedBytes(), 0);
+    ASSERT_FALSE(bool(state->GetSnapshot()->HeapReservation));
 
     auto budget = std::make_shared<TSnapshotInstallBudget>(40);
     limits.SnapshotInstallBudget = budget;
     {
         TRaft raft(state, 1, TNodeDict{}, {}, limits);
-        assert_int_equal(budget->UsedBytes(), image.DataSize());
-        assert_true(*state->GetSnapshot() == image);
+        ASSERT_EQ(budget->UsedBytes(), image.DataSize());
+        ASSERT_TRUE(*state->GetSnapshot() == image);
     }
     // The storage snapshot outlives the Raft object and keeps its lease.
-    assert_int_equal(budget->UsedBytes(), image.DataSize());
+    ASSERT_EQ(budget->UsedBytes(), image.DataSize());
     state.reset();
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
-void test_recovered_source_snapshot_is_charged_to_heap_budget(void**) {
+TEST(Compaction, recovered_source_snapshot_is_charged_to_heap_budget) {
     auto state = std::make_shared<TState>();
     TSnapshot image{1, 1, {1}, {}};
     image.DataSource = std::make_shared<TStringSnapshotDataSource>(std::string(40, 's'));
@@ -2081,21 +2077,21 @@ void test_recovered_source_snapshot_is_charged_to_heap_budget(void**) {
     TRaft::TLogLimits limits;
     limits.SnapshotInstallBudget = tooSmallBudget;
     Reject([&] { TRaft raft(state, 1, TNodeDict{}, {}, limits); });
-    assert_int_equal(tooSmallBudget->UsedBytes(), 0);
-    assert_false(bool(state->GetSnapshot()->HeapReservation));
+    ASSERT_EQ(tooSmallBudget->UsedBytes(), 0);
+    ASSERT_FALSE(bool(state->GetSnapshot()->HeapReservation));
 
     auto budget = std::make_shared<TSnapshotInstallBudget>(40);
     limits.SnapshotInstallBudget = budget;
     {
         TRaft raft(state, 1, TNodeDict{}, {}, limits);
-        assert_int_equal(budget->UsedBytes(), 40);
-        assert_true(*state->GetSnapshot() == image);
+        ASSERT_EQ(budget->UsedBytes(), 40);
+        ASSERT_TRUE(*state->GetSnapshot() == image);
     }
-    assert_int_equal(budget->UsedBytes(), 40);
+    ASSERT_EQ(budget->UsedBytes(), 40);
     state.reset();
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
-void test_snapshot_materialization_reserves_temporary_heap_bytes(void**) {
+TEST(Compaction, snapshot_materialization_reserves_temporary_heap_bytes) {
     TSnapshot snapshot{1, 1, {1}, {}};
     snapshot.DataSource = std::make_shared<TStringSnapshotDataSource>(std::string(40, 's'));
     auto tooSmallBudget = std::make_shared<TSnapshotInstallBudget>(79);
@@ -2104,9 +2100,9 @@ void test_snapshot_materialization_reserves_temporary_heap_bytes(void**) {
     TBoundedSnapshotApplication rejected;
     Reject([&] { PrepareApplicationSnapshotInstallation(rejected, snapshot); });
     Reject([&] { InstallApplicationSnapshot(rejected, snapshot, {}); });
-    assert_int_equal(tooSmallBudget->UsedBytes(), 40);
+    ASSERT_EQ(tooSmallBudget->UsedBytes(), 40);
     snapshot.HeapReservation.reset();
-    assert_int_equal(tooSmallBudget->UsedBytes(), 0);
+    ASSERT_EQ(tooSmallBudget->UsedBytes(), 0);
 
     auto budget = std::make_shared<TSnapshotInstallBudget>(80);
     snapshot.HeapReservation = budget->TryReserve(40);
@@ -2114,18 +2110,18 @@ void test_snapshot_materialization_reserves_temporary_heap_bytes(void**) {
     THeapBudgetObservingSnapshotApplication accepted;
     accepted.Budget = budget;
     auto installation = PrepareApplicationSnapshotInstallation(accepted, snapshot);
-    assert_true(bool(installation));
-    assert_int_equal(accepted.ValidationHeapBytes, 80);
-    assert_int_equal(budget->UsedBytes(), 80);
-    assert_false(bool(budget->TryReserve(1)));
+    ASSERT_TRUE(bool(installation));
+    ASSERT_EQ(accepted.ValidationHeapBytes, 80);
+    ASSERT_EQ(budget->UsedBytes(), 80);
+    ASSERT_FALSE(bool(budget->TryReserve(1)));
     InstallApplicationSnapshot(accepted, snapshot, std::move(installation));
-    assert_int_equal(accepted.LoadHeapBytes, 80);
-    assert_int_equal(accepted.LastAppliedIndex, snapshot.Index);
-    assert_int_equal(budget->UsedBytes(), 40);
+    ASSERT_EQ(accepted.LoadHeapBytes, 80);
+    ASSERT_EQ(accepted.LastAppliedIndex, snapshot.Index);
+    ASSERT_EQ(budget->UsedBytes(), 40);
     snapshot.HeapReservation.reset();
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
-void test_recovered_file_snapshot_budgets_fallback_materialization(void**) {
+TEST(Compaction, recovered_file_snapshot_budgets_fallback_materialization) {
     auto state = std::make_shared<TState>();
     TSnapshot image{1, 1, {1}, {}};
     image.DataSource = std::make_shared<TUnchargedStringSnapshotDataSource>(std::string(40, 's'));
@@ -2138,8 +2134,8 @@ void test_recovered_file_snapshot_budgets_fallback_materialization(void**) {
     TBoundedSnapshotApplication rejected;
     const auto rejectedImage = state->GetSnapshot();
     Reject([&] { RestoreSnapshot(*rejectedImage, rejectedRaft, rejected); });
-    assert_int_equal(rejected.LastAppliedIndex, 0);
-    assert_int_equal(tooSmallBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejected.LastAppliedIndex, 0);
+    ASSERT_EQ(tooSmallBudget->UsedBytes(), 0);
 
     auto budget = std::make_shared<TSnapshotInstallBudget>(40);
     limits.SnapshotInstallBudget = budget;
@@ -2147,8 +2143,8 @@ void test_recovered_file_snapshot_budgets_fallback_materialization(void**) {
     TBoundedSnapshotApplication accepted;
     const auto recoveredImage = state->GetSnapshot();
     RestoreSnapshot(*recoveredImage, raft, accepted);
-    assert_int_equal(accepted.LastAppliedIndex, 1);
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(accepted.LastAppliedIndex, 1);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
 struct TCluster {
     ITimeSource::Time Now{};
@@ -2209,7 +2205,7 @@ struct TCluster {
     void Drain(bool duplicate = false) {
         size_t budget = 10000;
         while (!Packets.empty()) {
-            assert_true(budget-- > 0);
+            ASSERT_TRUE(budget-- > 0);
             auto message = Packets.front(); Packets.pop_front();
             auto header = message.Cast<TMessageEx>();
             if (!Isolated.contains(header->Src) && !Isolated.contains(header->Dst)) Deliver(message, duplicate);
@@ -2220,7 +2216,7 @@ struct TCluster {
         Nodes[id - 1]->ProcessTimeout(Now); Drain();
         Nodes[id - 1]->ProcessTimeout(Now); Drain();
         Nodes[id - 1]->ProcessTimeout(Now); Drain();
-        assert_int_equal(Nodes[id - 1]->CurrentStateName(), EState::LEADER);
+        ASSERT_EQ(Nodes[id - 1]->CurrentStateName(), EState::LEADER);
     }
     void Pump(uint32_t leader, int rounds = 40, bool duplicate = false) {
         for (int i = 0; i < rounds; ++i) {
@@ -2234,12 +2230,12 @@ struct TCluster {
     }
     void Prepare() {
         Elect(1); Pump(1);
-        assert_true(Nodes[0]->GetVolatileState()->PeerCapabilities.at(2).InstallSnapshot);
-        assert_true(Nodes[0]->GetVolatileState()->PeerCapabilities.at(3).InstallSnapshot);
+        ASSERT_TRUE(Nodes[0]->GetVolatileState()->PeerCapabilities.at(2).InstallSnapshot);
+        ASSERT_TRUE(Nodes[0]->GetVolatileState()->PeerCapabilities.at(3).InstallSnapshot);
         Isolated = {3};
         for (const std::string key : {"a", "b", "c"}) Write(1, key, std::string(60000, key[0]));
         Nodes[0]->Compact(); Nodes[1]->Compact();
-        assert_true(Nodes[0]->GetState()->SnapshotIndex > 1);
+        ASSERT_TRUE(Nodes[0]->GetState()->SnapshotIndex > 1);
         Packets.clear(); Isolated.clear();
     }
     TMessageHolder<TMessage> Take(uint32_t src, uint32_t dst, EMessageType type) {
@@ -2249,7 +2245,7 @@ struct TCluster {
                 auto message = *it; Packets.erase(it); return message;
             }
         }
-        fail_msg("Missing packet %u -> %u type %u", src, dst, uint32_t(type)); return {};
+        ADD_FAILURE() << FormatFailure("Missing packet %u -> %u type %u", src, dst, uint32_t(type)); return {};
     }
     bool Has(uint32_t src, uint32_t dst, EMessageType type) {
         return std::any_of(Packets.begin(), Packets.end(), [&](auto message) {
@@ -2277,7 +2273,7 @@ struct TCluster {
         Packets.clear();
     }
 };
-void test_shared_compaction_reuses_storage_snapshot_image(void**) {
+TEST(Compaction, shared_compaction_reuses_storage_snapshot_image) {
     TCluster cluster;
     cluster.Elect(1);
     cluster.Pump(1);
@@ -2287,63 +2283,63 @@ void test_shared_compaction_reuses_storage_snapshot_image(void**) {
     const auto usedBefore = budget->UsedBytes();
     const auto snapshot = cluster.Nodes[0]->CompactShared();
     const auto stored = cluster.Nodes[0]->GetState()->GetSnapshot();
-    assert_true(snapshot == stored);
-    assert_int_equal(budget->UsedBytes(), usedBefore + snapshot->HeapBytes());
-    assert_int_equal(snapshot->Index, cluster.Apps[0]->LastAppliedIndex);
-    assert_true(Read(*cluster.Apps[0], "key") == "value");
+    ASSERT_TRUE(snapshot == stored);
+    ASSERT_EQ(budget->UsedBytes(), usedBefore + snapshot->HeapBytes());
+    ASSERT_EQ(snapshot->Index, cluster.Apps[0]->LastAppliedIndex);
+    ASSERT_TRUE(Read(*cluster.Apps[0], "key") == "value");
 }
-void test_zero_index_follower_compaction_waits_for_capability_barrier(void**) {
+TEST(Compaction, zero_index_follower_compaction_waits_for_capability_barrier) {
     TCluster cluster;
     cluster.Elect(1);
     cluster.Pump(1);
 
     auto* followerState = const_cast<TVolatileState*>(cluster.Nodes[1]->GetVolatileState());
     auto readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
-    assert_false(readiness.IsLeader);
-    assert_int_equal(readiness.ConfigurationIndex, 0);
-    assert_true(readiness.RequiresLeaderAcknowledgementBarrier);
-    assert_true(readiness.HasLeaderAcknowledgementBarrier);
-    assert_true(readiness.Ready());
-    assert_int_equal(followerState->CompactionSafeConfigurationTerm,
+    ASSERT_FALSE(readiness.IsLeader);
+    ASSERT_EQ(readiness.ConfigurationIndex, 0);
+    ASSERT_TRUE(readiness.RequiresLeaderAcknowledgementBarrier);
+    ASSERT_TRUE(readiness.HasLeaderAcknowledgementBarrier);
+    ASSERT_TRUE(readiness.Ready());
+    ASSERT_EQ(followerState->CompactionSafeConfigurationTerm,
         cluster.Nodes[1]->GetState()->CurrentTerm);
 
     const auto certificateTerm = followerState->CompactionSafeConfigurationTerm;
     ++cluster.Nodes[1]->GetState()->CurrentTerm;
     readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
-    assert_false(readiness.HasLeaderAcknowledgementBarrier);
-    assert_false(readiness.Ready());
+    ASSERT_FALSE(readiness.HasLeaderAcknowledgementBarrier);
+    ASSERT_FALSE(readiness.Ready());
     Reject([&] { cluster.Nodes[1]->Compact(); });
     cluster.Nodes[1]->GetState()->CurrentTerm = certificateTerm;
 
     followerState->HasCompactionSafeInitialConfigurationBarrier = false;
     readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
-    assert_false(readiness.HasLeaderAcknowledgementBarrier);
-    assert_false(readiness.Ready());
+    ASSERT_FALSE(readiness.HasLeaderAcknowledgementBarrier);
+    ASSERT_FALSE(readiness.Ready());
     Reject([&] { cluster.Nodes[1]->Compact(); });
 
     followerState->HasCompactionSafeInitialConfigurationBarrier = true;
-    assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
-    assert_true(cluster.Nodes[1]->Compact().Index > 0);
+    ASSERT_TRUE(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(cluster.Nodes[1]->Compact().Index > 0);
 }
-void test_restarted_follower_reacquires_compaction_certificate_without_new_term(void**) {
+TEST(Compaction, restarted_follower_reacquires_compaction_certificate_without_new_term) {
     TCluster cluster;
     cluster.Elect(1);
     cluster.Pump(1);
 
     auto readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
-    assert_true(readiness.IsActiveVoter);
-    assert_true(readiness.HasLeaderAcknowledgementBarrier);
-    assert_true(readiness.Ready());
+    ASSERT_TRUE(readiness.IsActiveVoter);
+    ASSERT_TRUE(readiness.HasLeaderAcknowledgementBarrier);
+    ASSERT_TRUE(readiness.Ready());
     const auto term = cluster.Nodes[0]->GetState()->CurrentTerm;
 
     // Restart drops volatile Raft certificates while retaining durable term,
     // vote, commit, and log state.
     cluster.Restart(2);
     readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
-    assert_true(readiness.IsActiveVoter);
-    assert_true(readiness.RequiresLeaderAcknowledgementBarrier);
-    assert_false(readiness.HasLeaderAcknowledgementBarrier);
-    assert_false(readiness.Ready());
+    ASSERT_TRUE(readiness.IsActiveVoter);
+    ASSERT_TRUE(readiness.RequiresLeaderAcknowledgementBarrier);
+    ASSERT_FALSE(readiness.HasLeaderAcknowledgementBarrier);
+    ASSERT_FALSE(readiness.Ready());
     cluster.Processors[1]->ProcessCommitted();
     Reject([&] { cluster.Nodes[1]->Compact(); });
 
@@ -2351,18 +2347,18 @@ void test_restarted_follower_reacquires_compaction_certificate_without_new_term(
     // time in heartbeat-sized steps so it maintains quorum throughout.
     const auto refreshRounds = int(TTimeout::ConfigurationBarrierRefresh.count() / 100) + 20;
     cluster.Pump(1, refreshRounds);
-    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
-    assert_int_equal(cluster.Nodes[0]->GetState()->CurrentTerm, term);
-    assert_int_equal(cluster.Nodes[1]->GetState()->CurrentTerm, term);
+    ASSERT_EQ(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(cluster.Nodes[0]->GetState()->CurrentTerm, term);
+    ASSERT_EQ(cluster.Nodes[1]->GetState()->CurrentTerm, term);
     readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
-    assert_true(readiness.HasLeaderAcknowledgementBarrier);
-    assert_true(readiness.Ready());
+    ASSERT_TRUE(readiness.HasLeaderAcknowledgementBarrier);
+    ASSERT_TRUE(readiness.Ready());
 }
 // Limits of 16 GiB and more switch the padding's size field to 1 MiB units
 // (SupportsLargeSnapshotUnits, bit 28). Below that the encoding is unchanged,
 // and an older decoder, which reads bit 28 as part of the size, still never
 // sees more than the receiver accepts once it caps by its own maximum.
-void test_snapshot_size_negotiation_large_units(void**) {
+TEST(Compaction, snapshot_size_negotiation_large_units) {
     using T = TAppendEntriesResponse;
     constexpr uint64_t KiB = 1024, MiB = 1024 * KiB, GiB = 1024 * MiB;
     // The decoder before SupportsLargeSnapshotUnits.
@@ -2377,60 +2373,60 @@ void test_snapshot_size_negotiation_large_units(void**) {
             UINT64_MAX}) {
         const auto padding = T::EncodeSnapshotMaxBytes(limit);
         const auto decoded = T::DecodeSnapshotMaxBytes(padding);
-        assert_true(padding & T::SupportsSnapshotSizeNegotiation);
+        ASSERT_TRUE(padding & T::SupportsSnapshotSizeNegotiation);
         // Other capability bits never change the size.
-        assert_int_equal(T::DecodeSnapshotMaxBytes(padding | T::SupportsApplicationSnapshotInstall |
+        ASSERT_EQ(T::DecodeSnapshotMaxBytes(padding | T::SupportsApplicationSnapshotInstall |
             T::SupportsJointElectionFence | T::SupportsMembershipTargets), decoded);
         // Never above the limit; below it only by rounding, or by saturation.
-        assert_true(decoded <= limit);
+        ASSERT_TRUE(decoded <= limit);
         const bool large = limit >= 16 * GiB;
-        assert_int_equal(bool(padding & T::SupportsLargeSnapshotUnits), large);
+        ASSERT_EQ(bool(padding & T::SupportsLargeSnapshotUnits), large);
         if (limit <= T::MaxEncodedSnapshotBytes)
-            assert_true(limit - decoded < (large ? T::LargeSnapshotSizeUnitBytes : T::SnapshotSizeUnitBytes));
+            ASSERT_TRUE(limit - decoded < (large ? T::LargeSnapshotSizeUnitBytes : T::SnapshotSizeUnitBytes));
         else
-            assert_int_equal(decoded, T::MaxEncodedSnapshotBytes);
+            ASSERT_EQ(decoded, T::MaxEncodedSnapshotBytes);
         if (!large) {
-            assert_int_equal(olderDecode(padding), decoded); // Unchanged encoding.
+            ASSERT_EQ(olderDecode(padding), decoded); // Unchanged encoding.
         } else {
             // An older node caps the decoded limit by its own maximum, at most
             // MaxStreamedBytes, which this receiver accepts.
-            assert_true(olderDecode(padding) >= 16 * GiB);
-            assert_true(std::min<uint64_t>(olderDecode(padding), TSnapshot::MaxStreamedBytes) <= limit);
+            ASSERT_TRUE(olderDecode(padding) >= 16 * GiB);
+            ASSERT_TRUE(std::min<uint64_t>(olderDecode(padding), TSnapshot::MaxStreamedBytes) <= limit);
         }
     }
     // A 4 GiB limit used to be truncated to 32 bits: it advertised zero.
-    assert_int_equal(T::DecodeSnapshotMaxBytes(T::EncodeSnapshotMaxBytes(4 * GiB)), 4 * GiB);
-    assert_true(T::MaxEncodedSnapshotBytes >= 64 * GiB);
+    ASSERT_EQ(T::DecodeSnapshotMaxBytes(T::EncodeSnapshotMaxBytes(4 * GiB)), 4 * GiB);
+    ASSERT_TRUE(T::MaxEncodedSnapshotBytes >= 64 * GiB);
 }
-void test_snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_limit(void**) {
+TEST(Compaction, snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_limit) {
     constexpr auto legacyLimit = uint64_t(TSnapshot::LegacyMaxBytes);
     constexpr auto currentLimit = uint64_t(TSnapshot::MaxBytes);
     const auto legacyPadding = uint32_t(0);
     const auto emptyNegotiatedPadding = TAppendEntriesResponse::SupportsSnapshotSizeNegotiation;
     const auto currentPadding = TAppendEntriesResponse::EncodeSnapshotMaxBytes(
         TSnapshot::MaxBytes);
-    assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(legacyPadding, legacyLimit),
+    ASSERT_EQ(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(legacyPadding, legacyLimit),
         legacyLimit);
-    assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
+    ASSERT_EQ(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
         emptyNegotiatedPadding, legacyLimit), 0);
-    assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(currentPadding, legacyLimit),
+    ASSERT_EQ(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(currentPadding, legacyLimit),
         currentLimit);
-    assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
+    ASSERT_EQ(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
         currentPadding | TAppendEntriesResponse::SupportsJointElectionFence, legacyLimit), currentLimit);
-    assert_int_equal(TAppendEntriesResponse::EncodeConfigurationBarrierSnapshotLimit(
+    ASSERT_EQ(TAppendEntriesResponse::EncodeConfigurationBarrierSnapshotLimit(
         legacyLimit, legacyLimit), 0);
-    assert_int_equal(TAppendEntriesResponse::EncodeConfigurationBarrierSnapshotLimit(
+    ASSERT_EQ(TAppendEntriesResponse::EncodeConfigurationBarrierSnapshotLimit(
         currentLimit, legacyLimit), currentLimit / TAppendEntriesResponse::SnapshotSizeUnitBytes);
 
     TCluster cluster;
     cluster.Elect(1);
     cluster.Pump(1);
-    assert_int_equal(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(2).MaxSnapshotBytes,
+    ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(2).MaxSnapshotBytes,
         currentLimit);
-    assert_int_equal(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(3).MaxSnapshotBytes,
+    ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(3).MaxSnapshotBytes,
         currentLimit);
-    assert_int_equal(cluster.Nodes[1]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, currentLimit);
-    assert_int_equal(cluster.Nodes[2]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, currentLimit);
+    ASSERT_EQ(cluster.Nodes[1]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, currentLimit);
+    ASSERT_EQ(cluster.Nodes[2]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, currentLimit);
 
     auto* firstFollowerState = const_cast<TVolatileState*>(cluster.Nodes[1]->GetVolatileState());
     firstFollowerState->CompactionSafeMaxSnapshotBytes = legacyLimit;
@@ -2443,8 +2439,8 @@ void test_snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_li
             .ConfigurationTerm = 0,
         });
     cluster.Nodes[1]->Process(cluster.Now, impossibleCertificate);
-    assert_int_equal(firstFollowerState->CompactionSafeMaxSnapshotBytes, legacyLimit);
-    assert_true(cluster.Packets.empty());
+    ASSERT_EQ(firstFollowerState->CompactionSafeMaxSnapshotBytes, legacyLimit);
+    ASSERT_TRUE(cluster.Packets.empty());
     firstFollowerState->CompactionSafeMaxSnapshotBytes = currentLimit;
 
     // A barrier-capable peer that predates size negotiation sends no size bit.
@@ -2471,16 +2467,16 @@ void test_snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_li
         .Cast<TConfigurationBarrierRequest>();
     auto currentPeerBarrier = cluster.Take(1, 3, EMessageType::CONFIGURATION_BARRIER_REQUEST)
         .Cast<TConfigurationBarrierRequest>();
-    assert_int_equal(oldPeerBarrier->Padding,
+    ASSERT_EQ(oldPeerBarrier->Padding,
         TAppendEntriesResponse::SupportsApplicationSnapshotInstall);
-    assert_int_equal(currentPeerBarrier->Padding,
+    ASSERT_EQ(currentPeerBarrier->Padding,
         TAppendEntriesResponse::SupportsApplicationSnapshotInstall);
     cluster.Deliver(oldPeerBarrier);
     cluster.Deliver(currentPeerBarrier);
-    assert_int_equal(cluster.Nodes[1]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, legacyLimit);
-    assert_int_equal(cluster.Nodes[2]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, legacyLimit);
+    ASSERT_EQ(cluster.Nodes[1]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, legacyLimit);
+    ASSERT_EQ(cluster.Nodes[2]->GetVolatileState()->CompactionSafeMaxSnapshotBytes, legacyLimit);
 }
-void test_configuration_barrier_respects_each_voters_manifest_capability(void**) {
+TEST(Compaction, configuration_barrier_respects_each_voters_manifest_capability) {
     // The follower's route to the leader negotiated manifests, so it
     // advertises its 256 MiB manifest budget. The leader's own route to the
     // follower is negotiated without manifests, so it caps that by the
@@ -2490,13 +2486,13 @@ void test_configuration_barrier_respects_each_voters_manifest_capability(void**)
     cluster.Elect(1);
     cluster.Pump(1);
 
-    assert_int_equal(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(2).MaxSnapshotBytes,
+    ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(2).MaxSnapshotBytes,
         TSnapshot::MaxStreamedBytes);
-    assert_int_equal(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(3).MaxSnapshotBytes,
+    ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(3).MaxSnapshotBytes,
         TSnapshot::MaxStreamedBytes);
-    assert_int_equal(cluster.Nodes[1]->GetVolatileState()->CompactionSafeMaxSnapshotBytes,
+    ASSERT_EQ(cluster.Nodes[1]->GetVolatileState()->CompactionSafeMaxSnapshotBytes,
         TSnapshot::MaxBytes);
-    assert_int_equal(cluster.Nodes[2]->GetVolatileState()->CompactionSafeMaxSnapshotBytes,
+    ASSERT_EQ(cluster.Nodes[2]->GetVolatileState()->CompactionSafeMaxSnapshotBytes,
         TSnapshot::MaxBytes);
 }
 // A follower advertises its manifest receive limit while its route to the
@@ -2504,7 +2500,7 @@ void test_configuration_barrier_respects_each_voters_manifest_capability(void**)
 // renegotiates: a follower that went down mid-negotiation would otherwise
 // leave the legacy limit in the leader's compaction certificate. Once the
 // route is known to be legacy it advertises the legacy limit.
-void test_follower_keeps_manifest_limit_while_route_renegotiates(void**) {
+TEST(Compaction, follower_keeps_manifest_limit_while_route_renegotiates) {
     std::vector<TMessageHolder<TAppendEntriesResponse>> responses;
     auto leader = std::make_shared<TEndpoint>([&](auto message) {
         if (message->Type == uint32_t(EMessageType::APPEND_ENTRIES_RESPONSE))
@@ -2523,26 +2519,26 @@ void test_follower_keeps_manifest_limit_while_route_renegotiates(void**) {
     auto advertised = [&] {
         raft->Process({}, NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 2, .Term = 3, .Seqno = ++seqno},
             TAppendEntriesRequest{.LeaderId = 1}));
-        assert_false(responses.empty());
+        EXPECT_FALSE(responses.empty());
         return TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
             responses.back()->Padding, TSnapshot::LegacyMaxBytes);
     };
     // Nothing negotiated yet: the legacy limit.
     leader->CapabilitiesPending = true;
-    assert_int_equal(advertised(), TSnapshot::MaxBytes);
+    ASSERT_EQ(advertised(), TSnapshot::MaxBytes);
     // Negotiated manifests: the manifest limit.
     leader->CapabilitiesPending = false;
     leader->ManifestTransfer = true;
-    assert_int_equal(advertised(), TSnapshot::MaxStreamedBytes);
+    ASSERT_EQ(advertised(), TSnapshot::MaxStreamedBytes);
     // Reconnecting or reprobing: still the manifest limit.
     leader->CapabilitiesPending = true;
     leader->ManifestTransfer = false;
-    assert_int_equal(advertised(), TSnapshot::MaxStreamedBytes);
+    ASSERT_EQ(advertised(), TSnapshot::MaxStreamedBytes);
     // Negotiated legacy: the legacy limit.
     leader->CapabilitiesPending = false;
-    assert_int_equal(advertised(), TSnapshot::MaxBytes);
+    ASSERT_EQ(advertised(), TSnapshot::MaxBytes);
 }
-void test_snapshot_size_capability_respects_receiver_budgets(void**) {
+TEST(Compaction, snapshot_size_capability_respects_receiver_budgets) {
     constexpr uint64_t unit = TAppendEntriesResponse::SnapshotSizeUnitBytes;
     constexpr uint64_t heapLimit = 64 * 1024 * 1024;
     // A legacy RSM needs the received split payload and a second materialized
@@ -2572,8 +2568,8 @@ void test_snapshot_size_capability_respects_receiver_budgets(void**) {
         TAppendEntriesRequest{.PrevLogIndex = 0, .PrevLogTerm = 0, .LeaderCommit = 0,
             .LeaderId = 1, .Nentries = 0});
     raft->Process({}, heartbeat);
-    assert_non_null(appendResponse);
-    assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
+    ASSERT_TRUE(appendResponse);
+    ASSERT_EQ(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
         appendResponse->Padding, TSnapshot::LegacyMaxBytes), advertisedLimit);
 
     const TSnapshot snapshot{1, 1, {1, 2}, {}};
@@ -2598,10 +2594,10 @@ void test_snapshot_size_capability_respects_receiver_budgets(void**) {
     tooLarge->Checksum = manifest.Checksum;
     memcpy(tooLarge->Data, manifest.Metadata.data(), manifest.Metadata.size());
     raft->Process({}, tooLarge);
-    assert_int_equal(snapshotResponses.size(), 1);
-    assert_false(snapshotResponses.back()->Success);
-    assert_int_equal(snapshotResponses.back()->NextOffset, 0);
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(snapshotResponses.size(), 1);
+    ASSERT_FALSE(snapshotResponses.back()->Success);
+    ASSERT_EQ(snapshotResponses.back()->NextOffset, 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 
 #ifdef __linux__
     constexpr uint64_t stagingLimit = 16 * 1024 * 1024;
@@ -2627,8 +2623,8 @@ void test_snapshot_size_capability_respects_receiver_budgets(void**) {
         TAppendEntriesRequest{.PrevLogIndex = 0, .PrevLogTerm = 0, .LeaderCommit = 0,
             .LeaderId = 1, .Nentries = 0});
     stagedRaft->Process({}, stagedHeartbeat);
-    assert_non_null(stagedAppendResponse);
-    assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
+    ASSERT_TRUE(stagedAppendResponse);
+    ASSERT_EQ(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
         stagedAppendResponse->Padding, TSnapshot::LegacyMaxBytes), stagingLimit);
 #endif
 
@@ -2657,14 +2653,14 @@ void test_snapshot_size_capability_respects_receiver_budgets(void**) {
         TAppendEntriesRequest{.PrevLogIndex = 0, .PrevLogTerm = 0, .LeaderCommit = 0,
             .LeaderId = 1, .Nentries = 0});
     configuredRaft->Process({}, configuredHeartbeat);
-    assert_non_null(configuredAppendResponse);
-    assert_int_equal(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
+    ASSERT_TRUE(configuredAppendResponse);
+    ASSERT_EQ(TAppendEntriesResponse::DecodeSnapshotMaxBytesOrLegacy(
         configuredAppendResponse->Padding, TSnapshot::LegacyMaxBytes), 0);
 
     const TSnapshot configuredSnapshot{1, 1, {1, 2}, std::string(configuredLimit, 'p')};
     const auto configuredImage = EncodeSnapshot(configuredSnapshot);
-    assert_true(configuredImage.size() > configuredLimit);
-    assert_true(configuredImage.size() <= TInstallSnapshotRequest::MaxChunkBytes);
+    ASSERT_TRUE(configuredImage.size() > configuredLimit);
+    ASSERT_TRUE(configuredImage.size() <= TInstallSnapshotRequest::MaxChunkBytes);
     auto configuredChunk = NewHoldedMessage<TInstallSnapshotRequest>(
         sizeof(TInstallSnapshotRequest) + configuredImage.size());
     configuredChunk->Src = 1; configuredChunk->Dst = 2; configuredChunk->Term = 3;
@@ -2674,12 +2670,12 @@ void test_snapshot_size_capability_respects_receiver_budgets(void**) {
     configuredChunk->LeaderId = 1; configuredChunk->Done = TInstallSnapshotRequest::DoneFlag;
     memcpy(configuredChunk->Data, configuredImage.data(), configuredImage.size());
     configuredRaft->Process({}, configuredChunk);
-    assert_non_null(configuredSnapshotResponse);
-    assert_false(configuredSnapshotResponse->Success);
-    assert_int_equal(configuredSnapshotResponse->NextOffset, 0);
-    assert_int_equal(configuredBudget->UsedBytes(), 0);
+    ASSERT_TRUE(configuredSnapshotResponse);
+    ASSERT_FALSE(configuredSnapshotResponse->Success);
+    ASSERT_EQ(configuredSnapshotResponse->NextOffset, 0);
+    ASSERT_EQ(configuredBudget->UsedBytes(), 0);
 }
-void test_snapshot_encoder_accepts_image_above_legacy_limit(void**) {
+TEST(Compaction, snapshot_encoder_accepts_image_above_legacy_limit) {
     TSnapshot snapshot;
     snapshot.Index = 1;
     snapshot.Term = 1;
@@ -2688,10 +2684,10 @@ void test_snapshot_encoder_accepts_image_above_legacy_limit(void**) {
         TSnapshot::LegacyMaxBytes + 1);
 
     const auto encoding = PrepareSnapshotEncoding(snapshot);
-    assert_true(SnapshotEncodingSize(*encoding) > TSnapshot::LegacyMaxBytes);
-    assert_true(SnapshotEncodingSize(*encoding) <= TSnapshot::MaxBytes);
+    ASSERT_TRUE(SnapshotEncodingSize(*encoding) > TSnapshot::LegacyMaxBytes);
+    ASSERT_TRUE(SnapshotEncodingSize(*encoding) <= TSnapshot::MaxBytes);
 }
-void test_stale_peer_capability_cannot_authorize_snapshot_or_barrier(void**) {
+TEST(Compaction, stale_peer_capability_cannot_authorize_snapshot_or_barrier) {
     auto state = std::make_shared<TState>();
     state->BindVoters({1, 2});
     state->CurrentTerm = 2;
@@ -2716,16 +2712,16 @@ void test_stale_peer_capability_cannot_authorize_snapshot_or_barrier(void**) {
     };
 
     raft->ProcessTimeout(ITimeSource::Time{});
-    assert_false(sent.empty());
+    ASSERT_FALSE(sent.empty());
     bool probedWithAppendEntries = false;
     for (const auto& message : sent) {
-        assert_int_not_equal(message->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_REQUEST));
-        assert_int_not_equal(message->Type, uint32_t(EMessageType::CONFIGURATION_BARRIER_REQUEST));
+        ASSERT_NE(message->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_REQUEST));
+        ASSERT_NE(message->Type, uint32_t(EMessageType::CONFIGURATION_BARRIER_REQUEST));
         probedWithAppendEntries |= message->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
     }
-    assert_true(probedWithAppendEntries);
+    ASSERT_TRUE(probedWithAppendEntries);
 }
-void test_single_voter_compacts_snapshot_above_legacy_limit(void**) {
+TEST(Compaction, single_voter_compacts_snapshot_above_legacy_limit) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1;
@@ -2738,18 +2734,18 @@ void test_single_voter_compacts_snapshot_above_legacy_limit(void**) {
     TRequestProcessor processor(raft, application, {});
     const auto snapshot = raft->CompactShared();
 
-    assert_true(snapshot->DataSize() > TSnapshot::LegacyMaxBytes);
-    assert_true(snapshot->DataSize() <= TSnapshot::MaxBytes);
-    assert_int_equal(state->SnapshotIndex, 1);
+    ASSERT_TRUE(snapshot->DataSize() > TSnapshot::LegacyMaxBytes);
+    ASSERT_TRUE(snapshot->DataSize() <= TSnapshot::MaxBytes);
+    ASSERT_EQ(state->SnapshotIndex, 1);
 }
 // A large-image mode leader compacts an image above MaxStreamedBytes once
 // every voter advertises room for it. A normal voter, which advertises at
 // most MaxStreamedBytes, blocks that compaction; as a learner it does not.
-void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
+TEST(Compaction, large_mode_leader_compacts_above_streamed_maximum) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-large-compact-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -2818,48 +2814,48 @@ void test_large_mode_leader_compacts_above_streamed_maximum(void**) {
         std::optional<std::string> failure;
         try {
             const auto snapshot = raft->CompactShared();
-            assert_true(snapshot->DataSize() == imageBytes);
-            assert_int_equal(state->SnapshotIndex, 1);
+            EXPECT_TRUE(snapshot->DataSize() == imageBytes);
+            EXPECT_EQ(state->SnapshotIndex, 1);
         } catch (const TCompactionDeferred& error) {
             failure = error.what();
-            assert_int_equal(state->SnapshotIndex, 0);
+            EXPECT_EQ(state->SnapshotIndex, 0);
         }
         captures = application->Captures;
         return failure;
     };
 
-    assert_false(compact("large-voter", true, GiB).has_value());
-    assert_true(captures > 0);
+    ASSERT_FALSE(compact("large-voter", true, GiB).has_value());
+    ASSERT_TRUE(captures > 0);
     // The application's size bound defers before capture.
     const auto blocked = compact("normal-voter", true, TSnapshot::MaxStreamedBytes);
-    assert_true(blocked.has_value());
-    assert_true(blocked->find("maximum size accepted by an active voter") != std::string::npos);
-    assert_int_equal(captures, 0);
+    ASSERT_TRUE(blocked.has_value());
+    ASSERT_TRUE(blocked->find("maximum size accepted by an active voter") != std::string::npos);
+    ASSERT_EQ(captures, 0);
     // Without a bound only the captured image shows it is too large.
     const auto unbounded = compact("normal-voter-unbounded", true, TSnapshot::MaxStreamedBytes, false);
-    assert_true(unbounded.has_value());
-    assert_true(captures > 0);
+    ASSERT_TRUE(unbounded.has_value());
+    ASSERT_TRUE(captures > 0);
     // This leader's route to the voter bounds what it can send, whatever the
     // voter advertises: a route negotiated without large-image support, or
     // without manifests, refuses the image.
     const auto streamedRoute = compact("streamed-route", true, GiB, true, ERoute::Streamed);
-    assert_true(streamedRoute && streamedRoute->find("limit 268435456 from voter 2") != std::string::npos);
+    ASSERT_TRUE(streamedRoute && streamedRoute->find("limit 268435456 from voter 2") != std::string::npos);
     const auto legacyRoute = compact("legacy-route", true, GiB, true, ERoute::Legacy);
-    assert_true(legacyRoute && legacyRoute->find("limit 134217728 from voter 2") != std::string::npos);
+    ASSERT_TRUE(legacyRoute && legacyRoute->find("limit 134217728 from voter 2") != std::string::npos);
     // A route that is down or still negotiating is unknown: the voter's own
     // limit stands, and a transfer waits for the route to negotiate.
-    assert_false(compact("pending-route", true, GiB, true, ERoute::Pending).has_value());
-    assert_false(compact("normal-learner", false, TSnapshot::MaxStreamedBytes).has_value());
+    ASSERT_FALSE(compact("pending-route", true, GiB, true, ERoute::Pending).has_value());
+    ASSERT_FALSE(compact("normal-learner", false, TSnapshot::MaxStreamedBytes).has_value());
 #endif
 }
 // A leader's configuration barrier may certify more than MaxStreamedBytes once
 // every voter advertises it. A large-image mode follower accepts such a
 // barrier, and may then compact up to it; a normal follower rejects it.
-void test_large_mode_follower_accepts_large_configuration_barrier(void**) {
+TEST(Compaction, large_mode_follower_accepts_large_configuration_barrier) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-large-barrier-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -2903,19 +2899,19 @@ void test_large_mode_follower_accepts_large_configuration_barrier(void**) {
         raft->Process({}, request);
         const bool accepted = !responses.empty() && responses.back()->Accepted;
         const auto readiness = raft->CheckCompactionMembershipReadiness();
-        assert_int_equal(readiness.HasLeaderAcknowledgementBarrier, accepted);
+        EXPECT_EQ(readiness.HasLeaderAcknowledgementBarrier, accepted);
         if (accepted)
-            assert_int_equal(raft->GetVolatileState()->CompactionSafeMaxSnapshotBytes, limit);
+            EXPECT_EQ(raft->GetVolatileState()->CompactionSafeMaxSnapshotBytes, limit);
         return accepted;
     };
 
-    assert_true(barrier("large", 2 * GiB, GiB));
-    assert_false(barrier("large-too-small", 512 << 20, GiB));
-    assert_false(barrier("normal", 0, GiB));
-    assert_true(barrier("normal-default", 0, TSnapshot::MaxBytes)); // MaxSnapshotImageBytes default
+    ASSERT_TRUE(barrier("large", 2 * GiB, GiB));
+    ASSERT_FALSE(barrier("large-too-small", 512 << 20, GiB));
+    ASSERT_FALSE(barrier("normal", 0, GiB));
+    ASSERT_TRUE(barrier("normal-default", 0, TSnapshot::MaxBytes)); // MaxSnapshotImageBytes default
 #endif
 }
-void test_learner_without_voter_size_certificate_keeps_legacy_compaction_limit(void**) {
+TEST(Compaction, learner_without_voter_size_certificate_keeps_legacy_compaction_limit) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1, 2});
@@ -2933,10 +2929,10 @@ void test_learner_without_voter_size_certificate_keeps_legacy_compaction_limit(v
     TRequestProcessor processor(raft, application, peers);
 
     Reject([&] { raft->Compact(); });
-    assert_int_equal(state->SnapshotIndex, 0);
-    assert_int_equal(state->LastLogIndex, 1);
+    ASSERT_EQ(state->SnapshotIndex, 0);
+    ASSERT_EQ(state->LastLogIndex, 1);
 }
-void test_snapshot_history_encoding_is_negotiated_per_peer(void**) {
+TEST(Compaction, snapshot_history_encoding_is_negotiated_per_peer) {
     const std::vector<uint32_t> stableVoters{1, 5}, addedVoters{1, 2, 5};
     auto history = TConfigurationHistory::Stable(stableVoters, 0, 0, 0, 0);
     auto ordinary = NewHoldedMessage<TLogEntry>();
@@ -2955,8 +2951,8 @@ void test_snapshot_history_encoding_is_negotiated_per_peer(void**) {
         history = history.Advance(jointIndex + 1, EncodeConfigurationEntry(record));
     }
     const auto snapshot = history.MakeSnapshot("negotiated history image");
-    assert_int_equal(snapshot.ConfigurationTransitions.size(), 258);
-    assert_true(snapshot.StableConfiguration);
+    ASSERT_EQ(snapshot.ConfigurationTransitions.size(), 258);
+    ASSERT_TRUE(snapshot.StableConfiguration);
 
     auto state = std::make_shared<TState>();
     state->BindVoters(stableVoters);
@@ -3008,60 +3004,60 @@ void test_snapshot_history_encoding_is_negotiated_per_peer(void**) {
         raft->ProcessTimeout(now);
     }
 
-    assert_int_equal(raft->CurrentStateName(), EState::LEADER);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(2).SnapshotHistory1024);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(2).SnapshotHistory256);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(2).SnapshotHistory32);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(3).SnapshotHistory256);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(3).SnapshotHistory1024);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(3).SnapshotHistory32);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(4).SnapshotHistory32);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(4).SnapshotHistory256);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(4).SnapshotHistory1024);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(2).InstallSnapshot);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(3).InstallSnapshot);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(4).InstallSnapshot);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(5).InstallSnapshot);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(6).InstallSnapshot);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(6).SnapshotHistory32);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(6).SnapshotLineage);
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(7).SnapshotLineage);
-    assert_true(sentSnapshots.contains(2));
-    assert_true(sentSnapshots.contains(3));
-    assert_false(sentSnapshots.contains(5));
-    assert_true(sentSnapshots.contains(4));
-    assert_true(sentSnapshots.contains(6));
-    assert_true(sentSnapshots.contains(7));
+    ASSERT_EQ(raft->CurrentStateName(), EState::LEADER);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(2).SnapshotHistory1024);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(2).SnapshotHistory256);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(2).SnapshotHistory32);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(3).SnapshotHistory256);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(3).SnapshotHistory1024);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(3).SnapshotHistory32);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(4).SnapshotHistory32);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(4).SnapshotHistory256);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(4).SnapshotHistory1024);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(2).InstallSnapshot);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(3).InstallSnapshot);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(4).InstallSnapshot);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(5).InstallSnapshot);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(6).InstallSnapshot);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(6).SnapshotHistory32);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(6).SnapshotLineage);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(7).SnapshotLineage);
+    ASSERT_TRUE(sentSnapshots.contains(2));
+    ASSERT_TRUE(sentSnapshots.contains(3));
+    ASSERT_FALSE(sentSnapshots.contains(5));
+    ASSERT_TRUE(sentSnapshots.contains(4));
+    ASSERT_TRUE(sentSnapshots.contains(6));
+    ASSERT_TRUE(sentSnapshots.contains(7));
     for (const auto id : {2u, 3u, 4u, 6u, 7u}) {
         auto request = sentSnapshots.at(id);
-        assert_true(request->Done);
+        ASSERT_TRUE(request->Done);
         const std::string wire(request->Data, request->Len - sizeof(TInstallSnapshotRequest));
         const auto decoded = DecodeSnapshot(wire);
         if (id == 2) {
-            assert_true(wire.substr(0, 8) == "MRFTS010");
-            assert_int_equal(decoded.ConfigurationTransitions.size(), 258);
+            ASSERT_TRUE(wire.substr(0, 8) == "MRFTS010");
+            ASSERT_EQ(decoded.ConfigurationTransitions.size(), 258);
         } else if (id == 3) {
-            assert_true(wire.substr(0, 8) == "MRFTS008");
-            assert_int_equal(decoded.ConfigurationTransitions.size(), 256);
-            assert_true(std::equal(decoded.ConfigurationTransitions.begin(), decoded.ConfigurationTransitions.end(),
+            ASSERT_TRUE(wire.substr(0, 8) == "MRFTS008");
+            ASSERT_EQ(decoded.ConfigurationTransitions.size(), 256);
+            ASSERT_TRUE(std::equal(decoded.ConfigurationTransitions.begin(), decoded.ConfigurationTransitions.end(),
                 snapshot.ConfigurationTransitions.end() - 256));
         } else if (id == 4) {
-            assert_true(wire.substr(0, 8) == "MRFTS006");
-            assert_int_equal(decoded.ConfigurationTransitions.size(), 32);
-            assert_true(std::equal(decoded.ConfigurationTransitions.begin(), decoded.ConfigurationTransitions.end(),
+            ASSERT_TRUE(wire.substr(0, 8) == "MRFTS006");
+            ASSERT_EQ(decoded.ConfigurationTransitions.size(), 32);
+            ASSERT_TRUE(std::equal(decoded.ConfigurationTransitions.begin(), decoded.ConfigurationTransitions.end(),
                 snapshot.ConfigurationTransitions.end() - 32));
         } else if (id == 6) {
-            assert_true(wire.substr(0, 8) == "MRFTS004");
-            assert_true(decoded.ConfigurationTransitions.empty());
-            assert_true(decoded.HasStablePredecessor());
-            assert_true(decoded.PreviousVoters == snapshot.PreviousVoters);
+            ASSERT_TRUE(wire.substr(0, 8) == "MRFTS004");
+            ASSERT_TRUE(decoded.ConfigurationTransitions.empty());
+            ASSERT_TRUE(decoded.HasStablePredecessor());
+            ASSERT_TRUE(decoded.PreviousVoters == snapshot.PreviousVoters);
         } else {
-            assert_true(wire.substr(0, 8) == "MRFTS003");
-            assert_true(decoded.ConfigurationTransitions.empty());
-            assert_false(decoded.HasConfigurationLineage());
-            assert_true(decoded.StableConfiguration);
-            assert_int_equal(decoded.ConfigurationIndex, snapshot.ConfigurationIndex);
-            assert_int_equal(decoded.ConfigurationTerm, snapshot.ConfigurationTerm);
+            ASSERT_TRUE(wire.substr(0, 8) == "MRFTS003");
+            ASSERT_TRUE(decoded.ConfigurationTransitions.empty());
+            ASSERT_FALSE(decoded.HasConfigurationLineage());
+            ASSERT_TRUE(decoded.StableConfiguration);
+            ASSERT_EQ(decoded.ConfigurationIndex, snapshot.ConfigurationIndex);
+            ASSERT_EQ(decoded.ConfigurationTerm, snapshot.ConfigurationTerm);
         }
     }
 
@@ -3069,27 +3065,27 @@ void test_snapshot_history_encoding_is_negotiated_per_peer(void**) {
     // the new probe reports fewer features, the retry must select a compatible
     // encoding instead of reusing the pinned, previously rejected encoding.
     auto oldEncodingRequest = sentSnapshots.at(2);
-    assert_true(std::string_view(oldEncodingRequest->Data, 8) == "MRFTS010");
+    ASSERT_TRUE(std::string_view(oldEncodingRequest->Data, 8) == "MRFTS010");
     downgradePeer2AfterRejection = true;
     raft->Process(now, NewHoldedMessage(
         TMessageEx{.Src = 2, .Dst = 1, .Term = oldEncodingRequest->Term,
             .Seqno = oldEncodingRequest->Seqno},
         TInstallSnapshotResponse{.SnapshotIndex = oldEncodingRequest->SnapshotIndex}));
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(2).InstallSnapshot);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(2).InstallSnapshot);
 
     ++now;
     raft->ProcessTimeout(now); // Boundary probe refreshes peer 2's capabilities.
-    assert_false(raft->GetVolatileState()->PeerCapabilities.at(2).SnapshotHistory1024);
-    assert_true(raft->GetVolatileState()->PeerCapabilities.at(2).InstallSnapshot);
+    ASSERT_FALSE(raft->GetVolatileState()->PeerCapabilities.at(2).SnapshotHistory1024);
+    ASSERT_TRUE(raft->GetVolatileState()->PeerCapabilities.at(2).InstallSnapshot);
     now += TTimeout::Rpc;
     raft->ProcessTimeout(now);
     auto retry = sentSnapshots.at(2);
-    assert_true(retry->Done);
-    assert_true(std::string_view(retry->Data, 8) == "MRFTS003");
+    ASSERT_TRUE(retry->Done);
+    ASSERT_TRUE(std::string_view(retry->Data, 8) == "MRFTS003");
     auto retrySnapshot = DecodeSnapshot(std::string_view(retry->Data,
         retry->Len - sizeof(TInstallSnapshotRequest)));
-    assert_true(retrySnapshot.ConfigurationTransitions.empty());
-    assert_false(retrySnapshot.HasConfigurationLineage());
+    ASSERT_TRUE(retrySnapshot.ConfigurationTransitions.empty());
+    ASSERT_FALSE(retrySnapshot.HasConfigurationLineage());
 
     std::string compactionError;
     try {
@@ -3097,35 +3093,35 @@ void test_snapshot_history_encoding_is_negotiated_per_peer(void**) {
     } catch (const std::logic_error& error) {
         compactionError = error.what();
     }
-    assert_string_equal(compactionError.c_str(),
+    ASSERT_STREQ(compactionError.c_str(),
         "Compaction requires every active voter to advertise InstallSnapshot support");
 }
-void test_compaction_lagging_follower_installs_snapshot_then_tail(void**) {
+TEST(Compaction, compaction_lagging_follower_installs_snapshot_then_tail) {
     TCluster cluster; cluster.Prepare();
     const auto boundary = cluster.Nodes[0]->GetState()->SnapshotIndex;
     cluster.Isolated = {3}; cluster.Write(1, "tail", "after snapshot"); cluster.Isolated.clear();
     cluster.Pump(1, 80, true);
-    assert_int_equal(cluster.Apps[2]->Loads, 1);
-    assert_int_equal(cluster.Nodes[2]->GetState()->SnapshotIndex, boundary);
+    ASSERT_EQ(cluster.Apps[2]->Loads, 1);
+    ASSERT_EQ(cluster.Nodes[2]->GetState()->SnapshotIndex, boundary);
     for (auto& app : cluster.Apps) {
-        assert_true(Read(*app, "a") == std::string(60000, 'a'));
-        assert_true(Read(*app, "tail") == "after snapshot");
-        assert_int_equal(app->LastAppliedIndex, cluster.Nodes[0]->GetLastIndex());
+        ASSERT_TRUE(Read(*app, "a") == std::string(60000, 'a'));
+        ASSERT_TRUE(Read(*app, "tail") == "after snapshot");
+        ASSERT_EQ(app->LastAppliedIndex, cluster.Nodes[0]->GetLastIndex());
     }
-    assert_false(cluster.Nodes[0]->GetState()->Get(1));
+    ASSERT_FALSE(cluster.Nodes[0]->GetState()->Get(1));
 }
-void test_outgoing_snapshot_chunk_holds_heap_budget_lease(void**) {
+TEST(Compaction, outgoing_snapshot_chunk_holds_heap_budget_lease) {
     auto budget = TSnapshotInstallBudget::DefaultProcessBudget();
     TCluster cluster;
     cluster.Prepare();
     const auto retainedBytes = budget->UsedBytes();
     auto chunk = cluster.SendChunk();
-    assert_true(chunk->Len > sizeof(TInstallSnapshotRequest));
-    assert_int_equal(budget->UsedBytes(), retainedBytes + chunk->Len);
+    ASSERT_TRUE(chunk->Len > sizeof(TInstallSnapshotRequest));
+    ASSERT_EQ(budget->UsedBytes(), retainedBytes + chunk->Len);
     chunk = {};
-    assert_int_equal(budget->UsedBytes(), retainedBytes);
+    ASSERT_EQ(budget->UsedBytes(), retainedBytes);
 }
-void test_simultaneous_startup_candidates_use_distinct_election_deadlines(void**) {
+TEST(Compaction, simultaneous_startup_candidates_use_distinct_election_deadlines) {
     TCluster cluster;
     for (auto& node : cluster.Nodes) node->ProcessTimeout(cluster.Now);
     cluster.Drain(); // All campaign without persisting a term; grants remain speculative.
@@ -3136,13 +3132,13 @@ void test_simultaneous_startup_candidates_use_distinct_election_deadlines(void**
         deadlines.insert(due);
         if (due < cluster.Nodes[first - 1]->GetVolatileState()->ElectionDue) first = id;
     }
-    assert_int_equal(deadlines.size(), 3);
+    ASSERT_EQ(deadlines.size(), 3);
     cluster.Now = *deadlines.begin();
     cluster.Nodes[first - 1]->ProcessTimeout(cluster.Now); cluster.Drain();
     cluster.Nodes[first - 1]->ProcessTimeout(cluster.Now);
-    assert_int_equal(cluster.Nodes[first - 1]->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(cluster.Nodes[first - 1]->CurrentStateName(), EState::LEADER);
 }
-void test_windowed_snapshot_transfer_survives_loss_duplication_and_reordering(void**) {
+TEST(Compaction, windowed_snapshot_transfer_survives_loss_duplication_and_reordering) {
     // Seed 0 loses the whole first window, so no reply reports a gap and
     // only the RPC timeout can restart it. Seed 1 loses one range inside the
     // first window: the receiver must report its offset rather than reject the
@@ -3192,7 +3188,7 @@ void test_windowed_snapshot_transfer_survives_loss_duplication_and_reordering(vo
                 const auto header = message.Cast<TMessageEx>();
                 bool dropOne = false;
                 if (header->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST)) {
-                    assert_true(message.Cast<TInstallSnapshotRangeRequest>()->Flags &
+                    ASSERT_TRUE(message.Cast<TInstallSnapshotRangeRequest>()->Flags &
                         TInstallSnapshotRangeRequest::Windowed);
                     ++windowedRanges;
                     dropOne = seed == 1 && ++rangesSeen == 2;
@@ -3210,72 +3206,72 @@ void test_windowed_snapshot_transfer_survives_loss_duplication_and_reordering(vo
             }
             installed = cluster.Apps[2]->LastAppliedIndex >= cluster.Nodes[0]->GetState()->SnapshotIndex;
         }
-        assert_true(installed);
+        ASSERT_TRUE(installed);
         // A lost range inside a transfer is answered with the received
         // offset, never by rejecting the transfer (which would restart it
         // from zero after a capability probe).
-        if (seed <= 1) assert_int_equal(rejections, 0);
+        if (seed <= 1) ASSERT_EQ(rejections, 0);
         // The lost window is resent after the RPC timeout, well before the
         // idle expiry would discard and restart the whole transfer.
         if (seed == 0)
-            assert_true(step * std::chrono::milliseconds(20) < TRaft::TLogLimits{}.SnapshotTransferIdle);
-        assert_true(maxInFlight > 1);
-        assert_true(windowedRanges > 0);
-        for (const auto& [key, value] : values) assert_true(Read(*cluster.Apps[2], key) == value);
+            ASSERT_TRUE(step * std::chrono::milliseconds(20) < TRaft::TLogLimits{}.SnapshotTransferIdle);
+        ASSERT_TRUE(maxInFlight > 1);
+        ASSERT_TRUE(windowedRanges > 0);
+        for (const auto& [key, value] : values) ASSERT_TRUE(Read(*cluster.Apps[2], key) == value);
     }
 }
-void test_partial_transfer_restart_and_delayed_ack_are_safe(void**) {
+TEST(Compaction, partial_transfer_restart_and_delayed_ack_are_safe) {
     TCluster cluster; cluster.Prepare();
     auto first = cluster.SendChunk();
     auto delayed = cluster.AckChunk(first);
-    assert_false(delayed->Installed);
-    assert_int_equal(cluster.Apps[2]->Loads, 0);
+    ASSERT_FALSE(delayed->Installed);
+    ASSERT_EQ(cluster.Apps[2]->Loads, 0);
     auto invalid = NewHoldedMessage(TMessageEx{.Src = 3, .Dst = 1, .Term = first->Term, .Seqno = first->Seqno},
         TInstallSnapshotResponse{.SnapshotIndex = first->SnapshotIndex, .NextOffset = 1, .Success = 1, .Installed = 1});
     cluster.Deliver(invalid);
-    assert_true(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3) < first->SnapshotIndex);
+    ASSERT_TRUE(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3) < first->SnapshotIndex);
     cluster.Restart(3); // all partial bytes disappear, stable log/vote remain
-    auto second = cluster.SendChunk(); assert_true(second->Offset > 0);
-    auto failure = cluster.AckChunk(second); assert_false(failure->Success);
+    auto second = cluster.SendChunk(); ASSERT_TRUE(second->Offset > 0);
+    auto failure = cluster.AckChunk(second); ASSERT_FALSE(failure->Success);
     cluster.Deliver(delayed); // stale sequence cannot restore old progress
     cluster.ReprobeSnapshotPeer(3);
-    auto restarted = cluster.SendChunk(); assert_int_equal(restarted->Offset, 0);
+    auto restarted = cluster.SendChunk(); ASSERT_EQ(restarted->Offset, 0);
     cluster.AckChunk(restarted); cluster.Pump(1, 80, true);
-    assert_int_equal(cluster.Apps[2]->Loads, 1);
-    assert_true(Read(*cluster.Apps[2], "c") == std::string(60000, 'c'));
+    ASSERT_EQ(cluster.Apps[2]->Loads, 1);
+    ASSERT_TRUE(Read(*cluster.Apps[2], "c") == std::string(60000, 'c'));
 }
-void test_snapshot_partial_ack_cannot_skip_unsent_bytes(void**) {
+TEST(Compaction, snapshot_partial_ack_cannot_skip_unsent_bytes) {
     TCluster cluster; cluster.Prepare();
     auto chunk = cluster.SendChunk();
     const auto end = chunk->Offset + chunk->Len - sizeof(TInstallSnapshotRequest);
-    assert_true(end + 1 < chunk->TotalBytes);
+    ASSERT_TRUE(end + 1 < chunk->TotalBytes);
     auto invalid = NewHoldedMessage(TMessageEx{.Src = 3, .Dst = 1, .Term = chunk->Term, .Seqno = chunk->Seqno},
         TInstallSnapshotResponse{.SnapshotIndex = chunk->SnapshotIndex, .NextOffset = end + 1, .Success = 1});
     cluster.Deliver(invalid);
     auto retry = cluster.SendChunk();
-    assert_int_equal(retry->Offset, chunk->Offset); assert_int_equal(retry->Seqno, chunk->Seqno);
+    ASSERT_EQ(retry->Offset, chunk->Offset); ASSERT_EQ(retry->Seqno, chunk->Seqno);
     cluster.AckChunk(retry); auto next = cluster.SendChunk();
-    assert_int_equal(next->Offset, end);
+    ASSERT_EQ(next->Offset, end);
     cluster.AckChunk(next); cluster.Pump(1, 80, true);
-    assert_int_equal(cluster.Apps[2]->Loads, 1);
+    ASSERT_EQ(cluster.Apps[2]->Loads, 1);
 }
-void test_snapshot_sender_accepts_negotiated_retained_prefix_after_cursor_reset(void**) {
+TEST(Compaction, snapshot_sender_accepts_negotiated_retained_prefix_after_cursor_reset) {
     TCluster cluster({}, 3, false, TSnapshot::MaxBytes, {}, false, true);
     cluster.Prepare();
 
     auto first = cluster.SendChunk();
     cluster.Deliver(first);
     auto firstAck = cluster.Take(3, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE);
-    assert_true(firstAck.Cast<TInstallSnapshotResponse>()->Success);
+    ASSERT_TRUE(firstAck.Cast<TInstallSnapshotResponse>()->Success);
     cluster.Deliver(firstAck);
 
     auto second = cluster.SendChunk();
     cluster.Deliver(second);
     auto secondAck = cluster.Take(3, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE)
         .Cast<TInstallSnapshotResponse>();
-    assert_true(secondAck->Success);
-    assert_true(secondAck->NextOffset > first->Len - sizeof(TInstallSnapshotRequest));
-    assert_false(secondAck->Installed);
+    ASSERT_TRUE(secondAck->Success);
+    ASSERT_TRUE(secondAck->NextOffset > first->Len - sizeof(TInstallSnapshotRequest));
+    ASSERT_FALSE(secondAck->Installed);
 
     // Model a sender that lost its in-memory cursor after the receiver accepted
     // more bytes. It starts again at zero with a fresh sequence number.
@@ -3285,25 +3281,25 @@ void test_snapshot_sender_accepts_negotiated_retained_prefix_after_cursor_reset(
     rpc.Seqno = 0;
     progress->RpcDue[3] = {};
     auto replay = cluster.SendChunk();
-    assert_int_equal(replay->Offset, 0);
+    ASSERT_EQ(replay->Offset, 0);
     cluster.Deliver(replay);
     auto resumedAck = cluster.Take(3, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE);
-    assert_int_equal(resumedAck.Cast<TInstallSnapshotResponse>()->NextOffset,
+    ASSERT_EQ(resumedAck.Cast<TInstallSnapshotResponse>()->NextOffset,
         secondAck->NextOffset);
     cluster.Deliver(resumedAck);
 
     auto next = cluster.SendChunk();
-    assert_int_equal(next->Offset, secondAck->NextOffset);
+    ASSERT_EQ(next->Offset, secondAck->NextOffset);
     size_t chunks = 0;
     while (true) {
-        assert_true(++chunks < 10);
+        ASSERT_TRUE(++chunks < 10);
         auto ack = cluster.AckChunk(next);
         if (ack->Installed) break;
         next = cluster.SendChunk();
-        assert_int_equal(next->Offset, ack->NextOffset);
+        ASSERT_EQ(next->Offset, ack->NextOffset);
     }
-    assert_int_equal(cluster.Apps[2]->Loads, 1);
-    assert_int_equal(cluster.Nodes[2]->GetState()->SnapshotIndex, first->SnapshotIndex);
+    ASSERT_EQ(cluster.Apps[2]->Loads, 1);
+    ASSERT_EQ(cluster.Nodes[2]->GetState()->SnapshotIndex, first->SnapshotIndex);
 }
 void ExerciseDelayedSnapshotAcks(bool readTraffic) {
     for (auto learners : {std::vector<uint32_t>{}, std::vector<uint32_t>{3}}) {
@@ -3320,13 +3316,13 @@ void ExerciseDelayedSnapshotAcks(bool readTraffic) {
                 cluster.Deliver(response);
                 return;
             }
-            fail_msg("Missing heartbeat 1 -> 2 while snapshot ACK is delayed");
+            FAIL() << FormatFailure("Missing heartbeat 1 -> 2 while snapshot ACK is delayed");
         };
         const auto boundary = cluster.Nodes[0]->GetState()->SnapshotIndex;
         auto chunk = cluster.SendChunk();
         size_t chunks = 0;
         while (true) {
-            assert_true(++chunks < 10);
+            ASSERT_TRUE(++chunks < 10);
             cluster.Deliver(chunk);
             auto ack = cluster.Take(3, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE).Cast<TInstallSnapshotResponse>();
             // Every ACK arrives after several retries. Drop retry packets while
@@ -3336,11 +3332,11 @@ void ExerciseDelayedSnapshotAcks(bool readTraffic) {
                     // A chunk reply cannot confirm a read, so reads leave the
                     // transfer to the timer instead of resending the chunk.
                     cluster.Nodes[0]->ApproveRead();
-                    assert_false(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
+                    ASSERT_FALSE(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
                 } else {
                     cluster.Now += std::chrono::seconds(3); cluster.Nodes[0]->ProcessTimeout(cluster.Now);
                     auto retransmit = cluster.Take(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST).Cast<TInstallSnapshotRequest>();
-                    assert_int_equal(retransmit->Offset, chunk->Offset);
+                    ASSERT_EQ(retransmit->Offset, chunk->Offset);
                 }
                 acknowledgeVoter2Heartbeat();
                 cluster.Packets.clear();
@@ -3349,24 +3345,24 @@ void ExerciseDelayedSnapshotAcks(bool readTraffic) {
             if (ack->Installed) break;
             cluster.Deliver(ack); // Also stale between consuming an ACK and the next send.
             auto next = cluster.SendChunk();
-            assert_int_equal(next->Offset, ack->NextOffset);
+            ASSERT_EQ(next->Offset, ack->NextOffset);
             // A duplicate ACK for the previous chunk must not consume the new
             // chunk's correlation or reset its progress.
             cluster.Deliver(ack);
             chunk = next;
         }
-        assert_true(chunks > 1);
-        assert_int_equal(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3), boundary);
-        assert_int_equal(cluster.Apps[2]->Loads, 1);
+        ASSERT_TRUE(chunks > 1);
+        ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3), boundary);
+        ASSERT_EQ(cluster.Apps[2]->Loads, 1);
         cluster.Write(1, "tail", "after delayed ACKs");
         cluster.Pump(1, 80);
-        assert_true(Read(*cluster.Apps[2], "tail") == "after delayed ACKs");
-        if (!learners.empty()) assert_true(cluster.Nodes[0]->IsLearnerCaughtUp(3));
+        ASSERT_TRUE(Read(*cluster.Apps[2], "tail") == "after delayed ACKs");
+        if (!learners.empty()) ASSERT_TRUE(cluster.Nodes[0]->IsLearnerCaughtUp(3));
     }
 }
-void test_snapshot_timeout_retries_do_not_starve_delayed_acks(void**) { ExerciseDelayedSnapshotAcks(false); }
-void test_snapshot_read_traffic_does_not_starve_delayed_acks(void**) { ExerciseDelayedSnapshotAcks(true); }
-void test_compaction_during_each_chunk_cannot_restart_snapshot_catchup(void**) {
+TEST(Compaction, snapshot_timeout_retries_do_not_starve_delayed_acks) { ExerciseDelayedSnapshotAcks(false); }
+TEST(Compaction, snapshot_read_traffic_does_not_starve_delayed_acks) { ExerciseDelayedSnapshotAcks(true); }
+TEST(Compaction, compaction_during_each_chunk_cannot_restart_snapshot_catchup) {
     for (auto learners : {std::vector<uint32_t>{}, std::vector<uint32_t>{3}}) {
         TCluster cluster(learners); cluster.Prepare();
         auto chunk = cluster.SendChunk();
@@ -3374,7 +3370,7 @@ void test_compaction_during_each_chunk_cannot_restart_snapshot_catchup(void**) {
         std::weak_ptr<const TSnapshot> original = cluster.Nodes[0]->GetState()->GetSnapshot();
         size_t chunks = 0;
         while (true) {
-            assert_true(++chunks < 10);
+            ASSERT_TRUE(++chunks < 10);
             cluster.Deliver(chunk);
             auto ack = cluster.Take(3, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE).Cast<TInstallSnapshotResponse>();
             // Commit and compact again before every ACK arrives, including the
@@ -3382,37 +3378,37 @@ void test_compaction_during_each_chunk_cannot_restart_snapshot_catchup(void**) {
             cluster.Isolated = {3}; cluster.Packets.clear();
             cluster.Write(1, "latest", std::to_string(chunks));
             cluster.Nodes[0]->Compact();
-            assert_true(cluster.Nodes[0]->GetState()->SnapshotIndex > boundary);
-            assert_false(original.expired()); // Owned by the active transfer.
+            ASSERT_TRUE(cluster.Nodes[0]->GetState()->SnapshotIndex > boundary);
+            ASSERT_FALSE(original.expired()); // Owned by the active transfer.
             cluster.Isolated.clear();
             auto retry = cluster.SendChunk();
-            assert_int_equal(retry->SnapshotIndex, boundary);
-            assert_int_equal(retry->Offset, chunk->Offset);
+            ASSERT_EQ(retry->SnapshotIndex, boundary);
+            ASSERT_EQ(retry->Offset, chunk->Offset);
             cluster.Packets.clear(); cluster.Deliver(ack);
             if (ack->Installed) break;
             chunk = cluster.SendChunk();
-            assert_int_equal(chunk->SnapshotIndex, boundary);
-            assert_int_equal(chunk->Offset, ack->NextOffset);
+            ASSERT_EQ(chunk->SnapshotIndex, boundary);
+            ASSERT_EQ(chunk->Offset, ack->NextOffset);
         }
-        assert_true(chunks > 1);
-        assert_true(original.expired()); // Completion releases the pinned image.
-        assert_int_equal(cluster.Apps[2]->Loads, 1);
-        assert_int_equal(cluster.Nodes[2]->GetState()->SnapshotIndex, boundary);
+        ASSERT_TRUE(chunks > 1);
+        ASSERT_TRUE(original.expired()); // Completion releases the pinned image.
+        ASSERT_EQ(cluster.Apps[2]->Loads, 1);
+        ASSERT_EQ(cluster.Nodes[2]->GetState()->SnapshotIndex, boundary);
         // The older completed image does not claim the leader's newer prefix.
-        assert_int_equal(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3), boundary);
-        assert_true(Read(*cluster.Apps[2], "latest").empty());
+        ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3), boundary);
+        ASSERT_TRUE(Read(*cluster.Apps[2], "latest").empty());
         cluster.Packets.clear();
         auto newer = cluster.SendChunk();
-        assert_true(newer->SnapshotIndex > boundary); assert_int_equal(newer->Offset, 0);
+        ASSERT_TRUE(newer->SnapshotIndex > boundary); ASSERT_EQ(newer->Offset, 0);
         cluster.AckChunk(newer); cluster.Pump(1, 80, true);
-        assert_true(Read(*cluster.Apps[2], "latest") == std::to_string(chunks));
+        ASSERT_TRUE(Read(*cluster.Apps[2], "latest") == std::to_string(chunks));
         cluster.Write(1, "tail", "after compaction during transfer"); cluster.Pump(1, 80);
-        assert_true(Read(*cluster.Apps[2], "tail") == "after compaction during transfer");
-        if (!learners.empty()) assert_true(cluster.Nodes[0]->IsLearnerCaughtUp(3));
+        ASSERT_TRUE(Read(*cluster.Apps[2], "tail") == "after compaction during transfer");
+        if (!learners.empty()) ASSERT_TRUE(cluster.Nodes[0]->IsLearnerCaughtUp(3));
     }
 }
 // Read probes and heartbeats must agree on when a peer can take a snapshot.
-void test_read_probe_requires_a_current_snapshot_capability(void**) {
+TEST(Compaction, read_probe_requires_a_current_snapshot_capability) {
     TCluster cluster; cluster.Prepare();
     auto* progress = const_cast<TVolatileState*>(cluster.Nodes[0]->GetVolatileState());
     const auto current = progress->PeerCapabilities.at(3);
@@ -3432,29 +3428,29 @@ void test_read_probe_requires_a_current_snapshot_capability(void**) {
     cluster.Take(1, 3, EMessageType::APPEND_ENTRIES_REQUEST);
     // A capable peer gets nothing: its snapshot replies cannot confirm the read.
     probe([](auto&) {});
-    assert_false(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
-    assert_false(cluster.Has(1, 3, EMessageType::APPEND_ENTRIES_REQUEST));
+    ASSERT_FALSE(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
+    ASSERT_FALSE(cluster.Has(1, 3, EMessageType::APPEND_ENTRIES_REQUEST));
     cluster.Take(1, 2, EMessageType::APPEND_ENTRIES_REQUEST);
     // Unless the image is too large for it, when it still gets the probe.
     progress->OversizedSnapshotIndex[3] = cluster.Nodes[0]->GetState()->SnapshotIndex;
     probe([](auto&) {});
     cluster.Take(1, 3, EMessageType::APPEND_ENTRIES_REQUEST);
 }
-void test_stalled_snapshot_transfer_expires_and_releases_pinned_generation(void**) {
+TEST(Compaction, stalled_snapshot_transfer_expires_and_releases_pinned_generation) {
     TCluster cluster({4}, 4); cluster.Prepare();
     auto firstChunk = cluster.SendChunk();
     const auto firstIndex = firstChunk->SnapshotIndex;
     cluster.Deliver(firstChunk); // Lose the ACK; peer 3 keeps the first image pinned.
     cluster.Packets.clear();
     auto* progress = const_cast<TVolatileState*>(cluster.Nodes[0]->GetVolatileState());
-    assert_true(progress->SnapshotRpcs.contains(3));
+    ASSERT_TRUE(progress->SnapshotRpcs.contains(3));
 
     cluster.Isolated = {3, 4};
     cluster.Write(1, "generation", "two");
     auto second = cluster.Nodes[0]->Compact();
-    assert_true(second.Index > firstIndex);
+    ASSERT_TRUE(second.Index > firstIndex);
     cluster.Write(1, "generation", "three");
-    assert_true(cluster.Apps[0]->LastAppliedIndex > second.Index);
+    ASSERT_TRUE(cluster.Apps[0]->LastAppliedIndex > second.Index);
 
     // Force the lagging learner to begin a transfer from the newer generation.
     progress->NextIndex[4] = 1;
@@ -3462,20 +3458,20 @@ void test_stalled_snapshot_transfer_expires_and_releases_pinned_generation(void*
     cluster.Packets.clear();
     cluster.Nodes[0]->ProcessTimeout(cluster.Now);
     auto secondChunk = cluster.Take(1, 4, EMessageType::INSTALL_SNAPSHOT_REQUEST).Cast<TInstallSnapshotRequest>();
-    assert_int_equal(secondChunk->SnapshotIndex, second.Index);
-    assert_int_equal(secondChunk->Offset, 0);
-    assert_true(secondChunk->TotalBytes > TInstallSnapshotRequest::MaxChunkBytes);
-    assert_int_equal(progress->SnapshotRpcs.at(3).Snapshot->Index, firstIndex);
-    assert_int_equal(progress->SnapshotRpcs.at(4).Snapshot->Index, second.Index);
+    ASSERT_EQ(secondChunk->SnapshotIndex, second.Index);
+    ASSERT_EQ(secondChunk->Offset, 0);
+    ASSERT_TRUE(secondChunk->TotalBytes > TInstallSnapshotRequest::MaxChunkBytes);
+    ASSERT_EQ(progress->SnapshotRpcs.at(3).Snapshot->Index, firstIndex);
+    ASSERT_EQ(progress->SnapshotRpcs.at(4).Snapshot->Index, second.Index);
 
     const auto storedBoundary = cluster.Nodes[0]->GetState()->SnapshotIndex;
     const auto storedLastIndex = cluster.Nodes[0]->GetState()->LastLogIndex;
     const auto appliedIndex = cluster.Apps[0]->LastAppliedIndex;
     Reject([&] { cluster.Nodes[0]->Compact(); });
-    assert_int_equal(cluster.Nodes[0]->GetState()->SnapshotIndex, storedBoundary);
-    assert_int_equal(cluster.Nodes[0]->GetState()->LastLogIndex, storedLastIndex);
-    assert_int_equal(cluster.Apps[0]->LastAppliedIndex, appliedIndex);
-    assert_true(progress->SnapshotRpcs.contains(3)); assert_true(progress->SnapshotRpcs.contains(4));
+    ASSERT_EQ(cluster.Nodes[0]->GetState()->SnapshotIndex, storedBoundary);
+    ASSERT_EQ(cluster.Nodes[0]->GetState()->LastLogIndex, storedLastIndex);
+    ASSERT_EQ(cluster.Apps[0]->LastAppliedIndex, appliedIndex);
+    ASSERT_TRUE(progress->SnapshotRpcs.contains(3)); ASSERT_TRUE(progress->SnapshotRpcs.contains(4));
 
     // A peer that has stopped making progress eventually releases its old
     // immutable image, allowing compaction to proceed while another transfer
@@ -3487,7 +3483,7 @@ void test_stalled_snapshot_transfer_expires_and_releases_pinned_generation(void*
     cluster.Deliver(secondChunk);
     auto partialAck = cluster.Take(4, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE)
         .Cast<TInstallSnapshotResponse>();
-    assert_false(partialAck->Installed);
+    ASSERT_FALSE(partialAck->Installed);
     cluster.Deliver(partialAck);
 
     auto deliverVoterTwoTraffic = [&] {
@@ -3508,21 +3504,21 @@ void test_stalled_snapshot_transfer_expires_and_releases_pinned_generation(void*
     cluster.Deliver(nextChunk);
     partialAck = cluster.Take(4, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE)
         .Cast<TInstallSnapshotResponse>();
-    assert_false(partialAck->Installed);
+    ASSERT_FALSE(partialAck->Installed);
     cluster.Deliver(partialAck);
     cluster.Now += std::chrono::seconds(10);
     cluster.Nodes[0]->ProcessTimeout(cluster.Now);
     deliverVoterTwoTraffic();
-    assert_false(progress->SnapshotRpcs.contains(3));
-    assert_true(progress->SnapshotRpcs.contains(4));
-    assert_true(stalledImage.expired());
+    ASSERT_FALSE(progress->SnapshotRpcs.contains(3));
+    ASSERT_TRUE(progress->SnapshotRpcs.contains(4));
+    ASSERT_TRUE(stalledImage.expired());
     cluster.Now += TTimeout::Rpc;
     cluster.Nodes[0]->ProcessTimeout(cluster.Now);
     auto retryChunk = cluster.Take(1, 4, EMessageType::INSTALL_SNAPSHOT_REQUEST)
         .Cast<TInstallSnapshotRequest>();
     cluster.Packets.clear();
     const auto afterIdleExpiry = cluster.Nodes[0]->Compact();
-    assert_true(afterIdleExpiry.Index > storedBoundary);
+    ASSERT_TRUE(afterIdleExpiry.Index > storedBoundary);
 
     // The learner can still complete its pinned image after this newer
     // compaction; its installed ACK releases that remaining generation.
@@ -3537,16 +3533,16 @@ void test_stalled_snapshot_transfer_expires_and_releases_pinned_generation(void*
         cluster.Deliver(ack);
         if (!installed) cluster.Nodes[0]->ProcessTimeout(cluster.Now);
     }
-    assert_true(installed);
-    assert_false(progress->SnapshotRpcs.contains(4));
+    ASSERT_TRUE(installed);
+    ASSERT_FALSE(progress->SnapshotRpcs.contains(4));
     if (auto restarted = progress->SnapshotRpcs.find(3); restarted != progress->SnapshotRpcs.end())
-        assert_true(restarted->second.Snapshot->Index > firstIndex);
+        ASSERT_TRUE(restarted->second.Snapshot->Index > firstIndex);
     cluster.Packets.clear();
     auto latest = cluster.Nodes[0]->Compact();
-    assert_true(latest.Index > storedBoundary);
-    assert_int_equal(cluster.Nodes[0]->GetState()->SnapshotIndex, latest.Index);
+    ASSERT_TRUE(latest.Index > storedBoundary);
+    ASSERT_EQ(cluster.Nodes[0]->GetState()->SnapshotIndex, latest.Index);
 }
-void test_rejected_snapshot_reprobes_peer_capabilities_before_retry(void**) {
+TEST(Compaction, rejected_snapshot_reprobes_peer_capabilities_before_retry) {
     TCluster cluster; cluster.Prepare();
     auto chunk = cluster.SendChunk();
     auto rejected = NewHoldedMessage(
@@ -3555,9 +3551,9 @@ void test_rejected_snapshot_reprobes_peer_capabilities_before_retry(void**) {
     cluster.Deliver(rejected);
 
     auto readiness = cluster.Nodes[0]->CheckCompactionMembershipReadiness();
-    assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{3}));
-    assert_true(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{3}));
-    assert_false(readiness.Ready());
+    ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{3}));
+    ASSERT_TRUE(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{3}));
+    ASSERT_FALSE(readiness.Ready());
 
     // A current capability probe distinguishes an old or restarted peer from
     // a transient snapshot rejection before the leader retries the image.
@@ -3568,18 +3564,18 @@ void test_rejected_snapshot_reprobes_peer_capabilities_before_retry(void**) {
     auto probeResponse = cluster.Take(3, 1, EMessageType::APPEND_ENTRIES_RESPONSE);
     cluster.Deliver(probeResponse);
     const auto& capability = cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(3);
-    assert_true(capability.InstallSnapshot);
-    assert_true(capability.ApplicationSnapshotInstall);
-    assert_int_equal(capability.Term, cluster.Nodes[0]->GetState()->CurrentTerm);
+    ASSERT_TRUE(capability.InstallSnapshot);
+    ASSERT_TRUE(capability.ApplicationSnapshotInstall);
+    ASSERT_EQ(capability.Term, cluster.Nodes[0]->GetState()->CurrentTerm);
 
     cluster.Packets.clear();
     cluster.Nodes[0]->ProcessTimeout(cluster.Now + TTimeout::Rpc);
     auto retry = cluster.Take(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST)
         .Cast<TInstallSnapshotRequest>();
-    assert_int_equal(retry->SnapshotIndex, chunk->SnapshotIndex);
-    assert_int_equal(retry->Offset, 0);
+    ASSERT_EQ(retry->SnapshotIndex, chunk->SnapshotIndex);
+    ASSERT_EQ(retry->Offset, 0);
 }
-void test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises(void**) {
+TEST(Compaction, peer_below_snapshot_size_keeps_heartbeats_until_limit_rises) {
     TCluster cluster; cluster.Prepare();
     const auto boundary = cluster.Nodes[0]->GetState()->SnapshotIndex;
     const auto term = cluster.Nodes[0]->GetState()->CurrentTerm;
@@ -3601,52 +3597,52 @@ void test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises(void**) {
         cluster.Drain();
     }
     // Leader contact keeps the peer from starting elections it cannot win.
-    assert_true(heartbeats > 0);
-    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
-    assert_int_equal(cluster.Nodes[2]->CurrentStateName(), EState::FOLLOWER);
-    assert_int_equal(cluster.Nodes[2]->GetState()->CurrentTerm, term);
-    assert_int_equal(cluster.Apps[2]->Loads, 0);
+    ASSERT_TRUE(heartbeats > 0);
+    ASSERT_EQ(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(cluster.Nodes[2]->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_EQ(cluster.Nodes[2]->GetState()->CurrentTerm, term);
+    ASSERT_EQ(cluster.Apps[2]->Loads, 0);
 
     // The probes refresh the peer's limit, so raising it lets the transfer run.
     cluster.MaxSnapshotImageBytes = TSnapshot::MaxBytes;
     cluster.Restart(3);
     cluster.Pump(1, 80);
-    assert_int_equal(cluster.Apps[2]->Loads, 1);
-    assert_int_equal(cluster.Nodes[2]->GetState()->SnapshotIndex, boundary);
-    assert_int_equal(cluster.Nodes[2]->GetState()->CurrentTerm, term);
+    ASSERT_EQ(cluster.Apps[2]->Loads, 1);
+    ASSERT_EQ(cluster.Nodes[2]->GetState()->SnapshotIndex, boundary);
+    ASSERT_EQ(cluster.Nodes[2]->GetState()->CurrentTerm, term);
 }
-void test_leader_change_mid_snapshot_rejects_old_chunks(void**) {
+TEST(Compaction, leader_change_mid_snapshot_rejects_old_chunks) {
     TCluster cluster; cluster.Prepare();
     auto old = cluster.SendChunk(); cluster.AckChunk(old);
     cluster.Packets.clear(); cluster.Isolated = {1};
     cluster.Elect(2); cluster.Pump(2, 80, true);
-    assert_true(cluster.Nodes[2]->GetState()->CurrentTerm > old->Term);
+    ASSERT_TRUE(cluster.Nodes[2]->GetState()->CurrentTerm > old->Term);
     const auto loads = cluster.Apps[2]->Loads;
     cluster.Deliver(old);
-    assert_int_equal(cluster.Apps[2]->Loads, loads);
+    ASSERT_EQ(cluster.Apps[2]->Loads, loads);
     cluster.Write(2, "new leader", "tail");
-    assert_true(Read(*cluster.Apps[2], "new leader") == "tail");
+    ASSERT_TRUE(Read(*cluster.Apps[2], "new leader") == "tail");
 }
-void test_partial_and_installed_snapshot_acks_do_not_confirm_strong_reads(void**) {
+TEST(Compaction, partial_and_installed_snapshot_acks_do_not_confirm_strong_reads) {
     TCluster cluster; cluster.Prepare(); cluster.Isolated = {2};
     size_t replies = 0;
     auto client = std::make_shared<TEndpoint>([&](auto message) {
-        assert_int_equal(message.template Cast<TCommandResponse>()->ErrorCode, 0); ++replies;
+        ASSERT_EQ(message.template Cast<TCommandResponse>()->ErrorCode, 0); ++replies;
     });
     auto read = NewHoldedMessage<TReadKv>(sizeof(TReadKv) + 1);
     read->KeySize = 1; read->Data[0] = 'a'; read->Flags = TCommandRequest::EConsistent;
     cluster.Processors[0]->OnCommandRequest(read, client);
-    assert_false(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
+    ASSERT_FALSE(cluster.Has(1, 3, EMessageType::INSTALL_SNAPSHOT_REQUEST));
     auto chunk = cluster.SendChunk();
     while (true) {
         auto response = cluster.AckChunk(chunk);
-        cluster.Processors[0]->ProcessWaiting(); assert_int_equal(replies, 0);
+        cluster.Processors[0]->ProcessWaiting(); ASSERT_EQ(replies, 0);
         if (response->Installed) break;
         chunk = cluster.SendChunk();
     }
-    cluster.Pump(1); assert_int_equal(replies, 1);
+    cluster.Pump(1); ASSERT_EQ(replies, 1);
 }
-void test_compacted_follower_hint_requires_boundary_probe_before_match(void**) {
+TEST(Compaction, compacted_follower_hint_requires_boundary_probe_before_match) {
     TCluster cluster; cluster.Elect(1); cluster.Write(1, "key", "value");
     cluster.Nodes[1]->Compact();
     const auto boundary = cluster.Nodes[1]->GetState()->SnapshotIndex;
@@ -3655,10 +3651,10 @@ void test_compacted_follower_hint_requires_boundary_probe_before_match(void**) {
     cluster.Now += std::chrono::seconds(3); cluster.Nodes[0]->ProcessTimeout(cluster.Now);
     cluster.Deliver(cluster.Take(1, 2, EMessageType::APPEND_ENTRIES_REQUEST));
     auto hint = cluster.Take(2, 1, EMessageType::APPEND_ENTRIES_RESPONSE).Cast<TAppendEntriesResponse>();
-    assert_false(hint->Success); assert_int_equal(hint->MatchIndex, boundary);
+    ASSERT_FALSE(hint->Success); ASSERT_EQ(hint->MatchIndex, boundary);
     cluster.Deliver(hint);
-    assert_int_equal(progress->MatchIndex[2], 0); assert_int_equal(progress->NextIndex[2], boundary + 1);
-    cluster.Pump(1); assert_int_equal(progress->MatchIndex[2], cluster.Nodes[0]->GetLastIndex());
+    ASSERT_EQ(progress->MatchIndex[2], 0); ASSERT_EQ(progress->NextIndex[2], boundary + 1);
+    cluster.Pump(1); ASSERT_EQ(progress->MatchIndex[2], cluster.Nodes[0]->GetLastIndex());
 }
 
 TMessageHolder<TInstallSnapshotRequest> Chunk(const TSnapshot& snapshot, std::string_view bytes,
@@ -3684,11 +3680,11 @@ TMessageHolder<TInstallSnapshotRangeRequest> RangeChunk(const TSnapshot& snapsho
     memcpy(message->Data, bytes.data(), bytes.size());
     return message;
 }
-void test_snapshot_manifest_ranges_install_with_separate_payload_staging(void**) {
+TEST(Compaction, snapshot_manifest_ranges_install_with_separate_payload_staging) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-range-install-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -3730,41 +3726,41 @@ void test_snapshot_manifest_ranges_install_with_separate_payload_staging(void**)
             auto request = RangeChunk(snapshot, manifest, phase, offset,
                 bytes.substr(size_t(offset), count), sequence++);
             raft->Process({}, request);
-            assert_int_equal(responses.size(), size_t(sequence - 1));
-            assert_true(responses.back()->Success);
+            ASSERT_EQ(responses.size(), size_t(sequence - 1));
+            ASSERT_TRUE(responses.back()->Success);
             expectedImageOffset += count;
-            assert_int_equal(responses.back()->NextOffset, expectedImageOffset);
+            ASSERT_EQ(responses.back()->NextOffset, expectedImageOffset);
             const bool final = expectedImageOffset == manifest.Metadata.size() +
                 manifest.PayloadBytes + 4;
-            assert_int_equal(responses.back()->Installed, final);
+            ASSERT_EQ(responses.back()->Installed, final);
             offset += count;
         }
     };
 
     transfer(TInstallSnapshotRangeRequest::EPhase::Metadata, manifest.Metadata);
-    assert_int_equal(app->Loads, 0);
+    ASSERT_EQ(app->Loads, 0);
     transfer(TInstallSnapshotRangeRequest::EPhase::Payload, snapshot.Data);
-    assert_int_equal(app->Loads, 0);
+    ASSERT_EQ(app->Loads, 0);
     std::string checksum(4, '\0');
     for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
     transfer(TInstallSnapshotRangeRequest::EPhase::Checksum, checksum);
-    assert_int_equal(app->Loads, 1);
-    assert_true(Read(*app, "a") == value);
-    assert_true(*state->GetSnapshot() == snapshot);
+    ASSERT_EQ(app->Loads, 1);
+    ASSERT_TRUE(Read(*app, "a") == value);
+    ASSERT_TRUE(*state->GetSnapshot() == snapshot);
 #ifdef __linux__
-    assert_true(state->GetSnapshot()->Data.empty());
-    assert_true(bool(state->GetSnapshot()->DataSource));
+    ASSERT_TRUE(state->GetSnapshot()->Data.empty());
+    ASSERT_TRUE(bool(state->GetSnapshot()->DataSource));
     auto sourceUsage = dynamic_cast<const ISnapshotDataHeapUsage*>(
         state->GetSnapshot()->DataSource.get());
-    assert_non_null(sourceUsage);
-    assert_int_equal(sourceUsage->HeapBytes(), 0);
+    ASSERT_TRUE(sourceUsage);
+    ASSERT_EQ(sourceUsage->HeapBytes(), 0);
 #endif
 }
-void test_snapshot_manifest_ranges_reject_gaps_conflicts_and_corruption(void**) {
+TEST(Compaction, snapshot_manifest_ranges_reject_gaps_conflicts_and_corruption) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-range-failures-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -3804,7 +3800,7 @@ void test_snapshot_manifest_ranges_reject_gaps_conflicts_and_corruption(void**) 
             std::string_view bytes) {
         const auto expectedResponses = responses.size() + 1;
         raft->Process({}, RangeChunk(snapshot, manifest, phase, offset, bytes, sequence++));
-        assert_int_equal(responses.size(), expectedResponses);
+        EXPECT_EQ(responses.size(), expectedResponses);
         return responses.back();
     };
     auto sendPayload = [&](std::string_view payload) {
@@ -3813,8 +3809,8 @@ void test_snapshot_manifest_ranges_reject_gaps_conflicts_and_corruption(void**) 
                 payload.size() - offset));
             auto response = send(TInstallSnapshotRangeRequest::EPhase::Payload, offset,
                 payload.substr(size_t(offset), count));
-            assert_true(response->Success);
-            assert_int_equal(response->NextOffset, manifest.Metadata.size() + offset + count);
+            ASSERT_TRUE(response->Success);
+            ASSERT_EQ(response->NextOffset, manifest.Metadata.size() + offset + count);
             offset += count;
         }
     };
@@ -3825,61 +3821,61 @@ void test_snapshot_manifest_ranges_reject_gaps_conflicts_and_corruption(void**) 
     };
     auto sendMetadata = [&] {
         auto response = send(TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata);
-        assert_true(response->Success);
-        assert_false(response->Installed);
-        assert_int_equal(response->NextOffset, manifest.Metadata.size());
+        ASSERT_TRUE(response->Success);
+        ASSERT_FALSE(response->Installed);
+        ASSERT_EQ(response->NextOffset, manifest.Metadata.size());
     };
 
     sendMetadata();
     auto gap = send(TInstallSnapshotRangeRequest::EPhase::Payload, 1, "x");
-    assert_false(gap->Success);
-    assert_int_equal(app->Loads, 0);
+    ASSERT_FALSE(gap->Success);
+    ASSERT_EQ(app->Loads, 0);
 
     const auto firstPayloadBytes = size_t(std::min<uint64_t>(
         TInstallSnapshotRangeRequest::MaxChunkBytes, manifest.PayloadBytes));
     auto accepted = send(TInstallSnapshotRangeRequest::EPhase::Payload, 0,
         std::string_view(snapshot.Data).substr(0, firstPayloadBytes));
-    assert_true(accepted->Success);
-    assert_int_equal(accepted->NextOffset, manifest.Metadata.size() + firstPayloadBytes);
+    ASSERT_TRUE(accepted->Success);
+    ASSERT_EQ(accepted->NextOffset, manifest.Metadata.size() + firstPayloadBytes);
 
     auto conflictingMetadata = manifest.Metadata;
     conflictingMetadata[0] ^= 1;
     auto conflict = send(TInstallSnapshotRangeRequest::EPhase::Metadata, 0, conflictingMetadata);
-    assert_false(conflict->Success);
+    ASSERT_FALSE(conflict->Success);
 #ifdef __linux__
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 #endif
     auto staleContinuation = send(TInstallSnapshotRangeRequest::EPhase::Payload,
         firstPayloadBytes, std::string_view(snapshot.Data).substr(firstPayloadBytes, 1));
-    assert_false(staleContinuation->Success);
-    assert_int_equal(app->Loads, 0);
+    ASSERT_FALSE(staleContinuation->Success);
+    ASSERT_EQ(app->Loads, 0);
 
     sendMetadata();
     auto corruptedPayload = snapshot.Data;
     corruptedPayload[0] ^= 1;
     sendPayload(corruptedPayload);
     auto corruptChecksum = sendChecksum();
-    assert_false(corruptChecksum->Success);
-    assert_false(corruptChecksum->Installed);
-    assert_int_equal(app->Loads, 0);
+    ASSERT_FALSE(corruptChecksum->Success);
+    ASSERT_FALSE(corruptChecksum->Installed);
+    ASSERT_EQ(app->Loads, 0);
 #ifdef __linux__
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 #endif
 
     sendMetadata();
     sendPayload(snapshot.Data);
     auto installed = sendChecksum();
-    assert_true(installed->Success);
-    assert_true(installed->Installed);
-    assert_int_equal(installed->NextOffset, manifest.Metadata.size() + manifest.PayloadBytes + 4);
-    assert_int_equal(app->Loads, 1);
-    assert_true(Read(*app, "a") == value);
-    assert_true(*state->GetSnapshot() == snapshot);
+    ASSERT_TRUE(installed->Success);
+    ASSERT_TRUE(installed->Installed);
+    ASSERT_EQ(installed->NextOffset, manifest.Metadata.size() + manifest.PayloadBytes + 4);
+    ASSERT_EQ(app->Loads, 1);
+    ASSERT_TRUE(Read(*app, "a") == value);
+    ASSERT_TRUE(*state->GetSnapshot() == snapshot);
 #ifdef __linux__
-    assert_int_equal(stagingBudget->UsedBytes(), manifest.PayloadBytes);
+    ASSERT_EQ(stagingBudget->UsedBytes(), manifest.PayloadBytes);
 #endif
 }
-void test_negotiated_snapshot_manifest_transfer_uses_distinct_wire_phases(void**) {
+TEST(Compaction, negotiated_snapshot_manifest_transfer_uses_distinct_wire_phases) {
     TCluster cluster({3}, 3, true);
     cluster.Prepare();
     std::set<uint32_t> phases;
@@ -3897,19 +3893,19 @@ void test_negotiated_snapshot_manifest_transfer_uses_distinct_wire_phases(void**
         installed = response->Installed;
         cluster.Deliver(response);
     }
-    assert_true(installed);
-    assert_true(phases.contains(uint32_t(TInstallSnapshotRangeRequest::EPhase::Metadata)));
-    assert_true(phases.contains(uint32_t(TInstallSnapshotRangeRequest::EPhase::Payload)));
-    assert_true(phases.contains(uint32_t(TInstallSnapshotRangeRequest::EPhase::Checksum)));
-    assert_true(cluster.Nodes[2]->GetState()->SnapshotIndex == cluster.Nodes[0]->GetState()->SnapshotIndex);
-    assert_true(Read(*cluster.Apps[2], "a") == std::string(60000, 'a'));
+    ASSERT_TRUE(installed);
+    ASSERT_TRUE(phases.contains(uint32_t(TInstallSnapshotRangeRequest::EPhase::Metadata)));
+    ASSERT_TRUE(phases.contains(uint32_t(TInstallSnapshotRangeRequest::EPhase::Payload)));
+    ASSERT_TRUE(phases.contains(uint32_t(TInstallSnapshotRangeRequest::EPhase::Checksum)));
+    ASSERT_TRUE(cluster.Nodes[2]->GetState()->SnapshotIndex == cluster.Nodes[0]->GetState()->SnapshotIndex);
+    ASSERT_TRUE(Read(*cluster.Apps[2], "a") == std::string(60000, 'a'));
     const auto installedSnapshot = cluster.Nodes[2]->GetState()->GetSnapshot();
-    assert_true(installedSnapshot && installedSnapshot->Data.empty() && installedSnapshot->DataSource);
+    ASSERT_TRUE(installedSnapshot && installedSnapshot->Data.empty() && installedSnapshot->DataSource);
     const auto* heapUsage = dynamic_cast<const ISnapshotDataHeapUsage*>(installedSnapshot->DataSource.get());
-    assert_non_null(heapUsage);
-    assert_true(heapUsage->HeapBytes() > 0);
+    ASSERT_TRUE(heapUsage);
+    ASSERT_TRUE(heapUsage->HeapBytes() > 0);
 }
-void test_snapshot_manifest_ranges_use_budgeted_heap_payload_without_file_staging(void**) {
+TEST(Compaction, snapshot_manifest_ranges_use_budgeted_heap_payload_without_file_staging) {
     TKv source;
     source.Write(source.Prepare(Command("key", "heap-backed payload")), 1);
     const TSnapshot snapshot{1, 1, {1, 2}, source.SaveSnapshot()};
@@ -3931,14 +3927,14 @@ void test_snapshot_manifest_ranges_use_budgeted_heap_payload_without_file_stagin
     auto send = [&](TInstallSnapshotRangeRequest::EPhase phase, uint64_t offset,
             std::string_view bytes) {
         raft->Process({}, RangeChunk(snapshot, manifest, phase, offset, bytes, sequence++));
-        assert_false(responses.empty());
+        EXPECT_FALSE(responses.empty());
         return responses.back();
     };
     auto sendMetadata = [&] {
         auto response = send(TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata);
-        assert_true(response->Success);
-        assert_false(response->Installed);
-        assert_int_equal(response->NextOffset, manifest.Metadata.size());
+        ASSERT_TRUE(response->Success);
+        ASSERT_FALSE(response->Installed);
+        ASSERT_EQ(response->NextOffset, manifest.Metadata.size());
     };
     auto sendChecksum = [&] {
         std::string checksum(4, '\0');
@@ -3947,36 +3943,36 @@ void test_snapshot_manifest_ranges_use_budgeted_heap_payload_without_file_stagin
     };
 
     sendMetadata();
-    assert_int_equal(budget->UsedBytes(), totalBytes);
+    ASSERT_EQ(budget->UsedBytes(), totalBytes);
     auto firstPayload = send(TInstallSnapshotRangeRequest::EPhase::Payload, 0,
         std::string_view(snapshot.Data).substr(0, 1));
-    assert_true(firstPayload->Success);
-    assert_int_equal(firstPayload->NextOffset, manifest.Metadata.size() + 1);
+    ASSERT_TRUE(firstPayload->Success);
+    ASSERT_EQ(firstPayload->NextOffset, manifest.Metadata.size() + 1);
     const char conflictingByte = char(snapshot.Data[0] ^ 1);
     auto conflict = send(TInstallSnapshotRangeRequest::EPhase::Payload, 0,
         std::string_view(&conflictingByte, 1));
-    assert_false(conflict->Success);
-    assert_int_equal(budget->UsedBytes(), 0);
-    assert_int_equal(app->Loads, 0);
+    ASSERT_FALSE(conflict->Success);
+    ASSERT_EQ(budget->UsedBytes(), 0);
+    ASSERT_EQ(app->Loads, 0);
 
     sendMetadata();
     auto payload = send(TInstallSnapshotRangeRequest::EPhase::Payload, 0, snapshot.Data);
-    assert_true(payload->Success);
-    assert_int_equal(payload->NextOffset, manifest.Metadata.size() + manifest.PayloadBytes);
+    ASSERT_TRUE(payload->Success);
+    ASSERT_EQ(payload->NextOffset, manifest.Metadata.size() + manifest.PayloadBytes);
     auto installed = sendChecksum();
-    assert_true(installed->Success);
-    assert_true(installed->Installed);
-    assert_int_equal(app->Loads, 1);
-    assert_true(Read(*app, "key") == "heap-backed payload");
+    ASSERT_TRUE(installed->Success);
+    ASSERT_TRUE(installed->Installed);
+    ASSERT_EQ(app->Loads, 1);
+    ASSERT_TRUE(Read(*app, "key") == "heap-backed payload");
     const auto installedSnapshot = state->GetSnapshot();
-    assert_true(installedSnapshot && installedSnapshot->Data.empty() && installedSnapshot->DataSource);
+    ASSERT_TRUE(installedSnapshot && installedSnapshot->Data.empty() && installedSnapshot->DataSource);
     const auto* heapUsage = dynamic_cast<const ISnapshotDataHeapUsage*>(installedSnapshot->DataSource.get());
-    assert_non_null(heapUsage);
-    assert_true(heapUsage->HeapBytes() > 0);
-    assert_true(heapUsage->HeapBytes() < totalBytes);
-    assert_int_equal(budget->UsedBytes(), heapUsage->HeapBytes());
+    ASSERT_TRUE(heapUsage);
+    ASSERT_TRUE(heapUsage->HeapBytes() > 0);
+    ASSERT_TRUE(heapUsage->HeapBytes() < totalBytes);
+    ASSERT_EQ(budget->UsedBytes(), heapUsage->HeapBytes());
 }
-void test_snapshot_manifest_without_streaming_installer_reserves_copy_headroom(void**) {
+TEST(Compaction, snapshot_manifest_without_streaming_installer_reserves_copy_headroom) {
     TKv source;
     source.Write(source.Prepare(Command("key", std::string(4096, 'x'))), 1);
     const TSnapshot snapshot{1, 1, {1, 2}, source.SaveSnapshot()};
@@ -3999,13 +3995,13 @@ void test_snapshot_manifest_without_streaming_installer_reserves_copy_headroom(v
         0, manifest.Metadata, 1);
     raft->Process({}, metadata);
 
-    assert_int_equal(responses.size(), 1);
-    assert_false(responses.back()->Success);
-    assert_int_equal(responses.back()->NextOffset, 0);
-    assert_int_equal(application->Loads, 0);
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(responses.size(), 1);
+    ASSERT_FALSE(responses.back()->Success);
+    ASSERT_EQ(responses.back()->NextOffset, 0);
+    ASSERT_EQ(application->Loads, 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
-void test_large_versioned_snapshot_installs_over_manifest_ranges(void**) {
+TEST(Compaction, large_versioned_snapshot_installs_over_manifest_ranges) {
     auto payload = std::make_shared<TGeneratedSnapshotDataSource>(TSnapshot::MaxBytes + 1);
     TSnapshot snapshot;
     snapshot.Index = 1;
@@ -4013,10 +4009,10 @@ void test_large_versioned_snapshot_installs_over_manifest_ranges(void**) {
     snapshot.Voters = {1, 2};
     snapshot.DataSource = payload;
     const auto manifest = PrepareSnapshotTransferManifest(snapshot);
-    assert_true(manifest.Metadata.substr(0, 8) == "MRFTS012");
+    ASSERT_TRUE(manifest.Metadata.substr(0, 8) == "MRFTS012");
     const auto totalBytes = manifest.Metadata.size() + manifest.PayloadBytes + 4;
-    assert_true(totalBytes > TSnapshot::MaxBytes);
-    assert_true(totalBytes <= TSnapshot::MaxStreamedBytes);
+    ASSERT_TRUE(totalBytes > TSnapshot::MaxBytes);
+    ASSERT_TRUE(totalBytes <= TSnapshot::MaxStreamedBytes);
 
     auto budget = std::make_shared<TSnapshotInstallBudget>(TSnapshot::MaxStreamedBytes);
     std::vector<TMessageHolder<TInstallSnapshotResponse>> responses;
@@ -4040,12 +4036,12 @@ void test_large_versioned_snapshot_installs_over_manifest_ranges(void**) {
             std::string_view bytes) {
         auto request = RangeChunk(snapshot, manifest, phase, offset, bytes, sequence++);
         raft->Process({}, request);
-        assert_false(responses.empty());
+        EXPECT_FALSE(responses.empty());
         return responses.back();
     };
     auto metadata = transfer(TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata);
-    assert_true(metadata->Success);
-    assert_int_equal(metadata->NextOffset, manifest.Metadata.size());
+    ASSERT_TRUE(metadata->Success);
+    ASSERT_EQ(metadata->NextOffset, manifest.Metadata.size());
 
     for (uint64_t offset = 0; offset < manifest.PayloadBytes;) {
         const auto count = size_t(std::min<uint64_t>(TInstallSnapshotRangeRequest::MaxChunkBytes,
@@ -4053,31 +4049,31 @@ void test_large_versioned_snapshot_installs_over_manifest_ranges(void**) {
         const std::string chunk(count, 's');
         auto response = transfer(TInstallSnapshotRangeRequest::EPhase::Payload, offset, chunk);
         offset += count;
-        assert_true(response->Success);
-        assert_false(response->Installed);
-        assert_int_equal(response->NextOffset, manifest.Metadata.size() + offset);
+        ASSERT_TRUE(response->Success);
+        ASSERT_FALSE(response->Installed);
+        ASSERT_EQ(response->NextOffset, manifest.Metadata.size() + offset);
     }
     std::string checksum(4, '\0');
     for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
     auto installed = transfer(TInstallSnapshotRangeRequest::EPhase::Checksum, 0, checksum);
-    assert_true(installed->Success);
-    assert_true(installed->Installed);
-    assert_int_equal(application->Preparations, 1);
-    assert_int_equal(application->LastAppliedIndex, snapshot.Index);
-    assert_true(state->GetSnapshot()->DataSize() == payload->Size());
-    assert_true(bool(state->GetSnapshot()->DataSource));
+    ASSERT_TRUE(installed->Success);
+    ASSERT_TRUE(installed->Installed);
+    ASSERT_EQ(application->Preparations, 1);
+    ASSERT_EQ(application->LastAppliedIndex, snapshot.Index);
+    ASSERT_TRUE(state->GetSnapshot()->DataSize() == payload->Size());
+    ASSERT_TRUE(bool(state->GetSnapshot()->DataSource));
 }
 // Only a follower in large-image mode accepts a manifest transfer above
 // MaxStreamedBytes; with the same durable state, staging and application, a
 // normal follower refuses the offer at its first range.
-void test_large_mode_follower_accepts_manifest_above_streamed_maximum(void**) {
+TEST(Compaction, large_mode_follower_accepts_manifest_above_streamed_maximum) {
 #ifdef __linux__
     struct TLargeModeApplication final : TLargeStreamingInstallApplication, IStreamingSnapshotRsm {
         std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t) const override { return {}; }
     };
     char directoryTemplate[] = "/tmp/miniraft-large-receive-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -4094,7 +4090,7 @@ void test_large_mode_follower_accepts_manifest_above_streamed_maximum(void**) {
     snapshot.Voters = {1, 2};
     snapshot.DataSource = payload;
     const auto manifest = PrepareSnapshotTransferManifest(snapshot);
-    assert_true(manifest.Metadata.size() + manifest.PayloadBytes + 4 > TSnapshot::MaxStreamedBytes);
+    ASSERT_TRUE(manifest.Metadata.size() + manifest.PayloadBytes + 4 > TSnapshot::MaxStreamedBytes);
 
     struct TFollower {
         std::shared_ptr<TDurableState> State;
@@ -4136,51 +4132,51 @@ void test_large_mode_follower_accepts_manifest_above_streamed_maximum(void**) {
     };
 
     auto normal = follower("normal", 0);
-    assert_int_equal(normal->Raft->SnapshotImageCeiling(), TSnapshot::MaxStreamedBytes);
+    ASSERT_EQ(normal->Raft->SnapshotImageCeiling(), TSnapshot::MaxStreamedBytes);
     const auto refused = normal->Send(RangeChunk(snapshot, manifest,
         TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata, normal->Sequence++));
-    assert_true(!refused || !(*refused)->Success);
-    assert_false(bool(normal->State->GetSnapshot()));
+    ASSERT_TRUE(!refused || !(*refused)->Success);
+    ASSERT_FALSE(bool(normal->State->GetSnapshot()));
 
     auto large = follower("large", uint64_t(1) << 30);
-    assert_int_equal(large->Raft->SnapshotImageCeiling(), uint64_t(1) << 30);
+    ASSERT_EQ(large->Raft->SnapshotImageCeiling(), uint64_t(1) << 30);
     auto metadata = large->Send(RangeChunk(snapshot, manifest,
         TInstallSnapshotRangeRequest::EPhase::Metadata, 0, manifest.Metadata, large->Sequence++));
-    assert_true(metadata && (*metadata)->Success);
-    assert_int_equal((*metadata)->NextOffset, manifest.Metadata.size());
+    ASSERT_TRUE(metadata && (*metadata)->Success);
+    ASSERT_EQ((*metadata)->NextOffset, manifest.Metadata.size());
     const std::string chunk(TInstallSnapshotRangeRequest::MaxChunkBytes, 's');
     for (uint64_t offset = 0; offset < manifest.PayloadBytes;) {
         const auto count = size_t(std::min<uint64_t>(chunk.size(), manifest.PayloadBytes - offset));
         auto response = large->Send(RangeChunk(snapshot, manifest, TInstallSnapshotRangeRequest::EPhase::Payload,
             offset, std::string_view(chunk).substr(0, count), large->Sequence++));
         offset += count;
-        assert_true(response && (*response)->Success);
-        assert_int_equal((*response)->NextOffset, manifest.Metadata.size() + offset);
+        ASSERT_TRUE(response && (*response)->Success);
+        ASSERT_EQ((*response)->NextOffset, manifest.Metadata.size() + offset);
     }
     std::string checksum(4, '\0');
     for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
     auto installed = large->Send(RangeChunk(snapshot, manifest,
         TInstallSnapshotRangeRequest::EPhase::Checksum, 0, checksum, large->Sequence++));
-    assert_true(installed && (*installed)->Success && (*installed)->Installed);
-    assert_int_equal(large->Application->LastAppliedIndex, snapshot.Index);
-    assert_true(large->State->GetSnapshot()->DataSize() == payload->Size());
+    ASSERT_TRUE(installed && (*installed)->Success && (*installed)->Installed);
+    ASSERT_EQ(large->Application->LastAppliedIndex, snapshot.Index);
+    ASSERT_TRUE(large->State->GetSnapshot()->DataSize() == payload->Size());
 
     // The installed image survives a restart, backed by its file.
     const auto installedTerm = large->State->SnapshotTerm;
     large.reset();
     TDurableState reopened((directory / "large" / "raft").string(), 2);
-    assert_int_equal(reopened.SnapshotIndex, snapshot.Index);
-    assert_int_equal(reopened.SnapshotTerm, installedTerm);
+    ASSERT_EQ(reopened.SnapshotIndex, snapshot.Index);
+    ASSERT_EQ(reopened.SnapshotTerm, installedTerm);
     const auto recovered = reopened.GetSnapshot();
-    assert_non_null(recovered.get());
-    assert_true(recovered->DataSize() == payload->Size());
-    assert_true(bool(recovered->DataSource));
+    ASSERT_TRUE(recovered.get());
+    ASSERT_TRUE(recovered->DataSize() == payload->Size());
+    ASSERT_TRUE(bool(recovered->DataSource));
     std::array<char, 1> last{};
-    assert_int_equal(recovered->ReadDataRange(payload->Size() - 1, last), 1);
-    assert_int_equal(last[0], 's');
+    ASSERT_EQ(recovered->ReadDataRange(payload->Size() - 1, last), 1);
+    ASSERT_EQ(last[0], 's');
 #endif
 }
-void test_idle_snapshot_transfer_discards_partial_image_and_restarts(void**) {
+TEST(Compaction, idle_snapshot_transfer_discards_partial_image_and_restarts) {
     TCluster cluster({3}); // Learners must also reclaim stalled transfers.
     cluster.Prepare();
 
@@ -4188,37 +4184,37 @@ void test_idle_snapshot_transfer_discards_partial_image_and_restarts(void**) {
     cluster.Deliver(first);
     auto firstAck = cluster.Take(3, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE)
         .Cast<TInstallSnapshotResponse>();
-    assert_true(firstAck->Success);
-    assert_false(firstAck->Installed);
-    assert_true(firstAck->NextOffset > 0);
+    ASSERT_TRUE(firstAck->Success);
+    ASSERT_FALSE(firstAck->Installed);
+    ASSERT_TRUE(firstAck->NextOffset > 0);
     cluster.Deliver(firstAck);
 
     auto next = cluster.SendChunk();
-    assert_int_equal(next->Offset, firstAck->NextOffset);
+    ASSERT_EQ(next->Offset, firstAck->NextOffset);
     cluster.Now += TTimeout::SnapshotTransferIdle;
     cluster.Nodes[2]->ProcessTimeout(cluster.Now);
 
     cluster.Deliver(next);
     auto expiredAck = cluster.Take(3, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE)
         .Cast<TInstallSnapshotResponse>();
-    assert_false(expiredAck->Success);
-    assert_int_equal(expiredAck->NextOffset, 0);
+    ASSERT_FALSE(expiredAck->Success);
+    ASSERT_EQ(expiredAck->NextOffset, 0);
 
     // The sender may retry its original first chunk if the negative ACK is
     // delayed or lost. Receiver-side idle expiry must have released the old
     // assembly so that this offset-zero retry starts cleanly.
     cluster.Packets.clear();
     auto restarted = first;
-    assert_int_equal(restarted->Offset, 0);
+    ASSERT_EQ(restarted->Offset, 0);
     cluster.Deliver(restarted);
     auto restartedAck = cluster.Take(3, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE)
         .Cast<TInstallSnapshotResponse>();
-    assert_true(restartedAck->Success);
-    assert_false(restartedAck->Installed);
-    assert_int_equal(restartedAck->NextOffset,
+    ASSERT_TRUE(restartedAck->Success);
+    ASSERT_FALSE(restartedAck->Installed);
+    ASSERT_EQ(restartedAck->NextOffset,
         restarted->Offset + restarted->Len - sizeof(TInstallSnapshotRequest));
 }
-void test_snapshot_install_budget_is_shared_and_reclaimed_after_idle_expiry(void**) {
+TEST(Compaction, snapshot_install_budget_is_shared_and_reclaimed_after_idle_expiry) {
     auto budget = std::make_shared<TSnapshotInstallBudget>(200);
     TRaft::TLogLimits limits;
     limits.SnapshotInstallBudget = budget;
@@ -4247,26 +4243,26 @@ void test_snapshot_install_budget_is_shared_and_reclaimed_after_idle_expiry(void
 
     raft2->Process(ITimeSource::Time{}, request(2));
     auto firstAck = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(firstAck->Success); assert_false(firstAck->Installed);
-    assert_int_equal(firstAck->NextOffset, 4);
-    assert_int_equal(budget->UsedBytes(), 128);
+    ASSERT_TRUE(firstAck->Success); ASSERT_FALSE(firstAck->Installed);
+    ASSERT_EQ(firstAck->NextOffset, 4);
+    ASSERT_EQ(budget->UsedBytes(), 128);
 
     replies.clear();
     raft3->Process(ITimeSource::Time{}, request(3));
     auto overBudget = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_false(overBudget->Success); assert_false(overBudget->Installed);
-    assert_int_equal(overBudget->NextOffset, 0);
-    assert_int_equal(budget->UsedBytes(), 128);
+    ASSERT_FALSE(overBudget->Success); ASSERT_FALSE(overBudget->Installed);
+    ASSERT_EQ(overBudget->NextOffset, 0);
+    ASSERT_EQ(budget->UsedBytes(), 128);
 
     const auto expiredAt = ITimeSource::Time{} + TTimeout::SnapshotTransferIdle;
     raft2->ProcessTimeout(expiredAt);
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
     replies.clear();
     raft3->Process(expiredAt, request(3));
     auto retried = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(retried->Success); assert_false(retried->Installed);
-    assert_int_equal(retried->NextOffset, 4);
-    assert_int_equal(budget->UsedBytes(), 128);
+    ASSERT_TRUE(retried->Success); ASSERT_FALSE(retried->Installed);
+    ASSERT_EQ(retried->NextOffset, 4);
+    ASSERT_EQ(budget->UsedBytes(), 128);
 
     TKv source;
     const auto image = EncodeSnapshot(TSnapshot{1, 1, {1, 3}, source.SaveSnapshot()});
@@ -4278,17 +4274,17 @@ void test_snapshot_install_budget_is_shared_and_reclaimed_after_idle_expiry(void
     replies.clear();
     raft3->Process(expiredAt, complete);
     auto installed = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(installed->Success); assert_true(installed->Installed);
-    assert_int_equal(budget->UsedBytes(), image.size());
+    ASSERT_TRUE(installed->Success); ASSERT_TRUE(installed->Installed);
+    ASSERT_EQ(budget->UsedBytes(), image.size());
 
     replies.clear();
     raft2->Process(expiredAt, request(2, 200));
     auto retainedSnapshotBlocksAnotherImage = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_false(retainedSnapshotBlocksAnotherImage->Success);
-    assert_false(retainedSnapshotBlocksAnotherImage->Installed);
-    assert_int_equal(budget->UsedBytes(), image.size());
+    ASSERT_FALSE(retainedSnapshotBlocksAnotherImage->Success);
+    ASSERT_FALSE(retainedSnapshotBlocksAnotherImage->Installed);
+    ASSERT_EQ(budget->UsedBytes(), image.size());
 }
-void test_snapshot_install_budget_releases_after_application_validation_failure(void**) {
+TEST(Compaction, snapshot_install_budget_releases_after_application_validation_failure) {
     auto budget = std::make_shared<TSnapshotInstallBudget>(1024);
     TRaft::TLogLimits limits;
     limits.SnapshotInstallBudget = budget;
@@ -4303,7 +4299,7 @@ void test_snapshot_install_budget_releases_after_application_validation_failure(
 
     TKv source;
     const auto image = EncodeSnapshot(TSnapshot{1, 1, {1, 3}, source.SaveSnapshot()});
-    assert_true(image.size() < budget->LimitBytes());
+    ASSERT_TRUE(image.size() < budget->LimitBytes());
     constexpr size_t FirstChunkBytes = 4;
     auto first = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + FirstChunkBytes);
     first->Src = 1; first->Dst = 3; first->Term = 1; first->Seqno = 1;
@@ -4312,9 +4308,9 @@ void test_snapshot_install_budget_releases_after_application_validation_failure(
     memcpy(first->Data, image.data(), FirstChunkBytes);
     raft3->Process(ITimeSource::Time{}, first);
     auto accepted = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(accepted->Success); assert_false(accepted->Installed);
-    assert_int_equal(accepted->NextOffset, FirstChunkBytes);
-    assert_int_equal(budget->UsedBytes(), image.size());
+    ASSERT_TRUE(accepted->Success); ASSERT_FALSE(accepted->Installed);
+    ASSERT_EQ(accepted->NextOffset, FirstChunkBytes);
+    ASSERT_EQ(budget->UsedBytes(), image.size());
 
     const auto finalChunkBytes = image.size() - FirstChunkBytes;
     auto finalChunk = NewHoldedMessage<TInstallSnapshotRequest>(
@@ -4326,11 +4322,11 @@ void test_snapshot_install_budget_releases_after_application_validation_failure(
     memcpy(finalChunk->Data, image.data() + FirstChunkBytes, finalChunkBytes);
     raft3->Process(ITimeSource::Time{}, finalChunk);
     auto rejected = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_false(rejected->Success); assert_false(rejected->Installed);
-    assert_int_equal(rejected->NextOffset, 0);
-    assert_int_equal(budget->UsedBytes(), 0);
-    assert_int_equal(raft3->GetState()->SnapshotIndex, 0);
-    assert_int_equal(rejectingApp->LastAppliedIndex, 0);
+    ASSERT_FALSE(rejected->Success); ASSERT_FALSE(rejected->Installed);
+    ASSERT_EQ(rejected->NextOffset, 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
+    ASSERT_EQ(raft3->GetState()->SnapshotIndex, 0);
+    ASSERT_EQ(rejectingApp->LastAppliedIndex, 0);
 
     auto raft2 = std::make_shared<TRaft>(std::make_shared<TState>(), 2, peers,
         std::vector<uint32_t>{}, limits);
@@ -4345,11 +4341,11 @@ void test_snapshot_install_budget_releases_after_application_validation_failure(
     replies.clear();
     raft2->Process(ITimeSource::Time{}, partial);
     auto retryAccepted = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(retryAccepted->Success); assert_false(retryAccepted->Installed);
-    assert_int_equal(retryAccepted->NextOffset, RetryFirstChunkBytes);
-    assert_int_equal(budget->UsedBytes(), image.size());
+    ASSERT_TRUE(retryAccepted->Success); ASSERT_FALSE(retryAccepted->Installed);
+    ASSERT_EQ(retryAccepted->NextOffset, RetryFirstChunkBytes);
+    ASSERT_EQ(budget->UsedBytes(), image.size());
 }
-void test_snapshot_install_budget_releases_after_conflicting_duplicate(void**) {
+TEST(Compaction, snapshot_install_budget_releases_after_conflicting_duplicate) {
     auto budget = std::make_shared<TSnapshotInstallBudget>(1024);
     TRaft::TLogLimits limits;
     limits.SnapshotInstallBudget = budget;
@@ -4382,25 +4378,25 @@ void test_snapshot_install_budget_releases_after_conflicting_duplicate(void**) {
 
     raft3->Process(ITimeSource::Time{}, request(3, 1, false));
     auto accepted = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(accepted->Success); assert_int_equal(accepted->NextOffset, FirstChunkBytes);
-    assert_int_equal(budget->UsedBytes(), image.size());
+    ASSERT_TRUE(accepted->Success); ASSERT_EQ(accepted->NextOffset, FirstChunkBytes);
+    ASSERT_EQ(budget->UsedBytes(), image.size());
 
     replies.clear();
     raft3->Process(ITimeSource::Time{}, request(3, 2, true));
     auto rejected = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_false(rejected->Success); assert_false(rejected->Installed);
-    assert_int_equal(rejected->NextOffset, 0);
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_FALSE(rejected->Success); ASSERT_FALSE(rejected->Installed);
+    ASSERT_EQ(rejected->NextOffset, 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 
     replies.clear();
     raft2->Process(ITimeSource::Time{}, request(2, 3, false));
     auto retried = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(retried->Success); assert_int_equal(retried->NextOffset, FirstChunkBytes);
-    assert_int_equal(budget->UsedBytes(), image.size());
+    ASSERT_TRUE(retried->Success); ASSERT_EQ(retried->NextOffset, FirstChunkBytes);
+    ASSERT_EQ(budget->UsedBytes(), image.size());
 }
 // Replication may commit past a snapshot's boundary while its transfer is
 // partly received. The next chunk must then be answered from the metadata.
-void test_snapshot_chunk_after_its_boundary_is_committed(void**) {
+TEST(Compaction, snapshot_chunk_after_its_boundary_is_committed) {
     for (const bool staged : {false, true}) {
 #ifndef __linux__
         if (staged) continue;
@@ -4434,8 +4430,8 @@ void test_snapshot_chunk_after_its_boundary_is_committed(void**) {
             raft->Process({}, request);
         };
         chunk(0);
-        assert_int_equal(replies.size(), 1);
-        assert_int_equal(replies.back()->NextOffset, chunkBytes);
+        ASSERT_EQ(replies.size(), 1);
+        ASSERT_EQ(replies.back()->NextOffset, chunkBytes);
 
         auto append = NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = 1, .Seqno = ++seqno},
             TAppendEntriesRequest{.LeaderCommit = 5, .LeaderId = 2, .Nentries = 5});
@@ -4446,16 +4442,16 @@ void test_snapshot_chunk_after_its_boundary_is_committed(void**) {
             append.Payload[i] = entry;
         }
         raft->Process({}, append);
-        assert_int_equal(raft->GetVolatileState()->CommitIndex, 5);
+        ASSERT_EQ(raft->GetVolatileState()->CommitIndex, 5);
 
         chunk(chunkBytes);
-        assert_int_equal(replies.size(), 2);
-        assert_true(replies.back()->Success && replies.back()->Installed);
-        assert_int_equal(replies.back()->NextOffset, image.size());
-        assert_int_equal(state->LastLogIndex, 5);
+        ASSERT_EQ(replies.size(), 2);
+        ASSERT_TRUE(replies.back()->Success && replies.back()->Installed);
+        ASSERT_EQ(replies.back()->NextOffset, image.size());
+        ASSERT_EQ(state->LastLogIndex, 5);
     }
 }
-void test_covered_snapshot_metadata_uses_shared_install_budget(void**) {
+TEST(Compaction, covered_snapshot_metadata_uses_shared_install_budget) {
     auto budget = std::make_shared<TSnapshotInstallBudget>(60);
     TRaft::TLogLimits limits;
     limits.SnapshotInstallBudget = budget;
@@ -4491,42 +4487,42 @@ void test_covered_snapshot_metadata_uses_shared_install_budget(void**) {
 
     raft2->Process(ITimeSource::Time{}, request(2, image2, 0, 20));
     auto first = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(first->Success); assert_int_equal(first->NextOffset, 20);
-    assert_int_equal(budget->UsedBytes(), 20);
+    ASSERT_TRUE(first->Success); ASSERT_EQ(first->NextOffset, 20);
+    ASSERT_EQ(budget->UsedBytes(), 20);
 
     raft2->Process(ITimeSource::Time{}, request(2, replacement, 0, 20));
     auto replaced = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(replaced->Success); assert_int_equal(replaced->NextOffset, 20);
-    assert_int_equal(budget->UsedBytes(), 20);
+    ASSERT_TRUE(replaced->Success); ASSERT_EQ(replaced->NextOffset, 20);
+    ASSERT_EQ(budget->UsedBytes(), 20);
 
     raft3->Process(ITimeSource::Time{}, request(3, image3, 0, 20));
-    assert_true(replies.back().Cast<TInstallSnapshotResponse>()->Success);
-    assert_int_equal(budget->UsedBytes(), 40);
+    ASSERT_TRUE(replies.back().Cast<TInstallSnapshotResponse>()->Success);
+    ASSERT_EQ(budget->UsedBytes(), 40);
     raft2->Process(ITimeSource::Time{}, request(2, replacement, 20, 8));
     auto overBudget = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_false(overBudget->Success); assert_int_equal(overBudget->NextOffset, 0);
-    assert_int_equal(budget->UsedBytes(), 20);
+    ASSERT_FALSE(overBudget->Success); ASSERT_EQ(overBudget->NextOffset, 0);
+    ASSERT_EQ(budget->UsedBytes(), 20);
 
     const auto expiredAt = ITimeSource::Time{} + TTimeout::SnapshotTransferIdle;
     raft3->ProcessTimeout(expiredAt);
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
     raft3->Process(expiredAt, request(3, image3, 0, 8));
     auto retried = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(retried->Success); assert_int_equal(retried->NextOffset, 8);
-    assert_int_equal(budget->UsedBytes(), 8);
+    ASSERT_TRUE(retried->Success); ASSERT_EQ(retried->NextOffset, 8);
+    ASSERT_EQ(budget->UsedBytes(), 8);
     // The continuation carries the remaining metadata and application bytes.
     // Only the metadata may count against the shared prefix budget.
     raft3->Process(expiredAt, request(3, image3, 8, image3.size() - 8));
     auto covered = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(covered->Success); assert_true(covered->Installed);
-    assert_int_equal(covered->NextOffset, image3.size());
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_TRUE(covered->Success); ASSERT_TRUE(covered->Installed);
+    ASSERT_EQ(covered->NextOffset, image3.size());
+    ASSERT_EQ(budget->UsedBytes(), 0);
 
     raft2->Process(expiredAt, request(2, image2, 0, image2.size()));
     covered = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_true(covered->Success); assert_true(covered->Installed);
-    assert_int_equal(covered->NextOffset, image2.size());
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_TRUE(covered->Success); ASSERT_TRUE(covered->Installed);
+    ASSERT_EQ(covered->NextOffset, image2.size());
+    ASSERT_EQ(budget->UsedBytes(), 0);
 }
 void CheckSnapshotInstallChunkSizes(const TRaft::TLogLimits& limits) {
     TKv source;
@@ -4559,35 +4555,35 @@ void CheckSnapshotInstallChunkSizes(const TRaft::TLogLimits& limits) {
             const auto count = static_cast<uint32_t>(remaining < chunkSize ? remaining : chunkSize);
             auto request = Chunk(snapshot, bytes, offset, count);
             raft->Process({}, request);
-            assert_int_equal(responses, size_t(2 * (offset / chunkSize) + 1));
-            assert_true(success);
-            assert_int_equal(nextOffset, offset + count);
+            ASSERT_EQ(responses, size_t(2 * (offset / chunkSize) + 1));
+            ASSERT_TRUE(success);
+            ASSERT_EQ(nextOffset, offset + count);
 
             const bool final = offset + count == bytes.size();
-            assert_int_equal(installed, final);
+            ASSERT_EQ(installed, final);
             if (!final) {
-                assert_int_equal(app->Loads, 0);
-                assert_int_equal(state->SnapshotIndex, 0);
+                ASSERT_EQ(app->Loads, 0);
+                ASSERT_EQ(state->SnapshotIndex, 0);
                 // An exact retry of the most recent chunk is idempotent and
                 // returns the receiver's next contiguous offset.
                 const auto previousResponses = responses;
                 raft->Process({}, request);
-                assert_int_equal(responses, previousResponses + 1);
-                assert_true(success); assert_false(installed);
-                assert_int_equal(nextOffset, offset + count);
+                ASSERT_EQ(responses, previousResponses + 1);
+                ASSERT_TRUE(success); ASSERT_FALSE(installed);
+                ASSERT_EQ(nextOffset, offset + count);
             }
             offset += count;
         }
-        assert_int_equal(app->Loads, 1);
-        assert_int_equal(app->LastAppliedIndex, snapshot.Index);
-        assert_true(Read(*app, "key") == "value");
-        assert_true(*state->GetSnapshot() == snapshot);
+        ASSERT_EQ(app->Loads, 1);
+        ASSERT_EQ(app->LastAppliedIndex, snapshot.Index);
+        ASSERT_TRUE(Read(*app, "key") == "value");
+        ASSERT_TRUE(*state->GetSnapshot() == snapshot);
     }
 }
-void test_snapshot_install_accepts_every_small_fixed_chunk_size(void**) {
+TEST(Compaction, snapshot_install_accepts_every_small_fixed_chunk_size) {
     CheckSnapshotInstallChunkSizes({});
 }
-void test_joint_snapshot_is_rejected_without_matching_history_even_if_boundary_is_covered(void**) {
+TEST(Compaction, joint_snapshot_is_rejected_without_matching_history_even_if_boundary_is_covered) {
     TKv source; source.Write(source.Prepare(Command("a", "old")), 5);
     TSnapshot fixed{5, 1, {1, 2}, source.SaveSnapshot()};
     std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
@@ -4597,7 +4593,7 @@ void test_joint_snapshot_is_rejected_without_matching_history_even_if_boundary_i
     auto app = std::make_shared<TApplication>(); TRequestProcessor processor(raft, app, {});
     auto fixedBytes = EncodeSnapshot(fixed);
     raft->Process({}, Chunk(fixed, fixedBytes, 0, fixedBytes.size()));
-    assert_true(replies.back()->Installed); assert_int_equal(app->Loads, 1);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_EQ(app->Loads, 1);
     auto joint = fixed; joint.JointVoters = {2, 3}; joint.ConfigurationIndex = 4; joint.ConfigurationTerm = 1;
     const auto bytes = EncodeSnapshot(joint);
     const auto before = static_cast<TStateFields>(*state);
@@ -4608,65 +4604,65 @@ void test_joint_snapshot_is_rejected_without_matching_history_even_if_boundary_i
     auto higherTermJoint = Chunk(joint, bytes, 0, static_cast<uint32_t>(bytes.size()));
     higherTermJoint->Term = state->CurrentTerm + 1;
     raft->Process({}, higherTermJoint);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(replies.size(), repliesBeforeUnsupported);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(replies.size(), repliesBeforeUnsupported);
     auto wrongEmbeddedBoundary = fixed; wrongEmbeddedBoundary.Index = 4;
     const auto wrongEmbeddedBoundaryBytes = EncodeSnapshot(wrongEmbeddedBoundary);
     auto higherTermWrongBoundary = Chunk(fixed, wrongEmbeddedBoundaryBytes,
         0, static_cast<uint32_t>(wrongEmbeddedBoundaryBytes.size()));
     higherTermWrongBoundary->Term = state->CurrentTerm + 1;
     raft->Process({}, higherTermWrongBoundary);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(replies.size(), repliesBeforeUnsupported);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(replies.size(), repliesBeforeUnsupported);
     auto wrongVotersBeforeTerm = fixed; wrongVotersBeforeTerm.Voters = {1, 3};
     const auto wrongVotersBeforeTermBytes = EncodeSnapshot(wrongVotersBeforeTerm);
     auto higherTermWrongVoters = Chunk(wrongVotersBeforeTerm, wrongVotersBeforeTermBytes,
         0, static_cast<uint32_t>(wrongVotersBeforeTermBytes.size()));
     higherTermWrongVoters->Term = state->CurrentTerm + 1;
     raft->Process({}, higherTermWrongVoters);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(replies.size(), repliesBeforeUnsupported);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(replies.size(), repliesBeforeUnsupported);
     auto higherTermShort = Chunk(joint, bytes, 0, 4);
     higherTermShort->Term = state->CurrentTerm + 1;
     raft->Process({}, higherTermShort);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(replies.size(), repliesBeforeUnsupported);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(replies.size(), repliesBeforeUnsupported);
     auto higherTermContinuation = Chunk(joint, bytes, 4, 4);
     higherTermContinuation->Term = state->CurrentTerm + 1;
     raft->Process({}, higherTermContinuation);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(replies.size(), repliesBeforeUnsupported);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(replies.size(), repliesBeforeUnsupported);
 
     // At the current term, normal fail-closed rejection still returns a reply.
     raft->Become(EState::CANDIDATE);
     const auto electionDueBeforeUnsupported = raft->GetVolatileState()->ElectionDue;
     raft->Process({}, Chunk(joint, bytes, 0, 4));
-    assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_int_equal(raft->CurrentStateName(), EState::CANDIDATE);
-    assert_true(raft->GetVolatileState()->ElectionDue == electionDueBeforeUnsupported);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+    ASSERT_TRUE(raft->GetVolatileState()->ElectionDue == electionDueBeforeUnsupported);
     raft->Process({}, Chunk(joint, bytes, 4, 4));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_int_equal(raft->CurrentStateName(), EState::CANDIDATE);
-    assert_true(raft->GetVolatileState()->ElectionDue == electionDueBeforeUnsupported);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+    ASSERT_TRUE(raft->GetVolatileState()->ElectionDue == electionDueBeforeUnsupported);
     raft->Process({}, Chunk(joint, bytes, 0, bytes.size()));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_int_equal(raft->CurrentStateName(), EState::CANDIDATE);
-    assert_true(raft->GetVolatileState()->ElectionDue == electionDueBeforeUnsupported);
-    assert_true(static_cast<TStateFields>(*state) == before); assert_int_equal(app->Loads, 1);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+    ASSERT_TRUE(raft->GetVolatileState()->ElectionDue == electionDueBeforeUnsupported);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_EQ(app->Loads, 1);
 
     // Covered fast-path ACKs still require the embedded boundary and voter set
     // to match the request and this node's fixed membership.
     auto wrongVoters = fixed; wrongVoters.Voters = {1, 3};
     auto wrongVoterBytes = EncodeSnapshot(wrongVoters);
     raft->Process({}, Chunk(wrongVoters, wrongVoterBytes, 0, wrongVoterBytes.size()));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_true(static_cast<TStateFields>(*state) == before); assert_int_equal(app->Loads, 1);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_EQ(app->Loads, 1);
 
     auto wrongBoundary = fixed; wrongBoundary.Index = 4;
     auto wrongBoundaryBytes = EncodeSnapshot(wrongBoundary);
     raft->Process({}, Chunk(fixed, wrongBoundaryBytes, 0, wrongBoundaryBytes.size()));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_true(static_cast<TStateFields>(*state) == before); assert_int_equal(app->Loads, 1);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_EQ(app->Loads, 1);
 
     // The metadata-only probe remains bounded and handles a split prefix.
     const size_t metadataBytes = 36 + 4 * fixed.Voters.size();
@@ -4674,40 +4670,40 @@ void test_joint_snapshot_is_rejected_without_matching_history_even_if_boundary_i
         const auto count = std::min<size_t>(4, metadataBytes - offset);
         raft->Process({}, Chunk(fixed, fixedBytes, offset, static_cast<uint32_t>(count)));
         if (offset + count < metadataBytes) {
-            assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
-            assert_int_equal(replies.back()->NextOffset, offset + count);
+            ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+            ASSERT_EQ(replies.back()->NextOffset, offset + count);
         }
     }
-    assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-    assert_int_equal(replies.back()->NextOffset, fixedBytes.size());
+    ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+    ASSERT_EQ(replies.back()->NextOffset, fixedBytes.size());
     raft->Process({}, Chunk(joint, bytes, 0, 4));
-    assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
     raft->Process({}, Chunk(joint, bytes, 4, 4));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
     // A stable format cannot invent a configuration identity when the
     // receiver has no committed membership record to substantiate it.
     auto stable = fixed; stable.StableConfiguration = true; stable.ConfigurationIndex = 4; stable.ConfigurationTerm = 1;
     auto stableBytes = EncodeSnapshot(stable);
     raft->Process({}, Chunk(stable, stableBytes, 0, stableBytes.size()));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_true(static_cast<TStateFields>(*state) == before); assert_int_equal(app->Loads, 1);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_EQ(app->Loads, 1);
 
     auto stableWrongVoters = stable; stableWrongVoters.Voters = {1, 3};
     auto stableWrongVotersBytes = EncodeSnapshot(stableWrongVoters);
     raft->Process({}, Chunk(stableWrongVoters, stableWrongVotersBytes, 0, stableWrongVotersBytes.size()));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
     auto invalidStableIdentity = stableBytes;
     for (size_t i = 36; i < 44; ++i) invalidStableIdentity[i] = 0;
     raft->Process({}, Chunk(stable, invalidStableIdentity, 0, invalidStableIdentity.size()));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
     joint.Index = 6;
     const auto newer = EncodeSnapshot(joint);
     raft->Process({}, Chunk(joint, newer, 0, newer.size()));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_true(static_cast<TStateFields>(*state) == before); assert_int_equal(app->Loads, 1);
-    assert_true(Read(*app, "a") == "old");
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_EQ(app->Loads, 1);
+    ASSERT_TRUE(Read(*app, "a") == "old");
 }
-void test_higher_term_snapshot_defers_term_change_until_split_metadata_is_validated(void**) {
+TEST(Compaction, higher_term_snapshot_defers_term_change_until_split_metadata_is_validated) {
     TKv source; source.Write(source.Prepare(Command("a", "old")), 5);
     TSnapshot fixed{5, 1, {1, 2}, source.SaveSnapshot()};
     const auto bytes = EncodeSnapshot(fixed);
@@ -4720,7 +4716,7 @@ void test_higher_term_snapshot_defers_term_change_until_split_metadata_is_valida
     auto app = std::make_shared<TApplication>(); TRequestProcessor processor(raft, app, {});
 
     raft->Process({}, Chunk(fixed, bytes, 0, static_cast<uint32_t>(bytes.size())));
-    assert_true(replies.back()->Installed); assert_int_equal(app->Loads, 1);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_EQ(app->Loads, 1);
     source.Write(source.Prepare(Command("b", "new")), 6);
     TSnapshot next{6, 1, {1, 2}, source.SaveSnapshot()};
     const auto nextBytes = EncodeSnapshot(next);
@@ -4735,29 +4731,29 @@ void test_higher_term_snapshot_defers_term_change_until_split_metadata_is_valida
         chunk->Term = incomingTerm;
         raft->Process({}, chunk);
         if (offset + count < metadataBytes) {
-            assert_int_equal(state->CurrentTerm, currentTerm);
-            assert_int_equal(raft->CurrentStateName(), EState::CANDIDATE);
-            assert_true(raft->GetVolatileState()->ElectionDue == electionDue);
-            assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
-            assert_int_equal(replies.back()->NextOffset, offset + count);
+            ASSERT_EQ(state->CurrentTerm, currentTerm);
+            ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+            ASSERT_TRUE(raft->GetVolatileState()->ElectionDue == electionDue);
+            ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+            ASSERT_EQ(replies.back()->NextOffset, offset + count);
         } else if (offset + count < nextBytes.size()) {
-            assert_int_equal(state->CurrentTerm, incomingTerm);
-            assert_int_equal(raft->CurrentStateName(), EState::FOLLOWER);
-            assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
-            assert_int_equal(replies.back()->NextOffset, offset + count);
+            ASSERT_EQ(state->CurrentTerm, incomingTerm);
+            ASSERT_EQ(raft->CurrentStateName(), EState::FOLLOWER);
+            ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+            ASSERT_EQ(replies.back()->NextOffset, offset + count);
         }
     }
 
-    assert_int_equal(state->CurrentTerm, incomingTerm);
-    assert_int_equal(raft->CurrentStateName(), EState::FOLLOWER);
-    assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-    assert_int_equal(replies.back()->NextOffset, nextBytes.size());
-    assert_int_equal(app->Loads, 2);
-    assert_int_equal(app->LastAppliedIndex, next.Index);
-    assert_true(Read(*app, "b") == "new");
+    ASSERT_EQ(state->CurrentTerm, incomingTerm);
+    ASSERT_EQ(raft->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+    ASSERT_EQ(replies.back()->NextOffset, nextBytes.size());
+    ASSERT_EQ(app->Loads, 2);
+    ASSERT_EQ(app->LastAppliedIndex, next.Index);
+    ASSERT_TRUE(Read(*app, "b") == "new");
 }
 
-void test_invalid_split_higher_term_snapshot_preserves_candidate_state(void**) {
+TEST(Compaction, invalid_split_higher_term_snapshot_preserves_candidate_state) {
     TKv source; source.Write(source.Prepare(Command("a", "old")), 5);
     TSnapshot fixed{5, 1, {1, 2}, source.SaveSnapshot()};
     std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
@@ -4769,7 +4765,7 @@ void test_invalid_split_higher_term_snapshot_preserves_candidate_state(void**) {
     auto app = std::make_shared<TApplication>(); TRequestProcessor processor(raft, app, {});
     const auto fixedBytes = EncodeSnapshot(fixed);
     raft->Process({}, Chunk(fixed, fixedBytes, 0, static_cast<uint32_t>(fixedBytes.size())));
-    assert_true(replies.back()->Installed); assert_int_equal(app->Loads, 1);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_EQ(app->Loads, 1);
 
     auto invalid = fixed; invalid.Voters = {1, 3};
     const auto bytes = EncodeSnapshot(invalid);
@@ -4784,23 +4780,23 @@ void test_invalid_split_higher_term_snapshot_preserves_candidate_state(void**) {
         auto chunk = Chunk(invalid, bytes, offset, static_cast<uint32_t>(count));
         chunk->Term = incomingTerm;
         raft->Process({}, chunk);
-        assert_int_equal(state->CurrentTerm, currentTerm);
-        assert_true(static_cast<TStateFields>(*state) == before);
-        assert_int_equal(raft->CurrentStateName(), EState::CANDIDATE);
-        assert_true(raft->GetVolatileState()->ElectionDue == electionDue);
+        ASSERT_EQ(state->CurrentTerm, currentTerm);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+        ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+        ASSERT_TRUE(raft->GetVolatileState()->ElectionDue == electionDue);
         if (offset + count < metadataBytes) {
-            assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
-            assert_int_equal(replies.back()->NextOffset, offset + count);
+            ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+            ASSERT_EQ(replies.back()->NextOffset, offset + count);
         } else {
-            assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-            assert_int_equal(replies.back()->NextOffset, 0);
+            ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+            ASSERT_EQ(replies.back()->NextOffset, 0);
         }
     }
-    assert_int_equal(app->Loads, 1);
-    assert_true(Read(*app, "a") == "old");
+    ASSERT_EQ(app->Loads, 1);
+    ASSERT_TRUE(Read(*app, "a") == "old");
 }
 
-void test_valid_split_higher_term_covered_snapshot_accepts_leader_without_reload(void**) {
+TEST(Compaction, valid_split_higher_term_covered_snapshot_accepts_leader_without_reload) {
     TKv source; source.Write(source.Prepare(Command("a", "committed")), 5);
     TSnapshot fixed{5, 1, {1, 2}, source.SaveSnapshot()};
     const auto bytes = EncodeSnapshot(fixed);
@@ -4813,8 +4809,8 @@ void test_valid_split_higher_term_covered_snapshot_accepts_leader_without_reload
     auto app = std::make_shared<TApplication>(); TRequestProcessor processor(raft, app, {});
 
     raft->Process({}, Chunk(fixed, bytes, 0, static_cast<uint32_t>(bytes.size())));
-    assert_true(replies.back()->Installed);
-    assert_int_equal(app->Loads, 1);
+    ASSERT_TRUE(replies.back()->Installed);
+    ASSERT_EQ(app->Loads, 1);
     const auto before = static_cast<TStateFields>(*state);
     const auto incomingTerm = state->CurrentTerm + 1;
     raft->Become(EState::CANDIDATE);
@@ -4827,28 +4823,28 @@ void test_valid_split_higher_term_covered_snapshot_accepts_leader_without_reload
         chunk->Term = incomingTerm;
         raft->Process({}, chunk);
         if (offset + count < metadataBytes) {
-            assert_int_equal(state->CurrentTerm, before.CurrentTerm);
-            assert_int_equal(raft->CurrentStateName(), EState::CANDIDATE);
-            assert_true(raft->GetVolatileState()->ElectionDue == electionDue);
-            assert_true(replies.back()->Success);
-            assert_false(replies.back()->Installed);
-            assert_int_equal(replies.back()->NextOffset, offset + count);
+            ASSERT_EQ(state->CurrentTerm, before.CurrentTerm);
+            ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+            ASSERT_TRUE(raft->GetVolatileState()->ElectionDue == electionDue);
+            ASSERT_TRUE(replies.back()->Success);
+            ASSERT_FALSE(replies.back()->Installed);
+            ASSERT_EQ(replies.back()->NextOffset, offset + count);
         }
     }
 
-    assert_int_equal(state->CurrentTerm, incomingTerm);
-    assert_int_equal(raft->CurrentStateName(), EState::FOLLOWER);
-    assert_true(static_cast<TStateFields>(*state) != before);
-    assert_true(*state->GetSnapshot() == fixed);
-    assert_true(replies.back()->Success);
-    assert_true(replies.back()->Installed);
-    assert_int_equal(replies.back()->NextOffset, bytes.size());
-    assert_int_equal(app->Loads, 1);
-    assert_int_equal(app->LastAppliedIndex, fixed.Index);
-    assert_true(Read(*app, "a") == "committed");
+    ASSERT_EQ(state->CurrentTerm, incomingTerm);
+    ASSERT_EQ(raft->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) != before);
+    ASSERT_TRUE(*state->GetSnapshot() == fixed);
+    ASSERT_TRUE(replies.back()->Success);
+    ASSERT_TRUE(replies.back()->Installed);
+    ASSERT_EQ(replies.back()->NextOffset, bytes.size());
+    ASSERT_EQ(app->Loads, 1);
+    ASSERT_EQ(app->LastAppliedIndex, fixed.Index);
+    ASSERT_TRUE(Read(*app, "a") == "committed");
 }
 
-void test_snapshot_install_requires_nonzero_sequence(void**) {
+TEST(Compaction, snapshot_install_requires_nonzero_sequence) {
     TKv source;
     source.Write(source.Prepare(Command("a", "snapshot")), 5);
     const TSnapshot snapshot{5, 1, {1, 2}, source.SaveSnapshot()};
@@ -4869,15 +4865,15 @@ void test_snapshot_install_requires_nonzero_sequence(void**) {
         raft->Process({}, request);
 
         if (expectInstall) {
-            assert_int_equal(replies.size(), 1);
-            assert_true(replies.back()->Success);
-            assert_true(replies.back()->Installed);
-            assert_int_equal(app->LastAppliedIndex, snapshot.Index);
+            ASSERT_EQ(replies.size(), 1);
+            ASSERT_TRUE(replies.back()->Success);
+            ASSERT_TRUE(replies.back()->Installed);
+            ASSERT_EQ(app->LastAppliedIndex, snapshot.Index);
         } else {
-            assert_true(replies.empty());
-            assert_int_equal(state->CurrentTerm, 1);
-            assert_false(bool(state->GetSnapshot()));
-            assert_int_equal(app->LastAppliedIndex, 0);
+            ASSERT_TRUE(replies.empty());
+            ASSERT_EQ(state->CurrentTerm, 1);
+            ASSERT_FALSE(bool(state->GetSnapshot()));
+            ASSERT_EQ(app->LastAppliedIndex, 0);
         }
     };
 
@@ -4885,7 +4881,7 @@ void test_snapshot_install_requires_nonzero_sequence(void**) {
     run(0, false);
 }
 
-void test_truncated_snapshot_header_is_rejected_for_covered_and_new_boundaries(void**) {
+TEST(Compaction, truncated_snapshot_header_is_rejected_for_covered_and_new_boundaries) {
     TKv source;
     const TSnapshot known{5, 1, {1, 2}, source.SaveSnapshot()};
     const auto knownBytes = EncodeSnapshot(known);
@@ -4900,7 +4896,7 @@ void test_truncated_snapshot_header_is_rejected_for_covered_and_new_boundaries(v
     auto app = std::make_shared<TApplication>();
     TRequestProcessor processor(raft, app, {});
     raft->Process({}, Chunk(known, knownBytes, 0, static_cast<uint32_t>(knownBytes.size())));
-    assert_true(response->Installed);
+    ASSERT_TRUE(response->Installed);
 
     const auto term = state->CurrentTerm;
     for (const auto index : {known.Index, known.Index + 1}) {
@@ -4912,24 +4908,24 @@ void test_truncated_snapshot_header_is_rejected_for_covered_and_new_boundaries(v
         auto chunk = Chunk(candidate, bytes, 0, static_cast<uint32_t>(bytes.size()));
         chunk->Term = term;
         raft->Process({}, chunk);
-        assert_true(bool(response));
-        assert_false(response->Success);
-        assert_false(response->Installed);
-        assert_int_equal(response->NextOffset, 0);
-        assert_int_equal(state->CurrentTerm, term);
-        assert_int_equal(budget->UsedBytes(), knownBytes.size());
+        ASSERT_TRUE(bool(response));
+        ASSERT_FALSE(response->Success);
+        ASSERT_FALSE(response->Installed);
+        ASSERT_EQ(response->NextOffset, 0);
+        ASSERT_EQ(state->CurrentTerm, term);
+        ASSERT_EQ(budget->UsedBytes(), knownBytes.size());
 
         response = {};
         chunk->Term = term + 1;
         raft->Process({}, chunk);
-        assert_false(bool(response));
-        assert_int_equal(state->CurrentTerm, term);
-        assert_int_equal(budget->UsedBytes(), knownBytes.size());
+        ASSERT_FALSE(bool(response));
+        ASSERT_EQ(state->CurrentTerm, term);
+        ASSERT_EQ(budget->UsedBytes(), knownBytes.size());
     }
-    assert_int_equal(app->Loads, 1);
+    ASSERT_EQ(app->Loads, 1);
 }
 
-void test_unmatched_joint_snapshot_does_not_accept_leader_contact(void**) {
+TEST(Compaction, unmatched_joint_snapshot_does_not_accept_leader_contact) {
     TKv source; source.Write(source.Prepare(Command("a", "joint")), 5);
     TSnapshot joint{5, 2, {1, 2}, source.SaveSnapshot()};
     joint.JointVoters = {2, 3}; joint.ConfigurationIndex = 4; joint.ConfigurationTerm = 2;
@@ -4950,21 +4946,21 @@ void test_unmatched_joint_snapshot_does_not_accept_leader_contact(void**) {
     // This image is newer than the local commit boundary, so it exercises the
     // full installation path rather than the covered-prefix fast path.
     raft->Process({}, Chunk(joint, bytes, 0, 4));
-    assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_int_equal(raft->CurrentStateName(), EState::CANDIDATE);
-    assert_true(raft->GetVolatileState()->ElectionDue == electionDue);
-    assert_true(raft->GetVolatileState()->LeaderContactDue == leaderContactDue);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+    ASSERT_TRUE(raft->GetVolatileState()->ElectionDue == electionDue);
+    ASSERT_TRUE(raft->GetVolatileState()->LeaderContactDue == leaderContactDue);
     raft->Process({}, Chunk(joint, bytes, 4, 4));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
     raft->Process({}, Chunk(joint, bytes, 0, static_cast<uint32_t>(bytes.size())));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_int_equal(raft->CurrentStateName(), EState::CANDIDATE);
-    assert_true(raft->GetVolatileState()->ElectionDue == electionDue);
-    assert_true(raft->GetVolatileState()->LeaderContactDue == leaderContactDue);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(app->Loads, 0); assert_int_equal(app->LastAppliedIndex, 0);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+    ASSERT_TRUE(raft->GetVolatileState()->ElectionDue == electionDue);
+    ASSERT_TRUE(raft->GetVolatileState()->LeaderContactDue == leaderContactDue);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(app->Loads, 0); ASSERT_EQ(app->LastAppliedIndex, 0);
 }
-void test_stable_snapshot_completes_known_joint_membership(void**) {
+TEST(Compaction, stable_snapshot_completes_known_joint_membership) {
     TKv image;
     image.Write(image.Prepare(Command("membership", "joint")), 5);
     TSnapshot joint{5, 2, {1, 2}, image.SaveSnapshot()};
@@ -4995,8 +4991,8 @@ void test_stable_snapshot_completes_known_joint_membership(void**) {
     auto raft = std::make_shared<TRaft>(state, 2, TNodeDict{{1, oldVoter}, {3, newVoter}});
     auto app = std::make_shared<TApplication>();
     TRequestProcessor processor(raft, app, {});
-    assert_true(raft->GetConfigurationState().Committed.IsJoint());
-    assert_int_equal(app->LastAppliedIndex, joint.Index);
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint());
+    ASSERT_EQ(app->LastAppliedIndex, joint.Index);
 
     image.Write(image.Prepare(Command("membership", "stable")), 8);
     TSnapshot stable{8, 3, {2, 3}, image.SaveSnapshot()};
@@ -5025,10 +5021,10 @@ void test_stable_snapshot_completes_known_joint_membership(void**) {
     auto wrongHistory = stable;
     wrongHistory.ConfigurationTransitions.front().OldVoters = {9, 10};
     auto response = install(wrongHistory, 3);
-    assert_false(response->Success);
-    assert_false(response->Installed);
-    assert_true(state->GetSnapshot() && *state->GetSnapshot() == joint);
-    assert_int_equal(app->Loads, 1);
+    ASSERT_FALSE(response->Success);
+    ASSERT_FALSE(response->Installed);
+    ASSERT_TRUE(state->GetSnapshot() && *state->GetSnapshot() == joint);
+    ASSERT_EQ(app->Loads, 1);
 
     // A former joint-side voter leading a newer term is trusted to report the
     // successor committed (it may have been re-added later); see
@@ -5036,14 +5032,14 @@ void test_stable_snapshot_completes_known_joint_membership(void**) {
     // test_configuration.cpp.
 
     response = install(stable, 3);
-    assert_true(response->Success);
-    assert_true(response->Installed);
-    assert_true(state->GetSnapshot() && *state->GetSnapshot() == stable);
-    assert_false(raft->GetConfigurationState().Committed.IsJoint());
-    assert_true(raft->GetVoterIds() == std::vector<uint32_t>({2, 3}));
-    assert_int_equal(app->Loads, 2);
-    assert_int_equal(app->LastAppliedIndex, stable.Index);
-    assert_true(Read(*app, "membership") == "stable");
+    ASSERT_TRUE(response->Success);
+    ASSERT_TRUE(response->Installed);
+    ASSERT_TRUE(state->GetSnapshot() && *state->GetSnapshot() == stable);
+    ASSERT_FALSE(raft->GetConfigurationState().Committed.IsJoint());
+    ASSERT_TRUE(raft->GetVoterIds() == std::vector<uint32_t>({2, 3}));
+    ASSERT_EQ(app->Loads, 2);
+    ASSERT_EQ(app->LastAppliedIndex, stable.Index);
+    ASSERT_TRUE(Read(*app, "membership") == "stable");
 }
 void ExerciseStaleStableSnapshotHistoryRecovery(bool jointSuccessor) {
     const std::vector<uint32_t> original{1, 2, 3};
@@ -5076,7 +5072,7 @@ void ExerciseStaleStableSnapshotHistoryRecovery(bool jointSuccessor) {
     auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{4, 5, 6});
     auto app = std::make_shared<TApplication>();
     TRequestProcessor processor(raft, app, {});
-    assert_int_equal(app->LastAppliedIndex, known.Index);
+    ASSERT_EQ(app->LastAppliedIndex, known.Index);
 
     const auto snapshotIndex = jointSuccessor ? 9 : 10;
     const auto value = jointSuccessor ? "recovered joint" : "recovered stable";
@@ -5132,8 +5128,8 @@ void ExerciseStaleStableSnapshotHistoryRecovery(bool jointSuccessor) {
     truncatedRequest->Term = state->CurrentTerm + 1;
     const auto term = state->CurrentTerm;
     raft->Process({}, truncatedRequest);
-    assert_true(replies.empty());
-    assert_int_equal(state->CurrentTerm, term);
+    ASSERT_TRUE(replies.empty());
+    ASSERT_EQ(state->CurrentTerm, term);
 
     const auto split = baseMetadataBytes - 4;
     auto first = Chunk(incoming, truncated, 0, static_cast<uint32_t>(split));
@@ -5144,49 +5140,49 @@ void ExerciseStaleStableSnapshotHistoryRecovery(bool jointSuccessor) {
         (*chunk)->Term = term + 1;
     }
     raft->Process({}, first);
-    assert_int_equal(replies.size(), 1);
-    assert_true(replies.back()->Success);
-    assert_int_equal(state->CurrentTerm, term);
+    ASSERT_EQ(replies.size(), 1);
+    ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->CurrentTerm, term);
     raft->Process({}, second);
-    assert_int_equal(replies.size(), 2);
-    assert_false(replies.back()->Success);
-    assert_int_equal(replies.back()->NextOffset, 0);
-    assert_int_equal(state->CurrentTerm, term);
+    ASSERT_EQ(replies.size(), 2);
+    ASSERT_FALSE(replies.back()->Success);
+    ASSERT_EQ(replies.back()->NextOffset, 0);
+    ASSERT_EQ(state->CurrentTerm, term);
 
     // A history in which the sender leaves and rejoins is rejected only from a
     // sender other than the term's leader, whose history is trusted; see
     // test_gapped_history_is_trusted_only_from_the_term_leader in
     // test_configuration.cpp.
     auto response = install(incoming);
-    assert_true(response->Success);
-    assert_true(response->Installed);
+    ASSERT_TRUE(response->Success);
+    ASSERT_TRUE(response->Installed);
     const auto installed = state->GetSnapshot();
-    assert_non_null(installed.get());
-    assert_int_equal(installed->Index, incoming.Index);
-    assert_true(installed->ConfigurationTransitions.size() == 2);
-    assert_true(installed->ConfigurationTransitions.front() == anchor);
-    assert_true(installed->IsJoint() == jointSuccessor);
-    assert_true(raft->GetConfigurationState().Committed.IsJoint() == jointSuccessor);
-    assert_true(state->GetBoundVoters() == original);
-    assert_int_equal(app->Loads, 2);
-    assert_int_equal(app->LastAppliedIndex, incoming.Index);
-    assert_true(Read(*app, "membership") == value);
+    ASSERT_TRUE(installed.get());
+    ASSERT_EQ(installed->Index, incoming.Index);
+    ASSERT_TRUE(installed->ConfigurationTransitions.size() == 2);
+    ASSERT_TRUE(installed->ConfigurationTransitions.front() == anchor);
+    ASSERT_TRUE(installed->IsJoint() == jointSuccessor);
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint() == jointSuccessor);
+    ASSERT_TRUE(state->GetBoundVoters() == original);
+    ASSERT_EQ(app->Loads, 2);
+    ASSERT_EQ(app->LastAppliedIndex, incoming.Index);
+    ASSERT_TRUE(Read(*app, "membership") == value);
     if (jointSuccessor) {
-        assert_true(installed->Voters == intermediate);
-        assert_true(installed->JointVoters == jointVoters);
-        assert_true(raft->GetVoterIds() == std::vector<uint32_t>({2, 3, 4, 5, 6}));
+        ASSERT_TRUE(installed->Voters == intermediate);
+        ASSERT_TRUE(installed->JointVoters == jointVoters);
+        ASSERT_TRUE(raft->GetVoterIds() == std::vector<uint32_t>({2, 3, 4, 5, 6}));
     } else {
-        assert_true(installed->Voters == stableVoters);
-        assert_true(raft->GetVoterIds() == stableVoters);
+        ASSERT_TRUE(installed->Voters == stableVoters);
+        ASSERT_TRUE(raft->GetVoterIds() == stableVoters);
     }
 }
-void test_stale_stable_snapshot_recovers_multi_transition_stable_membership(void**) {
+TEST(Compaction, stale_stable_snapshot_recovers_multi_transition_stable_membership) {
     ExerciseStaleStableSnapshotHistoryRecovery(false);
 }
-void test_stale_stable_snapshot_recovers_multi_transition_joint_membership(void**) {
+TEST(Compaction, stale_stable_snapshot_recovers_multi_transition_joint_membership) {
     ExerciseStaleStableSnapshotHistoryRecovery(true);
 }
-void test_unproven_stable_configuration_snapshot_is_rejected_for_fixed_membership(void**) {
+TEST(Compaction, unproven_stable_configuration_snapshot_is_rejected_for_fixed_membership) {
     TKv source; source.Write(source.Prepare(Command("a", "stable snapshot")), 5);
     TSnapshot snapshot{5, 1, {1, 2}, source.SaveSnapshot()};
     snapshot.StableConfiguration = true;
@@ -5200,8 +5196,8 @@ void test_unproven_stable_configuration_snapshot_is_rejected_for_fixed_membershi
         auto app = std::make_shared<TApplication>(); TRequestProcessor processor(raft, app, {});
         state->CurrentTerm = 3; // Exercise a same-term rejection with a normal RPC response.
         raft->Process({}, Chunk(snapshot, bytes, 0, static_cast<uint32_t>(bytes.size())));
-        assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-        assert_true(!state->GetSnapshot()); assert_int_equal(app->Loads, 0);
+        ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+        ASSERT_TRUE(!state->GetSnapshot()); ASSERT_EQ(app->Loads, 0);
 
         // A legacy snapshot remains valid when the receiver has no membership
         // transition history and its voter list matches the fixed set.
@@ -5209,9 +5205,9 @@ void test_unproven_stable_configuration_snapshot_is_rejected_for_fixed_membershi
         const auto legacyInitialBytes = EncodeSnapshot(legacy);
         raft->Process({}, Chunk(legacy, legacyInitialBytes, 0,
             static_cast<uint32_t>(legacyInitialBytes.size())));
-        assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-        assert_true(*state->GetSnapshot() == legacy);
-        assert_int_equal(app->Loads, 1); assert_true(Read(*app, "a") == "stable snapshot");
+        ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+        ASSERT_TRUE(*state->GetSnapshot() == legacy);
+        ASSERT_EQ(app->Loads, 1); ASSERT_TRUE(Read(*app, "a") == "stable snapshot");
 
         // A covered stable image with a different configuration identity must
         // not be acknowledged as progress.
@@ -5224,23 +5220,23 @@ void test_unproven_stable_configuration_snapshot_is_rejected_for_fixed_membershi
             static_cast<uint32_t>(conflictingCoveredBytes.size()));
         higherTermConflictingCovered->Term = state->CurrentTerm + 1;
         raft->Process({}, higherTermConflictingCovered);
-        assert_true(static_cast<TStateFields>(*state) == beforeConflictingCovered);
-        assert_int_equal(replies.size(), repliesBeforeConflictingCovered);
-        assert_true(*state->GetSnapshot() == legacy); assert_int_equal(app->Loads, 1);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeConflictingCovered);
+        ASSERT_EQ(replies.size(), repliesBeforeConflictingCovered);
+        ASSERT_TRUE(*state->GetSnapshot() == legacy); ASSERT_EQ(app->Loads, 1);
 
         raft->Process({}, Chunk(conflictingCovered, conflictingCoveredBytes, 0,
             static_cast<uint32_t>(conflictingCoveredBytes.size())));
-        assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-        assert_true(*state->GetSnapshot() == legacy); assert_int_equal(app->Loads, 1);
+        ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+        ASSERT_TRUE(*state->GetSnapshot() == legacy); ASSERT_EQ(app->Loads, 1);
 
         // A newer legacy image remains compatible with the same fixed set.
         source.Write(source.Prepare(Command("a", "legacy refresh")), 6);
         legacy = {6, 1, {1, 2}, source.SaveSnapshot()};
         const auto legacyBytes = EncodeSnapshot(legacy);
         raft->Process({}, Chunk(legacy, legacyBytes, 0, static_cast<uint32_t>(legacyBytes.size())));
-        assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-        assert_true(*state->GetSnapshot() == legacy);
-        assert_int_equal(app->Loads, 2); assert_true(Read(*app, "a") == "legacy refresh");
+        ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+        ASSERT_TRUE(*state->GetSnapshot() == legacy);
+        ASSERT_EQ(app->Loads, 2); ASSERT_TRUE(Read(*app, "a") == "legacy refresh");
 
         // Conflicting metadata at a newer boundary is rejected before either
         // durable Raft state or the application can be replaced.
@@ -5251,19 +5247,19 @@ void test_unproven_stable_configuration_snapshot_is_rejected_for_fixed_membershi
         const auto conflictingBytes = EncodeSnapshot(conflicting);
         raft->Process({}, Chunk(conflicting, conflictingBytes, 0,
             static_cast<uint32_t>(conflictingBytes.size())));
-        assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-        assert_true(*state->GetSnapshot() == legacy);
-        assert_int_equal(app->Loads, 2); assert_int_equal(app->LastAppliedIndex, 6);
-        assert_true(Read(*app, "a") == "legacy refresh");
+        ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+        ASSERT_TRUE(*state->GetSnapshot() == legacy);
+        ASSERT_EQ(app->Loads, 2); ASSERT_EQ(app->LastAppliedIndex, 6);
+        ASSERT_TRUE(Read(*app, "a") == "legacy refresh");
     }
     auto restarted = std::make_shared<TRaft>(state, 2, TNodeDict{{1, peer}});
     auto recovered = std::make_shared<TApplication>(); TRequestProcessor recovery(restarted, recovered, {});
-    assert_int_equal(recovered->LastAppliedIndex, 6);
-    assert_true(Read(*recovered, "a") == "legacy refresh");
+    ASSERT_EQ(recovered->LastAppliedIndex, 6);
+    ASSERT_TRUE(Read(*recovered, "a") == "legacy refresh");
     const auto recoveredSnapshot = restarted->GetState()->GetSnapshot();
-    assert_false(recoveredSnapshot->HasConfigurationMetadata());
+    ASSERT_FALSE(recoveredSnapshot->HasConfigurationMetadata());
 }
-void test_idle_partial_snapshot_expires_on_learner_despite_heartbeats(void**) {
+TEST(Compaction, idle_partial_snapshot_expires_on_learner_despite_heartbeats) {
     auto state = std::make_shared<TState>();
     state->BindVoters({1});
     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1; state->Append(entry);
@@ -5280,8 +5276,8 @@ void test_idle_partial_snapshot_expires_on_learner_despite_heartbeats(void**) {
     const size_t metadataBytes = 36 + 4 * snapshot.Voters.size();
 
     raft->Process({}, Chunk(snapshot, bytes, 0, metadataBytes, true));
-    assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_int_equal(replies.back()->NextOffset, metadataBytes); assert_int_equal(app->Loads, 0);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(replies.back()->NextOffset, metadataBytes); ASSERT_EQ(app->Loads, 0);
 
     // Ordinary leader contact keeps Raft's election timer fresh, but must not
     // keep an abandoned multi-chunk snapshot allocation alive.
@@ -5292,30 +5288,30 @@ void test_idle_partial_snapshot_expires_on_learner_despite_heartbeats(void**) {
     // Replaying an already-buffered chunk is idempotent, but does not refresh
     // the deadline for a transfer that has stopped making forward progress.
     raft->Process(heartbeatAt, Chunk(snapshot, bytes, 0, metadataBytes));
-    assert_true(replies.back()->Success); assert_int_equal(replies.back()->NextOffset, metadataBytes);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_EQ(replies.back()->NextOffset, metadataBytes);
     const auto nextChunkAt = heartbeatAt + std::chrono::seconds(10);
     raft->ProcessTimeout(nextChunkAt);
     raft->Process(nextChunkAt, Chunk(snapshot, bytes, metadataBytes, 8));
-    assert_true(replies.back()->Success); assert_int_equal(replies.back()->NextOffset, metadataBytes + 8);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_EQ(replies.back()->NextOffset, metadataBytes + 8);
     const auto duplicateAt = nextChunkAt + TTimeout::SnapshotTransferIdle / 2;
     raft->Process(duplicateAt, Chunk(snapshot, bytes, metadataBytes, 8));
-    assert_true(replies.back()->Success); assert_int_equal(replies.back()->NextOffset, metadataBytes + 8);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_EQ(replies.back()->NextOffset, metadataBytes + 8);
 
     // A continuation after expiry is rejected with offset zero so the leader
     // restarts from the beginning instead of extending a discarded image.
     const auto expiredAt = nextChunkAt + TTimeout::SnapshotTransferIdle + std::chrono::milliseconds(1);
     raft->ProcessTimeout(expiredAt);
     raft->Process(expiredAt, Chunk(snapshot, bytes, metadataBytes + 8, 8));
-    assert_false(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_int_equal(replies.back()->NextOffset, 0); assert_int_equal(app->Loads, 0);
-    assert_int_equal(app->LastAppliedIndex, 0); assert_int_equal(state->SnapshotIndex, 0);
+    ASSERT_FALSE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(replies.back()->NextOffset, 0); ASSERT_EQ(app->Loads, 0);
+    ASSERT_EQ(app->LastAppliedIndex, 0); ASSERT_EQ(state->SnapshotIndex, 0);
 
     raft->Process(expiredAt, Chunk(snapshot, bytes, 0, static_cast<uint32_t>(bytes.size())));
-    assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-    assert_int_equal(app->Loads, 1); assert_int_equal(app->LastAppliedIndex, 1);
-    assert_true(Read(*app, "key") == "value");
+    ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+    ASSERT_EQ(app->Loads, 1); ASSERT_EQ(app->LastAppliedIndex, 1);
+    ASSERT_TRUE(Read(*app, "key") == "value");
 }
-void test_corrupt_snapshot_and_invalid_headers_cannot_mutate_application(void**) {
+TEST(Compaction, corrupt_snapshot_and_invalid_headers_cannot_mutate_application) {
     TKv source; source.Write(source.Prepare(Command("a", "new")), 5);
     TSnapshot snapshot{5, 1, {1, 2}, source.SaveSnapshot()};
     const auto encoded = EncodeSnapshot(snapshot);
@@ -5332,31 +5328,31 @@ void test_corrupt_snapshot_and_invalid_headers_cannot_mutate_application(void**)
         if (invalid == 3) request->SnapshotTerm = 0;
         if (invalid == 4) request->LeaderId = 9;
         if (invalid == 5) request->SnapshotIndex = UINT64_MAX;
-        raft->Process({}, request); assert_int_equal(state->CurrentTerm, 1);
+        raft->Process({}, request); ASSERT_EQ(state->CurrentTerm, 1);
     }
     auto corrupt = Chunk(snapshot, encoded, 0, encoded.size()); corrupt->Data[encoded.size() - 1] ^= 1;
-    raft->Process({}, corrupt); assert_false(replies.back()->Success);
-    assert_int_equal(app->LastAppliedIndex, 0); assert_int_equal(state->SnapshotIndex, 0);
+    raft->Process({}, corrupt); ASSERT_FALSE(replies.back()->Success);
+    ASSERT_EQ(app->LastAppliedIndex, 0); ASSERT_EQ(state->SnapshotIndex, 0);
     for (int invalid = 0; invalid < 2; ++invalid) {
         auto wrong = snapshot;
         if (invalid == 0) wrong.Voters = {1, 2, 3}; else wrong.Data = "invalid application image";
         const auto bytes = EncodeSnapshot(wrong);
         raft->Process({}, Chunk(wrong, bytes, 0, bytes.size()));
-        assert_false(replies.back()->Success); assert_int_equal(state->SnapshotIndex, 0);
-        assert_int_equal(app->LastAppliedIndex, 0);
+        ASSERT_FALSE(replies.back()->Success); ASSERT_EQ(state->SnapshotIndex, 0);
+        ASSERT_EQ(app->LastAppliedIndex, 0);
     }
     auto valid = Chunk(snapshot, encoded, 0, encoded.size()); raft->Process({}, valid);
-    assert_true(replies.back()->Installed); assert_int_equal(app->Loads, 1);
-    assert_true(raft->GetVolatileState()->LeaderContactDue == raft->GetVolatileState()->ElectionDue);
-    assert_true(raft->GetVolatileState()->LeaderContactDue > ITimeSource::Time{});
-    assert_true(Read(*app, "a") == "new");
-    raft->Process({}, valid); assert_int_equal(app->Loads, 1); // duplicate completion is idempotent
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_EQ(app->Loads, 1);
+    ASSERT_TRUE(raft->GetVolatileState()->LeaderContactDue == raft->GetVolatileState()->ElectionDue);
+    ASSERT_TRUE(raft->GetVolatileState()->LeaderContactDue > ITimeSource::Time{});
+    ASSERT_TRUE(Read(*app, "a") == "new");
+    raft->Process({}, valid); ASSERT_EQ(app->Loads, 1); // duplicate completion is idempotent
     snapshot.Index = 3; auto stale = EncodeSnapshot(snapshot);
     raft->Process({}, Chunk(snapshot, stale, 0, stale.size()));
-    assert_int_equal(app->LastAppliedIndex, 5); assert_int_equal(app->Loads, 1);
+    ASSERT_EQ(app->LastAppliedIndex, 5); ASSERT_EQ(app->Loads, 1);
 }
 
-void test_older_snapshot_cannot_exceed_compacted_boundary_term(void**) {
+TEST(Compaction, older_snapshot_cannot_exceed_compacted_boundary_term) {
     std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
     auto peer = std::make_shared<TEndpoint>([&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); });
     auto state = std::make_shared<TState>(); state->CurrentTerm = 2;
@@ -5368,16 +5364,16 @@ void test_older_snapshot_cannot_exceed_compacted_boundary_term(void**) {
     TSnapshot older{3, 3, {1, 2}, image.SaveSnapshot()};
     auto bytes = EncodeSnapshot(older); auto invalid = Chunk(older, bytes, 0, bytes.size()); invalid->Term = 9;
     raft->Process({}, invalid);
-    assert_true(replies.empty()); assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(app->Loads, 1); assert_true(Read(*app, "key") == "committed");
+    ASSERT_TRUE(replies.empty()); ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(app->Loads, 1); ASSERT_TRUE(Read(*app, "key") == "committed");
     for (uint64_t term : {1, 2}) {
         older.Term = term; bytes = EncodeSnapshot(older);
         raft->Process({}, Chunk(older, bytes, 0, bytes.size()));
-        assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-        assert_int_equal(app->Loads, 1); assert_int_equal(state->SnapshotIndex, 5);
+        ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+        ASSERT_EQ(app->Loads, 1); ASSERT_EQ(state->SnapshotIndex, 5);
     }
 }
-void test_newer_snapshot_cannot_regress_committed_term(void**) {
+TEST(Compaction, newer_snapshot_cannot_regress_committed_term) {
     for (bool compacted : {false, true}) {
         std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
         auto peer = std::make_shared<TEndpoint>([&](auto message) {
@@ -5401,29 +5397,29 @@ void test_newer_snapshot_cannot_regress_committed_term(void**) {
             volatileState->CompactionSafeConfigurationTerm = state->CurrentTerm;
             raft->Compact();
         }
-        assert_int_equal(app->LastAppliedIndex, 3); assert_true(Read(*app, "key") == "3");
+        ASSERT_EQ(app->LastAppliedIndex, 3); ASSERT_TRUE(Read(*app, "key") == "3");
         TKv source; source.Write(source.Prepare(Command("key", "future")), 4);
         TSnapshot snapshot{4, 1, {1, 2}, source.SaveSnapshot()};
         auto bytes = EncodeSnapshot(snapshot); auto request = Chunk(snapshot, bytes, 0, bytes.size());
         request->Term = 9; // An invalid higher-term request must not change hard state.
         const auto before = static_cast<TStateFields>(*state);
         raft->Process({}, request);
-        assert_true(static_cast<TStateFields>(*state) == before);
-        assert_true(replies.empty()); assert_int_equal(app->LastAppliedIndex, 3);
-        assert_true(Read(*app, "key") == "3"); assert_int_equal(app->Loads, 0);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+        ASSERT_TRUE(replies.empty()); ASSERT_EQ(app->LastAppliedIndex, 3);
+        ASSERT_TRUE(Read(*app, "key") == "3"); ASSERT_EQ(app->Loads, 0);
         auto conflicting = snapshot; conflicting.Index = 3;
         const auto conflictingBytes = EncodeSnapshot(conflicting);
         auto covered = Chunk(conflicting, conflictingBytes, 0, conflictingBytes.size()); covered->Term = 9;
         raft->Process({}, covered);
-        assert_true(static_cast<TStateFields>(*state) == before); assert_true(replies.empty());
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_TRUE(replies.empty());
         snapshot.Term = 2; bytes = EncodeSnapshot(snapshot);
         raft->Process({}, Chunk(snapshot, bytes, 0, bytes.size()));
-        assert_true(replies.back()->Installed); assert_int_equal(state->SnapshotIndex, 4);
-        assert_int_equal(app->LastAppliedIndex, 4); assert_true(Read(*app, "key") == "future");
+        ASSERT_TRUE(replies.back()->Installed); ASSERT_EQ(state->SnapshotIndex, 4);
+        ASSERT_EQ(app->LastAppliedIndex, 4); ASSERT_TRUE(Read(*app, "key") == "future");
     }
 }
 
-void test_snapshot_is_rechecked_when_commit_advances_mid_transfer(void**) {
+TEST(Compaction, snapshot_is_rechecked_when_commit_advances_mid_transfer) {
     std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
     auto peer = std::make_shared<TEndpoint>([&](auto message) {
         if (message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE))
@@ -5443,19 +5439,19 @@ void test_snapshot_is_rechecked_when_commit_advances_mid_transfer(void**) {
     TSnapshot snapshot{4, 1, {1, 2}, source.SaveSnapshot()};
     const auto bytes = EncodeSnapshot(snapshot);
     raft->Process({}, Chunk(snapshot, bytes, 0, 8));
-    assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
     heartbeat.Cast<TAppendEntriesRequest>()->LeaderCommit = 3;
     raft->Process({}, heartbeat); processor.ProcessCommitted();
     const auto before = static_cast<TStateFields>(*state); const auto replyCount = replies.size();
     raft->Process({}, Chunk(snapshot, bytes, 8, bytes.size() - 8));
-    assert_int_equal(replies.size(), replyCount); assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(app->LastAppliedIndex, 3); assert_true(Read(*app, "key") == "3");
+    ASSERT_EQ(replies.size(), replyCount); ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(app->LastAppliedIndex, 3); ASSERT_TRUE(Read(*app, "key") == "3");
     snapshot.Term = 2; const auto valid = EncodeSnapshot(snapshot);
     raft->Process({}, Chunk(snapshot, valid, 0, valid.size()));
-    assert_true(replies.back()->Installed); assert_true(Read(*app, "key") == "future");
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(Read(*app, "key") == "future");
 }
 
-void test_partial_snapshot_rechecks_membership_after_joint_append(void**) {
+TEST(Compaction, partial_snapshot_rechecks_membership_after_joint_append) {
     struct TPersistedCommitState : TState {
         bool SupportsCommitIndexPersistence() const override { return true; }
     };
@@ -5470,10 +5466,10 @@ void test_partial_snapshot_rechecks_membership_after_joint_append(void**) {
     const auto bytes = EncodeSnapshot(snapshot);
     const auto metadataBytes = bytes.size() - snapshot.Data.size() - sizeof(uint32_t);
     raft->Process({}, Chunk(snapshot, bytes, 0, metadataBytes));
-    assert_true(reply.Cast<TInstallSnapshotResponse>()->Success);
-    assert_int_equal(raft->GetLeaderId(), 1);
+    ASSERT_TRUE(reply.Cast<TInstallSnapshotResponse>()->Success);
+    ASSERT_EQ(raft->GetLeaderId(), 1);
     raft->Process({}, Chunk(snapshot, bytes, metadataBytes, 1, true));
-    assert_true(reply.Cast<TInstallSnapshotResponse>()->Success);
+    ASSERT_TRUE(reply.Cast<TInstallSnapshotResponse>()->Success);
 
     auto append = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 2, .Term = 3},
         TAppendEntriesRequest{.LeaderCommit = TAppendEntriesRequest::JointElectionFenceLeader,
@@ -5482,16 +5478,16 @@ void test_partial_snapshot_rechecks_membership_after_joint_append(void**) {
     append.Payload[0] = EncodeConfigurationEntry({
         EConfigurationPhase::Joint, 3, 0, 0, {1, 2}, {1, 2, 3}});
     raft->Process({}, append);
-    assert_true(reply.Cast<TAppendEntriesResponse>()->Success);
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
-    assert_int_equal(state->CommitIndex, 0);
+    ASSERT_TRUE(reply.Cast<TAppendEntriesResponse>()->Success);
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_EQ(state->CommitIndex, 0);
 
     raft->Process({}, Chunk(snapshot, bytes, metadataBytes + 1, 1, true));
     const auto rejected = reply.Cast<TInstallSnapshotResponse>();
-    assert_false(rejected->Success);
-    assert_int_equal(rejected->NextOffset, 0);
-    assert_int_equal(state->SnapshotIndex, 0);
-    assert_int_equal(app->Loads, 0);
+    ASSERT_FALSE(rejected->Success);
+    ASSERT_EQ(rejected->NextOffset, 0);
+    ASSERT_EQ(state->SnapshotIndex, 0);
+    ASSERT_EQ(app->Loads, 0);
 }
 
 void CheckSnapshotStorageTerm(IState& state, std::function<std::string()> image = [] { return std::string{}; }) {
@@ -5501,27 +5497,27 @@ void CheckSnapshotStorageTerm(IState& state, std::function<std::string()> image 
     const auto before = static_cast<TStateFields>(state);
     const auto beforeImage = image();
     Reject([&] { state.InstallSnapshot({4, 1, {1}, "regressed"}); });
-    assert_true(static_cast<TStateFields>(state) == before);
-    assert_true(image() == beforeImage);
-    assert_true(state.GetSnapshot()->MaterializeData() == "committed"); assert_int_equal(state.LogTerm(3), 2);
+    ASSERT_TRUE(static_cast<TStateFields>(state) == before);
+    ASSERT_TRUE(image() == beforeImage);
+    ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "committed"); ASSERT_EQ(state.LogTerm(3), 2);
     state.InstallSnapshot({4, 2, {1}, "valid"});
-    assert_int_equal(state.SnapshotIndex, 4); assert_true(state.GetSnapshot()->MaterializeData() == "valid");
+    ASSERT_EQ(state.SnapshotIndex, 4); ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "valid");
 }
-void test_memory_snapshot_storage_rejects_term_regression(void**) {
+TEST(Compaction, memory_snapshot_storage_rejects_term_regression) {
     TState state; CheckSnapshotStorageTerm(state);
 }
 #ifdef __linux__
-void test_durable_snapshot_storage_rejects_term_regression(void**) {
+TEST(Compaction, durable_snapshot_storage_rejects_term_regression) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-term-boundary-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto name = (dir / "raft").string();
     { TDurableState state(name, 1); CheckSnapshotStorageTerm(state, [&] {
         std::ifstream input(name + ".durable.1", std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(input), {});
       }); }
-    { TDurableState state(name, 1); assert_int_equal(state.SnapshotIndex, 4);
-      assert_int_equal(state.SnapshotTerm, 2); assert_true(state.GetSnapshot()->MaterializeData() == "valid"); }
+    { TDurableState state(name, 1); ASSERT_EQ(state.SnapshotIndex, 4);
+      ASSERT_EQ(state.SnapshotTerm, 2); ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "valid"); }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
 #endif
@@ -5533,28 +5529,28 @@ void CheckSnapshotCannotConflictAtCommit(IState& state, std::function<std::strin
     const auto before = static_cast<TStateFields>(state);
     const auto beforeImage = image();
     Reject([&] { state.InstallSnapshot({1, 1, {1}, "conflicting committed boundary"}); });
-    assert_true(static_cast<TStateFields>(state) == before);
-    assert_true(image() == beforeImage);
+    ASSERT_TRUE(static_cast<TStateFields>(state) == before);
+    ASSERT_TRUE(image() == beforeImage);
 }
-void test_memory_snapshot_cannot_replace_committed_index_with_conflicting_term(void**) {
+TEST(Compaction, memory_snapshot_cannot_replace_committed_index_with_conflicting_term) {
     TState state; CheckSnapshotCannotConflictAtCommit(state);
 }
 #ifdef __linux__
-void test_durable_snapshot_cannot_replace_committed_index_with_conflicting_term(void**) {
+TEST(Compaction, durable_snapshot_cannot_replace_committed_index_with_conflicting_term) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-committed-snapshot-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto name = (dir / "raft").string();
     { TDurableState state(name, 1); CheckSnapshotCannotConflictAtCommit(state, [&] {
         std::ifstream input(name + ".durable.1", std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(input), {});
       }); }
-    { TDurableState state(name, 1); assert_int_equal(state.CommitIndex, 1); }
+    { TDurableState state(name, 1); ASSERT_EQ(state.CommitIndex, 1); }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
 #endif
 
-void test_remote_snapshot_retains_suffix_without_applying_it_before_commit(void**) {
+TEST(Compaction, remote_snapshot_retains_suffix_without_applying_it_before_commit) {
     auto state = std::make_shared<TState>();
     TKv prefix;
     for (const std::string key : {"a", "b", "c", "d"}) {
@@ -5567,48 +5563,48 @@ void test_remote_snapshot_retains_suffix_without_applying_it_before_commit(void*
     auto app = std::make_shared<TApplication>(); TRequestProcessor processor(raft, app, {});
     TSnapshot snapshot{2, 1, {1, 2}, prefix.SaveSnapshot()}; const auto bytes = EncodeSnapshot(snapshot);
     raft->Process({}, Chunk(snapshot, bytes, 0, bytes.size())); processor.ProcessCommitted();
-    assert_int_equal(state->LastLogIndex, 4); assert_int_equal(app->LastAppliedIndex, 2);
-    assert_true(Read(*app, "b") == "value"); assert_true(Read(*app, "c").empty());
+    ASSERT_EQ(state->LastLogIndex, 4); ASSERT_EQ(app->LastAppliedIndex, 2);
+    ASSERT_TRUE(Read(*app, "b") == "value"); ASSERT_TRUE(Read(*app, "c").empty());
     auto heartbeat = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 2, .Term = 3},
         TAppendEntriesRequest{.PrevLogIndex = 4, .PrevLogTerm = 1, .LeaderCommit = 4, .LeaderId = 1});
     raft->Process({}, heartbeat); processor.ProcessCommitted();
-    assert_true(Read(*app, "d") == "value"); assert_int_equal(app->LastAppliedIndex, 4);
-    assert_int_equal(app->Loads, 1);
+    ASSERT_TRUE(Read(*app, "d") == "value"); ASSERT_EQ(app->LastAppliedIndex, 4);
+    ASSERT_EQ(app->Loads, 1);
 }
-void test_snapshot_boundary_index_exhaustion_does_not_append_wrapped_noop(void**) {
+TEST(Compaction, snapshot_boundary_index_exhaustion_does_not_append_wrapped_noop) {
     auto state = std::make_shared<TState>();
     TKv image;
     state->InstallSnapshot({uint64_t(INT64_MAX), 1, {1}, image.SaveSnapshot()});
     auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
     auto app = std::make_shared<TKv>(); TRequestProcessor processor(raft, app, {});
     Reject([&] { raft->ProcessTimeout({}); });
-    assert_true(state->LastLogIndex == uint64_t(INT64_MAX));
-    assert_int_equal(state->LastLogTerm, 1);
+    ASSERT_TRUE(state->LastLogIndex == uint64_t(INT64_MAX));
+    ASSERT_EQ(state->LastLogTerm, 1);
 }
 void CheckStorageIndexExhaustion(IState& state, std::function<std::string()> image = [] { return std::string{}; }) {
     state.InstallSnapshot({uint64_t(INT64_MAX) - 1, 1, {1}, "boundary"});
     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1; state.Append(entry);
-    assert_true(state.LastLogIndex == uint64_t(INT64_MAX));
+    ASSERT_TRUE(state.LastLogIndex == uint64_t(INT64_MAX));
     const auto before = static_cast<TStateFields>(state); const auto beforeImage = image();
     Reject([&] { state.Append(entry); });
-    assert_true(static_cast<TStateFields>(state) == before); assert_true(image() == beforeImage);
-    assert_int_equal(state.LogTerm(INT64_MAX), 1); assert_true(state.GetSnapshot()->MaterializeData() == "boundary");
+    ASSERT_TRUE(static_cast<TStateFields>(state) == before); ASSERT_TRUE(image() == beforeImage);
+    ASSERT_EQ(state.LogTerm(INT64_MAX), 1); ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "boundary");
 }
-void test_memory_storage_rejects_index_exhaustion(void**) {
+TEST(Compaction, memory_storage_rejects_index_exhaustion) {
     TState state; CheckStorageIndexExhaustion(state);
 }
 #ifdef __linux__
-void test_durable_storage_rejects_index_exhaustion(void**) {
+TEST(Compaction, durable_storage_rejects_index_exhaustion) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-index-limit-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto name = (dir / "raft").string();
     { TDurableState state(name, 1); CheckStorageIndexExhaustion(state, [&] {
         std::ifstream input(name + ".durable.1", std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(input), {});
       }); }
-    { TDurableState state(name, 1); assert_true(state.LastLogIndex == uint64_t(INT64_MAX));
-      assert_int_equal(state.LogTerm(INT64_MAX), 1); }
+    { TDurableState state(name, 1); ASSERT_TRUE(state.LastLogIndex == uint64_t(INT64_MAX));
+      ASSERT_EQ(state.LogTerm(INT64_MAX), 1); }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
 #endif
@@ -5617,19 +5613,19 @@ void ExerciseBoundary(IState& state) {
     state.CurrentTerm = 3; state.VotedFor = 2; state.Commit();
     for (uint64_t term : {1, 2, 3}) { auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = term; state.Append(entry); }
     state.InstallSnapshot({2, 2, {1, 2}, "application"});
-    assert_int_equal(state.LastLogIndex, 3); assert_int_equal(state.SnapshotIndex, 2);
-    assert_int_equal(state.LogTerm(1), 0); assert_int_equal(state.LogTerm(2), 2); assert_int_equal(state.Get(3)->Term, 3);
-    assert_false(state.Get(1)); assert_false(state.Get(2));
+    ASSERT_EQ(state.LastLogIndex, 3); ASSERT_EQ(state.SnapshotIndex, 2);
+    ASSERT_EQ(state.LogTerm(1), 0); ASSERT_EQ(state.LogTerm(2), 2); ASSERT_EQ(state.Get(3)->Term, 3);
+    ASSERT_FALSE(state.Get(1)); ASSERT_FALSE(state.Get(2));
     state.RemoveLast();
-    assert_int_equal(state.LastLogIndex, 2); assert_int_equal(state.LastLogTerm, 2);
+    ASSERT_EQ(state.LastLogIndex, 2); ASSERT_EQ(state.LastLogTerm, 2);
     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 3; state.Append(entry);
-    assert_int_equal(state.LastLogIndex, 3); assert_int_equal(state.Get(3)->Term, 3);
+    ASSERT_EQ(state.LastLogIndex, 3); ASSERT_EQ(state.Get(3)->Term, 3);
     state.InstallSnapshot({3, 2, {1, 2}, "different boundary"});
-    assert_int_equal(state.LastLogIndex, 3); assert_int_equal(state.LastLogTerm, 2); assert_false(state.Get(3));
+    ASSERT_EQ(state.LastLogIndex, 3); ASSERT_EQ(state.LastLogTerm, 2); ASSERT_FALSE(state.Get(3));
     Reject([&] { state.InstallSnapshot({2, 2, {1, 2}, "obsolete"}); });
-    assert_int_equal(state.SnapshotIndex, 3);
+    ASSERT_EQ(state.SnapshotIndex, 3);
 }
-void test_memory_snapshot_boundary_retains_matching_suffix_and_replaces_conflict(void**) { TState state; ExerciseBoundary(state); }
+TEST(Compaction, memory_snapshot_boundary_retains_matching_suffix_and_replaces_conflict) { TState state; ExerciseBoundary(state); }
 #ifdef __linux__
 struct TFiles {
     std::filesystem::path Directory;
@@ -5640,11 +5636,11 @@ struct TFiles {
             std::to_string(getpid()) + "-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
             std::to_string(next++));
-        assert_true(std::filesystem::create_directory(Directory)); Name = (Directory / "raft").string();
+        EXPECT_TRUE(std::filesystem::create_directory(Directory)); Name = (Directory / "raft").string();
     }
     ~TFiles() { std::error_code ignored; std::filesystem::remove_all(Directory, ignored); }
 };
-void test_snapshot_staging_namespace_validation(void**) {
+TEST(Compaction, snapshot_staging_namespace_validation) {
     auto rejects = [](std::string directory, std::string nameSpace) {
         TRaft::TLogLimits limits;
         limits.SnapshotStagingDirectory = std::move(directory);
@@ -5660,7 +5656,7 @@ void test_snapshot_staging_namespace_validation(void**) {
     rejects("", "group-a");
 }
 
-void test_snapshot_staging_namespace_rejects_concurrent_same_node_reuse(void**) {
+TEST(Compaction, snapshot_staging_namespace_rejects_concurrent_same_node_reuse) {
     TFiles files;
     TKv source;
     const TSnapshot snapshot{1, 1, {1, 2}, source.SaveSnapshot()};
@@ -5697,17 +5693,17 @@ void test_snapshot_staging_namespace_rejects_concurrent_same_node_reuse(void**) 
     state->CurrentTerm = 3;
     TMessageHolder<TInstallSnapshotResponse> firstResponse;
     auto first = deliver("shared", state, 1, firstResponse);
-    assert_true(firstResponse->Success);
-    assert_false(firstResponse->Installed);
+    ASSERT_TRUE(firstResponse->Success);
+    ASSERT_FALSE(firstResponse->Installed);
 
     TMessageHolder<TInstallSnapshotResponse> conflictResponse;
     auto conflicting = deliver("shared", std::make_shared<TState>(), 2, conflictResponse);
-    assert_non_null(conflictResponse);
-    assert_false(conflictResponse->Success);
+    ASSERT_TRUE(conflictResponse);
+    ASSERT_FALSE(conflictResponse->Success);
     conflicting.reset();
 
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (!child) {
         try {
             auto childState = std::make_shared<TState>();
@@ -5721,37 +5717,37 @@ void test_snapshot_staging_namespace_rejects_concurrent_same_node_reuse(void**) 
         }
     }
     int childStatus = 0;
-    assert_int_equal(waitpid(child, &childStatus, 0), child);
-    assert_true(WIFEXITED(childStatus));
-    assert_int_equal(WEXITSTATUS(childStatus), 0);
+    ASSERT_EQ(waitpid(child, &childStatus, 0), child);
+    ASSERT_TRUE(WIFEXITED(childStatus));
+    ASSERT_EQ(WEXITSTATUS(childStatus), 0);
 
     TMessageHolder<TInstallSnapshotResponse> otherGroupResponse;
     auto otherGroup = deliver("other", std::make_shared<TState>(), 4, otherGroupResponse);
-    assert_true(otherGroupResponse->Success);
+    ASSERT_TRUE(otherGroupResponse->Success);
     otherGroup.reset();
     first.reset();
 
     TMessageHolder<TInstallSnapshotResponse> restartResponse;
     auto restarted = deliver("shared", state, 5, restartResponse);
-    assert_true(restartResponse->Success);
-    assert_false(restartResponse->Installed);
-    assert_int_equal(restartResponse->NextOffset, 8);
+    ASSERT_TRUE(restartResponse->Success);
+    ASSERT_FALSE(restartResponse->Installed);
+    ASSERT_EQ(restartResponse->NextOffset, 8);
     restarted.reset();
 }
 
-void test_file_staged_snapshot_install_accepts_every_small_fixed_chunk_size(void**) {
+TEST(Compaction, file_staged_snapshot_install_accepts_every_small_fixed_chunk_size) {
     TFiles files;
     auto budget = std::make_shared<TSnapshotInstallBudget>();
     auto stagingBudget = std::make_shared<TSnapshotInstallBudget>();
     CheckSnapshotInstallChunkSizes({.SnapshotInstallBudget = budget,
         .SnapshotStagingDirectory = files.Directory.string(), .SnapshotStagingNamespace = "test-chunks",
         .SnapshotStagingBudget = stagingBudget});
-    assert_int_equal(budget->UsedBytes(), 0);
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
-    assert_true(std::filesystem::is_empty(files.Directory));
+    ASSERT_EQ(budget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
+    ASSERT_TRUE(std::filesystem::is_empty(files.Directory));
 }
 
-void test_snapshot_staging_namespaces_isolate_groups_sharing_directory(void**) {
+TEST(Compaction, snapshot_staging_namespaces_isolate_groups_sharing_directory) {
     TFiles files;
     TKv sourceA;
     sourceA.Write(sourceA.Prepare(Command("group-a", std::string(60000, 'a'))), 1);
@@ -5786,10 +5782,10 @@ void test_snapshot_staging_namespaces_isolate_groups_sharing_directory(void**) {
         raft->Process({}, RangeChunk(snapshot, manifest,
             TInstallSnapshotRangeRequest::EPhase::Metadata, 0,
             std::string_view(manifest.Metadata).substr(0, 8), 1));
-        assert_int_equal(responses.size(), 1);
-        assert_true(responses.back()->Success);
-        assert_false(responses.back()->Installed);
-        assert_int_equal(responses.back()->NextOffset, 8);
+        ASSERT_EQ(responses.size(), 1);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_FALSE(responses.back()->Installed);
+        ASSERT_EQ(responses.back()->NextOffset, 8);
     };
 
     auto stateA = std::make_shared<TState>();
@@ -5803,12 +5799,12 @@ void test_snapshot_staging_namespaces_isolate_groups_sharing_directory(void**) {
 
     sendFirstChunk(snapshotA, manifestA, "group-a", stateA);
     sendFirstChunk(snapshotB, manifestB, "group-b", stateB);
-    assert_true(std::filesystem::exists(alphaState));
-    assert_true(std::filesystem::exists(alphaPayload));
-    assert_true(std::filesystem::exists(betaState));
-    assert_true(std::filesystem::exists(betaPayload));
-    assert_int_equal(std::filesystem::file_size(alphaPayload), manifestA.PayloadBytes);
-    assert_int_equal(std::filesystem::file_size(betaPayload), manifestB.PayloadBytes);
+    ASSERT_TRUE(std::filesystem::exists(alphaState));
+    ASSERT_TRUE(std::filesystem::exists(alphaPayload));
+    ASSERT_TRUE(std::filesystem::exists(betaState));
+    ASSERT_TRUE(std::filesystem::exists(betaPayload));
+    ASSERT_EQ(std::filesystem::file_size(alphaPayload), manifestA.PayloadBytes);
+    ASSERT_EQ(std::filesystem::file_size(betaPayload), manifestB.PayloadBytes);
 
     // Expiring group A's dormant transfer must remove only its namespaced files.
     {
@@ -5823,14 +5819,14 @@ void test_snapshot_staging_namespaces_isolate_groups_sharing_directory(void**) {
         TRequestProcessor processor(raft, app, peers);
         const ITimeSource::Time start{};
         raft->ProcessTimeout(start);
-        assert_int_equal(diskBudget->UsedBytes(), manifestA.PayloadBytes);
+        ASSERT_EQ(diskBudget->UsedBytes(), manifestA.PayloadBytes);
         raft->ProcessTimeout(start + TTimeout::SnapshotTransferIdle);
-        assert_int_equal(diskBudget->UsedBytes(), 0);
+        ASSERT_EQ(diskBudget->UsedBytes(), 0);
     }
-    assert_false(std::filesystem::exists(alphaState));
-    assert_false(std::filesystem::exists(alphaPayload));
-    assert_true(std::filesystem::exists(betaState));
-    assert_true(std::filesystem::exists(betaPayload));
+    ASSERT_FALSE(std::filesystem::exists(alphaState));
+    ASSERT_FALSE(std::filesystem::exists(alphaPayload));
+    ASSERT_TRUE(std::filesystem::exists(betaState));
+    ASSERT_TRUE(std::filesystem::exists(betaPayload));
 
     // Group B still restores its acknowledged cursor after group A expires.
     {
@@ -5846,16 +5842,16 @@ void test_snapshot_staging_namespaces_isolate_groups_sharing_directory(void**) {
         raft->Process({}, RangeChunk(snapshotB, manifestB,
             TInstallSnapshotRangeRequest::EPhase::Metadata, 0,
             std::string_view(manifestB.Metadata).substr(0, 8), 2));
-        assert_int_equal(responses.size(), 1);
-        assert_true(responses.back()->Success);
-        assert_false(responses.back()->Installed);
-        assert_int_equal(responses.back()->NextOffset, 8);
-        assert_int_equal(diskBudget->UsedBytes(), manifestB.PayloadBytes);
+        ASSERT_EQ(responses.size(), 1);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_FALSE(responses.back()->Installed);
+        ASSERT_EQ(responses.back()->NextOffset, 8);
+        ASSERT_EQ(diskBudget->UsedBytes(), manifestB.PayloadBytes);
     }
-    assert_int_equal(diskBudget->UsedBytes(), 0);
+    ASSERT_EQ(diskBudget->UsedBytes(), 0);
 }
 
-void test_manifest_snapshot_transfer_resumes_after_receiver_restart(void**) {
+TEST(Compaction, manifest_snapshot_transfer_resumes_after_receiver_restart) {
     TFiles files;
     TKv source;
     source.Write(source.Prepare(Command("restart", std::string(60000, 'r'))), 1);
@@ -5885,16 +5881,16 @@ void test_manifest_snapshot_transfer_resumes_after_receiver_restart(void**) {
         auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
         auto app = std::make_shared<TApplication>();
         TRequestProcessor processor(raft, app, peers);
-        assert_true(raft->SupportsDurableSnapshotTransferResume());
+        ASSERT_TRUE(raft->SupportsDurableSnapshotTransferResume());
         raft->Process({}, first);
-        assert_int_equal(responses.size(), 1);
-        assert_true(responses.back()->Success);
-        assert_false(responses.back()->Installed);
-        assert_int_equal(responses.back()->NextOffset, 8);
-        assert_true(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.state"));
-        assert_true(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.payload"));
+        ASSERT_EQ(responses.size(), 1);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_FALSE(responses.back()->Installed);
+        ASSERT_EQ(responses.back()->NextOffset, 8);
+        ASSERT_TRUE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.state"));
+        ASSERT_TRUE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.payload"));
     }
-    assert_int_equal(diskBudget->UsedBytes(), 0);
+    ASSERT_EQ(diskBudget->UsedBytes(), 0);
 
     responses.clear();
     auto peer = makePeer();
@@ -5906,11 +5902,11 @@ void test_manifest_snapshot_transfer_resumes_after_receiver_restart(void**) {
         TInstallSnapshotRangeRequest::EPhase::Metadata, 0,
         std::string_view(manifest.Metadata).substr(0, 8), 2);
     raft->Process({}, replay);
-    assert_int_equal(responses.size(), 1);
-    assert_true(responses.back()->Success);
-    assert_false(responses.back()->Installed);
-    assert_int_equal(responses.back()->NextOffset, 8);
-    assert_int_equal(diskBudget->UsedBytes(), manifest.PayloadBytes);
+    ASSERT_EQ(responses.size(), 1);
+    ASSERT_TRUE(responses.back()->Success);
+    ASSERT_FALSE(responses.back()->Installed);
+    ASSERT_EQ(responses.back()->NextOffset, 8);
+    ASSERT_EQ(diskBudget->UsedBytes(), manifest.PayloadBytes);
 
     uint64_t cursor = responses.back()->NextOffset;
     uint64_t sequence = 3;
@@ -5943,21 +5939,21 @@ void test_manifest_snapshot_transfer_resumes_after_receiver_restart(void**) {
         }
         const auto expectedResponses = responses.size() + 1;
         raft->Process({}, RangeChunk(snapshot, manifest, phase, phaseOffset, bytes, sequence++));
-        assert_int_equal(responses.size(), expectedResponses);
-        assert_true(responses.back()->Success);
+        ASSERT_EQ(responses.size(), expectedResponses);
+        ASSERT_TRUE(responses.back()->Success);
         cursor = responses.back()->NextOffset;
-        if (cursor == total) assert_true(responses.back()->Installed);
-        else assert_false(responses.back()->Installed);
+        if (cursor == total) ASSERT_TRUE(responses.back()->Installed);
+        else ASSERT_FALSE(responses.back()->Installed);
     }
-    assert_int_equal(state->SnapshotIndex, snapshot.Index);
-    assert_int_equal(app->Loads, 1);
-    assert_true(Read(*app, "restart") == std::string(60000, 'r'));
-    assert_true(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.lock"));
-    assert_false(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.state"));
-    assert_false(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.payload"));
+    ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+    ASSERT_EQ(app->Loads, 1);
+    ASSERT_TRUE(Read(*app, "restart") == std::string(60000, 'r'));
+    ASSERT_TRUE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.lock"));
+    ASSERT_FALSE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.state"));
+    ASSERT_FALSE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.payload"));
 }
 
-void test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader(void**) {
+TEST(Compaction, manifest_snapshot_restart_rejects_cursor_bound_to_another_leader) {
     TFiles files;
     TKv source;
     source.Write(source.Prepare(Command("identity", std::string(60000, 'i'))), 1);
@@ -5991,21 +5987,21 @@ void test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader(void*
         auto app = std::make_shared<TApplication>();
         TRequestProcessor processor(raft, app, peers);
         raft->Process({}, first);
-        assert_true(responses.back()->Success);
-        assert_int_equal(responses.back()->NextOffset, 8);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_EQ(responses.back()->NextOffset, 8);
         raft->Process({}, second);
-        assert_true(responses.back()->Success);
-        assert_int_equal(responses.back()->NextOffset, 16);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_EQ(responses.back()->NextOffset, 16);
     }
-    assert_int_equal(diskBudget->UsedBytes(), 0);
+    ASSERT_EQ(diskBudget->UsedBytes(), 0);
     {
         std::fstream cursor(files.Directory / "miniraft-incoming-v2-reject-test-2.state",
             std::ios::in | std::ios::out | std::ios::binary);
-        assert_true(cursor.is_open());
+        ASSERT_TRUE(cursor.is_open());
         cursor.seekp(12);
         const char otherLeader[4] = {9, 0, 0, 0};
         cursor.write(otherLeader, sizeof(otherLeader));
-        assert_true(cursor.good());
+        ASSERT_TRUE(cursor.good());
     }
 
     responses.clear();
@@ -6015,17 +6011,17 @@ void test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader(void*
     auto app = std::make_shared<TApplication>();
     TRequestProcessor processor(raft, app, peers);
     raft->Process({}, first);
-    assert_int_equal(responses.size(), 1);
-    assert_true(responses.back()->Success);
-    assert_false(responses.back()->Installed);
-    assert_int_equal(responses.back()->NextOffset, 8);
+    ASSERT_EQ(responses.size(), 1);
+    ASSERT_TRUE(responses.back()->Success);
+    ASSERT_FALSE(responses.back()->Installed);
+    ASSERT_EQ(responses.back()->NextOffset, 8);
 }
 
 #ifdef __linux__
 // TrustLocalSnapshotImages skips only the decode of the image the local
 // application just wrote: compaction still publishes the same image.
 // Followers and restarts validate what they install regardless of the flag.
-void test_trusted_local_snapshot_image_skips_compaction_validation(void**) {
+TEST(Compaction, trusted_local_snapshot_image_skips_compaction_validation) {
     TFiles files;
     for (const bool trust : {false, true}) {
         auto state = std::make_shared<TState>();
@@ -6042,31 +6038,31 @@ void test_trusted_local_snapshot_image_skips_compaction_validation(void**) {
         auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{}, std::vector<uint32_t>{}, limits);
         TRequestProcessor processor(raft, app, {});
         auto snapshot = raft->CompactShared();
-        assert_int_equal(app->RangePreparations, trust ? 0 : 1);
-        assert_int_equal(app->WriteCalls, 1);
-        assert_int_equal(state->SnapshotIndex, 1);
-        assert_int_equal(snapshot->DataSize(), app->Payload.size());
+        ASSERT_EQ(app->RangePreparations, trust ? 0 : 1);
+        ASSERT_EQ(app->WriteCalls, 1);
+        ASSERT_EQ(state->SnapshotIndex, 1);
+        ASSERT_EQ(snapshot->DataSize(), app->Payload.size());
         std::string payload(app->Payload.size(), '\0');
-        assert_int_equal(snapshot->ReadDataRange(0, std::span<char>(payload.data(), payload.size())), payload.size());
-        assert_true(payload == app->Payload);
-        assert_int_equal(SnapshotPayloadChecksum(*snapshot), NSnapshotCodec::Checksum(app->Payload));
+        ASSERT_EQ(snapshot->ReadDataRange(0, std::span<char>(payload.data(), payload.size())), payload.size());
+        ASSERT_TRUE(payload == app->Payload);
+        ASSERT_EQ(SnapshotPayloadChecksum(*snapshot), NSnapshotCodec::Checksum(app->Payload));
     }
 }
 #endif
 // A staging directory must exist, be a directory and accept an unnamed
 // file (O_TMPFILE); the problem is reported rather than left to fail every
 // capture. /proc refuses O_TMPFILE.
-void test_snapshot_staging_directory_problem_is_reported(void**) {
+TEST(Compaction, snapshot_staging_directory_problem_is_reported) {
 #ifdef __linux__
     TFiles files;
-    assert_true(TRaft::TLogLimits::SnapshotStagingDirectoryProblem(files.Directory.string()).empty());
+    ASSERT_TRUE(TRaft::TLogLimits::SnapshotStagingDirectoryProblem(files.Directory.string()).empty());
     const auto missing = TRaft::TLogLimits::SnapshotStagingDirectoryProblem((files.Directory / "missing").string());
-    assert_true(missing.find("cannot access") != std::string::npos);
+    ASSERT_TRUE(missing.find("cannot access") != std::string::npos);
     { std::ofstream((files.Directory / "file").string()) << "x"; }
     const auto file = TRaft::TLogLimits::SnapshotStagingDirectoryProblem((files.Directory / "file").string());
-    assert_true(file.find("is not a directory") != std::string::npos);
+    ASSERT_TRUE(file.find("is not a directory") != std::string::npos);
     const auto proc = TRaft::TLogLimits::SnapshotStagingDirectoryProblem("/proc");
-    assert_true(proc.find("O_TMPFILE") != std::string::npos);
+    ASSERT_TRUE(proc.find("O_TMPFILE") != std::string::npos);
 #endif
 }
 // A follower whose storage adopts snapshot payloads keeps a received
@@ -6074,7 +6070,7 @@ void test_snapshot_staging_directory_problem_is_reported(void**) {
 // (linked, not copied), with the staging name removed after installation.
 // The payload CRC, derived from the verified image checksum, matches the
 // payload, and the store recovers the snapshot from it.
-void test_follower_adopts_received_snapshot_payload(void**) {
+TEST(Compaction, follower_adopts_received_snapshot_payload) {
     TFiles files;
     TKv source;
     source.Write(source.Prepare(Command("adopt", std::string(60000, 'a'))), 1);
@@ -6107,7 +6103,7 @@ void test_follower_adopts_received_snapshot_payload(void**) {
                     bytes.size() - offset));
                 raft->Process({}, RangeChunk(snapshot, manifest, phase, offset,
                     bytes.substr(size_t(offset), count), sequence++));
-                assert_true(responses.back()->Success);
+                ASSERT_TRUE(responses.back()->Success);
                 offset += count;
             }
         };
@@ -6115,32 +6111,32 @@ void test_follower_adopts_received_snapshot_payload(void**) {
         transfer(TInstallSnapshotRangeRequest::EPhase::Payload, snapshot.Data);
         const auto staged = staging / "miniraft-incoming-v2-adopt-test-2.payload";
         struct stat stagedInfo;
-        assert_int_equal(stat(staged.c_str(), &stagedInfo), 0);
+        ASSERT_EQ(stat(staged.c_str(), &stagedInfo), 0);
         std::string checksum(4, '\0');
         for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
         transfer(TInstallSnapshotRangeRequest::EPhase::Checksum, checksum);
-        assert_true(responses.back()->Installed);
-        assert_int_equal(app->Loads, 1);
+        ASSERT_TRUE(responses.back()->Installed);
+        ASSERT_EQ(app->Loads, 1);
 
         const auto payloadFile = files.Name + ".durable.2.payload.2.1";
         struct stat adoptedInfo;
-        assert_int_equal(stat(payloadFile.c_str(), &adoptedInfo), 0);
-        assert_true(adoptedInfo.st_ino == stagedInfo.st_ino);
-        assert_int_equal(adoptedInfo.st_size, snapshot.Data.size());
-        assert_false(std::filesystem::exists(staged));
-        assert_true(std::filesystem::file_size(files.Name + ".durable.2.snapshot.2.1") < 4096);
+        ASSERT_EQ(stat(payloadFile.c_str(), &adoptedInfo), 0);
+        ASSERT_TRUE(adoptedInfo.st_ino == stagedInfo.st_ino);
+        ASSERT_EQ(adoptedInfo.st_size, snapshot.Data.size());
+        ASSERT_FALSE(std::filesystem::exists(staged));
+        ASSERT_TRUE(std::filesystem::file_size(files.Name + ".durable.2.snapshot.2.1") < 4096);
         const auto installed = state->GetSnapshot();
-        assert_int_equal(SnapshotPayloadChecksum(*installed), NSnapshotCodec::Checksum(snapshot.Data));
+        ASSERT_EQ(SnapshotPayloadChecksum(*installed), NSnapshotCodec::Checksum(snapshot.Data));
 
     }
     TDurableState recovered(files.Name, 2);
-    assert_int_equal(recovered.SnapshotIndex, 2);
+    ASSERT_EQ(recovered.SnapshotIndex, 2);
     std::string payload(recovered.GetSnapshot()->DataSize(), '\0');
-    assert_int_equal(recovered.GetSnapshot()->ReadDataRange(0, std::span<char>(payload.data(), payload.size())),
+    ASSERT_EQ(recovered.GetSnapshot()->ReadDataRange(0, std::span<char>(payload.data(), payload.size())),
         payload.size());
-    assert_true(payload == snapshot.Data);
+    ASSERT_TRUE(payload == snapshot.Data);
 }
-void test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart(void**) {
+TEST(Compaction, durable_manifest_stage_is_accounted_and_expires_after_receiver_restart) {
     TFiles files;
     TKv source;
     source.Write(source.Prepare(Command("expiry", std::string(60000, 'e'))), 1);
@@ -6170,11 +6166,11 @@ void test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart
         auto app = std::make_shared<TApplication>();
         TRequestProcessor processor(raft, app, peers);
         raft->Process({}, first);
-        assert_int_equal(responses.size(), 1);
-        assert_true(responses.back()->Success);
+        ASSERT_EQ(responses.size(), 1);
+        ASSERT_TRUE(responses.back()->Success);
     }
-    assert_int_equal(diskBudget->UsedBytes(), 0);
-    assert_true(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.state"));
+    ASSERT_EQ(diskBudget->UsedBytes(), 0);
+    ASSERT_TRUE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.state"));
 
     responses.clear();
     auto peer = makePeer();
@@ -6184,17 +6180,17 @@ void test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart
     TRequestProcessor processor(raft, app, peers);
     const ITimeSource::Time start{};
     raft->ProcessTimeout(start);
-    assert_int_equal(diskBudget->UsedBytes(), manifest.PayloadBytes);
-    assert_true(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.state"));
+    ASSERT_EQ(diskBudget->UsedBytes(), manifest.PayloadBytes);
+    ASSERT_TRUE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.state"));
     raft->ProcessTimeout(start + TTimeout::SnapshotTransferIdle);
-    assert_int_equal(diskBudget->UsedBytes(), 0);
-    assert_true(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.lock"));
-    assert_false(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.state"));
-    assert_false(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.payload"));
+    ASSERT_EQ(diskBudget->UsedBytes(), 0);
+    ASSERT_TRUE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.lock"));
+    ASSERT_FALSE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.state"));
+    ASSERT_FALSE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-expiry-test-2.payload"));
 }
 
 #ifdef __linux__
-void test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress(void**) {
+TEST(Compaction, manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress) {
     using TStage = TRaft::TLogLimits::ESnapshotTransferStage;
     const std::array stages{TStage::PayloadSynced, TStage::CursorTempCreated,
         TStage::CursorTempWritten, TStage::CursorTempSynced,
@@ -6206,7 +6202,7 @@ void test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress(
         source.Write(source.Prepare(Command("second", std::string(60000, 'd'))), 2);
         const TSnapshot snapshot{2, 1, {1, 2}, source.SaveSnapshot()};
         const auto manifest = PrepareSnapshotTransferManifest(snapshot);
-        assert_true(manifest.Metadata.size() < TInstallSnapshotRangeRequest::MaxChunkBytes);
+        ASSERT_TRUE(manifest.Metadata.size() < TInstallSnapshotRangeRequest::MaxChunkBytes);
         constexpr size_t PayloadChunkBytes = 64;
         auto diskBudget = std::make_shared<TSnapshotInstallBudget>(2 * manifest.PayloadBytes);
         auto heapBudget = std::make_shared<TSnapshotInstallBudget>();
@@ -6232,13 +6228,13 @@ void test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress(
             auto app = std::make_shared<TApplication>();
             TRequestProcessor processor(raft, app, peers);
             raft->Process({}, metadataChunk);
-            assert_int_equal(responses.size(), 1);
-            assert_true(responses.back()->Success);
-            assert_int_equal(responses.back()->NextOffset, manifest.Metadata.size());
+            ASSERT_EQ(responses.size(), 1);
+            ASSERT_TRUE(responses.back()->Success);
+            ASSERT_EQ(responses.back()->NextOffset, manifest.Metadata.size());
         }
 
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             bool inject = false;
             auto childLimits = limits;
@@ -6265,9 +6261,9 @@ void test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress(
             _exit(92); // The selected publication stage must have terminated us.
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 90);
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 90);
 
         const bool cursorPublished = stage == TStage::CursorRenamed ||
             stage == TStage::CursorDirectorySynced;
@@ -6283,17 +6279,17 @@ void test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress(
         auto app = std::make_shared<TApplication>();
         TRequestProcessor processor(raft, app, peers);
         raft->Process({}, metadataChunk);
-        assert_int_equal(responses.size(), 1);
-        assert_true(responses.back()->Success);
-        assert_false(responses.back()->Installed);
-        assert_int_equal(responses.back()->NextOffset, expectedOffset);
+        ASSERT_EQ(responses.size(), 1);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_FALSE(responses.back()->Installed);
+        ASSERT_EQ(responses.back()->NextOffset, expectedOffset);
     }
 }
 
 // A reconnecting transport does not know the peer's snapshot formats until
 // its capability probe completes. The leader must wait rather than start (or
 // continue) the transfer in the legacy format.
-void test_snapshot_waits_for_pending_transport_capabilities(void**) {
+TEST(Compaction, snapshot_waits_for_pending_transport_capabilities) {
     TCluster cluster({}, 3, true);
     cluster.SnapshotTransferWindow = true;
     for (uint32_t id = 1; id <= 3; ++id) cluster.Restart(id);
@@ -6320,17 +6316,17 @@ void test_snapshot_waits_for_pending_transport_capabilities(void**) {
     for (int round = 0; round < 10; ++round) {
         cluster.Now += std::chrono::seconds(1);
         cluster.Nodes[0]->ProcessTimeout(cluster.Now);
-        assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
-        assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST), 0);
+        ASSERT_EQ(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
+        ASSERT_EQ(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST), 0);
         deliverExceptPeer();
     }
-    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
     endpoint.CapabilitiesPending = false;
     endpoint.ManifestTransfer = endpoint.TransferWindow = true;
     cluster.Now += std::chrono::seconds(3);
     cluster.Nodes[0]->ProcessTimeout(cluster.Now);
-    assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
-    assert_true(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST) > 1);
+    ASSERT_EQ(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
+    ASSERT_TRUE(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST) > 1);
     // Node 3 gets only the first range, and its reply is lost, so the
     // transfer is part done.
     {
@@ -6349,22 +6345,22 @@ void test_snapshot_waits_for_pending_transport_capabilities(void**) {
         cluster.Now += std::chrono::milliseconds(500);
         cluster.Nodes[0]->ProcessTimeout(cluster.Now);
         cluster.Nodes[2]->ProcessTimeout(cluster.Now);
-        assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
-        assert_int_equal(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST), 0);
+        ASSERT_EQ(sentToPeer(EMessageType::INSTALL_SNAPSHOT_REQUEST), 0);
+        ASSERT_EQ(sentToPeer(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST), 0);
         cluster.Drain();
     }
-    assert_int_equal(cluster.Nodes[2]->CurrentStateName(), EState::FOLLOWER);
-    assert_int_equal(cluster.Nodes[2]->GetState()->CurrentTerm, term);
-    assert_true(cluster.Nodes[0]->GetVolatileState()->SnapshotRpcs.contains(3));
+    ASSERT_EQ(cluster.Nodes[2]->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_EQ(cluster.Nodes[2]->GetState()->CurrentTerm, term);
+    ASSERT_TRUE(cluster.Nodes[0]->GetVolatileState()->SnapshotRpcs.contains(3));
 
     // Reprobed: the transfer goes on with ranges.
     endpoint.ManifestTransfer = endpoint.TransferWindow = true;
     cluster.Pump(1, 80);
-    assert_true(cluster.Apps[2]->LastAppliedIndex >= cluster.Nodes[0]->GetState()->SnapshotIndex);
-    assert_true(Read(*cluster.Apps[2], "a") == std::string(60000, 'a'));
+    ASSERT_TRUE(cluster.Apps[2]->LastAppliedIndex >= cluster.Nodes[0]->GetState()->SnapshotIndex);
+    ASSERT_TRUE(Read(*cluster.Apps[2], "a") == std::string(60000, 'a'));
 }
 
-void test_manifest_snapshot_receive_syncs_once_per_batch(void**) {
+TEST(Compaction, manifest_snapshot_receive_syncs_once_per_batch) {
     TFiles files;
     TKv source;
     source.Write(source.Prepare(Command("batch", std::string(60000, 'b'))), 1);
@@ -6401,8 +6397,8 @@ void test_manifest_snapshot_receive_syncs_once_per_batch(void**) {
         auto app = std::make_shared<TApplication>();
         TRequestProcessor processor(raft, app, peers);
         raft->Process({}, metadataChunk);
-        assert_int_equal(responses.size(), 1);
-        assert_true(responses.back()->Success);
+        EXPECT_EQ(responses.size(), 1);
+        EXPECT_TRUE(responses.back()->Success);
         return responses.back()->NextOffset;
     };
     const auto metadataBytes = uint64_t(manifest.Metadata.size());
@@ -6413,10 +6409,10 @@ void test_manifest_snapshot_receive_syncs_once_per_batch(void**) {
         raft->Process({}, metadataChunk);
         // The first range is acknowledged as received but not yet synced.
         raft->Process({}, payload(0, ChunkBytes));
-        assert_true(responses.back()->Success);
-        assert_int_equal(responses.back()->NextOffset, metadataBytes + ChunkBytes);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_EQ(responses.back()->NextOffset, metadataBytes + ChunkBytes);
     }
-    assert_int_equal(resumeOffset(), metadataBytes);
+    ASSERT_EQ(resumeOffset(), metadataBytes);
     {
         auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
         auto app = std::make_shared<TApplication>();
@@ -6425,30 +6421,30 @@ void test_manifest_snapshot_receive_syncs_once_per_batch(void**) {
         raft->Process({}, payload(0, ChunkBytes));
         // The second range completes a batch: payload and cursor are synced.
         raft->Process({}, payload(ChunkBytes, ChunkBytes));
-        assert_true(responses.back()->Success);
-        assert_int_equal(responses.back()->NextOffset, metadataBytes + 2 * ChunkBytes);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_EQ(responses.back()->NextOffset, metadataBytes + 2 * ChunkBytes);
     }
-    assert_int_equal(resumeOffset(), metadataBytes + 2 * ChunkBytes);
+    ASSERT_EQ(resumeOffset(), metadataBytes + 2 * ChunkBytes);
     {
         // The end of the payload is synced whatever the batch size.
         auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
         auto app = std::make_shared<TApplication>();
         TRequestProcessor processor(raft, app, peers);
         raft->Process({}, metadataChunk);
-        assert_int_equal(responses.back()->NextOffset, metadataBytes + 2 * ChunkBytes);
+        ASSERT_EQ(responses.back()->NextOffset, metadataBytes + 2 * ChunkBytes);
         uint64_t offset = 2 * ChunkBytes;
         while (offset < manifest.PayloadBytes) {
             const auto bytes = size_t(std::min<uint64_t>(TInstallSnapshotRangeRequest::MaxChunkBytes,
                 manifest.PayloadBytes - offset));
             raft->Process({}, payload(offset, bytes));
-            assert_true(responses.back()->Success);
+            ASSERT_TRUE(responses.back()->Success);
             offset += bytes;
         }
-        assert_int_equal(responses.back()->NextOffset, metadataBytes + manifest.PayloadBytes);
+        ASSERT_EQ(responses.back()->NextOffset, metadataBytes + manifest.PayloadBytes);
     }
-    assert_int_equal(resumeOffset(), metadataBytes + manifest.PayloadBytes);
+    ASSERT_EQ(resumeOffset(), metadataBytes + manifest.PayloadBytes);
 }
-void test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor(void**) {
+TEST(Compaction, manifest_snapshot_io_failures_do_not_ack_unpublished_cursor) {
     using TIo = TRaft::TLogLimits::ESnapshotTransferIoOperation;
     const std::array operations{TIo::PayloadWrite, TIo::PayloadSync, TIo::CursorTempCreate,
         TIo::CursorHeaderWrite, TIo::CursorPrefixWrite, TIo::CursorFileSync,
@@ -6485,9 +6481,9 @@ void test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor(void**) {
             auto app = std::make_shared<TApplication>();
             TRequestProcessor processor(raft, app, peers);
             raft->Process({}, metadataChunk);
-            assert_int_equal(responses.size(), 1);
-            assert_true(responses.back()->Success);
-            assert_int_equal(responses.back()->NextOffset, manifest.Metadata.size());
+            ASSERT_EQ(responses.size(), 1);
+            ASSERT_TRUE(responses.back()->Success);
+            ASSERT_EQ(responses.back()->NextOffset, manifest.Metadata.size());
         }
 
         {
@@ -6507,13 +6503,13 @@ void test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor(void**) {
             auto app = std::make_shared<TApplication>();
             TRequestProcessor processor(raft, app, peers);
             raft->Process({}, metadataChunk);
-            assert_int_equal(responses.size(), 1);
-            assert_true(responses.back()->Success);
-            assert_int_equal(responses.back()->NextOffset, manifest.Metadata.size());
+            ASSERT_EQ(responses.size(), 1);
+            ASSERT_TRUE(responses.back()->Success);
+            ASSERT_EQ(responses.back()->NextOffset, manifest.Metadata.size());
             inject = true;
             raft->Process({}, payloadChunk);
-            assert_int_equal(responses.size(), 2);
-            assert_false(responses.back()->Success);
+            ASSERT_EQ(responses.size(), 2);
+            ASSERT_FALSE(responses.back()->Success);
         }
 
         const bool renamed = operation == TIo::CursorDirectoryOpen ||
@@ -6530,15 +6526,15 @@ void test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor(void**) {
         auto app = std::make_shared<TApplication>();
         TRequestProcessor processor(raft, app, peers);
         raft->Process({}, metadataChunk);
-        assert_int_equal(responses.size(), 1);
-        assert_true(responses.back()->Success);
-        assert_false(responses.back()->Installed);
-        assert_int_equal(responses.back()->NextOffset, expectedOffset);
+        ASSERT_EQ(responses.size(), 1);
+        ASSERT_TRUE(responses.back()->Success);
+        ASSERT_FALSE(responses.back()->Installed);
+        ASSERT_EQ(responses.back()->NextOffset, expectedOffset);
     }
 }
 #endif
 
-void test_file_staging_failure_releases_snapshot_reservation(void**) {
+TEST(Compaction, file_staging_failure_releases_snapshot_reservation) {
     TFiles files;
     auto budget = std::make_shared<TSnapshotInstallBudget>();
     TMessageHolder<TInstallSnapshotResponse> response;
@@ -6557,32 +6553,32 @@ void test_file_staging_failure_releases_snapshot_reservation(void**) {
     const auto bytes = EncodeSnapshot(snapshot);
     auto first = Chunk(snapshot, bytes, 0, 8);
     raft->Process({}, first);
-    assert_non_null(response);
-    assert_false(response->Success);
-    assert_int_equal(budget->UsedBytes(), 0);
-    assert_int_equal(state->SnapshotIndex, 0);
+    ASSERT_TRUE(response);
+    ASSERT_FALSE(response->Success);
+    ASSERT_EQ(budget->UsedBytes(), 0);
+    ASSERT_EQ(state->SnapshotIndex, 0);
 
-    assert_true(std::filesystem::create_directory(files.Name));
+    ASSERT_TRUE(std::filesystem::create_directory(files.Name));
     raft->Process({}, first);
-    assert_true(response->Success);
-    assert_false(response->Installed);
-    assert_int_equal(budget->UsedBytes(), bytes.size());
+    ASSERT_TRUE(response->Success);
+    ASSERT_FALSE(response->Installed);
+    ASSERT_EQ(budget->UsedBytes(), bytes.size());
     raft->ProcessTimeout(ITimeSource::Time{} + TTimeout::SnapshotTransferIdle);
-    assert_int_equal(budget->UsedBytes(), 0);
-    assert_true(std::filesystem::is_empty(files.Name));
+    ASSERT_EQ(budget->UsedBytes(), 0);
+    ASSERT_TRUE(std::filesystem::is_empty(files.Name));
 
     auto corrupt = bytes;
     corrupt.back() ^= 1;
     const auto retryTime = ITimeSource::Time{} + TTimeout::SnapshotTransferIdle;
     raft->Process(retryTime, Chunk(snapshot, corrupt, 0, corrupt.size()));
-    assert_false(response->Success);
-    assert_int_equal(budget->UsedBytes(), 0);
-    assert_int_equal(state->SnapshotIndex, 0);
+    ASSERT_FALSE(response->Success);
+    ASSERT_EQ(budget->UsedBytes(), 0);
+    ASSERT_EQ(state->SnapshotIndex, 0);
     raft->Process(retryTime, Chunk(snapshot, bytes, 0, bytes.size()));
-    assert_true(response->Success);
-    assert_true(response->Installed);
-    assert_int_equal(state->SnapshotIndex, 1);
-    assert_int_equal(budget->UsedBytes(), 0);
+    ASSERT_TRUE(response->Success);
+    ASSERT_TRUE(response->Installed);
+    ASSERT_EQ(state->SnapshotIndex, 1);
+    ASSERT_EQ(budget->UsedBytes(), 0);
 
     auto rejectedState = std::make_shared<TState>();
     auto rejectingApp = std::make_shared<TRejectingSnapshotApplication>();
@@ -6595,21 +6591,21 @@ void test_file_staging_failure_releases_snapshot_reservation(void**) {
     constexpr uint32_t FirstChunkBytes = 8;
     response = {};
     rejectingRaft->Process(retryTime, Chunk(snapshot, bytes, 0, FirstChunkBytes));
-    assert_non_null(response);
-    assert_true(response->Success);
-    assert_false(response->Installed);
-    assert_int_equal(budget->UsedBytes(), bytes.size());
+    ASSERT_TRUE(response);
+    ASSERT_TRUE(response->Success);
+    ASSERT_FALSE(response->Installed);
+    ASSERT_EQ(budget->UsedBytes(), bytes.size());
     rejectingRaft->Process(retryTime, Chunk(snapshot, bytes, FirstChunkBytes,
         static_cast<uint32_t>(bytes.size() - FirstChunkBytes)));
-    assert_false(response->Success);
-    assert_false(response->Installed);
-    assert_int_equal(response->NextOffset, 0);
-    assert_int_equal(budget->UsedBytes(), 0);
-    assert_int_equal(rejectedState->SnapshotIndex, 0);
-    assert_int_equal(rejectingApp->LastAppliedIndex, 0);
-    assert_true(std::filesystem::is_empty(files.Name));
+    ASSERT_FALSE(response->Success);
+    ASSERT_FALSE(response->Installed);
+    ASSERT_EQ(response->NextOffset, 0);
+    ASSERT_EQ(budget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedState->SnapshotIndex, 0);
+    ASSERT_EQ(rejectingApp->LastAppliedIndex, 0);
+    ASSERT_TRUE(std::filesystem::is_empty(files.Name));
 }
-void test_file_staged_streaming_install_retains_source_quota(void**) {
+TEST(Compaction, file_staged_streaming_install_retains_source_quota) {
     TFiles files;
     TKv source;
     source.Write(source.Prepare(Command("key", "streamed value")), 1);
@@ -6636,35 +6632,35 @@ void test_file_staged_streaming_install_retains_source_quota(void**) {
         TRequestProcessor processor(raft, app, peers);
 
         raft->Process({}, Chunk(snapshot, bytes, 0, uint32_t(bytes.size())));
-        assert_non_null(response);
-        assert_true(response->Success);
-        assert_true(response->Installed);
-        assert_int_equal(app->StreamingPreparations, 1);
-        assert_int_equal(app->Loads, 1);
-        assert_int_equal(heapBudget->UsedBytes(), 0);
-        assert_int_equal(stagingBudget->UsedBytes(), bytes.size());
+        ASSERT_TRUE(response);
+        ASSERT_TRUE(response->Success);
+        ASSERT_TRUE(response->Installed);
+        ASSERT_EQ(app->StreamingPreparations, 1);
+        ASSERT_EQ(app->Loads, 1);
+        ASSERT_EQ(heapBudget->UsedBytes(), 0);
+        ASSERT_EQ(stagingBudget->UsedBytes(), bytes.size());
         auto firstSnapshot = state->GetSnapshot();
-        assert_true(firstSnapshot && firstSnapshot->Data.empty() && firstSnapshot->DataSource);
-        assert_true(firstSnapshot->MaterializeData() == applicationImage);
+        ASSERT_TRUE(firstSnapshot && firstSnapshot->Data.empty() && firstSnapshot->DataSource);
+        ASSERT_TRUE(firstSnapshot->MaterializeData() == applicationImage);
 
         snapshot.Index = 2;
         const auto nextBytes = EncodeSnapshot(snapshot);
-        assert_int_equal(nextBytes.size(), bytes.size());
+        ASSERT_EQ(nextBytes.size(), bytes.size());
         raft->Process({}, Chunk(snapshot, nextBytes, 0, uint32_t(nextBytes.size())));
-        assert_true(response->Success);
-        assert_true(response->Installed);
-        assert_int_equal(app->StreamingPreparations, 2);
-        assert_int_equal(app->Loads, 2);
-        assert_int_equal(stagingBudget->UsedBytes(), 2 * bytes.size());
-        assert_int_equal(state->SnapshotIndex, 2);
-        assert_true(firstSnapshot->MaterializeData() == applicationImage);
+        ASSERT_TRUE(response->Success);
+        ASSERT_TRUE(response->Installed);
+        ASSERT_EQ(app->StreamingPreparations, 2);
+        ASSERT_EQ(app->Loads, 2);
+        ASSERT_EQ(stagingBudget->UsedBytes(), 2 * bytes.size());
+        ASSERT_EQ(state->SnapshotIndex, 2);
+        ASSERT_TRUE(firstSnapshot->MaterializeData() == applicationImage);
 
         firstSnapshot.reset();
-        assert_int_equal(stagingBudget->UsedBytes(), bytes.size());
+        ASSERT_EQ(stagingBudget->UsedBytes(), bytes.size());
     }
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 }
-void test_file_staging_and_decode_use_separate_shared_budgets(void**) {
+TEST(Compaction, file_staging_and_decode_use_separate_shared_budgets) {
     TFiles files;
     TKv source;
     const TSnapshot snapshot{1, 1, {1, 2}, source.SaveSnapshot()};
@@ -6697,48 +6693,48 @@ void test_file_staging_and_decode_use_separate_shared_budgets(void**) {
     auto last = Chunk(snapshot, bytes, 8, bytes.size() - 8);
 
     memoryReceiver->Process({}, first);
-    assert_true(response->Success);
-    assert_int_equal(heap->UsedBytes(), bytes.size());
+    ASSERT_TRUE(response->Success);
+    ASSERT_EQ(heap->UsedBytes(), bytes.size());
     stagedReceiver->Process({}, first);
-    assert_true(response->Success);
-    assert_int_equal(disk->UsedBytes(), bytes.size());
+    ASSERT_TRUE(response->Success);
+    ASSERT_EQ(disk->UsedBytes(), bytes.size());
     otherStagedReceiver->Process({}, first);
-    assert_false(response->Success);
-    assert_int_equal(disk->UsedBytes(), bytes.size());
+    ASSERT_FALSE(response->Success);
+    ASSERT_EQ(disk->UsedBytes(), bytes.size());
 
     const auto finalChunkTime = ITimeSource::Time{} + TTimeout::SnapshotTransferIdle / 2;
     response = {};
     stagedReceiver->Process(finalChunkTime, last);
-    assert_false(bool(response));
-    assert_int_equal(stagedReceiver->GetState()->SnapshotIndex, 0);
-    assert_int_equal(heap->UsedBytes(), bytes.size());
-    assert_int_equal(disk->UsedBytes(), bytes.size());
+    ASSERT_FALSE(bool(response));
+    ASSERT_EQ(stagedReceiver->GetState()->SnapshotIndex, 0);
+    ASSERT_EQ(heap->UsedBytes(), bytes.size());
+    ASSERT_EQ(disk->UsedBytes(), bytes.size());
 
     const auto retryTime = ITimeSource::Time{} + TTimeout::SnapshotTransferIdle;
     memoryReceiver->ProcessTimeout(retryTime);
-    assert_int_equal(heap->UsedBytes(), 0);
+    ASSERT_EQ(heap->UsedBytes(), 0);
     stagedReceiver->Process(retryTime, last);
-    assert_true(bool(response));
-    assert_true(response->Success);
-    assert_true(response->Installed);
-    assert_int_equal(stagedReceiver->GetState()->SnapshotIndex, 1);
-    assert_int_equal(heap->UsedBytes(), bytes.size());
-    assert_int_equal(disk->UsedBytes(), 0);
+    ASSERT_TRUE(bool(response));
+    ASSERT_TRUE(response->Success);
+    ASSERT_TRUE(response->Installed);
+    ASSERT_EQ(stagedReceiver->GetState()->SnapshotIndex, 1);
+    ASSERT_EQ(heap->UsedBytes(), bytes.size());
+    ASSERT_EQ(disk->UsedBytes(), 0);
 
     auto heldHeap = heap->TryReserve(bytes.size());
-    assert_false(bool(heldHeap));
+    ASSERT_FALSE(bool(heldHeap));
     otherStagedReceiver->Process(retryTime, first);
-    assert_true(response->Success);
+    ASSERT_TRUE(response->Success);
     response = {};
     otherStagedReceiver->Process(retryTime, last);
-    assert_false(bool(response));
+    ASSERT_FALSE(bool(response));
     otherStagedReceiver->Process(retryTime + TTimeout::SnapshotTransferIdle / 2, last);
-    assert_false(bool(response));
-    assert_int_equal(disk->UsedBytes(), bytes.size());
+    ASSERT_FALSE(bool(response));
+    ASSERT_EQ(disk->UsedBytes(), bytes.size());
     otherStagedReceiver->ProcessTimeout(retryTime + TTimeout::SnapshotTransferIdle);
-    assert_int_equal(disk->UsedBytes(), 0);
-    assert_int_equal(otherStagedReceiver->GetState()->SnapshotIndex, 0);
-    assert_true(std::filesystem::is_empty(files.Directory));
+    ASSERT_EQ(disk->UsedBytes(), 0);
+    ASSERT_EQ(otherStagedReceiver->GetState()->SnapshotIndex, 0);
+    ASSERT_TRUE(std::filesystem::is_empty(files.Directory));
 }
 // A follower whose committed configuration predates the leader's arrival
 // (here {1, 2, 3}, leader 4) checks each snapshot request's image metadata
@@ -6747,7 +6743,7 @@ void test_file_staging_and_decode_use_separate_shared_budgets(void**) {
 // range unanswered, so the leader resent it until the follower's election
 // timer discarded the transfer, forever (kv fault harness, membership, seed
 // 700651). The follower here recovers its membership from the image.
-void test_snapshot_ranges_install_from_leader_outside_follower_configuration(void**) {
+TEST(Compaction, snapshot_ranges_install_from_leader_outside_follower_configuration) {
     TFiles files;
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> intermediate{2, 3, 4};
@@ -6809,24 +6805,24 @@ void test_snapshot_ranges_install_from_leader_outside_follower_configuration(voi
         }
     };
     send(TInstallSnapshotRangeRequest::EPhase::Metadata, manifest.Metadata);
-    assert_int_equal(responses.size(), size_t(sequence - 1));
-    assert_true(responses.back()->Success);
-    assert_int_equal(responses.back()->NextOffset, manifest.Metadata.size());
+    ASSERT_EQ(responses.size(), size_t(sequence - 1));
+    ASSERT_TRUE(responses.back()->Success);
+    ASSERT_EQ(responses.back()->NextOffset, manifest.Metadata.size());
     send(TInstallSnapshotRangeRequest::EPhase::Payload, snapshot.Data);
     // Every payload range is answered: none is dropped before the receiver.
-    assert_int_equal(responses.size(), size_t(sequence - 1));
-    assert_true(responses.back()->Success);
-    assert_int_equal(responses.back()->NextOffset, manifest.Metadata.size() + manifest.PayloadBytes);
+    ASSERT_EQ(responses.size(), size_t(sequence - 1));
+    ASSERT_TRUE(responses.back()->Success);
+    ASSERT_EQ(responses.back()->NextOffset, manifest.Metadata.size() + manifest.PayloadBytes);
     std::string checksum(4, '\0');
     for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
     send(TInstallSnapshotRangeRequest::EPhase::Checksum, checksum);
-    assert_int_equal(responses.size(), size_t(sequence - 1));
-    assert_true(responses.back()->Success);
-    assert_true(responses.back()->Installed);
-    assert_true(Read(*app, "payload") == std::string(3000, 'p'));
-    assert_int_equal(state->GetSnapshot()->Index, 10);
+    ASSERT_EQ(responses.size(), size_t(sequence - 1));
+    ASSERT_TRUE(responses.back()->Success);
+    ASSERT_TRUE(responses.back()->Installed);
+    ASSERT_TRUE(Read(*app, "payload") == std::string(3000, 'p'));
+    ASSERT_EQ(state->GetSnapshot()->Index, 10);
 }
-void test_durable_stale_snapshot_membership_recovery_survives_restart(void**) {
+TEST(Compaction, durable_stale_snapshot_membership_recovery_survives_restart) {
     for (bool jointSuccessor : {false, true}) {
         TFiles files;
         const std::vector<uint32_t> original{1, 2, 3};
@@ -6900,41 +6896,41 @@ void test_durable_stale_snapshot_membership_recovery_survives_restart(void**) {
             auto state = std::make_shared<TDurableState>(files.Name, 2);
             auto application = std::make_shared<TApplication>();
             auto [raft, processor] = buildRaft(state, application);
-            assert_int_equal(application->LastAppliedIndex, known.Index);
+            ASSERT_EQ(application->LastAppliedIndex, known.Index);
 
             // A gapped history from the term's leader is trusted; see
             // test_gapped_history_is_trusted_only_from_the_term_leader.
             auto response = install(raft, incoming);
-            assert_true(response->Success);
-            assert_true(response->Installed);
-            assert_true(state->GetBoundVoters() == original);
-            assert_int_equal(state->CommitIndex, snapshotIndex);
-            assert_true(state->GetSnapshot()->ConfigurationTransitions ==
+            ASSERT_TRUE(response->Success);
+            ASSERT_TRUE(response->Installed);
+            ASSERT_TRUE(state->GetBoundVoters() == original);
+            ASSERT_EQ(state->CommitIndex, snapshotIndex);
+            ASSERT_TRUE(state->GetSnapshot()->ConfigurationTransitions ==
                 std::vector<TSnapshotConfigurationTransition>({anchor, tail}));
-            assert_true(raft->GetConfigurationState().Committed.IsJoint() == jointSuccessor);
-            assert_int_equal(application->LastAppliedIndex, snapshotIndex);
-            assert_true(Read(*application, "membership") == value);
+            ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint() == jointSuccessor);
+            ASSERT_EQ(application->LastAppliedIndex, snapshotIndex);
+            ASSERT_TRUE(Read(*application, "membership") == value);
         }
 
         replies.clear();
         auto recovered = std::make_shared<TDurableState>(files.Name, 2);
-        assert_true(recovered->GetBoundVoters() == original);
-        assert_int_equal(recovered->SnapshotIndex, snapshotIndex);
-        assert_int_equal(recovered->CommitIndex, snapshotIndex);
-        assert_true(recovered->GetSnapshot()->ConfigurationTransitions ==
+        ASSERT_TRUE(recovered->GetBoundVoters() == original);
+        ASSERT_EQ(recovered->SnapshotIndex, snapshotIndex);
+        ASSERT_EQ(recovered->CommitIndex, snapshotIndex);
+        ASSERT_TRUE(recovered->GetSnapshot()->ConfigurationTransitions ==
             std::vector<TSnapshotConfigurationTransition>({anchor, tail}));
         auto application = std::make_shared<TApplication>();
         auto [raft, processor] = buildRaft(recovered, application);
-        assert_true(raft->GetConfigurationState().Committed.IsJoint() == jointSuccessor);
+        ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint() == jointSuccessor);
         if (jointSuccessor)
-            assert_true(raft->GetVoterIds() == std::vector<uint32_t>({2, 3, 4, 5, 6}));
+            ASSERT_TRUE(raft->GetVoterIds() == std::vector<uint32_t>({2, 3, 4, 5, 6}));
         else
-            assert_true(raft->GetVoterIds() == stableVoters);
-        assert_int_equal(application->LastAppliedIndex, snapshotIndex);
-        assert_true(Read(*application, "membership") == value);
+            ASSERT_TRUE(raft->GetVoterIds() == stableVoters);
+        ASSERT_EQ(application->LastAppliedIndex, snapshotIndex);
+        ASSERT_TRUE(Read(*application, "membership") == value);
     }
 }
-void test_durable_membership_snapshot_install_is_atomic_across_restart(void**) {
+TEST(Compaction, durable_membership_snapshot_install_is_atomic_across_restart) {
     using TStage = TDurableState::EStage;
     const std::vector<TStage> stages{TStage::TempCreated, TStage::PayloadStarted, TStage::Written,
         TStage::FileSynced, TStage::Renamed, TStage::DirectorySynced};
@@ -6990,7 +6986,7 @@ void test_durable_membership_snapshot_install_is_atomic_across_restart(void**) {
         request->LeaderId = 3;
 
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 auto state = std::make_shared<TDurableState>(files.Name, 2, [&](auto point) {
@@ -7007,17 +7003,17 @@ void test_durable_membership_snapshot_install_is_atomic_across_restart(void**) {
             _exit(92);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 90);
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 90);
 
         const bool updated = stage == TStage::Renamed || stage == TStage::DirectorySynced;
         auto recovered = std::make_shared<TDurableState>(files.Name, 2);
-        assert_true(recovered->GetBoundVoters() == original);
+        ASSERT_TRUE(recovered->GetBoundVoters() == original);
         const auto expectedIndex = updated ? snapshotIndex : known.Index;
-        assert_int_equal(recovered->SnapshotIndex, expectedIndex);
-        assert_int_equal(recovered->CommitIndex, expectedIndex);
-        assert_true(recovered->GetSnapshot()->MaterializeData() ==
+        ASSERT_EQ(recovered->SnapshotIndex, expectedIndex);
+        ASSERT_EQ(recovered->CommitIndex, expectedIndex);
+        ASSERT_TRUE(recovered->GetSnapshot()->MaterializeData() ==
             (updated ? incoming.MaterializeData() : known.MaterializeData()));
         auto application = std::make_shared<TApplication>();
         TNodeDict peers;
@@ -7025,15 +7021,15 @@ void test_durable_membership_snapshot_install_is_atomic_across_restart(void**) {
             peers.emplace(id, std::make_shared<TEndpoint>([](auto) {}));
         auto raft = std::make_shared<TRaft>(recovered, 2, peers, std::vector<uint32_t>{4, 5, 6});
         TRequestProcessor processor(raft, application, peers);
-        assert_true(raft->GetConfigurationState().Committed.IsJoint() == (updated && jointSuccessor));
+        ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint() == (updated && jointSuccessor));
         const auto expectedVoters = updated
             ? jointSuccessor ? std::vector<uint32_t>{2, 3, 4, 5, 6} : stableVoters
             : original;
-        assert_true(raft->GetVoterIds() == expectedVoters);
-        assert_int_equal(application->LastAppliedIndex, expectedIndex);
-        assert_true(Read(*application, "membership") == (updated ? value : "before crash"));
+        ASSERT_TRUE(raft->GetVoterIds() == expectedVoters);
+        ASSERT_EQ(application->LastAppliedIndex, expectedIndex);
+        ASSERT_TRUE(Read(*application, "membership") == (updated ? value : "before crash"));
         if (updated)
-            assert_true(recovered->GetSnapshot()->ConfigurationTransitions ==
+            ASSERT_TRUE(recovered->GetSnapshot()->ConfigurationTransitions ==
                 std::vector<TSnapshotConfigurationTransition>({anchor, tail}));
     }
 }
@@ -7044,26 +7040,26 @@ struct TCountingDurable : TDurableState {
         ++Reads; return TDurableState::Get(index);
     }
 };
-void test_durable_term_lookup_avoids_payload_copies_across_compaction(void**) {
+TEST(Compaction, durable_term_lookup_avoids_payload_copies_across_compaction) {
     TFiles files; TCountingDurable state(files.Name, 1);
     auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 1024 * 1024);
     entry->Data[0] = 'x'; state.Append(entry); state.Append(entry);
     state.InstallSnapshot({1, 1, {1}, "image"});
     for (int i = 0; i < 20; ++i) {
-        assert_int_equal(state.LogTerm(1), 1); assert_int_equal(state.LogTerm(2), 1);
-        assert_int_equal(state.LogTerm(3), 0);
+        ASSERT_EQ(state.LogTerm(1), 1); ASSERT_EQ(state.LogTerm(2), 1);
+        ASSERT_EQ(state.LogTerm(3), 0);
     }
-    assert_int_equal(state.Reads, 0);
+    ASSERT_EQ(state.Reads, 0);
     auto read = state.Get(2); read->Data[0] = 'y'; read->Term = 2;
-    assert_int_equal(state.LogTerm(2), 1); assert_int_equal(state.Get(2)->Data[0], 'x');
+    ASSERT_EQ(state.LogTerm(2), 1); ASSERT_EQ(state.Get(2)->Data[0], 'x');
 }
 // Large-image mode is only accepted with everything it relies on: a staging
 // directory, a file-backed state, and an application that captures and
 // installs from ranges.
-void test_large_snapshot_mode_requires_file_backed_setup(void**) {
+TEST(Compaction, large_snapshot_mode_requires_file_backed_setup) {
     char directoryTemplate[] = "/tmp/miniraft-large-mode-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -7095,9 +7091,9 @@ void test_large_snapshot_mode_requires_file_backed_setup(void**) {
             construct();
         } catch (const std::invalid_argument& error) {
             if (std::string_view(error.what()).find(reason) != std::string_view::npos) return;
-            fail_msg("unexpected rejection: %s", error.what());
+            FAIL() << FormatFailure("unexpected rejection: %s", error.what());
         }
-        fail_msg("large-image mode accepted without: %.*s", int(reason.size()), reason.data());
+        FAIL() << FormatFailure("large-image mode accepted without: %.*s", int(reason.size()), reason.data());
     };
     auto newRaft = [&](std::shared_ptr<IState> state, const TRaft::TLogLimits& limits) {
         return std::make_shared<TRaft>(state, 1, TNodeDict{}, std::vector<uint32_t>{}, limits);
@@ -7110,7 +7106,7 @@ void test_large_snapshot_mode_requires_file_backed_setup(void**) {
         "must exceed the streamed maximum");
     rejects([&] { newRaft(durableState(), largeLimits(64 * GiB, false)); }, "staging directory");
     rejects([&] { newRaft(std::make_shared<TState>(), largeLimits(64 * GiB)); }, "file-backed state");
-    assert_false(newRaft(durableState(), TRaft::TLogLimits{})->SupportsLargeSnapshots());
+    ASSERT_FALSE(newRaft(durableState(), TRaft::TLogLimits{})->SupportsLargeSnapshots());
 
     // TRequestProcessor: range capture and source-backed install.
     rejects([&] {
@@ -7137,7 +7133,7 @@ void test_large_snapshot_mode_requires_file_backed_setup(void**) {
     }, "source-backed application install");
     {
         auto raft = newRaft(durableState(), largeLimits(64 * GiB));
-        assert_true(raft->SupportsLargeSnapshots());
+        ASSERT_TRUE(raft->SupportsLargeSnapshots());
         TRequestProcessor processor(raft,
             std::make_shared<NLargeSnapshot::TLargeSnapshotRsm>(directory / "app", 3), {});
     }
@@ -7147,10 +7143,10 @@ void test_large_snapshot_mode_requires_file_backed_setup(void**) {
     }
 }
 
-void test_generation_compaction_hashes_the_image_once(void**) {
+TEST(Compaction, generation_compaction_hashes_the_image_once) {
     char directoryTemplate[] = "/tmp/miniraft-generation-hash-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -7182,24 +7178,24 @@ void test_generation_compaction_hashes_the_image_once(void**) {
     const auto before = NLargeSnapshot::SourceBytesRead.load();
     const auto snapshot = raft->CompactShared();
     const auto read = NLargeSnapshot::SourceBytesRead.load() - before;
-    assert_int_equal(snapshot->Index, 1);
-    assert_true(state->GetApplicationSnapshotGenerationReference().has_value());
+    ASSERT_EQ(snapshot->Index, 1);
+    ASSERT_TRUE(state->GetApplicationSnapshotGenerationReference().has_value());
     // Capture's validating read, the payload CRC, Raft's SHA-256 of the
     // generation reference, the resolver's check of the published generation
     // and the application's two-block check. Storage must not hash again.
-    assert_true(read <= 4 * imageBytes + 2 * NLargeSnapshot::BlockBytes);
+    ASSERT_TRUE(read <= 4 * imageBytes + 2 * NLargeSnapshot::BlockBytes);
 }
-void test_durable_compacted_boundary_survives_restart(void**) {
+TEST(Compaction, durable_compacted_boundary_survives_restart) {
     TFiles files;
     { TDurableState state(files.Name, 1); ExerciseBoundary(state); }
     TDurableState state(files.Name, 1);
-    assert_int_equal(state.SnapshotIndex, 3); assert_int_equal(state.LogTerm(3), 2);
-    assert_int_equal(state.CurrentTerm, 3); assert_int_equal(state.VotedFor, 2);
-    assert_true(state.GetSnapshot()->MaterializeData() == "different boundary");
+    ASSERT_EQ(state.SnapshotIndex, 3); ASSERT_EQ(state.LogTerm(3), 2);
+    ASSERT_EQ(state.CurrentTerm, 3); ASSERT_EQ(state.VotedFor, 2);
+    ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "different boundary");
     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 3; state.Append(entry);
-    assert_int_equal(state.LastLogIndex, 4); assert_int_equal(state.Get(4)->Term, 3);
+    ASSERT_EQ(state.LastLogIndex, 4); ASSERT_EQ(state.Get(4)->Term, 3);
 }
-void test_snapshot_and_suffix_are_atomic_at_every_publication_stage(void**) {
+TEST(Compaction, snapshot_and_suffix_are_atomic_at_every_publication_stage) {
     using TStage = TDurableState::EStage;
     for (bool priorSnapshot : {false, true}) for (bool retain : {false, true}) for (auto stage : {TStage::TempCreated, TStage::Written, TStage::FileSynced,
          TStage::Renamed, TStage::DirectorySynced, TStage::SnapshotTempCreated, TStage::SnapshotWritten,
@@ -7210,22 +7206,22 @@ void test_snapshot_and_suffix_are_atomic_at_every_publication_stage(void**) {
         { TDurableState state(files.Name, 1); state.CurrentTerm = 3; state.VotedFor = 2;
           for (uint64_t term : {1, 2, 3}) { auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = term; state.Append(entry); }
           if (priorSnapshot) state.InstallSnapshot({1, 1, {1, 2}, "previous application"}); }
-        const auto child = fork(); assert_true(child >= 0);
+        const auto child = fork(); ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try { TDurableState state(files.Name, 1, [&](auto point) { if (point == stage) _exit(90); });
                 state.InstallSnapshot({retain ? 2u : 4u, retain ? 2u : 3u, {1, 2}, "durable application"});
             } catch (...) { _exit(91); } _exit(92);
         }
-        int status = 0; assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status)); assert_int_equal(WEXITSTATUS(status), 90);
+        int status = 0; ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status)); ASSERT_EQ(WEXITSTATUS(status), 90);
         TDurableState state(files.Name, 1);
         const bool updated = stage == TStage::Renamed || stage == TStage::DirectorySynced;
-        assert_int_equal(state.CurrentTerm, 3); assert_int_equal(state.VotedFor, 2);
-        assert_int_equal(state.SnapshotIndex, updated ? retain ? 2 : 4 : priorSnapshot ? 1 : 0);
-        assert_int_equal(state.LastLogIndex, updated && !retain ? 4 : 3);
-        if (updated) assert_true(state.GetSnapshot()->MaterializeData() == "durable application");
-        else if (priorSnapshot) assert_true(state.GetSnapshot()->MaterializeData() == "previous application");
-        if (retain || !updated) assert_int_equal(state.Get(3)->Term, 3);
+        ASSERT_EQ(state.CurrentTerm, 3); ASSERT_EQ(state.VotedFor, 2);
+        ASSERT_EQ(state.SnapshotIndex, updated ? retain ? 2 : 4 : priorSnapshot ? 1 : 0);
+        ASSERT_EQ(state.LastLogIndex, updated && !retain ? 4 : 3);
+        if (updated) ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "durable application");
+        else if (priorSnapshot) ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "previous application");
+        if (retain || !updated) ASSERT_EQ(state.Get(3)->Term, 3);
     }
 }
 template<class TMakeApplication>
@@ -7239,7 +7235,7 @@ void ExerciseRemoteSnapshotInstallCrashRecovery(TFiles& files, TMakeApplication 
     source.Write(source.Prepare(Command("crash-window", "durable image")), 1);
     const TSnapshot snapshot{1, 1, {1, 2}, source.SaveSnapshot()};
     const auto bytes = EncodeSnapshot(snapshot);
-    assert_true(bytes.size() <= TInstallSnapshotRequest::MaxChunkBytes);
+    ASSERT_TRUE(bytes.size() <= TInstallSnapshotRequest::MaxChunkBytes);
     auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
     request->Src = 1; request->Dst = 2; request->Term = 1; request->Seqno = 1;
     request->SnapshotIndex = snapshot.Index; request->SnapshotTerm = snapshot.Term;
@@ -7247,7 +7243,7 @@ void ExerciseRemoteSnapshotInstallCrashRecovery(TFiles& files, TMakeApplication 
     memcpy(request->Data, bytes.data(), bytes.size());
 
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         try {
             auto state = std::make_shared<TDurableState>(files.Name, 2);
@@ -7260,25 +7256,25 @@ void ExerciseRemoteSnapshotInstallCrashRecovery(TFiles& files, TMakeApplication 
         _exit(92);
     }
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 87);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 87);
 
     {
         auto state = std::make_shared<TDurableState>(files.Name, 2);
-        assert_int_equal(state->SnapshotIndex, snapshot.Index);
-        assert_int_equal(state->CommitIndex, snapshot.Index);
-        assert_true(state->GetSnapshot() && state->GetSnapshot()->MaterializeData() ==
+        ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+        ASSERT_EQ(state->CommitIndex, snapshot.Index);
+        ASSERT_TRUE(state->GetSnapshot() && state->GetSnapshot()->MaterializeData() ==
             snapshot.MaterializeData());
         auto raft = std::make_shared<TRaft>(state, 2,
             TNodeDict{{1, std::make_shared<TEndpoint>([](auto) {})}});
         auto application = std::make_shared<TKv>();
         TRequestProcessor processor(raft, application, {});
-        assert_int_equal(application->LastAppliedIndex, snapshot.Index);
-        assert_true(Read(*application, "crash-window") == "durable image");
+        ASSERT_EQ(application->LastAppliedIndex, snapshot.Index);
+        ASSERT_TRUE(Read(*application, "crash-window") == "durable image");
     }
 }
-void test_remote_snapshot_install_crash_before_application_load_recovers_on_restart(void**) {
+TEST(Compaction, remote_snapshot_install_crash_before_application_load_recovers_on_restart) {
     TFiles files;
     ExerciseRemoteSnapshotInstallCrashRecovery(files, [] {
         struct TCrashDuringLoad final : TKv {
@@ -7287,7 +7283,7 @@ void test_remote_snapshot_install_crash_before_application_load_recovers_on_rest
         return std::make_shared<TCrashDuringLoad>();
     });
 }
-void test_remote_snapshot_install_crash_during_staged_activation_recovers_on_restart(void**) {
+TEST(Compaction, remote_snapshot_install_crash_during_staged_activation_recovers_on_restart) {
     TFiles files;
     ExerciseRemoteSnapshotInstallCrashRecovery(files, [] {
         struct TCrashDuringActivation final : TKv, IStagedSnapshotRsm {
@@ -7304,7 +7300,7 @@ void test_remote_snapshot_install_crash_during_staged_activation_recovers_on_res
         return std::make_shared<TCrashDuringActivation>();
     });
 }
-void test_compaction_reclaims_durable_prefix_bytes(void**) {
+TEST(Compaction, compaction_reclaims_durable_prefix_bytes) {
     TFiles files; TDurableState state(files.Name, 1);
     for (int i = 0; i < 30; ++i) {
         auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4096);
@@ -7313,18 +7309,18 @@ void test_compaction_reclaims_durable_prefix_bytes(void**) {
     const auto before = std::filesystem::file_size(files.Name + ".durable.1.log.1");
     state.InstallSnapshot({29, 1, {1}, "small current application"});
     const auto after = std::filesystem::file_size(files.Name + ".durable.1.log.2");
-    assert_true(after < before / 10); assert_int_equal(state.LastLogIndex, 30);
-    assert_false(std::filesystem::exists(files.Name + ".durable.1.log.1"));
-    assert_true(bool(state.Get(30))); assert_false(state.Get(29));
+    ASSERT_TRUE(after < before / 10); ASSERT_EQ(state.LastLogIndex, 30);
+    ASSERT_FALSE(std::filesystem::exists(files.Name + ".durable.1.log.1"));
+    ASSERT_TRUE(bool(state.Get(30))); ASSERT_FALSE(state.Get(29));
 }
-void test_durable_v8_semantic_corruption_rejects_without_rewriting(void**) {
+TEST(Compaction, durable_v8_semantic_corruption_rejects_without_rewriting) {
     for (int invalid = 0; invalid < 3; ++invalid) {
         TFiles files;
         { TDurableState state(files.Name, 1); ExerciseBoundary(state); }
         const auto path = files.Name + ".durable.1";
         std::ifstream input(path, std::ios::binary);
         std::string bytes(std::istreambuf_iterator<char>(input), {}); input.close();
-        assert_true(bytes.substr(0, 8) == "MRFTD009");
+        ASSERT_TRUE(bytes.substr(0, 8) == "MRFTD009");
         const auto snapshotPath = path + ".snapshot.3.2";
         if (invalid < 2) {
             const auto offset = invalid == 0 ? 52 : 32; // snapshot index reference or retained entry count
@@ -7341,7 +7337,7 @@ void test_durable_v8_semantic_corruption_rejects_without_rewriting(void**) {
         }
         Reject([&] { TDurableState state(files.Name, 1); });
         std::ifstream after(path, std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(after), {}) == bytes);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(after), {}) == bytes);
     }
 }
 #endif
@@ -7354,9 +7350,9 @@ std::pair<uint64_t, TCompactionCertificate> CommitCertificate(TCluster& cluster,
     (void)cluster.Nodes[leader - 1]->Compact();
     cluster.Pump(leader);
     auto certificate = cluster.Nodes[leader - 1]->GetNewestCompactionCertificate();
-    assert_true(certificate.has_value());
-    assert_true(certificate->first > cluster.Nodes[leader - 1]->GetState()->SnapshotIndex);
-    assert_true(certificate->first <= cluster.Nodes[leader - 1]->GetVolatileState()->CommitIndex);
+    EXPECT_TRUE(certificate.has_value());
+    EXPECT_TRUE(certificate->first > cluster.Nodes[leader - 1]->GetState()->SnapshotIndex);
+    EXPECT_TRUE(certificate->first <= cluster.Nodes[leader - 1]->GetVolatileState()->CommitIndex);
     return *certificate;
 }
 // A leader that has not ticked believes it still leads and refuses pre-votes.
@@ -7364,7 +7360,7 @@ std::pair<uint64_t, TCompactionCertificate> CommitCertificate(TCluster& cluster,
 void StepDown(TCluster& cluster, uint32_t leader) {
     cluster.Now += std::chrono::seconds(30);
     cluster.Nodes[leader - 1]->ProcessTimeout(cluster.Now);
-    assert_true(cluster.Nodes[leader - 1]->CurrentStateName() != EState::LEADER);
+    ASSERT_TRUE(cluster.Nodes[leader - 1]->CurrentStateName() != EState::LEADER);
     cluster.Packets.clear();
 }
 TVolatileState& Progress(TCluster& cluster, uint32_t id) {
@@ -7378,7 +7374,7 @@ TCompactionCertificate FullCertificate(TRaft& raft, uint64_t configurationIndex 
 }
 
 // 1. A voter down across an election no longer blocks compaction.
-void test_certificate_lets_new_leader_compact_while_a_voter_is_down(void**) {
+TEST(Compaction, certificate_lets_new_leader_compact_while_a_voter_is_down) {
     for (uint64_t maxAge : {uint64_t(8), uint64_t(0)}) {
         TCluster cluster({}, 5, false, TSnapshot::MaxBytes, {}, false, false, maxAge);
         cluster.Elect(1); cluster.Pump(1);
@@ -7386,7 +7382,7 @@ void test_certificate_lets_new_leader_compact_while_a_voter_is_down(void**) {
             CommitCertificate(cluster, 1);
         } else {
             cluster.Write(1, "certified", "c"); (void)cluster.Nodes[0]->Compact(); cluster.Pump(1);
-            assert_false(cluster.Nodes[0]->GetNewestCompactionCertificate().has_value());
+            ASSERT_FALSE(cluster.Nodes[0]->GetNewestCompactionCertificate().has_value());
         }
         cluster.Isolated = {1, 5};
         cluster.Elect(2); cluster.Pump(2);
@@ -7394,17 +7390,17 @@ void test_certificate_lets_new_leader_compact_while_a_voter_is_down(void**) {
         const auto readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
         if (!maxAge) {
             // Today's rule: voters 1 and 5 have not answered in this term.
-            assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1, 5}));
+            ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1, 5}));
             Reject([&] { (void)cluster.Nodes[1]->Compact(); });
             continue;
         }
-        assert_true(readiness.Ready());
+        ASSERT_TRUE(readiness.Ready());
         const auto snapshot = cluster.Nodes[1]->Compact();
-        assert_int_equal(snapshot.Index, cluster.Apps[1]->LastAppliedIndex);
+        ASSERT_EQ(snapshot.Index, cluster.Apps[1]->LastAppliedIndex);
         // The barrier relies on the certificate too, so followers compact.
         cluster.Pump(2);
         for (uint32_t follower : {3u, 4u}) {
-            assert_true(cluster.Nodes[follower - 1]->CheckCompactionMembershipReadiness().Ready());
+            ASSERT_TRUE(cluster.Nodes[follower - 1]->CheckCompactionMembershipReadiness().Ready());
             (void)cluster.Nodes[follower - 1]->Compact();
         }
     }
@@ -7413,62 +7409,62 @@ void test_certificate_lets_new_leader_compact_while_a_voter_is_down(void**) {
 // A voter that goes down before the cluster ever compacted does not block the
 // first compaction either: a certificate is written as soon as every voter
 // has answered, and is not rewritten while it remains usable.
-void test_certificate_before_first_compaction_covers_a_voter_that_is_down(void**) {
+TEST(Compaction, certificate_before_first_compaction_covers_a_voter_that_is_down) {
     TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
     const auto first = cluster.Nodes[0]->GetNewestCompactionCertificate();
-    assert_true(first && first->second.Voters.size() == 5);
-    assert_int_equal(cluster.Nodes[0]->GetState()->SnapshotIndex, 0);
+    ASSERT_TRUE(first && first->second.Voters.size() == 5);
+    ASSERT_EQ(cluster.Nodes[0]->GetState()->SnapshotIndex, 0);
     cluster.Pump(1);
-    assert_true(cluster.Nodes[0]->GetNewestCompactionCertificate() == first);
+    ASSERT_TRUE(cluster.Nodes[0]->GetNewestCompactionCertificate() == first);
     cluster.Isolated = {1, 5};
     cluster.Elect(2); cluster.Pump(2);
     cluster.Write(2, "after", "election");
-    assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
     (void)cluster.Nodes[1]->Compact();
 }
 
 // A voter down across an election no longer blocks idempotent entries when the
 // committed certificate recorded its support; a fresh answer still overrides it.
-void test_certificate_lets_new_leader_append_idempotent_entries_while_a_voter_is_down(void**) {
+TEST(Compaction, certificate_lets_new_leader_append_idempotent_entries_while_a_voter_is_down) {
     for (uint64_t maxAge : {uint64_t(8), uint64_t(0)}) {
         TCluster cluster({}, 5, false, TSnapshot::MaxBytes, {}, false, false, maxAge);
         for (auto& node : cluster.Nodes) node->SetLocalIdempotentLogSupport(true);
         cluster.Elect(1); cluster.Pump(1);
-        assert_true(cluster.Nodes[0]->CanAppendIdempotentLogEntries());
+        ASSERT_TRUE(cluster.Nodes[0]->CanAppendIdempotentLogEntries());
         if (maxAge) {
             const auto certificate = cluster.Nodes[0]->GetNewestCompactionCertificate();
-            assert_true(certificate.has_value());
+            ASSERT_TRUE(certificate.has_value());
             for (const auto& voter : certificate->second.Voters)
-                assert_true(voter.IdempotentLogEntries && voter.IdempotencyControlEntries);
+                ASSERT_TRUE(voter.IdempotentLogEntries && voter.IdempotencyControlEntries);
         }
         cluster.Isolated = {1, 5};
         cluster.Elect(2); cluster.Pump(2);
         auto& leader = *cluster.Nodes[1];
         if (!maxAge) {
             // Without certificates, voters 1 and 5 must answer in this term.
-            assert_false(leader.CanAppendIdempotentLogEntries());
-            assert_false(leader.CanAppendIdempotencyControlEntries());
+            ASSERT_FALSE(leader.CanAppendIdempotentLogEntries());
+            ASSERT_FALSE(leader.CanAppendIdempotencyControlEntries());
             continue;
         }
-        assert_true(leader.CanAppendIdempotentLogEntries());
-        assert_true(leader.CanAppendIdempotencyControlEntries());
+        ASSERT_TRUE(leader.CanAppendIdempotentLogEntries());
+        ASSERT_TRUE(leader.CanAppendIdempotencyControlEntries());
         // Voter 5 returns without idempotent support: its answer overrides the
         // certificate.
         cluster.Restart(5);
         cluster.Isolated = {1};
         cluster.Pump(2);
-        assert_false(leader.CanAppendIdempotentLogEntries());
-        assert_false(leader.CanAppendIdempotencyControlEntries());
+        ASSERT_FALSE(leader.CanAppendIdempotentLogEntries());
+        ASSERT_FALSE(leader.CanAppendIdempotencyControlEntries());
     }
 }
 
 // Idempotent support travels in two voter flag bits. A certificate written
 // before they existed decodes as "not observed".
-void test_compaction_certificate_idempotent_bits(void**) {
+TEST(Compaction, compaction_certificate_idempotent_bits) {
     TCompactionCertificate certificate{.ObservedTerm = 3, .Voters = {
         {1, true, true, 1 << 20, true, true}, {2, true, true, 1 << 20, true, false},
         {3, true, false, 2 << 20}}};
-    assert_true(DecodeCompactionCertificateLogEntry(
+    ASSERT_TRUE(DecodeCompactionCertificateLogEntry(
         EncodeCompactionCertificateLogEntry(certificate, 3)) == certificate);
     auto invalid = certificate;
     invalid.Voters[2].IdempotencyControlEntries = true; // Control without log entries.
@@ -7476,15 +7472,15 @@ void test_compaction_certificate_idempotent_bits(void**) {
     // An older encoding (no idempotent bits) still decodes.
     const TCompactionCertificate older{.ObservedTerm = 3, .Voters = {{1, true, true, 1 << 20}}};
     const auto decoded = DecodeCompactionCertificateLogEntry(EncodeCompactionCertificateLogEntry(older, 3));
-    assert_false(decoded.Voters[0].IdempotentLogEntries || decoded.Voters[0].IdempotencyControlEntries);
+    ASSERT_FALSE(decoded.Voters[0].IdempotentLogEntries || decoded.Voters[0].IdempotencyControlEntries);
 }
 
 // A large-image mode voter advertises more than MaxStreamedBytes, so a
 // certificate carries limits up to TSnapshot::MaxLargeBytes, and no more.
-void test_compaction_certificate_carries_large_voter_limits(void**) {
+TEST(Compaction, compaction_certificate_carries_large_voter_limits) {
     TCompactionCertificate certificate{.ObservedTerm = 3, .Voters = {
         {1, true, true, uint64_t(1) << 30}, {2, true, true, TSnapshot::MaxLargeBytes}}};
-    assert_true(DecodeCompactionCertificateLogEntry(
+    ASSERT_TRUE(DecodeCompactionCertificateLogEntry(
         EncodeCompactionCertificateLogEntry(certificate, 3)) == certificate);
     auto invalid = certificate;
     invalid.Voters[1].MaxSnapshotBytes = TSnapshot::MaxLargeBytes + 1;
@@ -7492,17 +7488,17 @@ void test_compaction_certificate_carries_large_voter_limits(void**) {
 }
 
 // 2. A voter that answers again is judged by its answer, not the certificate.
-void test_fresh_reply_overrides_compaction_certificate(void**) {
+TEST(Compaction, fresh_reply_overrides_compaction_certificate) {
     {
         TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
         CommitCertificate(cluster, 1);
         cluster.Isolated = {1, 5}; cluster.Elect(2); cluster.Pump(2);
-        assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+        ASSERT_TRUE(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
         cluster.Restart(5);
         cluster.Nodes[4]->SetLocalApplicationSnapshotInstallSupport(false);
         cluster.Isolated = {1}; cluster.Pump(2);
         const auto readiness = cluster.Nodes[1]->CheckCompactionMembershipReadiness();
-        assert_true(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{5}));
+        ASSERT_TRUE(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{5}));
         Reject([&] { (void)cluster.Nodes[1]->Compact(); });
     }
     {
@@ -7514,7 +7510,7 @@ void test_fresh_reply_overrides_compaction_certificate(void**) {
         cluster.MaxSnapshotImageBytes = 128 * 1024; cluster.Restart(5);
         cluster.MaxSnapshotImageBytes = TSnapshot::MaxBytes;
         cluster.Isolated = {1}; cluster.Pump(2);
-        assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+        ASSERT_TRUE(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
         Reject([&] { (void)cluster.Nodes[1]->Compact(); }); // The image is larger.
     }
 }
@@ -7523,16 +7519,16 @@ void test_fresh_reply_overrides_compaction_certificate(void**) {
 // smaller limit is stranded by a compaction made on its certificate. The leader
 // reports it once, keeps it a follower with heartbeats, and never sends it the
 // image; raising the limit lets the transfer run.
-void test_voter_shrunk_offline_is_probed_not_sent_a_snapshot(void**) {
+TEST(Compaction, voter_shrunk_offline_is_probed_not_sent_a_snapshot) {
     TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
     CommitCertificate(cluster, 1);
     cluster.Isolated = {1, 5}; cluster.Elect(2); cluster.Pump(2);
     for (const std::string key : {"a", "b", "c"}) cluster.Write(2, key, std::string(60000, key[0]));
-    assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
     const auto snapshot = cluster.Nodes[1]->Compact();
     cluster.Pump(2);
     const auto term = cluster.Nodes[1]->GetState()->CurrentTerm;
-    assert_true(cluster.Nodes[4]->GetState()->LastLogIndex < snapshot.Index);
+    ASSERT_TRUE(cluster.Nodes[4]->GetState()->LastLogIndex < snapshot.Index);
 
     cluster.MaxSnapshotImageBytes = 128 * 1024; cluster.Restart(5);
     cluster.MaxSnapshotImageBytes = TSnapshot::MaxBytes;
@@ -7557,23 +7553,23 @@ void test_voter_shrunk_offline_is_probed_not_sent_a_snapshot(void**) {
     size_t reports = 0;
     for (auto at = text.find("more than peer 5"); at != std::string::npos; at = text.find("more than peer 5", at + 1))
         ++reports;
-    assert_int_equal(reports, 1);
-    assert_int_equal(chunks, 0);
-    assert_true(heartbeats > 0);
-    assert_int_equal(cluster.Nodes[1]->CurrentStateName(), EState::LEADER);
-    assert_int_equal(cluster.Nodes[4]->CurrentStateName(), EState::FOLLOWER);
-    assert_int_equal(cluster.Nodes[4]->GetState()->CurrentTerm, term);
-    assert_int_equal(cluster.Apps[4]->Loads, 0);
+    ASSERT_EQ(reports, 1);
+    ASSERT_EQ(chunks, 0);
+    ASSERT_TRUE(heartbeats > 0);
+    ASSERT_EQ(cluster.Nodes[1]->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(cluster.Nodes[4]->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_EQ(cluster.Nodes[4]->GetState()->CurrentTerm, term);
+    ASSERT_EQ(cluster.Apps[4]->Loads, 0);
 
     // Raising the limit is the recovery.
     cluster.Restart(5);
     cluster.Pump(2, 80);
-    assert_int_equal(cluster.Apps[4]->Loads, 1);
-    assert_true(cluster.Nodes[4]->GetState()->SnapshotIndex >= snapshot.Index);
+    ASSERT_EQ(cluster.Apps[4]->Loads, 1);
+    ASSERT_TRUE(cluster.Nodes[4]->GetState()->SnapshotIndex >= snapshot.Index);
 }
 
 // 3. A membership change leaves the certificate describing the old voters.
-void test_compaction_certificate_does_not_cover_a_later_configuration(void**) {
+TEST(Compaction, compaction_certificate_does_not_cover_a_later_configuration) {
     // Live membership changes need durable commit and voter metadata.
     TFiles files;
     TCluster cluster({4}, 4);
@@ -7583,7 +7579,7 @@ void test_compaction_certificate_does_not_cover_a_later_configuration(void**) {
     CommitCertificate(cluster, 1);
     // As if voter 3 had not answered in this term.
     Progress(cluster, 1).PeerCapabilities.erase(3);
-    assert_true(cluster.Nodes[0]->CheckCompactionMembershipReadiness().ActiveVotersWithoutSnapshotInstallSupport.empty());
+    ASSERT_TRUE(cluster.Nodes[0]->CheckCompactionMembershipReadiness().ActiveVotersWithoutSnapshotInstallSupport.empty());
     cluster.Pump(1);
     const auto old = cluster.Nodes[0]->GetNewestCompactionCertificate();
     (void)cluster.Nodes[0]->ProposeJointConfiguration({1, 2, 3, 4}); cluster.Pump(1);
@@ -7591,41 +7587,41 @@ void test_compaction_certificate_does_not_cover_a_later_configuration(void**) {
     // certificate can replace the old one.
     cluster.Isolated = {3};
     (void)cluster.Nodes[0]->FinalizeConfiguration(); cluster.Pump(1);
-    assert_true(cluster.Nodes[0]->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
-    assert_true(cluster.Nodes[0]->GetNewestCompactionCertificate() == old);
+    ASSERT_TRUE(cluster.Nodes[0]->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
+    ASSERT_TRUE(cluster.Nodes[0]->GetNewestCompactionCertificate() == old);
     Progress(cluster, 1).PeerCapabilities.erase(3);
     const auto readiness = cluster.Nodes[0]->CheckCompactionMembershipReadiness();
-    assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{3}));
+    ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{3}));
     // Once voter 3 answers again, the leader certifies the new configuration.
     cluster.Isolated = {}; cluster.Pump(1);
     const auto renewed = cluster.Nodes[0]->GetNewestCompactionCertificate();
-    assert_true(renewed && renewed->first > old->first && renewed->second.Voters.size() == 4 &&
+    ASSERT_TRUE(renewed && renewed->first > old->first && renewed->second.Voters.size() == 4 &&
         renewed->second.ConfigurationIndex > old->second.ConfigurationIndex);
 }
 
 // 4. Each compaction is followed by a certificate, fresh or carried forward.
-void test_compaction_certificate_is_carried_forward(void**) {
+TEST(Compaction, compaction_certificate_is_carried_forward) {
     TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
     const auto first = CommitCertificate(cluster, 1);
     for (int round = 0; round < 2; ++round) {
         const auto next = CommitCertificate(cluster, 1);
-        assert_true(next.first > first.first);
-        assert_true(next.second == first.second); // Same term and facts.
+        ASSERT_TRUE(next.first > first.first);
+        ASSERT_TRUE(next.second == first.second); // Same term and facts.
         for (uint32_t follower : {2u, 3u}) {
             const auto held = cluster.Nodes[follower - 1]->GetNewestCompactionCertificate();
-            assert_true(held && held->first == next.first);
+            ASSERT_TRUE(held && held->first == next.first);
         }
     }
     // Voter 3 stops answering: the copy keeps the original observation.
     cluster.Isolated = {3};
     Progress(cluster, 1).PeerCapabilities.erase(3);
     const auto carried = CommitCertificate(cluster, 1);
-    assert_true(carried.second == first.second);
-    assert_true(cluster.Nodes[1]->GetNewestCompactionCertificate()->first == carried.first);
+    ASSERT_TRUE(carried.second == first.second);
+    ASSERT_TRUE(cluster.Nodes[1]->GetNewestCompactionCertificate()->first == carried.first);
 }
 
 // 5. The copy is lost with its leader; the next leader still has the original.
-void test_compaction_certificate_survives_leader_crash_before_copy_commits(void**) {
+TEST(Compaction, compaction_certificate_survives_leader_crash_before_copy_commits) {
     TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
     const auto original = CommitCertificate(cluster, 1);
     cluster.Isolated = {1, 5}; cluster.Elect(2); cluster.Pump(2);
@@ -7634,23 +7630,23 @@ void test_compaction_certificate_survives_leader_crash_before_copy_commits(void*
     cluster.Isolated = {1, 2, 5};
     cluster.Now += std::chrono::milliseconds(100);
     cluster.Nodes[1]->ProcessTimeout(cluster.Now); cluster.Drain();
-    assert_true(cluster.Nodes[1]->GetState()->LastLogIndex > cluster.Nodes[1]->GetVolatileState()->CommitIndex);
+    ASSERT_TRUE(cluster.Nodes[1]->GetState()->LastLogIndex > cluster.Nodes[1]->GetVolatileState()->CommitIndex);
     cluster.Isolated = {2, 5};
     StepDown(cluster, 1);
     cluster.Elect(3); cluster.Pump(3);
     const auto held = cluster.Nodes[2]->GetNewestCompactionCertificate();
-    assert_true(held && held->second == original.second);
-    assert_true(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(held && held->second == original.second);
+    ASSERT_TRUE(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
     (void)cluster.Nodes[2]->Compact();
 }
 
 // 6. Encoding, and certificates that must not be used.
-void test_compaction_certificate_codec(void**) {
+TEST(Compaction, compaction_certificate_codec) {
     const TCompactionCertificate certificate{.ConfigurationIndex = 7, .ConfigurationTerm = 2,
         .ObservedTerm = 3, .Voters = {{1, true, true, 1 << 20}, {2, true, false, 2 << 20}}};
     const auto entry = EncodeCompactionCertificateLogEntry(certificate, 4);
-    assert_int_equal(entry->Flags, TLogEntry::ECompactionCertificate);
-    assert_true(DecodeCompactionCertificateLogEntry(entry) == certificate);
+    ASSERT_EQ(entry->Flags, TLogEntry::ECompactionCertificate);
+    ASSERT_TRUE(DecodeCompactionCertificateLogEntry(entry) == certificate);
     Reject([&] { (void)EncodeCompactionCertificateLogEntry(certificate, 2); });
     auto unsorted = certificate; std::swap(unsorted.Voters[0], unsorted.Voters[1]);
     Reject([&] { (void)EncodeCompactionCertificateLogEntry(unsorted, 4); });
@@ -7667,7 +7663,7 @@ void test_compaction_certificate_codec(void**) {
     wrongFlags->Flags = TLogEntry::EStub;
     Reject([&] { (void)DecodeCompactionCertificateLogEntry(wrongFlags); });
 }
-void test_compaction_certificate_for_another_configuration_or_malformed_is_not_used(void**) {
+TEST(Compaction, compaction_certificate_for_another_configuration_or_malformed_is_not_used) {
     {
         TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
         cluster.Write(1, "k", "v");
@@ -7678,8 +7674,8 @@ void test_compaction_certificate_for_another_configuration_or_malformed_is_not_u
         const auto other = FullCertificate(leader, 1, 1);
         (void)leader.Append(EncodeCompactionCertificateLogEntry(other, leader.GetState()->CurrentTerm));
         cluster.Pump(1);
-        assert_true(leader.GetNewestCompactionCertificate()->second == other);
-        assert_true(leader.CheckCompactionMembershipReadiness().ActiveVotersWithoutSnapshotInstallSupport ==
+        ASSERT_TRUE(leader.GetNewestCompactionCertificate()->second == other);
+        ASSERT_TRUE(leader.CheckCompactionMembershipReadiness().ActiveVotersWithoutSnapshotInstallSupport ==
             (std::vector<uint32_t>{3}));
     }
     {
@@ -7693,13 +7689,13 @@ void test_compaction_certificate_for_another_configuration_or_malformed_is_not_u
         cluster.Nodes[0]->GetState()->Append(bad);
         cluster.Pump(1);
         for (uint32_t follower : {2u, 3u})
-            assert_true(cluster.Nodes[follower - 1]->GetState()->LastLogIndex <
+            ASSERT_TRUE(cluster.Nodes[follower - 1]->GetState()->LastLogIndex <
                 cluster.Nodes[0]->GetState()->LastLogIndex);
     }
 }
 
 // 7. A committed certificate is still usable after every node restarts.
-void test_compaction_certificate_survives_durable_restart(void**) {
+TEST(Compaction, compaction_certificate_survives_durable_restart) {
     TFiles files;
     TCluster cluster({}, 3);
     const auto name = [&](uint32_t id) { return files.Name + "-" + std::to_string(id); };
@@ -7710,32 +7706,32 @@ void test_compaction_certificate_survives_durable_restart(void**) {
     for (uint32_t id = 1; id <= 3; ++id) cluster.Build(id, std::make_shared<TDurableState>(name(id), id));
     for (uint32_t id = 1; id <= 3; ++id) {
         const auto held = cluster.Nodes[id - 1]->GetNewestCompactionCertificate();
-        assert_true(held && held->second == original.second);
+        ASSERT_TRUE(held && held->second == original.second);
     }
     cluster.Isolated = {3};
     cluster.Elect(1); cluster.Pump(1);
     cluster.Write(1, "after", "restart");
-    assert_true(cluster.Nodes[0]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(cluster.Nodes[0]->CheckCompactionMembershipReadiness().Ready());
     (void)cluster.Nodes[0]->Compact();
 }
 
 // A follower remembers the newest certificate even when it compacts past it
 // before anything asked for it.
-void test_follower_compaction_keeps_an_unscanned_certificate(void**) {
+TEST(Compaction, follower_compaction_keeps_an_unscanned_certificate) {
     TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
     (void)cluster.Nodes[1]->GetNewestCompactionCertificate(); // Scanned up to here.
     const auto newest = CommitCertificate(cluster, 1);
     cluster.Write(1, "past", "certificate");
     (void)cluster.Nodes[1]->Compact();
-    assert_true(cluster.Nodes[1]->GetState()->SnapshotIndex >= newest.first);
-    assert_true(cluster.Nodes[1]->GetNewestCompactionCertificate() == newest);
+    ASSERT_TRUE(cluster.Nodes[1]->GetState()->SnapshotIndex >= newest.first);
+    ASSERT_TRUE(cluster.Nodes[1]->GetNewestCompactionCertificate() == newest);
 }
 
 // Every node compacts past the certificate and the leader stops before its
 // carried-forward copy is appended, so no certificate is left in any log. The
 // certificate was stored with each node's snapshot boundary, so after a restart
 // every node still holds it, and a new leader compacts while a voter is down.
-void test_certificate_survives_restart_after_compacting_past_it(void**) {
+TEST(Compaction, certificate_survives_restart_after_compacting_past_it) {
   for (const bool disk : {false, true}) {
     TFiles files;
     TCluster cluster({}, 5);
@@ -7751,32 +7747,32 @@ void test_certificate_survives_restart_after_compacting_past_it(void**) {
     // Followers compact on the leader's barrier, then the leader compacts and
     // stops before it ticks again, so no copy is appended.
     for (uint32_t id = 2; id <= 5; ++id) {
-        assert_true(cluster.Nodes[id - 1]->CheckCompactionMembershipReadiness().Ready());
+        ASSERT_TRUE(cluster.Nodes[id - 1]->CheckCompactionMembershipReadiness().Ready());
         (void)cluster.Nodes[id - 1]->Compact();
     }
     (void)cluster.Nodes[0]->Compact();
     const auto newest = cluster.Nodes[0]->GetNewestCompactionCertificate();
-    assert_true(newest && newest->first == original.first);
+    ASSERT_TRUE(newest && newest->first == original.first);
     for (uint32_t id = 1; id <= 5; ++id)
-        assert_true(cluster.Nodes[id - 1]->GetState()->SnapshotIndex >= newest->first);
+        ASSERT_TRUE(cluster.Nodes[id - 1]->GetState()->SnapshotIndex >= newest->first);
     cluster.Packets.clear();
     for (uint32_t id = 1; id <= 5; ++id) { cluster.Processors[id - 1].reset(); cluster.Nodes[id - 1].reset(); }
     for (uint32_t id = 1; id <= 5; ++id) cluster.Build(id, open(id));
     for (uint32_t id = 1; id <= 5; ++id) {
         const auto held = cluster.Nodes[id - 1]->GetNewestCompactionCertificate();
-        assert_true(held && held->first == newest->first && held->second == original.second);
+        ASSERT_TRUE(held && held->first == newest->first && held->second == original.second);
     }
 
     // Voter 5 is down; the stored certificate still covers it.
     cluster.Isolated = {5};
     cluster.Elect(2); cluster.Pump(2);
     cluster.Write(2, "after", "restart");
-    assert_true(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(cluster.Nodes[1]->CheckCompactionMembershipReadiness().Ready());
     (void)cluster.Nodes[1]->Compact();
     cluster.Pump(2);
     // Compacting past it again writes a copy, so the log carries it too.
     const auto carried = cluster.Nodes[1]->GetNewestCompactionCertificate();
-    assert_true(carried && carried->first > cluster.Nodes[1]->GetState()->SnapshotIndex &&
+    ASSERT_TRUE(carried && carried->first > cluster.Nodes[1]->GetState()->SnapshotIndex &&
         carried->second == original.second);
   }
 }
@@ -7787,7 +7783,7 @@ void test_certificate_survives_restart_after_compacting_past_it(void**) {
 // not carry the certificate, so voter 5 holds none. As leader it falls back to
 // the per-term rules; once the copy (or a fresh certificate) arrives it is
 // covered again.
-void test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules(void**) {
+TEST(Compaction, snapshot_install_then_restart_before_copy_falls_back_to_old_rules) {
   for (const bool fiveLeads : {false, true}) {
     TFiles files;
     TCluster cluster({}, 5);
@@ -7796,11 +7792,11 @@ void test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules(void
     cluster.Elect(1);
     cluster.Isolated = {5}; cluster.Pump(1);
     const auto original = cluster.Nodes[0]->GetNewestCompactionCertificate();
-    assert_true(original && original->second.Voters.size() == 5);
-    assert_true(cluster.Nodes[4]->GetState()->LastLogIndex < original->first);
+    ASSERT_TRUE(original && original->second.Voters.size() == 5);
+    ASSERT_TRUE(cluster.Nodes[4]->GetState()->LastLogIndex < original->first);
     cluster.Write(1, "past", "certificate");
     const auto snapshot = cluster.Nodes[0]->Compact();
-    assert_true(snapshot.Index > original->first);
+    ASSERT_TRUE(snapshot.Index > original->first);
 
     // Only leader 1 and voter 5 talk. Stop delivering as soon as voter 5 has
     // installed the snapshot, before the copy appended after it reaches it.
@@ -7818,20 +7814,20 @@ void test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules(void
             installed = cluster.Nodes[4]->GetState()->SnapshotIndex >= snapshot.Index;
         }
     }
-    assert_true(installed);
+    ASSERT_TRUE(installed);
     // The copy is in leader 1's log but not committed.
     const auto copyIndex = cluster.Nodes[0]->GetState()->LastLogIndex;
     const auto copyEntry = cluster.Nodes[0]->GetState()->Get(copyIndex);
-    assert_true(copyIndex > snapshot.Index && copyEntry->Flags == TLogEntry::ECompactionCertificate);
-    assert_true(DecodeCompactionCertificateLogEntry(copyEntry) == original->second);
-    assert_true(cluster.Nodes[0]->GetVolatileState()->CommitIndex < copyIndex);
-    assert_true(cluster.Nodes[4]->GetState()->LastLogIndex < copyIndex);
+    ASSERT_TRUE(copyIndex > snapshot.Index && copyEntry->Flags == TLogEntry::ECompactionCertificate);
+    ASSERT_TRUE(DecodeCompactionCertificateLogEntry(copyEntry) == original->second);
+    ASSERT_TRUE(cluster.Nodes[0]->GetVolatileState()->CommitIndex < copyIndex);
+    ASSERT_TRUE(cluster.Nodes[4]->GetState()->LastLogIndex < copyIndex);
     cluster.Packets.clear();
     cluster.Processors[4].reset(); cluster.Nodes[4].reset();
     cluster.Build(5, std::make_shared<TDurableState>(name(5), 5));
-    assert_false(cluster.Nodes[4]->GetState()->GetSnapshotCompactionCertificate().has_value());
-    assert_false(cluster.Nodes[4]->GetNewestCompactionCertificate().has_value());
-    assert_true(cluster.Nodes[4]->GetState()->SnapshotIndex >= snapshot.Index);
+    ASSERT_FALSE(cluster.Nodes[4]->GetState()->GetSnapshotCompactionCertificate().has_value());
+    ASSERT_FALSE(cluster.Nodes[4]->GetNewestCompactionCertificate().has_value());
+    ASSERT_TRUE(cluster.Nodes[4]->GetState()->SnapshotIndex >= snapshot.Index);
 
     if (fiveLeads) {
         // Leader 1 stops with its copy uncommitted. Voter 5's log is as
@@ -7839,30 +7835,30 @@ void test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules(void
         StepDown(cluster, 1);
         cluster.Isolated = {1};
         cluster.Elect(5); cluster.Pump(5);
-        assert_false(cluster.Nodes[4]->GetNewestCompactionCertificate().has_value());
+        ASSERT_FALSE(cluster.Nodes[4]->GetNewestCompactionCertificate().has_value());
         cluster.Write(5, "after", "restart");
         const auto readiness = cluster.Nodes[4]->CheckCompactionMembershipReadiness();
-        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1}));
         Reject([&] { (void)cluster.Nodes[4]->Compact(); });
         // Once voter 1 answers, voter 5 certifies every voter afresh.
         cluster.Isolated.clear(); cluster.Pump(5); cluster.Pump(5);
         const auto fresh = cluster.Nodes[4]->GetNewestCompactionCertificate();
-        assert_true(fresh && fresh->second.Voters.size() == 5 &&
+        ASSERT_TRUE(fresh && fresh->second.Voters.size() == 5 &&
             fresh->second.ObservedTerm == cluster.Nodes[4]->GetState()->CurrentTerm);
-        assert_true(cluster.Nodes[4]->CheckCompactionMembershipReadiness().Ready());
+        ASSERT_TRUE(cluster.Nodes[4]->CheckCompactionMembershipReadiness().Ready());
         (void)cluster.Nodes[4]->Compact();
     } else {
         // Leader 1 carries on: the copy commits and reaches voter 5.
         cluster.Isolated.clear(); cluster.Pump(1);
         const auto held = cluster.Nodes[4]->GetNewestCompactionCertificate();
-        assert_true(held && held->first == copyIndex && held->second == original->second);
-        assert_true(cluster.Nodes[0]->GetNewestCompactionCertificate() == held);
+        ASSERT_TRUE(held && held->first == copyIndex && held->second == original->second);
+        ASSERT_TRUE(cluster.Nodes[0]->GetNewestCompactionCertificate() == held);
     }
   }
 }
 
 // The stored certificate is checked when storage recovers.
-void test_stored_compaction_certificate_codec_and_corruption(void**) {
+TEST(Compaction, stored_compaction_certificate_codec_and_corruption) {
     const TCompactionCertificate certificate{.ObservedTerm = 2, .Voters = {{1, true, true, 1 << 20}, {2, true, true, 1 << 20}}};
     const TSnapshotCompactionCertificate stored{5, EncodeCompactionCertificateLogEntry(certificate, 3)};
     std::string bytes;
@@ -7870,10 +7866,10 @@ void test_stored_compaction_certificate_codec_and_corruption(void**) {
     AppendSnapshotCompactionCertificate(bytes, std::nullopt);
     std::string_view input(bytes);
     const auto decoded = TakeSnapshotCompactionCertificate(input);
-    assert_true(decoded && decoded->Index == 5 && decoded->Entry->Term == 3);
-    assert_true(DecodeCompactionCertificateLogEntry(decoded->Entry) == certificate);
-    assert_false(TakeSnapshotCompactionCertificate(input).has_value());
-    assert_true(input.empty());
+    ASSERT_TRUE(decoded && decoded->Index == 5 && decoded->Entry->Term == 3);
+    ASSERT_TRUE(DecodeCompactionCertificateLogEntry(decoded->Entry) == certificate);
+    ASSERT_FALSE(TakeSnapshotCompactionCertificate(input).has_value());
+    ASSERT_TRUE(input.empty());
     ValidateSnapshotCompactionCertificate(stored, 5, 3);
     Reject([&] { ValidateSnapshotCompactionCertificate(stored, 4, 3); }); // Above the snapshot.
     Reject([&] { ValidateSnapshotCompactionCertificate(stored, 5, 2); }); // Later term.
@@ -7888,7 +7884,7 @@ void test_stored_compaction_certificate_codec_and_corruption(void**) {
             if (value) ValidateSnapshotCompactionCertificate(*value, 5, 3);
             rejected = !value || value->Index != 5 || value->Entry->Term != 3;
         } catch (const std::exception&) { rejected = true; }
-        assert_true(rejected);
+        ASSERT_TRUE(rejected);
     }
 
     for (const bool disk : {false, true}) {
@@ -7903,7 +7899,7 @@ void test_stored_compaction_certificate_codec_and_corruption(void**) {
         cluster.Elect(1); cluster.Pump(1);
         (void)CommitCertificate(cluster, 1);
         const auto held = cluster.Nodes[0]->GetState()->GetSnapshotCompactionCertificate();
-        assert_true(held.has_value());
+        ASSERT_TRUE(held.has_value());
         std::string encoded;
         AppendSnapshotCompactionCertificate(encoded, held);
         for (uint32_t id = 1; id <= 3; ++id) { cluster.Processors[id - 1].reset(); cluster.Nodes[id - 1].reset(); }
@@ -7913,7 +7909,7 @@ void test_stored_compaction_certificate_codec_and_corruption(void**) {
         // The stored certificate's own checksum is the last field before the
         // metadata checksum (TDiskState) or the end of the manifest (TDurableState).
         const size_t at = image.size() - (disk ? 5 : 1);
-        assert_true(image.substr(image.size() - (disk ? 4 : 0) - encoded.size(), encoded.size()) == encoded);
+        ASSERT_TRUE(image.substr(image.size() - (disk ? 4 : 0) - encoded.size(), encoded.size()) == encoded);
         image[at] ^= 1;
         if (disk) {
             const auto crc = NSnapshotCodec::Checksum(std::string_view(image).substr(0, image.size() - 4));
@@ -7928,15 +7924,15 @@ void test_stored_compaction_certificate_codec_and_corruption(void**) {
 }
 
 // 8. Certificates are Raft metadata only.
-void test_application_never_sees_a_compaction_certificate(void**) {
+TEST(Compaction, application_never_sees_a_compaction_certificate) {
     TCluster cluster({}, 3); cluster.Elect(1); cluster.Pump(1);
     const auto certificate = CommitCertificate(cluster, 1);
     for (uint32_t id = 1; id <= 3; ++id) {
         // TKv would throw on a certificate; it was skipped and progress moved on.
-        assert_true(cluster.Apps[id - 1]->LastAppliedIndex >= certificate.first);
-        assert_true(Read(*cluster.Apps[id - 1], "certified") == std::string(1000, 'c'));
+        ASSERT_TRUE(cluster.Apps[id - 1]->LastAppliedIndex >= certificate.first);
+        ASSERT_TRUE(Read(*cluster.Apps[id - 1], "certified") == std::string(1000, 'c'));
     }
-    assert_int_equal(cluster.Nodes[1]->GetState()->Get(certificate.first)->Flags, TLogEntry::ECompactionCertificate);
+    ASSERT_EQ(cluster.Nodes[1]->GetState()->Get(certificate.first)->Flags, TLogEntry::ECompactionCertificate);
     const auto entry = EncodeCompactionCertificateLogEntry(certificate.second, certificate.second.ObservedTerm);
     TIdempotentOperationIdentity identity{.Epoch = 1, .SessionIdLow = 1, .Sequence = 1};
     Reject([&] { (void)EncodeIdempotentLogEntry(identity, entry); });
@@ -7945,7 +7941,7 @@ void test_application_never_sees_a_compaction_certificate(void**) {
 }
 
 // 9. A certificate counts for a limited number of terms after it was observed.
-void test_compaction_certificate_expires_after_its_term_age(void**) {
+TEST(Compaction, compaction_certificate_expires_after_its_term_age) {
     const auto twoElections = [](TCluster& cluster) {
         const auto original = CommitCertificate(cluster, 1);
         cluster.Isolated = {1, 5};
@@ -7960,23 +7956,23 @@ void test_compaction_certificate_expires_after_its_term_age(void**) {
         TCluster cluster({}, 5); cluster.Elect(1); cluster.Pump(1);
         const auto original = twoElections(cluster);
         age = cluster.Nodes[2]->GetState()->CurrentTerm - original.second.ObservedTerm;
-        assert_true(age >= 2);
+        ASSERT_TRUE(age >= 2);
     }
     {
         // Still counts at exactly its age limit; carrying it forward keeps the age.
         TCluster cluster({}, 5, false, TSnapshot::MaxBytes, {}, false, false, age);
         cluster.Elect(1); cluster.Pump(1);
         const auto original = twoElections(cluster);
-        assert_true(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
+        ASSERT_TRUE(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
         (void)cluster.Nodes[2]->Compact();
         cluster.Pump(3);
         const auto carried = cluster.Nodes[2]->GetNewestCompactionCertificate();
-        assert_true(carried && carried->second == original.second);
+        ASSERT_TRUE(carried && carried->second == original.second);
         // Fresh answers from every voter start a new age.
         cluster.Isolated.clear(); cluster.Pump(3);
         cluster.Write(3, "all", "back"); (void)cluster.Nodes[2]->Compact(); cluster.Pump(3);
         const auto fresh = cluster.Nodes[2]->GetNewestCompactionCertificate();
-        assert_true(fresh && fresh->second.ObservedTerm == cluster.Nodes[2]->GetState()->CurrentTerm);
+        ASSERT_TRUE(fresh && fresh->second.ObservedTerm == cluster.Nodes[2]->GetState()->CurrentTerm);
     }
     {
         // One term past the limit it no longer counts.
@@ -7984,7 +7980,7 @@ void test_compaction_certificate_expires_after_its_term_age(void**) {
         cluster.Elect(1); cluster.Pump(1);
         twoElections(cluster);
         const auto readiness = cluster.Nodes[2]->CheckCompactionMembershipReadiness();
-        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1, 5}));
+        ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{1, 5}));
         Reject([&] { (void)cluster.Nodes[2]->Compact(); });
         // Once every voter answers again, the leader renews the certificate
         // without waiting for a compaction.
@@ -7992,14 +7988,14 @@ void test_compaction_certificate_expires_after_its_term_age(void**) {
         const auto expired = cluster.Nodes[2]->GetNewestCompactionCertificate();
         cluster.Isolated.clear(); cluster.Pump(3); cluster.Pump(3);
         const auto renewed = cluster.Nodes[2]->GetNewestCompactionCertificate();
-        assert_true(renewed && renewed->first > expired->first);
-        assert_int_equal(renewed->second.ObservedTerm, cluster.Nodes[2]->GetState()->CurrentTerm);
-        assert_true(renewed->first <= cluster.Nodes[2]->GetVolatileState()->CommitIndex);
-        assert_int_equal(cluster.Nodes[2]->GetState()->SnapshotIndex, snapshotIndex);
+        ASSERT_TRUE(renewed && renewed->first > expired->first);
+        ASSERT_EQ(renewed->second.ObservedTerm, cluster.Nodes[2]->GetState()->CurrentTerm);
+        ASSERT_TRUE(renewed->first <= cluster.Nodes[2]->GetVolatileState()->CommitIndex);
+        ASSERT_EQ(cluster.Nodes[2]->GetState()->SnapshotIndex, snapshotIndex);
         // The deposed leader 2 catches up last.
         for (uint32_t follower : {1u, 2u, 4u, 5u})
-            assert_true(cluster.Nodes[follower - 1]->GetNewestCompactionCertificate() == renewed);
-        assert_true(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
+            ASSERT_TRUE(cluster.Nodes[follower - 1]->GetNewestCompactionCertificate() == renewed);
+        ASSERT_TRUE(cluster.Nodes[2]->CheckCompactionMembershipReadiness().Ready());
     }
 }
 
@@ -8009,7 +8005,7 @@ void test_compaction_certificate_expires_after_its_term_age(void**) {
 // blocks the leader; every voter that returns catches up, through a snapshot
 // when the leader compacted past it; and the application never sees a
 // certificate (TKv rejects any entry that is not a key-value write).
-void test_generated_voter_outages_across_elections_with_certificates(void**) {
+TEST(Compaction, generated_voter_outages_across_elections_with_certificates) {
   for (const bool disk : {false, true}) {
     size_t loads = 0, compactionsWhileDown = 0, storedCertificatesReopened = 0;
     for (uint32_t seed = 1; seed <= 8; ++seed) {
@@ -8039,10 +8035,10 @@ void test_generated_voter_outages_across_elections_with_certificates(void**) {
             cluster.Processors[id - 1].reset(); cluster.Nodes[id - 1].reset();
             cluster.Build(id, open(id));
             const auto reopened = cluster.Nodes[id - 1]->GetState()->GetSnapshotCompactionCertificate();
-            assert_int_equal(bool(reopened), bool(stored));
+            ASSERT_EQ(bool(reopened), bool(stored));
             if (stored) {
-                assert_int_equal(reopened->Index, stored->Index);
-                assert_true(DecodeCompactionCertificateLogEntry(reopened->Entry) ==
+                ASSERT_EQ(reopened->Index, stored->Index);
+                ASSERT_TRUE(DecodeCompactionCertificateLogEntry(reopened->Entry) ==
                     DecodeCompactionCertificateLogEntry(stored->Entry));
                 ++storedCertificatesReopened;
             }
@@ -8063,7 +8059,7 @@ void test_generated_voter_outages_across_elections_with_certificates(void**) {
                 written[key] = value;
             }
             // Stopped voters were certified, so they never block the leader.
-            assert_true(cluster.Nodes[leader - 1]->CheckCompactionMembershipReadiness().Ready());
+            ASSERT_TRUE(cluster.Nodes[leader - 1]->CheckCompactionMembershipReadiness().Ready());
             try {
                 (void)cluster.Nodes[leader - 1]->Compact();
                 if (!cluster.Isolated.empty()) ++compactionsWhileDown;
@@ -8098,175 +8094,17 @@ void test_generated_voter_outages_across_elections_with_certificates(void**) {
 
         const auto commit = cluster.Nodes[leader - 1]->GetVolatileState()->CommitIndex;
         for (uint32_t id = 1; id <= nodeCount; ++id) {
-            assert_int_equal(cluster.Nodes[id - 1]->GetVolatileState()->CommitIndex, commit);
-            assert_int_equal(cluster.Apps[id - 1]->LastAppliedIndex, commit);
+            ASSERT_EQ(cluster.Nodes[id - 1]->GetVolatileState()->CommitIndex, commit);
+            ASSERT_EQ(cluster.Apps[id - 1]->LastAppliedIndex, commit);
             for (const auto& [key, value] : written)
-                assert_true(Read(*cluster.Apps[id - 1], key) == value);
+                ASSERT_TRUE(Read(*cluster.Apps[id - 1], key) == value);
             loads += cluster.Apps[id - 1]->Loads;
         }
-        assert_true(cluster.Nodes[leader - 1]->GetNewestCompactionCertificate().has_value());
+        ASSERT_TRUE(cluster.Nodes[leader - 1]->GetNewestCompactionCertificate().has_value());
     }
     // The schedules did exercise the certified path and snapshot catch-up.
-    assert_true(compactionsWhileDown > 0);
-    assert_true(loads > 0);
-    assert_true(storedCertificatesReopened > 0);
+    ASSERT_TRUE(compactionsWhileDown > 0);
+    ASSERT_TRUE(loads > 0);
+    ASSERT_TRUE(storedCertificatesReopened > 0);
   }
-}
-
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_kv_frozen_snapshot_source_matches_encoding),
-        cmocka_unit_test(test_kv_snapshot_precomputes_size_without_changing_encoding),
-        cmocka_unit_test(test_example_kv_streaming_install_validates_before_atomic_publish),
-        cmocka_unit_test(test_snapshot_capture_preflights_application_size_bound),
-        cmocka_unit_test(test_snapshot_capture_respects_raft_image_limit),
-        cmocka_unit_test(test_snapshot_capture_reserves_declared_bound_before_materializing),
-        cmocka_unit_test(test_unbounded_legacy_snapshot_precharges_before_callback),
-        cmocka_unit_test(test_snapshot_capture_charges_retained_string_capacity),
-        cmocka_unit_test(test_incremental_snapshot_capture_charges_each_growth_before_writing),
-        cmocka_unit_test(test_snapshot_source_can_report_non_heap_payload_storage),
-        cmocka_unit_test(test_recovered_snapshot_retains_heap_budget_lease),
-        cmocka_unit_test(test_recovered_source_snapshot_is_charged_to_heap_budget),
-        cmocka_unit_test(test_snapshot_materialization_reserves_temporary_heap_bytes),
-        cmocka_unit_test(test_recovered_file_snapshot_budgets_fallback_materialization),
-        cmocka_unit_test(test_shared_compaction_reuses_storage_snapshot_image),
-        cmocka_unit_test(test_zero_index_follower_compaction_waits_for_capability_barrier),
-        cmocka_unit_test(test_restarted_follower_reacquires_compaction_certificate_without_new_term),
-        cmocka_unit_test(test_snapshot_size_negotiation_large_units),
-        cmocka_unit_test(test_snapshot_size_negotiation_keeps_legacy_fallback_and_certifies_voter_limit),
-        cmocka_unit_test(test_follower_keeps_manifest_limit_while_route_renegotiates),
-        cmocka_unit_test(test_snapshot_size_capability_respects_receiver_budgets),
-        cmocka_unit_test(test_snapshot_encoder_accepts_image_above_legacy_limit),
-        cmocka_unit_test(test_stale_peer_capability_cannot_authorize_snapshot_or_barrier),
-        cmocka_unit_test(test_single_voter_compacts_snapshot_above_legacy_limit),
-        cmocka_unit_test(test_large_mode_leader_compacts_above_streamed_maximum),
-        cmocka_unit_test(test_large_mode_follower_accepts_large_configuration_barrier),
-        cmocka_unit_test(test_learner_without_voter_size_certificate_keeps_legacy_compaction_limit),
-        cmocka_unit_test(test_snapshot_history_encoding_is_negotiated_per_peer),
-        cmocka_unit_test(test_large_mode_follower_accepts_manifest_above_streamed_maximum),
-        cmocka_unit_test(test_idle_snapshot_transfer_discards_partial_image_and_restarts),
-        cmocka_unit_test(test_snapshot_install_budget_is_shared_and_reclaimed_after_idle_expiry),
-        cmocka_unit_test(test_snapshot_install_budget_releases_after_application_validation_failure),
-        cmocka_unit_test(test_snapshot_install_budget_releases_after_conflicting_duplicate),
-        cmocka_unit_test(test_snapshot_chunk_after_its_boundary_is_committed),
-        cmocka_unit_test(test_covered_snapshot_metadata_uses_shared_install_budget),
-        cmocka_unit_test(test_snapshot_install_accepts_every_small_fixed_chunk_size),
-        cmocka_unit_test(test_snapshot_manifest_ranges_install_with_separate_payload_staging),
-        cmocka_unit_test(test_snapshot_ranges_install_from_leader_outside_follower_configuration),
-        cmocka_unit_test(test_snapshot_manifest_ranges_reject_gaps_conflicts_and_corruption),
-        cmocka_unit_test(test_negotiated_snapshot_manifest_transfer_uses_distinct_wire_phases),
-        cmocka_unit_test(test_snapshot_manifest_ranges_use_budgeted_heap_payload_without_file_staging),
-        cmocka_unit_test(test_snapshot_manifest_without_streaming_installer_reserves_copy_headroom),
-        cmocka_unit_test(test_large_versioned_snapshot_installs_over_manifest_ranges),
-        cmocka_unit_test(test_compaction_lagging_follower_installs_snapshot_then_tail),
-        cmocka_unit_test(test_outgoing_snapshot_chunk_holds_heap_budget_lease),
-        cmocka_unit_test(test_simultaneous_startup_candidates_use_distinct_election_deadlines),
-        cmocka_unit_test(test_windowed_snapshot_transfer_survives_loss_duplication_and_reordering),
-        cmocka_unit_test(test_partial_transfer_restart_and_delayed_ack_are_safe),
-        cmocka_unit_test(test_snapshot_partial_ack_cannot_skip_unsent_bytes),
-        cmocka_unit_test(test_snapshot_sender_accepts_negotiated_retained_prefix_after_cursor_reset),
-        cmocka_unit_test(test_snapshot_timeout_retries_do_not_starve_delayed_acks),
-        cmocka_unit_test(test_snapshot_read_traffic_does_not_starve_delayed_acks),
-        cmocka_unit_test(test_compaction_during_each_chunk_cannot_restart_snapshot_catchup),
-        cmocka_unit_test(test_read_probe_requires_a_current_snapshot_capability),
-        cmocka_unit_test(test_stalled_snapshot_transfer_expires_and_releases_pinned_generation),
-        cmocka_unit_test(test_rejected_snapshot_reprobes_peer_capabilities_before_retry),
-        cmocka_unit_test(test_peer_below_snapshot_size_keeps_heartbeats_until_limit_rises),
-        cmocka_unit_test(test_certificate_lets_new_leader_compact_while_a_voter_is_down),
-        cmocka_unit_test(test_certificate_before_first_compaction_covers_a_voter_that_is_down),
-        cmocka_unit_test(test_certificate_lets_new_leader_append_idempotent_entries_while_a_voter_is_down),
-        cmocka_unit_test(test_compaction_certificate_idempotent_bits),
-        cmocka_unit_test(test_compaction_certificate_carries_large_voter_limits),
-        cmocka_unit_test(test_voter_shrunk_offline_is_probed_not_sent_a_snapshot),
-        cmocka_unit_test(test_fresh_reply_overrides_compaction_certificate),
-        cmocka_unit_test(test_compaction_certificate_does_not_cover_a_later_configuration),
-        cmocka_unit_test(test_compaction_certificate_is_carried_forward),
-        cmocka_unit_test(test_compaction_certificate_survives_leader_crash_before_copy_commits),
-        cmocka_unit_test(test_compaction_certificate_codec),
-        cmocka_unit_test(test_compaction_certificate_for_another_configuration_or_malformed_is_not_used),
-        cmocka_unit_test(test_compaction_certificate_survives_durable_restart),
-        cmocka_unit_test(test_certificate_survives_restart_after_compacting_past_it),
-        cmocka_unit_test(test_snapshot_install_then_restart_before_copy_falls_back_to_old_rules),
-        cmocka_unit_test(test_stored_compaction_certificate_codec_and_corruption),
-        cmocka_unit_test(test_follower_compaction_keeps_an_unscanned_certificate),
-        cmocka_unit_test(test_application_never_sees_a_compaction_certificate),
-        cmocka_unit_test(test_compaction_certificate_expires_after_its_term_age),
-        cmocka_unit_test(test_generated_voter_outages_across_elections_with_certificates),
-        cmocka_unit_test(test_leader_change_mid_snapshot_rejects_old_chunks),
-        cmocka_unit_test(test_partial_and_installed_snapshot_acks_do_not_confirm_strong_reads),
-        cmocka_unit_test(test_compacted_follower_hint_requires_boundary_probe_before_match),
-        cmocka_unit_test(test_corrupt_snapshot_and_invalid_headers_cannot_mutate_application),
-        cmocka_unit_test(test_newer_snapshot_cannot_regress_committed_term),
-        cmocka_unit_test(test_older_snapshot_cannot_exceed_compacted_boundary_term),
-        cmocka_unit_test(test_snapshot_is_rechecked_when_commit_advances_mid_transfer),
-        cmocka_unit_test(test_partial_snapshot_rechecks_membership_after_joint_append),
-        cmocka_unit_test(test_memory_snapshot_storage_rejects_term_regression),
-        cmocka_unit_test(test_memory_snapshot_cannot_replace_committed_index_with_conflicting_term),
-        cmocka_unit_test(test_joint_snapshot_is_rejected_without_matching_history_even_if_boundary_is_covered),
-        cmocka_unit_test(test_higher_term_snapshot_defers_term_change_until_split_metadata_is_validated),
-        cmocka_unit_test(test_invalid_split_higher_term_snapshot_preserves_candidate_state),
-        cmocka_unit_test(test_valid_split_higher_term_covered_snapshot_accepts_leader_without_reload),
-        cmocka_unit_test(test_snapshot_install_requires_nonzero_sequence),
-        cmocka_unit_test(test_truncated_snapshot_header_is_rejected_for_covered_and_new_boundaries),
-        cmocka_unit_test(test_unmatched_joint_snapshot_does_not_accept_leader_contact),
-        cmocka_unit_test(test_stable_snapshot_completes_known_joint_membership),
-        cmocka_unit_test(test_stale_stable_snapshot_recovers_multi_transition_stable_membership),
-        cmocka_unit_test(test_stale_stable_snapshot_recovers_multi_transition_joint_membership),
-        cmocka_unit_test(test_unproven_stable_configuration_snapshot_is_rejected_for_fixed_membership),
-        cmocka_unit_test(test_idle_partial_snapshot_expires_on_learner_despite_heartbeats),
-        cmocka_unit_test(test_remote_snapshot_retains_suffix_without_applying_it_before_commit),
-        cmocka_unit_test(test_snapshot_boundary_index_exhaustion_does_not_append_wrapped_noop),
-        cmocka_unit_test(test_memory_storage_rejects_index_exhaustion),
-        cmocka_unit_test(test_memory_snapshot_boundary_retains_matching_suffix_and_replaces_conflict),
-#ifdef __linux__
-        cmocka_unit_test(test_snapshot_staging_namespace_validation),
-        cmocka_unit_test(test_snapshot_staging_namespace_rejects_concurrent_same_node_reuse),
-        cmocka_unit_test(test_file_staged_snapshot_install_accepts_every_small_fixed_chunk_size),
-        cmocka_unit_test(test_snapshot_staging_namespaces_isolate_groups_sharing_directory),
-        cmocka_unit_test(test_manifest_snapshot_transfer_resumes_after_receiver_restart),
-        cmocka_unit_test(test_manifest_snapshot_restart_rejects_cursor_bound_to_another_leader),
-        cmocka_unit_test(test_trusted_local_snapshot_image_skips_compaction_validation),
-        cmocka_unit_test(test_snapshot_staging_directory_problem_is_reported),
-        cmocka_unit_test(test_follower_adopts_received_snapshot_payload),
-        cmocka_unit_test(test_durable_manifest_stage_is_accounted_and_expires_after_receiver_restart),
-        cmocka_unit_test(test_manifest_snapshot_cursor_crash_boundaries_never_ack_unsynced_progress),
-        cmocka_unit_test(test_snapshot_waits_for_pending_transport_capabilities),
-        cmocka_unit_test(test_manifest_snapshot_receive_syncs_once_per_batch),
-        cmocka_unit_test(test_manifest_snapshot_io_failures_do_not_ack_unpublished_cursor),
-        cmocka_unit_test(test_incremental_snapshot_capture_uses_disk_staging_quota),
-        cmocka_unit_test(test_disk_staged_capture_becomes_durable_snapshot_across_restart),
-        cmocka_unit_test(test_durable_application_snapshot_generation_is_published_before_raft_and_restored),
-        cmocka_unit_test(test_versioned_disk_application_snapshot_generation_roundtrips),
-        cmocka_unit_test(test_remote_snapshot_install_publishes_and_activates_local_generation),
-        cmocka_unit_test(test_durable_application_generation_replaces_snapshot_sidecar_payload),
-        cmocka_unit_test(test_versioned_disk_application_generation_replaces_snapshot_payload),
-        cmocka_unit_test(test_legacy_migration_keeps_application_snapshot_generation),
-        cmocka_unit_test(test_legacy_migration_keeps_empty_application_snapshot_generation),
-        cmocka_unit_test(test_split_application_snapshot_generation_crash_boundaries),
-        cmocka_unit_test(test_remote_application_snapshot_generation_crash_boundaries),
-        cmocka_unit_test(test_range_snapshot_source_uses_disk_staging_quota),
-        cmocka_unit_test(test_unmetered_range_source_is_retained_without_staging),
-        cmocka_unit_test(test_retainable_source_under_budget_skips_staging),
-        cmocka_unit_test(test_legacy_bounded_snapshot_uses_disk_staging_quota),
-        cmocka_unit_test(test_legacy_unbounded_snapshot_uses_disk_staging_quota),
-        cmocka_unit_test(test_file_staging_failure_releases_snapshot_reservation),
-        cmocka_unit_test(test_file_staged_streaming_install_retains_source_quota),
-        cmocka_unit_test(test_file_staging_and_decode_use_separate_shared_budgets),
-        cmocka_unit_test(test_durable_snapshot_storage_rejects_term_regression),
-        cmocka_unit_test(test_durable_snapshot_cannot_replace_committed_index_with_conflicting_term),
-        cmocka_unit_test(test_durable_storage_rejects_index_exhaustion),
-        cmocka_unit_test(test_durable_term_lookup_avoids_payload_copies_across_compaction),
-        cmocka_unit_test(test_durable_compacted_boundary_survives_restart),
-        cmocka_unit_test(test_large_snapshot_mode_requires_file_backed_setup),
-        cmocka_unit_test(test_generation_compaction_hashes_the_image_once),
-        cmocka_unit_test(test_snapshot_and_suffix_are_atomic_at_every_publication_stage),
-        cmocka_unit_test(test_remote_snapshot_install_crash_before_application_load_recovers_on_restart),
-        cmocka_unit_test(test_remote_snapshot_install_crash_during_staged_activation_recovers_on_restart),
-        cmocka_unit_test(test_durable_stale_snapshot_membership_recovery_survives_restart),
-        cmocka_unit_test(test_durable_membership_snapshot_install_is_atomic_across_restart),
-        cmocka_unit_test(test_compaction_reclaims_durable_prefix_bytes),
-        cmocka_unit_test(test_durable_v8_semantic_corruption_rejects_without_rewriting),
-#endif
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

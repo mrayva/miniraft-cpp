@@ -1,12 +1,8 @@
 #include <miniraft/net/server.h>
 #include <algorithm>
 #include <unordered_map>
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <cstring>
+#include <gtest/gtest.h>
 
 namespace {
 struct TMinimalRsm : IRsm {
@@ -51,7 +47,7 @@ struct TStream {
 };
 TMessageHolder<TMessage> Read(TStream& stream) {
     auto task = TMessageReader(stream).Read();
-    assert_true(task.done());
+    EXPECT_TRUE(task.done());
     return task.await_resume();
 }
 bool Rejected(TStream& stream) {
@@ -59,7 +55,7 @@ bool Rejected(TStream& stream) {
     return false;
 }
 
-void test_fragmented_header_and_body_are_read_exactly(void**) {
+TEST(NetworkFrames, fragmented_header_and_body_are_read_exactly) {
     TStream stream;
     stream.Chunk = 1;
     auto original = NewHoldedMessage(TRequestVoteRequest{.LastLogIndex = 7, .LastLogTerm = 2, .CandidateId = 1});
@@ -67,80 +63,80 @@ void test_fragmented_header_and_body_are_read_exactly(void**) {
     bool complete = false;
     try {
         auto received = Read(stream).Cast<TRequestVoteRequest>();
-        assert_int_equal(received->LastLogIndex, 7);
-        assert_int_equal(received->LastLogTerm, 2);
-        assert_int_equal(stream.Position, original->Len);
+        ASSERT_EQ(received->LastLogIndex, 7);
+        ASSERT_EQ(received->LastLogTerm, 2);
+        ASSERT_EQ(stream.Position, original->Len);
         complete = true;
     } catch (const std::runtime_error&) {}
-    assert_true(complete);
+    ASSERT_TRUE(complete);
 }
-void test_short_fixed_frame_is_rejected(void**) {
+TEST(NetworkFrames, short_fixed_frame_is_rejected) {
     TStream stream;
     stream.Add(uint32_t(EMessageType::REQUEST_VOTE_REQUEST), sizeof(TMessage));
-    assert_true(Rejected(stream));
+    ASSERT_TRUE(Rejected(stream));
 }
-void test_unknown_types_and_short_snapshot_headers_are_rejected(void**) {
+TEST(NetworkFrames, unknown_types_and_short_snapshot_headers_are_rejected) {
     for (auto type : {0u, 6u, 7u, 10u, UINT32_MAX}) {
         TStream stream;
         stream.Add(type, sizeof(TMessage));
-        assert_true(Rejected(stream));
+        ASSERT_TRUE(Rejected(stream));
     }
 }
-void test_append_entries_rejects_non_log_child(void**) {
+TEST(NetworkFrames, append_entries_rejects_non_log_child) {
     TStream stream;
     stream.Add(NewHoldedMessage(TAppendEntriesRequest{.Nentries = 1}));
     stream.Add(NewHoldedMessage<TCommandRequest>());
-    assert_true(Rejected(stream));
+    ASSERT_TRUE(Rejected(stream));
 }
-void test_append_entries_rejects_nested_append(void**) {
+TEST(NetworkFrames, append_entries_rejects_nested_append) {
     TStream stream;
     stream.Add(NewHoldedMessage(TAppendEntriesRequest{.Nentries = 1}));
     stream.Add(NewHoldedMessage<TAppendEntriesRequest>());
-    assert_true(Rejected(stream));
+    ASSERT_TRUE(Rejected(stream));
 }
-void test_oversized_frame_is_rejected_before_body_read(void**) {
+TEST(NetworkFrames, oversized_frame_is_rejected_before_body_read) {
     TStream stream;
     stream.Add(uint32_t(EMessageType::COMMAND_REQUEST), 16 * 1024 * 1024 + 1);
-    assert_true(Rejected(stream));
-    assert_true(stream.MaxRequested <= sizeof(TMessage));
+    ASSERT_TRUE(Rejected(stream));
+    ASSERT_TRUE(stream.MaxRequested <= sizeof(TMessage));
 }
-void test_all_truncated_headers_are_rejected(void**) {
+TEST(NetworkFrames, all_truncated_headers_are_rejected) {
     for (size_t size = 0; size < sizeof(TMessage); ++size) {
         TStream stream;
         stream.Add(uint32_t(EMessageType::COMMAND_REQUEST), sizeof(TCommandRequest));
         stream.Bytes.resize(size);
         stream.Chunk = 1;
-        assert_true(Rejected(stream));
+        ASSERT_TRUE(Rejected(stream));
     }
 }
-void test_invalid_lengths_are_rejected_before_body_read(void**) {
+TEST(NetworkFrames, invalid_lengths_are_rejected_before_body_read) {
     for (auto length : {0u, 1u, 7u, 8u, 15u, UINT32_MAX}) {
         TStream stream;
         stream.Add(uint32_t(EMessageType::COMMAND_REQUEST), length);
-        assert_true(Rejected(stream));
-        assert_int_equal(stream.Reads, 1);
+        ASSERT_TRUE(Rejected(stream));
+        ASSERT_EQ(stream.Reads, 1);
     }
     TStream stream;
     stream.Add(uint32_t(EMessageType::REQUEST_VOTE_REQUEST), sizeof(TRequestVoteRequest) + 1);
-    assert_true(Rejected(stream));
-    assert_int_equal(stream.Reads, 1);
+    ASSERT_TRUE(Rejected(stream));
+    ASSERT_EQ(stream.Reads, 1);
 }
-void test_all_truncated_bodies_are_rejected(void**) {
+TEST(NetworkFrames, all_truncated_bodies_are_rejected) {
     auto message = NewHoldedMessage<TRequestVoteRequest>();
     for (size_t size = sizeof(TMessage); size < message->Len; ++size) {
         TStream stream;
         stream.Add(message);
         stream.Bytes.resize(size);
         stream.Chunk = 3;
-        assert_true(Rejected(stream));
+        ASSERT_TRUE(Rejected(stream));
     }
 }
-void test_count_and_minimum_batch_budget_are_checked_before_children(void**) {
+TEST(NetworkFrames, count_and_minimum_batch_budget_are_checked_before_children) {
     for (auto count : {4097u, UINT32_MAX}) {
         TStream stream;
         stream.Add(NewHoldedMessage(TAppendEntriesRequest{.Nentries = count}));
-        assert_true(Rejected(stream));
-        assert_int_equal(stream.Reads, 2);
+        ASSERT_TRUE(Rejected(stream));
+        ASSERT_EQ(stream.Reads, 2);
     }
     TStream stream;
     stream.Add(NewHoldedMessage(TAppendEntriesRequest{.Nentries = 1}));
@@ -149,10 +145,10 @@ void test_count_and_minimum_batch_budget_are_checked_before_children(void**) {
     auto task = TMessageReader(stream, limits).Read();
     bool rejected = false;
     try { task.await_resume(); } catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
-    assert_int_equal(stream.Reads, 2);
+    ASSERT_TRUE(rejected);
+    ASSERT_EQ(stream.Reads, 2);
 }
-void test_aggregate_budget_is_shared_between_entries(void**) {
+TEST(NetworkFrames, aggregate_budget_is_shared_between_entries) {
     for (bool enough : {false, true}) {
         TStream stream;
         stream.Add(NewHoldedMessage(TAppendEntriesRequest{.Nentries = 2}));
@@ -164,14 +160,14 @@ void test_aggregate_budget_is_shared_between_entries(void**) {
         bool rejected = false;
         try {
             auto message = task.await_resume();
-            assert_int_equal(message.PayloadSize, 2);
+            ASSERT_EQ(message.PayloadSize, 2);
         } catch (const TMessageError&) { rejected = true; }
-        assert_int_equal(rejected, !enough);
-        if (!enough) assert_int_equal(stream.Position,
+        ASSERT_EQ(rejected, !enough);
+        if (!enough) ASSERT_EQ(stream.Position,
             sizeof(TAppendEntriesRequest) + sizeof(TLogEntry) + 1 + sizeof(TMessage));
     }
 }
-void test_inbound_frame_budget_is_held_until_all_message_copies_are_released(void**) {
+TEST(NetworkFrames, inbound_frame_budget_is_held_until_all_message_copies_are_released) {
     auto original = NewHoldedMessage(TRequestVoteRequest{
         .LastLogIndex = 7, .LastLogTerm = 2, .CandidateId = 1});
     auto budget = std::make_shared<TInboundMessageBudget>(
@@ -190,16 +186,16 @@ void test_inbound_frame_budget_is_held_until_all_message_copies_are_released(voi
     bool rejected = false;
     try { (void)blockedTask.await_resume(); }
     catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 
     retainedCopy = {};
     TStream recovered;
     recovered.Add(original);
     auto recoveredTask = TMessageReader(recovered, {}, budget).Read();
     auto recoveredMessage = recoveredTask.await_resume();
-    assert_int_equal(recoveredMessage.Cast<TRequestVoteRequest>()->CandidateId, 1);
+    ASSERT_EQ(recoveredMessage.Cast<TRequestVoteRequest>()->CandidateId, 1);
 }
-void test_inbound_budget_is_aggregated_across_servers(void**) {
+TEST(NetworkFrames, inbound_budget_is_aggregated_across_servers) {
     auto processBudget = std::make_shared<TInboundMessageBudget>(
         TInboundMessageBudgetLimits{1024, SIZE_MAX, std::chrono::milliseconds::zero()});
     const TInboundMessageBudgetLimits localLimits{
@@ -210,21 +206,21 @@ void test_inbound_budget_is_aggregated_across_servers(void**) {
     // Connection admission remains local to each server.
     auto firstConnection = firstServerBudget->TryReserveConnection();
     auto secondConnection = secondServerBudget->TryReserveConnection();
-    assert_true(bool(firstConnection));
-    assert_true(bool(secondConnection));
+    ASSERT_TRUE(bool(firstConnection));
+    ASSERT_TRUE(bool(secondConnection));
     firstConnection.reset();
     secondConnection.reset();
 
     auto retainedFrame = firstServerBudget->TryReserve(700);
-    assert_true(bool(retainedFrame));
+    ASSERT_TRUE(bool(retainedFrame));
     firstServerBudget.reset();
-    assert_false(bool(secondServerBudget->TryReserve(400)));
+    ASSERT_FALSE(bool(secondServerBudget->TryReserve(400)));
 
     retainedFrame.reset();
     auto recoveredFrame = secondServerBudget->TryReserve(400);
-    assert_true(bool(recoveredFrame));
+    ASSERT_TRUE(bool(recoveredFrame));
 }
-void test_process_memory_budget_is_shared_across_transport_and_snapshot(void**) {
+TEST(NetworkFrames, process_memory_budget_is_shared_across_transport_and_snapshot) {
     TProcessMemoryBudgetLimits limits;
     limits.MaxBytes = 1024;
     limits.MaxOutboundQueueBytes = 768;
@@ -243,26 +239,26 @@ void test_process_memory_budget_is_shared_across_transport_and_snapshot(void**) 
     auto snapshots = std::make_shared<TSnapshotInstallBudget>(900, processBudget);
 
     // The other two categories' 128-byte reserves remain available.
-    assert_false(outbound.TryReplace(0, 0, 1, 769));
-    assert_true(outbound.TryReplace(0, 0, 1, 768));
+    ASSERT_FALSE(outbound.TryReplace(0, 0, 1, 769));
+    ASSERT_TRUE(outbound.TryReplace(0, 0, 1, 768));
     auto inboundLease = inbound->TryReserve(128);
-    assert_true(bool(inboundLease));
+    ASSERT_TRUE(bool(inboundLease));
     auto snapshotLease = snapshots->TryReserveLease(128);
-    assert_true(bool(snapshotLease));
-    assert_int_equal(processBudget->UsedTotalBytes(), 1024);
-    assert_int_equal(processBudget->UsedBytes(EProcessMemoryCategory::OutboundQueue), 768);
-    assert_int_equal(processBudget->UsedBytes(EProcessMemoryCategory::InboundNetwork), 128);
-    assert_int_equal(processBudget->UsedBytes(EProcessMemoryCategory::SnapshotHeap), 128);
+    ASSERT_TRUE(bool(snapshotLease));
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 1024);
+    ASSERT_EQ(processBudget->UsedBytes(EProcessMemoryCategory::OutboundQueue), 768);
+    ASSERT_EQ(processBudget->UsedBytes(EProcessMemoryCategory::InboundNetwork), 128);
+    ASSERT_EQ(processBudget->UsedBytes(EProcessMemoryCategory::SnapshotHeap), 128);
 
     // A rejected replacement leaves all three accounting domains unchanged.
-    assert_false(outbound.TryReplace(1, 768, 1, 769));
-    assert_int_equal(processBudget->UsedTotalBytes(), 1024);
+    ASSERT_FALSE(outbound.TryReplace(1, 768, 1, 769));
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 1024);
     snapshotLease.reset();
     inboundLease.reset();
     outbound.Release(1, 768);
-    assert_int_equal(processBudget->UsedTotalBytes(), 0);
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 0);
 }
-void test_server_rejects_process_root_different_from_raft_before_initializing(void**) {
+TEST(NetworkFrames, server_rejects_process_root_different_from_raft_before_initializing) {
     auto raftRoot = std::make_shared<TProcessMemoryBudget>();
     TRaft::TLogLimits limits;
     limits.ProcessMemoryBudget = raftRoot;
@@ -278,10 +274,10 @@ void test_server_rejects_process_root_different_from_raft_before_initializing(vo
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
-    assert_true(rejected);
-    assert_false(raft->CheckCompactionMembershipReadiness().LocalApplicationSnapshotInstallSupported);
+    ASSERT_TRUE(rejected);
+    ASSERT_FALSE(raft->CheckCompactionMembershipReadiness().LocalApplicationSnapshotInstallSupported);
 }
-void test_snapshot_resize_local_rejection_does_not_leak_process_charge(void**) {
+TEST(NetworkFrames, snapshot_resize_local_rejection_does_not_leak_process_charge) {
     TProcessMemoryBudgetLimits limits;
     limits.MaxBytes = 4096;
     limits.MaxOutboundQueueBytes = 2048;
@@ -293,17 +289,17 @@ void test_snapshot_resize_local_rejection_does_not_leak_process_charge(void**) {
     auto processBudget = std::make_shared<TProcessMemoryBudget>(limits);
     auto snapshots = std::make_shared<TSnapshotInstallBudget>(128, processBudget);
     auto lease = snapshots->TryReserveLease(64);
-    assert_true(bool(lease));
+    ASSERT_TRUE(bool(lease));
 
-    assert_false(snapshots->TryResize(lease, 129));
-    assert_int_equal(snapshots->UsedBytes(), 64);
-    assert_int_equal(processBudget->UsedBytes(EProcessMemoryCategory::SnapshotHeap), 64);
-    assert_int_equal(processBudget->UsedTotalBytes(), 64);
+    ASSERT_FALSE(snapshots->TryResize(lease, 129));
+    ASSERT_EQ(snapshots->UsedBytes(), 64);
+    ASSERT_EQ(processBudget->UsedBytes(EProcessMemoryCategory::SnapshotHeap), 64);
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 64);
 
     lease.reset();
-    assert_int_equal(processBudget->UsedTotalBytes(), 0);
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 0);
 }
-void test_snapshot_budget_binding_imports_existing_usage_atomically(void**) {
+TEST(NetworkFrames, snapshot_budget_binding_imports_existing_usage_atomically) {
     TProcessMemoryBudgetLimits limits;
     limits.MaxBytes = 1024;
     limits.MaxOutboundQueueBytes = 768;
@@ -316,27 +312,27 @@ void test_snapshot_budget_binding_imports_existing_usage_atomically(void**) {
 
     auto snapshots = std::make_shared<TSnapshotInstallBudget>(900);
     auto existing = snapshots->TryReserveLease(128);
-    assert_true(bool(existing));
-    assert_true(snapshots->BindProcessMemoryBudget(processBudget));
-    assert_true(snapshots->ProcessMemoryBudget() == processBudget);
-    assert_int_equal(processBudget->UsedBytes(EProcessMemoryCategory::SnapshotHeap), 128);
-    assert_false(snapshots->BindProcessMemoryBudget(
+    ASSERT_TRUE(bool(existing));
+    ASSERT_TRUE(snapshots->BindProcessMemoryBudget(processBudget));
+    ASSERT_TRUE(snapshots->ProcessMemoryBudget() == processBudget);
+    ASSERT_EQ(processBudget->UsedBytes(EProcessMemoryCategory::SnapshotHeap), 128);
+    ASSERT_FALSE(snapshots->BindProcessMemoryBudget(
         std::make_shared<TProcessMemoryBudget>(limits)));
 
     existing.reset();
-    assert_int_equal(snapshots->UsedBytes(), 0);
-    assert_int_equal(processBudget->UsedTotalBytes(), 0);
+    ASSERT_EQ(snapshots->UsedBytes(), 0);
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 0);
 
     auto tooLarge = std::make_shared<TSnapshotInstallBudget>(900);
     auto oversizedLease = tooLarge->TryReserveLease(769);
-    assert_true(bool(oversizedLease));
-    assert_false(tooLarge->BindProcessMemoryBudget(processBudget));
-    assert_false(bool(tooLarge->ProcessMemoryBudget()));
-    assert_int_equal(tooLarge->UsedBytes(), 769);
-    assert_int_equal(processBudget->UsedTotalBytes(), 0);
+    ASSERT_TRUE(bool(oversizedLease));
+    ASSERT_FALSE(tooLarge->BindProcessMemoryBudget(processBudget));
+    ASSERT_FALSE(bool(tooLarge->ProcessMemoryBudget()));
+    ASSERT_EQ(tooLarge->UsedBytes(), 769);
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 0);
     oversizedLease.reset();
 }
-void test_legacy_transport_roots_import_usage_when_bound_to_process_budget(void**) {
+TEST(NetworkFrames, legacy_transport_roots_import_usage_when_bound_to_process_budget) {
     TProcessMemoryBudgetLimits limits;
     limits.MaxBytes = 1024;
     limits.MaxOutboundQueueBytes = 768;
@@ -349,45 +345,45 @@ void test_legacy_transport_roots_import_usage_when_bound_to_process_budget(void*
     auto processBudget = std::make_shared<TProcessMemoryBudget>(limits);
 
     auto outboundRoot = std::make_shared<TOutboundQueueBudget>(TOutboundQueueLimits{8, 900});
-    assert_true(outboundRoot->TryReplace(0, 0, 2, 100));
-    assert_true(outboundRoot->BindProcessMemoryBudget(processBudget));
-    assert_int_equal(processBudget->UsedBytes(EProcessMemoryCategory::OutboundQueue), 100);
+    ASSERT_TRUE(outboundRoot->TryReplace(0, 0, 2, 100));
+    ASSERT_TRUE(outboundRoot->BindProcessMemoryBudget(processBudget));
+    ASSERT_EQ(processBudget->UsedBytes(EProcessMemoryCategory::OutboundQueue), 100);
     outboundRoot->Release(2, 100);
-    assert_int_equal(processBudget->UsedTotalBytes(), 0);
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 0);
 
     auto inboundRoot = std::make_shared<TInboundMessageBudget>(
         TInboundMessageBudgetLimits{900, SIZE_MAX, std::chrono::milliseconds::zero()});
     auto existingFrame = inboundRoot->TryReserve(128);
-    assert_true(bool(existingFrame));
-    assert_true(inboundRoot->BindProcessMemoryBudget(processBudget));
-    assert_int_equal(processBudget->UsedBytes(EProcessMemoryCategory::InboundNetwork), 128);
+    ASSERT_TRUE(bool(existingFrame));
+    ASSERT_TRUE(inboundRoot->BindProcessMemoryBudget(processBudget));
+    ASSERT_EQ(processBudget->UsedBytes(EProcessMemoryCategory::InboundNetwork), 128);
     existingFrame.reset();
-    assert_int_equal(processBudget->UsedTotalBytes(), 0);
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 0);
 
     auto oversizedRoot = std::make_shared<TOutboundQueueBudget>(TOutboundQueueLimits{8, 900});
-    assert_true(oversizedRoot->TryReplace(0, 0, 1, 769));
-    assert_false(oversizedRoot->BindProcessMemoryBudget(processBudget));
-    assert_false(bool(oversizedRoot->ProcessMemoryBudget()));
-    assert_int_equal(processBudget->UsedTotalBytes(), 0);
+    ASSERT_TRUE(oversizedRoot->TryReplace(0, 0, 1, 769));
+    ASSERT_FALSE(oversizedRoot->BindProcessMemoryBudget(processBudget));
+    ASSERT_FALSE(bool(oversizedRoot->ProcessMemoryBudget()));
+    ASSERT_EQ(processBudget->UsedTotalBytes(), 0);
 }
-void test_inbound_connection_budget_releases_admission_on_disconnect(void**) {
+TEST(NetworkFrames, inbound_connection_budget_releases_admission_on_disconnect) {
     auto budget = std::make_shared<TInboundMessageBudget>(
         TInboundMessageBudgetLimits{.MaxBytes = 1024, .MaxConnections = 1});
     auto active = budget->TryReserveConnection();
-    assert_true(bool(active));
-    assert_false(bool(budget->TryReserveConnection()));
+    ASSERT_TRUE(bool(active));
+    ASSERT_FALSE(bool(budget->TryReserveConnection()));
 
     active.reset();
     auto replacement = budget->TryReserveConnection();
-    assert_true(bool(replacement));
+    ASSERT_TRUE(bool(replacement));
 
     auto frame = budget->TryReserve(1024);
-    assert_true(bool(frame));
-    assert_false(bool(budget->TryReserve(1)));
+    ASSERT_TRUE(bool(frame));
+    ASSERT_FALSE(bool(budget->TryReserve(1)));
     replacement.reset();
-    assert_true(bool(budget->TryReserveConnection()));
+    ASSERT_TRUE(bool(budget->TryReserveConnection()));
 }
-void test_idle_inbound_connection_expiry_uses_activity_deadline(void**) {
+TEST(NetworkFrames, idle_inbound_connection_expiry_uses_activity_deadline) {
     const auto start = ITimeSource::Time{};
     std::unordered_map<uint32_t, ITimeSource::Time> activity{
         {1, start}, {2, start}, {3, start + std::chrono::seconds(2)}};
@@ -398,12 +394,12 @@ void test_idle_inbound_connection_expiry_uses_activity_deadline(void**) {
             return id != 2;
         });
     std::sort(closed.begin(), closed.end());
-    assert_true(closed == std::vector<uint32_t>({1, 2}));
-    assert_int_equal(activity.size(), 2);
-    assert_true(activity.contains(2));
-    assert_true(activity.contains(3));
+    ASSERT_TRUE(closed == std::vector<uint32_t>({1, 2}));
+    ASSERT_EQ(activity.size(), 2);
+    ASSERT_TRUE(activity.contains(2));
+    ASSERT_TRUE(activity.contains(3));
 }
-void test_eviction_picks_the_longest_idle_eligible_connection(void**) {
+TEST(NetworkFrames, eviction_picks_the_longest_idle_eligible_connection) {
     using namespace std::chrono_literals;
     const auto start = ITimeSource::Time{} + 100s;
     std::unordered_map<uint32_t, ITimeSource::Time> activity{
@@ -412,34 +408,34 @@ void test_eviction_picks_the_longest_idle_eligible_connection(void**) {
         auto it = NNet::TDetail::LeastRecentlyActive(activity, start, 1s, eligible);
         return it == activity.end() ? 0u : it->first;
     };
-    assert_int_equal(pick([](uint32_t) { return true; }), 2);
+    ASSERT_EQ(pick([](uint32_t) { return true; }), 2);
     // An authenticated peer (here 2) is skipped; the next oldest goes.
-    assert_int_equal(pick([](uint32_t id) { return id != 2; }), 3);
+    ASSERT_EQ(pick([](uint32_t id) { return id != 2; }), 3);
     // Active within the minimum idle time, or ahead of the clock: never chosen.
-    assert_int_equal(pick([](uint32_t id) { return id >= 4; }), 0);
-    assert_int_equal(NNet::TDetail::LeastRecentlyActive(activity, start, 10s,
+    ASSERT_EQ(pick([](uint32_t id) { return id >= 4; }), 0);
+    ASSERT_EQ(NNet::TDetail::LeastRecentlyActive(activity, start, 10s,
         [](uint32_t) { return true; }) == activity.end(), 1);
 }
-void test_connection_headroom_admits_one_replacement_per_eviction(void**) {
+TEST(NetworkFrames, connection_headroom_admits_one_replacement_per_eviction) {
     auto budget = std::make_shared<TInboundMessageBudget>(
         TInboundMessageBudgetLimits{.MaxBytes = 1024, .MaxConnections = 2});
     auto a = budget->TryReserveConnection(), b = budget->TryReserveConnection();
-    assert_true(a && b);
-    assert_false(bool(budget->TryReserveConnection()));
+    ASSERT_TRUE(a && b);
+    ASSERT_FALSE(bool(budget->TryReserveConnection()));
     // One connection is being evicted: one newcomer may take its place now.
     auto replacement = budget->TryReserveConnection(1);
-    assert_true(bool(replacement));
-    assert_false(bool(budget->TryReserveConnection(1)));
+    ASSERT_TRUE(bool(replacement));
+    ASSERT_FALSE(bool(budget->TryReserveConnection(1)));
     // Once the evicted one unwinds, the table is back at its limit.
     a.reset();
-    assert_false(bool(budget->TryReserveConnection()));
+    ASSERT_FALSE(bool(budget->TryReserveConnection()));
     bool rejected = false;
     try {
         TInboundMessageBudget invalid(TInboundMessageBudgetLimits{.EvictionMinimumIdle = std::chrono::milliseconds(-1)});
     } catch (const std::invalid_argument&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
-void test_inbound_frame_budget_covers_append_entries_payload_arrays(void**) {
+TEST(NetworkFrames, inbound_frame_budget_covers_append_entries_payload_arrays) {
     auto append = NewHoldedMessage(TAppendEntriesRequest{.Nentries = 1});
     const auto payloadArrayBytes = sizeof(TMessageHolder<TMessage>);
     auto budget = std::make_shared<TInboundMessageBudget>(TInboundMessageBudgetLimits{
@@ -452,14 +448,14 @@ void test_inbound_frame_budget_covers_append_entries_payload_arrays(void**) {
     bool rejected = false;
     try { (void)task.await_resume(); }
     catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected);
-    assert_int_equal(stream.Position, append->Len);
+    ASSERT_TRUE(rejected);
+    ASSERT_EQ(stream.Position, append->Len);
 
     auto small = NewHoldedMessage<TRequestVoteRequest>();
     TStream recovered;
     recovered.Add(small);
     auto recoveredTask = TMessageReader(recovered, {}, budget).Read();
-    assert_true(recoveredTask.await_resume());
+    ASSERT_TRUE(recoveredTask.await_resume());
 }
 // Delivers its bytes, then waits forever: a peer that stops sending mid-frame.
 struct TStalledStream {
@@ -482,7 +478,7 @@ struct TStalledStream {
 bool Fits(const std::shared_ptr<TInboundMessageBudget>& budget, uint64_t bytes, bool untrusted = false) {
     return bool(budget->TryReserve(bytes, untrusted));
 }
-void test_header_only_frames_hold_the_initial_buffer_not_the_claimed_length(void**) {
+TEST(NetworkFrames, header_only_frames_hold_the_initial_buffer_not_the_claimed_length) {
     const uint64_t maxBytes = 4 << 20;
     const uint64_t initial = TMessageReader<TStalledStream>::InitialFrameBytes;
     auto budget = std::make_shared<TInboundMessageBudget>(TInboundMessageBudgetLimits{.MaxBytes = maxBytes});
@@ -494,20 +490,20 @@ void test_header_only_frames_hold_the_initial_buffer_not_the_claimed_length(void
         stream.AddHeader(uint32_t(EMessageType::COMMAND_REQUEST), 1 << 20);
         readers.push_back(std::make_unique<TMessageReader<TStalledStream>>(stream, TMessageLimits{}, budget));
         reads.push_back(readers.back()->Read());
-        assert_false(reads.back().done());
+        ASSERT_FALSE(reads.back().done());
     }
     const auto held = streams.size() * initial;
-    assert_true(Fits(budget, maxBytes - held));
-    assert_false(Fits(budget, maxBytes - held + 1));
+    ASSERT_TRUE(Fits(budget, maxBytes - held));
+    ASSERT_FALSE(Fits(budget, maxBytes - held + 1));
     // A peer's message still gets through.
     TStream peer;
     peer.Add(NewHoldedMessage<TRequestVoteRequest>());
-    assert_true(TMessageReader(peer, {}, budget).Read().await_resume());
+    ASSERT_TRUE(TMessageReader(peer, {}, budget).Read().await_resume());
     // Dropping the stalled reads (a closed connection) releases what they held.
     reads.clear();
-    assert_true(Fits(budget, maxBytes));
+    ASSERT_TRUE(Fits(budget, maxBytes));
 }
-void test_a_large_frame_grows_into_exactly_its_length(void**) {
+TEST(NetworkFrames, a_large_frame_grows_into_exactly_its_length) {
     const uint32_t length = 3 * 1024 * 1024 + 123;
     auto original = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + length - sizeof(TCommandRequest));
     for (uint32_t i = sizeof(TCommandRequest); i < length; ++i)
@@ -519,15 +515,15 @@ void test_a_large_frame_grows_into_exactly_its_length(void**) {
     stream.Add(original);
     {
         auto task = TMessageReader(stream, {}, budget).Read();
-        assert_true(task.done());
+        ASSERT_TRUE(task.done());
         auto received = task.await_resume();
-        assert_int_equal(received->Len, length);
-        assert_memory_equal(received.Mes, original.Mes, length);
-        assert_false(Fits(budget, 1));
+        ASSERT_EQ(received->Len, length);
+        ASSERT_EQ(0, std::memcmp(received.Mes, original.Mes, length));
+        ASSERT_FALSE(Fits(budget, 1));
     }
-    assert_true(Fits(budget, length));
+    ASSERT_TRUE(Fits(budget, length));
 }
-void test_untrusted_frames_are_held_to_their_share(void**) {
+TEST(NetworkFrames, untrusted_frames_are_held_to_their_share) {
     auto budget = std::make_shared<TInboundMessageBudget>(TInboundMessageBudgetLimits{
         .MaxBytes = 4 << 20, .MaxUntrustedBytes = 1 << 20});
     const uint64_t initial = TMessageReader<TStalledStream>::InitialFrameBytes;
@@ -543,22 +539,22 @@ void test_untrusted_frames_are_held_to_their_share(void**) {
         reads.push_back(readers.back()->Read());
     }
     // Asked after the header and before any body byte.
-    assert_true(std::all_of(askedAt.begin(), askedAt.end(), [](size_t at) { return at == sizeof(TMessage); }));
+    ASSERT_TRUE(std::all_of(askedAt.begin(), askedAt.end(), [](size_t at) { return at == sizeof(TMessage); }));
     // The share holds 16 stalled frames; the 17th is refused.
-    for (size_t i = 0; i + 1 < reads.size(); ++i) assert_false(reads[i].done());
+    for (size_t i = 0; i + 1 < reads.size(); ++i) ASSERT_FALSE(reads[i].done());
     bool refused = false;
     try { (void)reads.back().await_resume(); } catch (const TMessageError&) { refused = true; }
-    assert_true(refused);
-    assert_false(Fits(budget, 1, true));
+    ASSERT_TRUE(refused);
+    ASSERT_FALSE(Fits(budget, 1, true));
     // Peers keep the rest.
-    assert_true(Fits(budget, 3 << 20));
+    ASSERT_TRUE(Fits(budget, 3 << 20));
     TStream peer;
     peer.Add(NewHoldedMessage<TRequestVoteRequest>());
-    assert_true(TMessageReader(peer, {}, budget, [] { return false; }).Read().await_resume());
+    ASSERT_TRUE(TMessageReader(peer, {}, budget, [] { return false; }).Read().await_resume());
     reads.clear();
-    assert_true(Fits(budget, 1 << 20, true));
+    ASSERT_TRUE(Fits(budget, 1 << 20, true));
 }
-void test_failed_reader_cannot_resume_at_another_frame(void**) {
+TEST(NetworkFrames, failed_reader_cannot_resume_at_another_frame) {
     TStream stream;
     stream.Add(10, sizeof(TMessage));
     stream.Add(NewHoldedMessage<TCommandRequest>());
@@ -567,11 +563,11 @@ void test_failed_reader_cannot_resume_at_another_frame(void**) {
         auto task = reader.Read();
         bool rejected = false;
         try { task.await_resume(); } catch (const TMessageError&) { rejected = true; }
-        assert_true(rejected);
-        assert_int_equal(stream.Position, sizeof(TMessage));
+        ASSERT_TRUE(rejected);
+        ASSERT_EQ(stream.Position, sizeof(TMessage));
     }
 }
-void test_writer_validates_entire_batch_before_first_byte(void**) {
+TEST(NetworkFrames, writer_validates_entire_batch_before_first_byte) {
     for (int invalid = 0; invalid < 7; ++invalid) {
         auto root = NewHoldedMessage(TAppendEntriesRequest{.Nentries = 1});
         root.InitPayload(1);
@@ -588,11 +584,11 @@ void test_writer_validates_entire_batch_before_first_byte(void**) {
         auto task = TMessageWriter(stream, limits).Write(root);
         bool rejected = false;
         try { task.await_resume(); } catch (const TMessageError&) { rejected = true; }
-        assert_true(rejected);
-        assert_true(stream.Output.empty());
+        ASSERT_TRUE(rejected);
+        ASSERT_TRUE(stream.Output.empty());
     }
 }
-void test_fragmented_roundtrip_keeps_consecutive_frame_boundaries(void**) {
+TEST(NetworkFrames, fragmented_roundtrip_keeps_consecutive_frame_boundaries) {
     auto root = NewHoldedMessage(TAppendEntriesRequest{.Nentries = 2});
     root.InitPayload(2);
     root.Payload[0] = NewHoldedMessage<TLogEntry>();
@@ -606,18 +602,18 @@ void test_fragmented_roundtrip_keeps_consecutive_frame_boundaries(void**) {
     command.await_resume();
     stream.Bytes = stream.Output;
     auto received = Read(stream);
-    assert_int_equal(received.PayloadSize, 2);
+    ASSERT_EQ(received.PayloadSize, 2);
     auto entry = received.Payload[1].Cast<TLogEntry>();
-    assert_memory_equal(entry->Data, "abc", 3);
+    ASSERT_EQ(0, std::memcmp(entry->Data, "abc", 3));
     auto next = Read(stream).Cast<TCommandRequest>();
-    assert_int_equal(next->Len, sizeof(TCommandRequest));
-    assert_int_equal(stream.Position, stream.Bytes.size());
+    ASSERT_EQ(next->Len, sizeof(TCommandRequest));
+    ASSERT_EQ(stream.Position, stream.Bytes.size());
 }
-void test_fragmented_snapshot_request_and_response_roundtrip(void**) {
+TEST(NetworkFrames, fragmented_snapshot_request_and_response_roundtrip) {
     for (uint32_t length : {uint32_t(sizeof(TInstallSnapshotRequest)),
          uint32_t(sizeof(TInstallSnapshotRequest) + TInstallSnapshotRequest::MaxChunkBytes + 1)}) {
         TStream invalid; invalid.Add(uint32_t(EMessageType::INSTALL_SNAPSHOT_REQUEST), length);
-        assert_true(Rejected(invalid)); assert_int_equal(invalid.Position, sizeof(TMessage));
+        ASSERT_TRUE(Rejected(invalid)); ASSERT_EQ(invalid.Position, sizeof(TMessage));
     }
     auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + 1024);
     request->Src = 1; request->Dst = 2; request->Term = 3; request->Seqno = 7;
@@ -630,13 +626,13 @@ void test_fragmented_snapshot_request_and_response_roundtrip(void**) {
     auto send = TMessageWriter(stream).Write(request); send.await_resume();
     auto reply = TMessageWriter(stream).Write(response); reply.await_resume();
     stream.Bytes = stream.Output;
-    auto received = Read(stream); assert_true(received.IsEx());
+    auto received = Read(stream); ASSERT_TRUE(received.IsEx());
     auto snapshot = received.Cast<TInstallSnapshotRequest>();
-    assert_int_equal(snapshot->SnapshotIndex, 100); assert_memory_equal(snapshot->Data, request->Data, 1024);
-    auto ack = Read(stream).Cast<TInstallSnapshotResponse>(); assert_true(ack->Installed);
-    assert_int_equal(ack->NextOffset, 1024); assert_int_equal(stream.Position, stream.Bytes.size());
+    ASSERT_EQ(snapshot->SnapshotIndex, 100); ASSERT_EQ(0, std::memcmp(snapshot->Data, request->Data, 1024));
+    auto ack = Read(stream).Cast<TInstallSnapshotResponse>(); ASSERT_TRUE(ack->Installed);
+    ASSERT_EQ(ack->NextOffset, 1024); ASSERT_EQ(stream.Position, stream.Bytes.size());
 }
-void test_configuration_barrier_rpc_roundtrip(void**) {
+TEST(NetworkFrames, configuration_barrier_rpc_roundtrip) {
     auto request = NewHoldedMessage(
         TMessageEx{.Src = 1, .Dst = 2, .Term = 3, .Seqno = 9},
         TConfigurationBarrierRequest{.LeaderId = 1,
@@ -661,54 +657,18 @@ void test_configuration_barrier_rpc_roundtrip(void**) {
     TMessageWriter(stream).Write(appendResponse).await_resume();
     stream.Bytes = stream.Output;
     auto receivedRequest = Read(stream);
-    assert_true(receivedRequest.IsEx());
+    ASSERT_TRUE(receivedRequest.IsEx());
     auto barrier = receivedRequest.Cast<TConfigurationBarrierRequest>();
-    assert_int_equal(barrier->LeaderId, 1);
-    assert_int_equal(barrier->Padding, TAppendEntriesResponse::SupportsApplicationSnapshotInstall);
-    assert_int_equal(barrier->ConfigurationIndex, 12);
+    ASSERT_EQ(barrier->LeaderId, 1);
+    ASSERT_EQ(barrier->Padding, TAppendEntriesResponse::SupportsApplicationSnapshotInstall);
+    ASSERT_EQ(barrier->ConfigurationIndex, 12);
     auto receivedResponse = Read(stream);
-    assert_true(receivedResponse.IsEx());
+    ASSERT_TRUE(receivedResponse.IsEx());
     auto ack = receivedResponse.Cast<TConfigurationBarrierResponse>();
-    assert_true(ack->Accepted);
-    assert_int_equal(ack->ConfigurationTerm, 2);
+    ASSERT_TRUE(ack->Accepted);
+    ASSERT_EQ(ack->ConfigurationTerm, 2);
     auto receivedAppendResponse = Read(stream).Cast<TAppendEntriesResponse>();
-    assert_int_equal(receivedAppendResponse->Padding, features);
-    assert_int_equal(stream.Position, stream.Bytes.size());
+    ASSERT_EQ(receivedAppendResponse->Padding, features);
+    ASSERT_EQ(stream.Position, stream.Bytes.size());
 }
-}
-
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_fragmented_header_and_body_are_read_exactly),
-        cmocka_unit_test(test_short_fixed_frame_is_rejected),
-        cmocka_unit_test(test_unknown_types_and_short_snapshot_headers_are_rejected),
-        cmocka_unit_test(test_append_entries_rejects_non_log_child),
-        cmocka_unit_test(test_append_entries_rejects_nested_append),
-        cmocka_unit_test(test_oversized_frame_is_rejected_before_body_read),
-        cmocka_unit_test(test_all_truncated_headers_are_rejected),
-        cmocka_unit_test(test_invalid_lengths_are_rejected_before_body_read),
-        cmocka_unit_test(test_all_truncated_bodies_are_rejected),
-        cmocka_unit_test(test_count_and_minimum_batch_budget_are_checked_before_children),
-        cmocka_unit_test(test_aggregate_budget_is_shared_between_entries),
-        cmocka_unit_test(test_inbound_frame_budget_is_held_until_all_message_copies_are_released),
-        cmocka_unit_test(test_inbound_budget_is_aggregated_across_servers),
-        cmocka_unit_test(test_process_memory_budget_is_shared_across_transport_and_snapshot),
-        cmocka_unit_test(test_server_rejects_process_root_different_from_raft_before_initializing),
-        cmocka_unit_test(test_snapshot_resize_local_rejection_does_not_leak_process_charge),
-        cmocka_unit_test(test_snapshot_budget_binding_imports_existing_usage_atomically),
-        cmocka_unit_test(test_legacy_transport_roots_import_usage_when_bound_to_process_budget),
-        cmocka_unit_test(test_failed_reader_cannot_resume_at_another_frame),
-        cmocka_unit_test(test_inbound_connection_budget_releases_admission_on_disconnect),
-        cmocka_unit_test(test_idle_inbound_connection_expiry_uses_activity_deadline),
-        cmocka_unit_test(test_writer_validates_entire_batch_before_first_byte),
-        cmocka_unit_test(test_fragmented_roundtrip_keeps_consecutive_frame_boundaries),
-        cmocka_unit_test(test_fragmented_snapshot_request_and_response_roundtrip),
-        cmocka_unit_test(test_configuration_barrier_rpc_roundtrip),
-        cmocka_unit_test(test_header_only_frames_hold_the_initial_buffer_not_the_claimed_length),
-        cmocka_unit_test(test_a_large_frame_grows_into_exactly_its_length),
-        cmocka_unit_test(test_untrusted_frames_are_held_to_their_share),
-        cmocka_unit_test(test_eviction_picks_the_longest_idle_eligible_connection),
-        cmocka_unit_test(test_connection_headroom_admits_one_replacement_per_eviction),
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

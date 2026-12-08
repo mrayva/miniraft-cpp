@@ -10,7 +10,7 @@ jobs:
         build_type: [Debug, Release]
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev libsqlite3-dev
+      - run: sudo apt-get update && sudo apt-get install -y libgtest-dev libsqlite3-dev
       - name: Configure core without networking dependencies
         run: >-
           cmake -S . -B build/core
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - run: sudo apt-get update && sudo apt-get install -y libcmocka-dev liburing-dev libssl-dev libsqlite3-dev
+      - run: sudo apt-get update && sudo apt-get install -y libgtest-dev liburing-dev libssl-dev libsqlite3-dev
       - name: Configure full build with ASan and UBSan
         run: >-
           cmake -S . -B build/full -DCMAKE_BUILD_TYPE=Debug

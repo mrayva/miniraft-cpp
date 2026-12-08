@@ -4,7 +4,8 @@
 merge base is `a2848b8` (2026-08-29). Since then the fork has 733 commits (+85,304 lines,
 202 files) and upstream 44 (+6,447 lines, 39 files). A trial merge (`git merge-tree`)
 conflicts in 35 files, including the core of Raft, the server and persistence, and every
-test file (upstream moved its tests to GoogleTest; this fork uses cmocka). The two lines are
+test file (upstream moved its tests to GoogleTest; this fork used cmocka then, and moved to GoogleTest
+on 2026-12-08). The two lines are
 not mergeable as they stand, so this table asks, commit by commit, what upstream has that the
 fork does not.
 
@@ -66,7 +67,7 @@ a test of the same scenario exists.
 | 40 | `405f9d3` Snapshots in kv (#62) | Differs | Tied to row 38's API. |
 | 41 | `0bacbf2` Snapshots in sql (#63) | Differs | Tied to row 38's API. |
 | 42 | `8519779` Every InstallSnapshot storage failure is retryable (#64) | Differs | Removes `Success` from `TInstallSnapshotResponse` and the leader's rule not to resend a refused image, a wire-format change. |
-| 43 | `fe677e6` Move the tests from cmocka to GoogleTest (#65) | Differs | Rewrites every test file; this fork has about 50 cmocka tests and smoke tests registered in CTest. |
+| 43 | `fe677e6` Move the tests from cmocka to GoogleTest (#65) | Differs | Rewrites every test file; this fork has about 50 cmocka tests and smoke tests registered in CTest. The fork made its own conversion on 2026-12-08. |
 | 44 | `7505d75` Read KV log entries without tail padding (#66) | Covered | `ReadEntryHeader` (`examples/payload_validation.h:18`) copies the header with `memcpy` after a length check. |
 
 ## Result

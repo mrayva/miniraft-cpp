@@ -6,14 +6,10 @@
 #include <functional>
 #include <memory>
 #include <set>
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
 #include <string>
 #include <vector>
-extern "C" {
-#include <cmocka.h>
-}
+#include <cstring>
+#include <gtest/gtest.h>
 
 namespace {
 TIdempotencySnapshot MakeSnapshot() {
@@ -43,7 +39,7 @@ TIdempotencySnapshot MakeSnapshot() {
 void Reject(const std::function<void()>& action) {
     bool rejected = false;
     try { action(); } catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
 
 void PutU32(std::string& bytes, size_t offset, uint32_t value) {
@@ -295,7 +291,7 @@ struct TIdempotencyCluster {
     void Drain() {
         size_t budget = 50000;
         while (!Packets.empty()) {
-            assert_true(budget-- > 0);
+            ASSERT_TRUE(budget-- > 0);
             auto message = std::move(Packets.front());
             Packets.pop_front();
             auto rpc = message.Cast<TMessageEx>();
@@ -319,7 +315,7 @@ struct TIdempotencyCluster {
             raft->ProcessTimeout(Clock->Value);
             Drain();
         }
-        assert_int_equal(raft->CurrentStateName(), EState::LEADER);
+        ASSERT_EQ(raft->CurrentStateName(), EState::LEADER);
     }
 
     void Replicate(uint32_t id, int rounds = 12) {
@@ -345,10 +341,10 @@ TMessageHolder<TIdempotentCommandRequest> IdempotentRequest(
     return request;
 }
 
-void test_idempotency_snapshot_roundtrip_preserves_dedup_state(void**) {
+TEST(Idempotency, idempotency_snapshot_roundtrip_preserves_dedup_state) {
     const auto source = MakeSnapshot();
     const auto bytes = EncodeIdempotencySnapshot(source);
-    assert_true(DecodeIdempotencySnapshot(bytes) == source);
+    ASSERT_TRUE(DecodeIdempotencySnapshot(bytes) == source);
 
     auto corrupted = bytes;
     corrupted.back() ^= 1;
@@ -395,19 +391,19 @@ void test_idempotency_snapshot_roundtrip_preserves_dedup_state(void**) {
     Reject([&] { ValidateIdempotencySnapshotLimits(limits); });
 }
 
-void test_idempotent_payload_digest_matches_sha256_vectors(void**) {
-    assert_string_equal(Hex(ComputeIdempotentPayloadDigest("")).c_str(),
+TEST(Idempotency, idempotent_payload_digest_matches_sha256_vectors) {
+    ASSERT_STREQ(Hex(ComputeIdempotentPayloadDigest("")).c_str(),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-    assert_string_equal(Hex(ComputeIdempotentPayloadDigest("abc")).c_str(),
+    ASSERT_STREQ(Hex(ComputeIdempotentPayloadDigest("abc")).c_str(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    assert_string_equal(Hex(ComputeIdempotentPayloadDigest(
+    ASSERT_STREQ(Hex(ComputeIdempotentPayloadDigest(
         "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")).c_str(),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
-    assert_string_equal(Hex(ComputeIdempotentPayloadDigest(
+    ASSERT_STREQ(Hex(ComputeIdempotentPayloadDigest(
         "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
         "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")).c_str(),
         "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
-    assert_true(ComputeIdempotentPayloadDigest(std::string_view("a\0b", 3)) !=
+    ASSERT_TRUE(ComputeIdempotentPayloadDigest(std::string_view("a\0b", 3)) !=
         ComputeIdempotentPayloadDigest("a"));
 
     for (const size_t size : {size_t(0), size_t(1), size_t(55), size_t(56), size_t(63),
@@ -420,19 +416,19 @@ void test_idempotent_payload_digest_matches_sha256_vectors(void**) {
                 reinterpret_cast<const uint8_t*>(payload.data() + offset), count));
             offset += count;
         }
-        assert_true(builder.Finish() == ComputeIdempotentPayloadDigest(payload));
+        ASSERT_TRUE(builder.Finish() == ComputeIdempotentPayloadDigest(payload));
         bool updateRejected = false;
         try { builder.Update({}); }
         catch (const std::logic_error&) { updateRejected = true; }
-        assert_true(updateRejected);
+        ASSERT_TRUE(updateRejected);
         bool finishRejected = false;
         try { (void)builder.Finish(); }
         catch (const std::logic_error&) { finishRejected = true; }
-        assert_true(finishRejected);
+        ASSERT_TRUE(finishRejected);
     }
 }
 
-void test_idempotent_log_record_roundtrip_and_rejects_corruption(void**) {
+TEST(Idempotency, idempotent_log_record_roundtrip_and_rejects_corruption) {
     auto application = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 5);
     application->Term = 4;
     application->Data[0] = 'a';
@@ -448,15 +444,15 @@ void test_idempotent_log_record_roundtrip_and_rejects_corruption(void**) {
     identity.Sequence = 11;
     identity.PayloadDigest = ComputeIdempotentPayloadDigest(std::string_view("a\0bcd", 5));
     auto encoded = EncodeIdempotentLogEntry(identity, application);
-    assert_int_equal(encoded->Term, 4);
-    assert_int_equal(encoded->Flags, TLogEntry::EIdempotent);
+    ASSERT_EQ(encoded->Term, 4);
+    ASSERT_EQ(encoded->Flags, TLogEntry::EIdempotent);
 
     const auto decoded = DecodeIdempotentLogEntry(encoded);
-    assert_true(decoded.Identity == identity);
-    assert_int_equal(decoded.ApplicationEntry->Term, 4);
-    assert_int_equal(decoded.ApplicationEntry->Flags, TLogEntry::ENone);
-    assert_int_equal(decoded.ApplicationEntry->Len, sizeof(TLogEntry) + 5);
-    assert_memory_equal(decoded.ApplicationEntry->Data, "a\0bcd", 5);
+    ASSERT_TRUE(decoded.Identity == identity);
+    ASSERT_EQ(decoded.ApplicationEntry->Term, 4);
+    ASSERT_EQ(decoded.ApplicationEntry->Flags, TLogEntry::ENone);
+    ASSERT_EQ(decoded.ApplicationEntry->Len, sizeof(TLogEntry) + 5);
+    ASSERT_EQ(0, std::memcmp(decoded.ApplicationEntry->Data, "a\0bcd", 5));
 
     auto corrupt = NewHoldedMessage<TLogEntry>(encoded->Len);
     memcpy(corrupt.Mes, encoded.Mes, encoded->Len);
@@ -472,7 +468,7 @@ void test_idempotent_log_record_roundtrip_and_rejects_corruption(void**) {
     Reject([&] { (void)EncodeIdempotentLogEntry(identity, application); });
 }
 
-void test_idempotency_control_log_record_roundtrip_and_rejects_corruption(void**) {
+TEST(Idempotency, idempotency_control_log_record_roundtrip_and_rejects_corruption) {
     TIdempotencyControlOperation operation{
         .Kind = EIdempotencyControlKind::CloseSession,
         .Epoch = 8,
@@ -483,15 +479,15 @@ void test_idempotency_control_log_record_roundtrip_and_rejects_corruption(void**
     application->Term = 4;
     memcpy(application->Data, "close", 5);
     auto encoded = EncodeIdempotencyControlLogEntry(operation, application);
-    assert_int_equal(encoded->Term, 4);
-    assert_int_equal(encoded->Flags, TLogEntry::EIdempotencyControl);
+    ASSERT_EQ(encoded->Term, 4);
+    ASSERT_EQ(encoded->Flags, TLogEntry::EIdempotencyControl);
 
     const auto decoded = DecodeIdempotencyControlLogEntry(encoded);
-    assert_true(decoded.Operation == operation);
-    assert_int_equal(decoded.ApplicationEntry->Term, 4);
-    assert_int_equal(decoded.ApplicationEntry->Flags, TLogEntry::ENone);
-    assert_int_equal(decoded.ApplicationEntry->Len, sizeof(TLogEntry) + 5);
-    assert_memory_equal(decoded.ApplicationEntry->Data, "close", 5);
+    ASSERT_TRUE(decoded.Operation == operation);
+    ASSERT_EQ(decoded.ApplicationEntry->Term, 4);
+    ASSERT_EQ(decoded.ApplicationEntry->Flags, TLogEntry::ENone);
+    ASSERT_EQ(decoded.ApplicationEntry->Len, sizeof(TLogEntry) + 5);
+    ASSERT_EQ(0, std::memcmp(decoded.ApplicationEntry->Data, "close", 5));
 
     auto corrupt = NewHoldedMessage<TLogEntry>(encoded->Len);
     memcpy(corrupt.Mes, encoded.Mes, encoded->Len);
@@ -505,7 +501,7 @@ void test_idempotency_control_log_record_roundtrip_and_rejects_corruption(void**
     Reject([&] { (void)EncodeIdempotencyControlLogEntry(operation, application); });
 }
 
-void test_configuration_history_accepts_valid_idempotency_control_entries(void**) {
+TEST(Idempotency, configuration_history_accepts_valid_idempotency_control_entries) {
     TConfigurationHistory history = TConfigurationHistory::Stable({1}, 0, 0, 0, 0);
     TIdempotencyControlOperation operation{
         .Kind = EIdempotencyControlKind::AdvanceEpoch,
@@ -516,12 +512,12 @@ void test_configuration_history_accepts_valid_idempotency_control_entries(void**
     application->Term = 1;
     auto control = EncodeIdempotencyControlLogEntry(operation, application);
     const auto next = history.Observe(1, control);
-    assert_int_equal(next.ThroughIndex(), 1);
-    assert_int_equal(next.ThroughTerm(), 1);
-    assert_true(next.OldVoters() == (std::vector<uint32_t>{1}));
+    ASSERT_EQ(next.ThroughIndex(), 1);
+    ASSERT_EQ(next.ThroughTerm(), 1);
+    ASSERT_TRUE(next.OldVoters() == (std::vector<uint32_t>{1}));
 }
 
-void test_idempotency_control_is_proposed_and_atomically_applied_after_commit(void**) {
+TEST(Idempotency, idempotency_control_is_proposed_and_atomically_applied_after_commit) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1});
@@ -537,32 +533,32 @@ void test_idempotency_control_is_proposed_and_atomically_applied_after_commit(vo
         .NewEpoch = 3,
     };
     const auto index = processor.ProposeIdempotencyControl(operation);
-    assert_int_equal(index, 1);
-    assert_int_equal(state->Get(1)->Flags, TLogEntry::EIdempotencyControl);
-    assert_int_equal(rsm->ControlWrites, 0);
-    assert_int_equal(rsm->LastAppliedIndex, 0);
-    assert_int_equal(rsm->State.Epoch, 2);
+    ASSERT_EQ(index, 1);
+    ASSERT_EQ(state->Get(1)->Flags, TLogEntry::EIdempotencyControl);
+    ASSERT_EQ(rsm->ControlWrites, 0);
+    ASSERT_EQ(rsm->LastAppliedIndex, 0);
+    ASSERT_EQ(rsm->State.Epoch, 2);
 
     const_cast<TVolatileState*>(raft->GetVolatileState())->CommitIndex = index;
     processor.ProcessCommitted();
-    assert_int_equal(rsm->ControlWrites, 1);
-    assert_true(rsm->LastControl == operation);
-    assert_true(rsm->LastControlCommand == "prepared");
-    assert_int_equal(rsm->ControlValidations, 2);
-    assert_true(rsm->State.ApplicationData == "prepared");
-    assert_int_equal(rsm->State.Epoch, 3);
-    assert_int_equal(rsm->State.LastAppliedIndex, index);
-    assert_int_equal(rsm->LastAppliedIndex, index);
+    ASSERT_EQ(rsm->ControlWrites, 1);
+    ASSERT_TRUE(rsm->LastControl == operation);
+    ASSERT_TRUE(rsm->LastControlCommand == "prepared");
+    ASSERT_EQ(rsm->ControlValidations, 2);
+    ASSERT_TRUE(rsm->State.ApplicationData == "prepared");
+    ASSERT_EQ(rsm->State.Epoch, 3);
+    ASSERT_EQ(rsm->State.LastAppliedIndex, index);
+    ASSERT_EQ(rsm->LastAppliedIndex, index);
 
     TSnapshotRsm restored;
     restored.LoadSnapshot(rsm->SaveSnapshot(), index);
-    assert_true(restored.State == rsm->State);
-    assert_int_equal(restored.LastAppliedIndex, index);
+    ASSERT_TRUE(restored.State == rsm->State);
+    ASSERT_EQ(restored.LastAppliedIndex, index);
 }
 
 // Both proposals pass validation before either applies. The second no longer
 // applies when its turn comes, which must not stop the replica.
-void test_idempotency_control_which_no_longer_applies_is_skipped(void**) {
+TEST(Idempotency, idempotency_control_which_no_longer_applies_is_skipped) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1});
@@ -579,28 +575,28 @@ void test_idempotency_control_which_no_longer_applies_is_skipped(void**) {
     const auto record = [&](const auto& result) { results.push_back(result); };
     const auto first = processor.ProposeIdempotencyControl(operation, record);
     const auto repeated = processor.ProposeIdempotencyControl(operation, record);
-    assert_true(results.empty());
+    ASSERT_TRUE(results.empty());
     const_cast<TVolatileState*>(raft->GetVolatileState())->CommitIndex = repeated;
     processor.ProcessCommitted();
-    assert_int_equal(rsm->ControlWrites, 1);
-    assert_int_equal(rsm->State.Epoch, 3);
-    assert_int_equal(rsm->LastAppliedIndex, repeated);
+    ASSERT_EQ(rsm->ControlWrites, 1);
+    ASSERT_EQ(rsm->State.Epoch, 3);
+    ASSERT_EQ(rsm->LastAppliedIndex, repeated);
 
     // The proposer learns which one took effect, and why the other did not.
-    assert_int_equal(results.size(), 2);
-    assert_int_equal(results[0].Index, first);
-    assert_true(results[0].Outcome == EOutcome::Applied);
-    assert_true(results[0].Reason.empty());
-    assert_int_equal(results[1].Index, repeated);
-    assert_true(results[1].Outcome == EOutcome::Skipped);
-    assert_false(results[1].Reason.empty());
+    ASSERT_EQ(results.size(), 2);
+    ASSERT_EQ(results[0].Index, first);
+    ASSERT_TRUE(results[0].Outcome == EOutcome::Applied);
+    ASSERT_TRUE(results[0].Reason.empty());
+    ASSERT_EQ(results[1].Index, repeated);
+    ASSERT_TRUE(results[1].Outcome == EOutcome::Skipped);
+    ASSERT_FALSE(results[1].Reason.empty());
     processor.ProcessCommitted();
-    assert_int_equal(results.size(), 2);
+    ASSERT_EQ(results.size(), 2);
 }
 
 // Like a pending write, a control proposal whose leader steps down has an
 // unknown outcome. It is reported once, even if the record commits later.
-void test_idempotency_control_reports_lost_leadership(void**) {
+TEST(Idempotency, idempotency_control_reports_lost_leadership) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1});
@@ -615,22 +611,22 @@ void test_idempotency_control_reports_lost_leadership(void**) {
     const auto index = processor.ProposeIdempotencyControl(
         {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 2, .NewEpoch = 3},
         [&](const auto& result) { results.push_back(result); });
-    assert_true(results.empty());
+    ASSERT_TRUE(results.empty());
 
     // A sole voter commits on append; stepping down first leaves the record
     // committed but no longer owned by this term.
     raft->Become(EState::FOLLOWER);
     processor.ProcessCommitted();
-    assert_int_equal(results.size(), 1);
-    assert_int_equal(results[0].Index, index);
-    assert_true(results[0].Outcome == TRequestProcessor::EIdempotencyControlOutcome::LeadershipLost);
-    assert_true(results[0].Reason.empty());
-    assert_int_equal(rsm->LastAppliedIndex, index);
-    assert_int_equal(rsm->State.Epoch, 3);
-    assert_int_equal(results.size(), 1);
+    ASSERT_EQ(results.size(), 1);
+    ASSERT_EQ(results[0].Index, index);
+    ASSERT_TRUE(results[0].Outcome == TRequestProcessor::EIdempotencyControlOutcome::LeadershipLost);
+    ASSERT_TRUE(results[0].Reason.empty());
+    ASSERT_EQ(rsm->LastAppliedIndex, index);
+    ASSERT_EQ(rsm->State.Epoch, 3);
+    ASSERT_EQ(results.size(), 1);
 }
 
-void test_committed_idempotent_log_replay_uses_identity_and_application_entry(void**) {
+TEST(Idempotency, committed_idempotent_log_replay_uses_identity_and_application_entry) {
     auto prepared = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4);
     prepared->Term = 1;
     memcpy(prepared->Data, "work", 4);
@@ -654,14 +650,14 @@ void test_committed_idempotent_log_replay_uses_identity_and_application_entry(vo
     TRequestProcessor processor(raft, rsm, {});
 
     processor.ProcessCommitted();
-    assert_int_equal(rsm->IdempotentWrites, 1);
-    assert_true(rsm->LastIdentity == identity);
-    assert_true(rsm->LastAppliedCommand == "work");
-    assert_int_equal(rsm->LastAppliedIndex, 2);
-    assert_int_equal(rsm->State.LastAppliedIndex, 2);
+    ASSERT_EQ(rsm->IdempotentWrites, 1);
+    ASSERT_TRUE(rsm->LastIdentity == identity);
+    ASSERT_TRUE(rsm->LastAppliedCommand == "work");
+    ASSERT_EQ(rsm->LastAppliedIndex, 2);
+    ASSERT_EQ(rsm->State.LastAppliedIndex, 2);
 }
 
-void test_idempotent_request_is_proposed_and_replied_after_application(void**) {
+TEST(Idempotency, idempotent_request_is_proposed_and_replied_after_application) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1});
@@ -681,31 +677,31 @@ void test_idempotent_request_is_proposed_and_replied_after_application(void**) {
     memcpy(request->Data, "work", 4);
     processor.OnIdempotentCommandRequest(request, client);
 
-    assert_int_equal(state->LastLogIndex, 1);
-    assert_int_equal(state->Get(1)->Flags, TLogEntry::EIdempotent);
-    assert_true(client->Sent.empty());
+    ASSERT_EQ(state->LastLogIndex, 1);
+    ASSERT_EQ(state->Get(1)->Flags, TLogEntry::EIdempotent);
+    ASSERT_TRUE(client->Sent.empty());
 
     auto* volatileState = const_cast<TVolatileState*>(raft->GetVolatileState());
     volatileState->CommitIndex = 1;
     processor.ProcessCommitted();
 
-    assert_int_equal(client->Sent.size(), 1);
+    ASSERT_EQ(client->Sent.size(), 1);
     auto response = client->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(response);
-    assert_int_equal(response->Index, 1);
-    assert_int_equal(response->Epoch, request->Epoch);
-    assert_int_equal(response->SessionIdHigh, request->SessionIdHigh);
-    assert_int_equal(response->SessionIdLow, request->SessionIdLow);
-    assert_int_equal(response->Sequence, request->Sequence);
-    assert_int_equal(response->Cookie, request->Cookie);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Success);
-    assert_true(std::string(response->Data, response->Len - sizeof(TIdempotentCommandResponse)) == "applied");
-    assert_int_equal(rsm->IdempotentWrites, 1);
-    assert_true(rsm->LastAppliedCommand == "work");
-    assert_true(rsm->LastIdentity.PayloadDigest == ComputeIdempotentPayloadDigest("work"));
+    ASSERT_EQ(response->Index, 1);
+    ASSERT_EQ(response->Epoch, request->Epoch);
+    ASSERT_EQ(response->SessionIdHigh, request->SessionIdHigh);
+    ASSERT_EQ(response->SessionIdLow, request->SessionIdLow);
+    ASSERT_EQ(response->Sequence, request->Sequence);
+    ASSERT_EQ(response->Cookie, request->Cookie);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Success);
+    ASSERT_TRUE(std::string(response->Data, response->Len - sizeof(TIdempotentCommandResponse)) == "applied");
+    ASSERT_EQ(rsm->IdempotentWrites, 1);
+    ASSERT_TRUE(rsm->LastAppliedCommand == "work");
+    ASSERT_TRUE(rsm->LastIdentity.PayloadDigest == ComputeIdempotentPayloadDigest("work"));
 }
 
-void test_idempotent_request_forwards_through_sessionized_route(void**) {
+TEST(Idempotency, idempotent_request_forwards_through_sessionized_route) {
     auto followerState = std::make_shared<TState>();
     followerState->CurrentTerm = 1;
     followerState->BindVoters({1, 2});
@@ -727,10 +723,10 @@ void test_idempotent_request_forwards_through_sessionized_route(void**) {
     memcpy(request->Data, "work", 4);
     follower.OnIdempotentCommandRequest(request, client);
 
-    assert_int_equal(peer->Sent.size(), 1);
+    ASSERT_EQ(peer->Sent.size(), 1);
     auto forwarded = peer->Sent.back().Cast<TSessionForwardedCommandRequest>();
-    assert_true(forwarded->Flags & TSessionForwardedCommandRequest::EIdempotent);
-    assert_int_equal(forwarded->ClientCookie, request->Cookie);
+    ASSERT_TRUE(forwarded->Flags & TSessionForwardedCommandRequest::EIdempotent);
+    ASSERT_EQ(forwarded->ClientCookie, request->Cookie);
 
     auto leaderState = std::make_shared<TState>();
     leaderState->CurrentTerm = 1;
@@ -740,27 +736,27 @@ void test_idempotent_request_forwards_through_sessionized_route(void**) {
     TRequestProcessor leader(leaderRaft, leaderRsm, {});
     leaderRaft->Become(EState::LEADER);
     leader.OnSessionForwardedCommandRequest(forwarded, peer);
-    assert_int_equal(leaderState->LastLogIndex, 1);
+    ASSERT_EQ(leaderState->LastLogIndex, 1);
 
     const_cast<TVolatileState*>(leaderRaft->GetVolatileState())->CommitIndex = 1;
     leader.ProcessCommitted();
-    assert_int_equal(peer->Sent.size(), 2);
+    ASSERT_EQ(peer->Sent.size(), 2);
     auto forwardedResponse = peer->Sent.back().Cast<TSessionForwardedCommandResponse>();
     follower.OnSessionForwardedCommandResponse(forwardedResponse, peer);
 
-    assert_int_equal(client->Sent.size(), 1);
+    ASSERT_EQ(client->Sent.size(), 1);
     auto response = client->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(response);
-    assert_int_equal(response->Index, 1);
-    assert_int_equal(response->Epoch, request->Epoch);
-    assert_int_equal(response->SessionIdHigh, request->SessionIdHigh);
-    assert_int_equal(response->SessionIdLow, request->SessionIdLow);
-    assert_int_equal(response->Sequence, request->Sequence);
-    assert_int_equal(response->Cookie, request->Cookie);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(response->Index, 1);
+    ASSERT_EQ(response->Epoch, request->Epoch);
+    ASSERT_EQ(response->SessionIdHigh, request->SessionIdHigh);
+    ASSERT_EQ(response->SessionIdLow, request->SessionIdLow);
+    ASSERT_EQ(response->Sequence, request->Sequence);
+    ASSERT_EQ(response->Cookie, request->Cookie);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Success);
 }
 
-void test_forwarded_idempotent_request_is_not_forwarded_again_by_follower(void**) {
+TEST(Idempotency, forwarded_idempotent_request_is_not_forwarded_again_by_follower) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1, 2});
@@ -789,15 +785,15 @@ void test_forwarded_idempotent_request_is_not_forwarded_again_by_follower(void**
 
     processor.OnSessionForwardedCommandRequest(forwarded, peer);
 
-    assert_int_equal(state->LastLogIndex, 0);
-    assert_int_equal(peer->Sent.size(), 1);
+    ASSERT_EQ(state->LastLogIndex, 0);
+    ASSERT_EQ(peer->Sent.size(), 1);
     const auto response = peer->Sent.back().Cast<TSessionForwardedCommandResponse>();
-    assert_int_equal(response->SessionId, forwarded->SessionId);
-    assert_int_equal(response->ForwardCookie, forwarded->ForwardCookie);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Failed);
+    ASSERT_EQ(response->SessionId, forwarded->SessionId);
+    ASSERT_EQ(response->ForwardCookie, forwarded->ForwardCookie);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Failed);
 }
 
-void test_idempotent_request_without_idempotent_rsm_is_rejected(void**) {
+TEST(Idempotency, idempotent_request_without_idempotent_rsm_is_rejected) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1});
@@ -814,13 +810,13 @@ void test_idempotent_request_without_idempotent_rsm_is_rejected(void**) {
     request->Data[0] = 'x';
     processor.OnIdempotentCommandRequest(request, client);
 
-    assert_int_equal(state->LastLogIndex, 0);
-    assert_int_equal(client->Sent.size(), 1);
+    ASSERT_EQ(state->LastLogIndex, 0);
+    ASSERT_EQ(client->Sent.size(), 1);
     const auto response = client->Sent.back().Cast<TIdempotentCommandResponse>();
-    assert_int_equal(response->ErrorCode, TCommandResponse::Unsupported);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Unsupported);
 }
 
-void test_idempotent_request_timeout_releases_reply_but_keeps_log_entry(void**) {
+TEST(Idempotency, idempotent_request_timeout_releases_reply_but_keeps_log_entry) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1});
@@ -840,23 +836,23 @@ void test_idempotent_request_timeout_releases_reply_but_keeps_log_entry(void**) 
     request->Sequence = 1;
     request->Data[0] = 'x';
     processor.OnIdempotentCommandRequest(request, client);
-    assert_int_equal(state->LastLogIndex, 1);
-    assert_true(client->Sent.empty());
+    ASSERT_EQ(state->LastLogIndex, 1);
+    ASSERT_TRUE(client->Sent.empty());
 
     timeSource->Value += std::chrono::milliseconds(6);
     processor.ProcessWaiting();
-    assert_int_equal(client->Sent.size(), 1);
+    ASSERT_EQ(client->Sent.size(), 1);
     const auto timeout = client->Sent.back().Cast<TIdempotentCommandResponse>();
-    assert_int_equal(timeout->ErrorCode, TCommandResponse::TimedOut);
+    ASSERT_EQ(timeout->ErrorCode, TCommandResponse::TimedOut);
 
     const_cast<TVolatileState*>(raft->GetVolatileState())->CommitIndex = 1;
     processor.ProcessCommitted();
-    assert_int_equal(rsm->LastAppliedIndex, 1);
-    assert_int_equal(rsm->IdempotentWrites, 1);
-    assert_int_equal(client->Sent.size(), 1);
+    ASSERT_EQ(rsm->LastAppliedIndex, 1);
+    ASSERT_EQ(rsm->IdempotentWrites, 1);
+    ASSERT_EQ(client->Sent.size(), 1);
 }
 
-void test_idempotent_log_requires_every_member_capability_including_joint_additions(void**) {
+TEST(Idempotency, idempotent_log_requires_every_member_capability_including_joint_additions) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1, 2, 3});
@@ -877,25 +873,25 @@ void test_idempotent_log_requires_every_member_capability_including_joint_additi
     volatileState->PeerCapabilities[3] = {
         .AppendAckSeqno = 1, .Term = state->CurrentTerm, .ApplicationSnapshotInstall = true,
         .IdempotentLogEntries = true, .IdempotencyControlEntries = true};
-    assert_false(raft->CanAppendIdempotentLogEntries());
+    ASSERT_FALSE(raft->CanAppendIdempotentLogEntries());
 
     auto readiness = raft->CheckJointConfigurationReadiness({1, 2, 4});
-    assert_true(readiness.MembersWithoutIdempotentLogSupport == (std::vector<uint32_t>{4}));
-    assert_true(readiness.MembersWithoutIdempotencyControlSupport == (std::vector<uint32_t>{4}));
+    ASSERT_TRUE(readiness.MembersWithoutIdempotentLogSupport == (std::vector<uint32_t>{4}));
+    ASSERT_TRUE(readiness.MembersWithoutIdempotencyControlSupport == (std::vector<uint32_t>{4}));
 
     volatileState->PeerCapabilities[4] = {
         .AppendAckSeqno = 1, .Term = state->CurrentTerm, .ApplicationSnapshotInstall = true,
         .IdempotentLogEntries = true};
-    assert_true(raft->CanAppendIdempotentLogEntries());
-    assert_false(raft->CanAppendIdempotencyControlEntries());
+    ASSERT_TRUE(raft->CanAppendIdempotentLogEntries());
+    ASSERT_FALSE(raft->CanAppendIdempotencyControlEntries());
     readiness = raft->CheckJointConfigurationReadiness({1, 2, 4});
-    assert_true(readiness.MembersWithoutIdempotentLogSupport.empty());
-    assert_true(readiness.MembersWithoutIdempotencyControlSupport == (std::vector<uint32_t>{4}));
+    ASSERT_TRUE(readiness.MembersWithoutIdempotentLogSupport.empty());
+    ASSERT_TRUE(readiness.MembersWithoutIdempotencyControlSupport == (std::vector<uint32_t>{4}));
 
     volatileState->PeerCapabilities[4].IdempotencyControlEntries = true;
-    assert_true(raft->CanAppendIdempotencyControlEntries());
+    ASSERT_TRUE(raft->CanAppendIdempotencyControlEntries());
     readiness = raft->CheckJointConfigurationReadiness({1, 2, 4});
-    assert_true(readiness.MembersWithoutIdempotencyControlSupport.empty());
+    ASSERT_TRUE(readiness.MembersWithoutIdempotencyControlSupport.empty());
 
     auto application = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 1);
     application->Term = state->CurrentTerm;
@@ -907,8 +903,8 @@ void test_idempotent_log_requires_every_member_capability_including_joint_additi
     identity.Sequence = 1;
     identity.PayloadDigest = ComputeIdempotentPayloadDigest("x");
     auto replicated = EncodeIdempotentLogEntry(identity, application);
-    assert_int_equal(raft->Append(replicated), 1);
-    assert_int_equal(state->Get(1)->Flags, TLogEntry::EIdempotent);
+    ASSERT_EQ(raft->Append(replicated), 1);
+    ASSERT_EQ(state->Get(1)->Flags, TLogEntry::EIdempotent);
 
     TIdempotencyControlOperation control{
         .Kind = EIdempotencyControlKind::AdvanceEpoch,
@@ -919,11 +915,11 @@ void test_idempotent_log_requires_every_member_capability_including_joint_additi
     controlApplication->Term = state->CurrentTerm;
     controlApplication->Data[0] = 'c';
     auto controlEntry = EncodeIdempotencyControlLogEntry(control, controlApplication);
-    assert_int_equal(raft->Append(controlEntry), 2);
-    assert_int_equal(state->Get(2)->Flags, TLogEntry::EIdempotencyControl);
+    ASSERT_EQ(raft->Append(controlEntry), 2);
+    ASSERT_EQ(state->Get(2)->Flags, TLogEntry::EIdempotencyControl);
 }
 
-void test_rsm_without_idempotency_rejects_tagged_append_entries(void**) {
+TEST(Idempotency, rsm_without_idempotency_rejects_tagged_append_entries) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     auto leader = std::make_shared<TIdempotencyPeer>();
@@ -948,12 +944,12 @@ void test_rsm_without_idempotency_rejects_tagged_append_entries(void**) {
     request.Payload[0] = replicated;
 
     raft->Process(ITimeSource::Time{}, std::move(request));
-    assert_int_equal(state->LastLogIndex, 0);
-    assert_int_equal(leader->Sent.size(), 1);
+    ASSERT_EQ(state->LastLogIndex, 0);
+    ASSERT_EQ(leader->Sent.size(), 1);
     const auto response = leader->Sent.back().Cast<TAppendEntriesResponse>();
-    assert_false(response->Success);
-    assert_false(response->Padding & TAppendEntriesResponse::SupportsIdempotentLogEntries);
-    assert_false(response->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries);
+    ASSERT_FALSE(response->Success);
+    ASSERT_FALSE(response->Padding & TAppendEntriesResponse::SupportsIdempotentLogEntries);
+    ASSERT_FALSE(response->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries);
 
     TIdempotencyControlOperation control{
         .Kind = EIdempotencyControlKind::AdvanceEpoch,
@@ -972,12 +968,12 @@ void test_rsm_without_idempotency_rejects_tagged_append_entries(void**) {
     controlRequest.Payload[0] = controlEntry;
 
     raft->Process(ITimeSource::Time{}, std::move(controlRequest));
-    assert_int_equal(state->LastLogIndex, 0);
-    assert_int_equal(leader->Sent.size(), 2);
+    ASSERT_EQ(state->LastLogIndex, 0);
+    ASSERT_EQ(leader->Sent.size(), 2);
     const auto controlResponse = leader->Sent.back().Cast<TAppendEntriesResponse>();
-    assert_false(controlResponse->Success);
-    assert_false(controlResponse->Padding & TAppendEntriesResponse::SupportsIdempotentLogEntries);
-    assert_false(controlResponse->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries);
+    ASSERT_FALSE(controlResponse->Success);
+    ASSERT_FALSE(controlResponse->Padding & TAppendEntriesResponse::SupportsIdempotentLogEntries);
+    ASSERT_FALSE(controlResponse->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries);
 
     auto retainedState = std::make_shared<TState>(1, 0,
         std::vector<TMessageHolder<TLogEntry>>{controlEntry});
@@ -986,7 +982,7 @@ void test_rsm_without_idempotency_rejects_tagged_append_entries(void**) {
     Reject([&] { TRequestProcessor processor(retainedRaft, unsupportedRsm, {}); });
 }
 
-void test_idempotency_control_capability_is_advertised_and_recorded(void**) {
+TEST(Idempotency, idempotency_control_capability_is_advertised_and_recorded) {
     auto leaderPeer = std::make_shared<TIdempotencyPeer>();
     TNodeDict followerNodes{{1, leaderPeer}};
     auto followerState = std::make_shared<TState>();
@@ -1001,11 +997,11 @@ void test_idempotency_control_capability_is_advertised_and_recorded(void**) {
         TAppendEntriesRequest{
             .PrevLogIndex = 0, .PrevLogTerm = 0, .LeaderCommit = 0, .LeaderId = 1, .Nentries = 0});
     followerRaft->Process(ITimeSource::Time{}, std::move(request));
-    assert_int_equal(leaderPeer->Sent.size(), 1);
+    ASSERT_EQ(leaderPeer->Sent.size(), 1);
     auto response = leaderPeer->Sent.back().Cast<TAppendEntriesResponse>();
-    assert_true(response->Success);
-    assert_true(response->Padding & TAppendEntriesResponse::SupportsIdempotentLogEntries);
-    assert_true(response->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries);
+    ASSERT_TRUE(response->Success);
+    ASSERT_TRUE(response->Padding & TAppendEntriesResponse::SupportsIdempotentLogEntries);
+    ASSERT_TRUE(response->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries);
 
     auto followerPeer = std::make_shared<TIdempotencyPeer>();
     TNodeDict leaderNodes{{2, followerPeer}};
@@ -1021,15 +1017,15 @@ void test_idempotency_control_capability_is_advertised_and_recorded(void**) {
     volatileState->LastSentSeqno[2] = response->Seqno;
     volatileState->PendingAppendRpcs[2].push_back({response->Seqno, 0, 0, 0});
     raft->Process(ITimeSource::Time{}, response);
-    assert_true(volatileState->PeerCapabilities.at(2).IdempotentLogEntries);
-    assert_true(volatileState->PeerCapabilities.at(2).IdempotencyControlEntries);
-    assert_true(raft->CanAppendIdempotencyControlEntries());
+    ASSERT_TRUE(volatileState->PeerCapabilities.at(2).IdempotentLogEntries);
+    ASSERT_TRUE(volatileState->PeerCapabilities.at(2).IdempotencyControlEntries);
+    ASSERT_TRUE(raft->CanAppendIdempotencyControlEntries());
 }
 
-void test_idempotent_rsm_snapshot_hook_validates_before_atomic_restore(void**) {
+TEST(Idempotency, idempotent_rsm_snapshot_hook_validates_before_atomic_restore) {
     TSnapshotRsm source;
     auto request = NewHoldedMessage<TIdempotentCommandRequest>();
-    assert_int_equal(source.IdempotentResponseSizeUpperBound(request), 64);
+    ASSERT_EQ(source.IdempotentResponseSizeUpperBound(request), 64);
     source.ResponseBound = TIdempotencySnapshotLimits{}.MaxResponseBytes + 1;
     Reject([&] { (void)source.IdempotentResponseSizeUpperBound(request); });
 
@@ -1043,27 +1039,27 @@ void test_idempotent_rsm_snapshot_hook_validates_before_atomic_restore(void**) {
     restored.State.ApplicationData = "old";
     restored.LastAppliedIndex = 2;
     restored.LoadSnapshot(bytes, 7);
-    assert_true(restored.State == source.State);
-    assert_int_equal(restored.LastAppliedIndex, 7);
+    ASSERT_TRUE(restored.State == source.State);
+    ASSERT_EQ(restored.LastAppliedIndex, 7);
 
     const auto before = restored.State;
     Reject([&] { restored.LoadSnapshot(bytes, 8); });
-    assert_true(restored.State == before);
-    assert_int_equal(restored.LastAppliedIndex, 7);
+    ASSERT_TRUE(restored.State == before);
+    ASSERT_EQ(restored.LastAppliedIndex, 7);
 
     auto invalid = MakeSnapshot();
     invalid.ApplicationData = "invalid";
     const auto invalidBytes = EncodeIdempotencySnapshot(invalid);
     Reject([&] { restored.LoadSnapshot(invalidBytes, 7); });
-    assert_true(restored.State == before);
-    assert_int_equal(restored.LastAppliedIndex, 7);
+    ASSERT_TRUE(restored.State == before);
+    ASSERT_EQ(restored.LastAppliedIndex, 7);
 }
 
-void test_idempotent_retry_after_snapshot_recovery_and_leader_change_returns_cached_result(void**) {
+TEST(Idempotency, idempotent_retry_after_snapshot_recovery_and_leader_change_returns_cached_result) {
     TIdempotencyCluster cluster(3);
     cluster.Elect(1);
     cluster.Replicate(1);
-    assert_true(cluster.Rafts[0]->CanAppendIdempotentLogEntries());
+    ASSERT_TRUE(cluster.Rafts[0]->CanAppendIdempotentLogEntries());
 
     // Voter 2 misses the write. Voters 1 and 3 commit and apply it, but the
     // client loses the successful response and must retry the same identity.
@@ -1071,50 +1067,50 @@ void test_idempotent_retry_after_snapshot_recovery_and_leader_change_returns_cac
     auto firstClient = std::make_shared<TIdempotencyPeer>();
     cluster.Processors[0]->OnIdempotentCommandRequest(IdempotentRequest(31), firstClient);
     cluster.Replicate(1);
-    assert_int_equal(firstClient->Sent.size(), 1);
+    ASSERT_EQ(firstClient->Sent.size(), 1);
     auto firstResponse = firstClient->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(firstResponse);
-    assert_int_equal(firstResponse->ErrorCode, TCommandResponse::Success);
-    assert_true(std::string(firstResponse->Data,
+    ASSERT_EQ(firstResponse->ErrorCode, TCommandResponse::Success);
+    ASSERT_TRUE(std::string(firstResponse->Data,
         firstResponse->Len - sizeof(TIdempotentCommandResponse)) == "result:work");
     const auto originalIndex = firstResponse->Index;
     firstClient->Sent.clear(); // Simulate losing the reply after the write committed.
-    assert_int_equal(cluster.Applications[0]->ApplicationMutations, 1);
-    assert_int_equal(cluster.Applications[2]->ApplicationMutations, 1);
+    ASSERT_EQ(cluster.Applications[0]->ApplicationMutations, 1);
+    ASSERT_EQ(cluster.Applications[2]->ApplicationMutations, 1);
 
     const auto snapshot = cluster.Rafts[0]->Compact();
-    assert_int_equal(snapshot.Index, originalIndex);
+    ASSERT_EQ(snapshot.Index, originalIndex);
     cluster.Isolated.erase(2);
     cluster.Replicate(1);
-    assert_int_equal(cluster.Rafts[1]->GetState()->SnapshotIndex, snapshot.Index);
-    assert_int_equal(cluster.Applications[1]->LastAppliedIndex, snapshot.Index);
-    assert_true(cluster.Applications[1]->State.ApplicationData == "work");
-    assert_int_equal(cluster.Applications[1]->State.Sessions.size(), 1);
+    ASSERT_EQ(cluster.Rafts[1]->GetState()->SnapshotIndex, snapshot.Index);
+    ASSERT_EQ(cluster.Applications[1]->LastAppliedIndex, snapshot.Index);
+    ASSERT_TRUE(cluster.Applications[1]->State.ApplicationData == "work");
+    ASSERT_EQ(cluster.Applications[1]->State.Sessions.size(), 1);
 
     // The snapshot restored the dedup record on voter 2. It wins a new term,
     // then receives the client's retry while the original leader remains live.
     cluster.Elect(2);
     cluster.Replicate(2);
-    assert_true(cluster.Rafts[1]->CanAppendIdempotentLogEntries());
+    ASSERT_TRUE(cluster.Rafts[1]->CanAppendIdempotentLogEntries());
     auto retryClient = std::make_shared<TIdempotencyPeer>();
     cluster.Processors[1]->OnIdempotentCommandRequest(IdempotentRequest(32), retryClient);
     cluster.Replicate(2);
 
-    assert_int_equal(retryClient->Sent.size(), 1);
+    ASSERT_EQ(retryClient->Sent.size(), 1);
     auto retryResponse = retryClient->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(retryResponse);
-    assert_int_equal(retryResponse->ErrorCode, TCommandResponse::Success);
-    assert_int_equal(retryResponse->Cookie, 32);
-    assert_int_equal(retryResponse->Index, originalIndex);
-    assert_true(std::string(retryResponse->Data,
+    ASSERT_EQ(retryResponse->ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(retryResponse->Cookie, 32);
+    ASSERT_EQ(retryResponse->Index, originalIndex);
+    ASSERT_TRUE(std::string(retryResponse->Data,
         retryResponse->Len - sizeof(TIdempotentCommandResponse)) == "result:work");
-    assert_true(cluster.Applications[1]->State.ApplicationData == "work");
-    assert_int_equal(cluster.Applications[1]->ApplicationMutations, 0);
-    assert_int_equal(cluster.Applications[2]->ApplicationMutations, 1);
-    assert_true(cluster.Applications[2]->State.ApplicationData == "work");
+    ASSERT_TRUE(cluster.Applications[1]->State.ApplicationData == "work");
+    ASSERT_EQ(cluster.Applications[1]->ApplicationMutations, 0);
+    ASSERT_EQ(cluster.Applications[2]->ApplicationMutations, 1);
+    ASSERT_TRUE(cluster.Applications[2]->State.ApplicationData == "work");
 }
 
-void test_duplicate_idempotent_entries_from_two_leaders_apply_once(void**) {
+TEST(Idempotency, duplicate_idempotent_entries_from_two_leaders_apply_once) {
     TIdempotencyCluster cluster(3);
     cluster.Elect(1);
     cluster.Replicate(1);
@@ -1127,13 +1123,13 @@ void test_duplicate_idempotent_entries_from_two_leaders_apply_once(void**) {
     auto abandonedClient = std::make_shared<TIdempotencyPeer>();
     cluster.Processors[0]->OnIdempotentCommandRequest(IdempotentRequest(41), abandonedClient);
     cluster.Replicate(1);
-    assert_true(abandonedClient->Sent.empty());
-    assert_int_equal(cluster.Rafts[0]->GetState()->LastLogIndex, 2);
-    assert_int_equal(cluster.Rafts[0]->GetState()->CommitIndex, 1);
-    assert_int_equal(cluster.Rafts[1]->GetState()->LastLogIndex, 2);
-    assert_int_equal(cluster.Rafts[1]->GetState()->CommitIndex, 1);
-    assert_int_equal(cluster.Applications[0]->ApplicationMutations, 0);
-    assert_int_equal(cluster.Applications[1]->ApplicationMutations, 0);
+    ASSERT_TRUE(abandonedClient->Sent.empty());
+    ASSERT_EQ(cluster.Rafts[0]->GetState()->LastLogIndex, 2);
+    ASSERT_EQ(cluster.Rafts[0]->GetState()->CommitIndex, 1);
+    ASSERT_EQ(cluster.Rafts[1]->GetState()->LastLogIndex, 2);
+    ASSERT_EQ(cluster.Rafts[1]->GetState()->CommitIndex, 1);
+    ASSERT_EQ(cluster.Applications[0]->ApplicationMutations, 0);
+    ASSERT_EQ(cluster.Applications[1]->ApplicationMutations, 0);
     cluster.Processors[0]->CleanUp(abandonedClient);
 
     // Node 2 wins a later term with node 3. The old leader steps down on the
@@ -1144,9 +1140,9 @@ void test_duplicate_idempotent_entries_from_two_leaders_apply_once(void**) {
     cluster.DroppedAppendEntriesFrom.insert(2);
     cluster.Elect(2);
     cluster.DroppedAppendEntriesFrom.erase(2);
-    assert_true(cluster.Rafts[1]->GetState()->CurrentTerm > formerLeaderTerm);
-    assert_int_equal(cluster.Rafts[1]->GetState()->LastLogIndex, 3);
-    assert_int_equal(cluster.Applications[1]->LastAppliedIndex, 1);
+    ASSERT_TRUE(cluster.Rafts[1]->GetState()->CurrentTerm > formerLeaderTerm);
+    ASSERT_EQ(cluster.Rafts[1]->GetState()->LastLogIndex, 3);
+    ASSERT_EQ(cluster.Applications[1]->LastAppliedIndex, 1);
     // Election sends the first heartbeat immediately and then backs off for
     // half an election timeout. Force one deterministic probe round now; both
     // followers reject the new leader's term-3 stub boundary and advertise
@@ -1157,33 +1153,33 @@ void test_duplicate_idempotent_entries_from_two_leaders_apply_once(void**) {
         leaderVolatile->RpcDue[peer] = cluster.Clock->Value;
     }
     cluster.Replicate(2, 1);
-    assert_true(cluster.Rafts[1]->CanAppendIdempotentLogEntries());
+    ASSERT_TRUE(cluster.Rafts[1]->CanAppendIdempotentLogEntries());
 
     auto retryClient = std::make_shared<TIdempotencyPeer>();
     cluster.Processors[1]->OnIdempotentCommandRequest(IdempotentRequest(42), retryClient);
-    assert_int_equal(cluster.Rafts[1]->GetState()->LastLogIndex, 4);
-    assert_int_equal(cluster.Rafts[1]->GetState()->CommitIndex, 1);
+    ASSERT_EQ(cluster.Rafts[1]->GetState()->LastLogIndex, 4);
+    ASSERT_EQ(cluster.Rafts[1]->GetState()->CommitIndex, 1);
     cluster.Replicate(2);
 
-    assert_int_equal(retryClient->Sent.size(), 1);
+    ASSERT_EQ(retryClient->Sent.size(), 1);
     auto response = retryClient->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(response);
-    assert_int_equal(response->Cookie, 42);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Success);
-    assert_int_equal(response->Index, 2);
-    assert_true(std::string(response->Data,
+    ASSERT_EQ(response->Cookie, 42);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(response->Index, 2);
+    ASSERT_TRUE(std::string(response->Data,
         response->Len - sizeof(TIdempotentCommandResponse)) == "result:work");
 
     for (size_t node = 0; node < 3; ++node) {
-        assert_int_equal(cluster.Rafts[node]->GetVolatileState()->CommitIndex, 4);
-        assert_int_equal(cluster.Applications[node]->ApplicationMutations, 1);
-        assert_true(cluster.Applications[node]->State.ApplicationData == "work");
-        assert_int_equal(cluster.Applications[node]->State.Sessions.size(), 1);
-        assert_int_equal(cluster.Applications[node]->State.Sessions.front().LogIndex, 2);
+        ASSERT_EQ(cluster.Rafts[node]->GetVolatileState()->CommitIndex, 4);
+        ASSERT_EQ(cluster.Applications[node]->ApplicationMutations, 1);
+        ASSERT_TRUE(cluster.Applications[node]->State.ApplicationData == "work");
+        ASSERT_EQ(cluster.Applications[node]->State.Sessions.size(), 1);
+        ASSERT_EQ(cluster.Applications[node]->State.Sessions.front().LogIndex, 2);
     }
 }
 
-void test_idempotent_sequence_reuse_with_different_payload_conflicts_without_mutation(void**) {
+TEST(Idempotency, idempotent_sequence_reuse_with_different_payload_conflicts_without_mutation) {
     TIdempotencyCluster cluster(3);
     cluster.Elect(1);
     cluster.Replicate(1);
@@ -1191,45 +1187,45 @@ void test_idempotent_sequence_reuse_with_different_payload_conflicts_without_mut
     auto originalClient = std::make_shared<TIdempotencyPeer>();
     cluster.Processors[0]->OnIdempotentCommandRequest(IdempotentRequest(51), originalClient);
     cluster.Replicate(1);
-    assert_int_equal(originalClient->Sent.size(), 1);
+    ASSERT_EQ(originalClient->Sent.size(), 1);
     const auto original = originalClient->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(original);
-    assert_int_equal(original->ErrorCode, TCommandResponse::Success);
-    assert_int_equal(original->Index, 2);
-    assert_int_equal(cluster.Applications[0]->ApplicationMutations, 1);
-    assert_true(cluster.Applications[0]->State.ApplicationData == "work");
+    ASSERT_EQ(original->ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(original->Index, 2);
+    ASSERT_EQ(cluster.Applications[0]->ApplicationMutations, 1);
+    ASSERT_TRUE(cluster.Applications[0]->State.ApplicationData == "work");
 
     // Keep the session and sequence fixed but change the payload digest. The
     // conflicting operation commits as a Raft entry but cannot change app or
     // dedup state, and the client receives an explicit conflict.
-    assert_true(ComputeIdempotentPayloadDigest("work") !=
+    ASSERT_TRUE(ComputeIdempotentPayloadDigest("work") !=
         ComputeIdempotentPayloadDigest("changed"));
     auto conflictingClient = std::make_shared<TIdempotencyPeer>();
     cluster.Processors[0]->OnIdempotentCommandRequest(
         IdempotentRequest(52, "changed"), conflictingClient);
     cluster.Replicate(1);
 
-    assert_int_equal(conflictingClient->Sent.size(), 1);
+    ASSERT_EQ(conflictingClient->Sent.size(), 1);
     const auto conflict = conflictingClient->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(conflict);
-    assert_int_equal(conflict->Cookie, 52);
-    assert_int_equal(conflict->ErrorCode, TCommandResponse::IdempotencyConflict);
-    assert_int_equal(conflict->Index, 3);
+    ASSERT_EQ(conflict->Cookie, 52);
+    ASSERT_EQ(conflict->ErrorCode, TCommandResponse::IdempotencyConflict);
+    ASSERT_EQ(conflict->Index, 3);
     for (size_t node = 0; node < 3; ++node) {
         const auto& application = cluster.Applications[node];
-        assert_int_equal(cluster.Rafts[node]->GetVolatileState()->CommitIndex, 3);
-        assert_int_equal(application->ApplicationMutations, 1);
-        assert_true(application->State.ApplicationData == "work");
-        assert_int_equal(application->State.Sessions.size(), 1);
-        assert_int_equal(application->State.Sessions.front().HighestSequence, 1);
-        assert_int_equal(application->State.Sessions.front().LogIndex, 2);
-        assert_true(application->State.Sessions.front().PayloadDigest ==
+        ASSERT_EQ(cluster.Rafts[node]->GetVolatileState()->CommitIndex, 3);
+        ASSERT_EQ(application->ApplicationMutations, 1);
+        ASSERT_TRUE(application->State.ApplicationData == "work");
+        ASSERT_EQ(application->State.Sessions.size(), 1);
+        ASSERT_EQ(application->State.Sessions.front().HighestSequence, 1);
+        ASSERT_EQ(application->State.Sessions.front().LogIndex, 2);
+        ASSERT_TRUE(application->State.Sessions.front().PayloadDigest ==
             ComputeIdempotentPayloadDigest("work"));
-        assert_int_equal(application->LastAppliedIndex, 3);
+        ASSERT_EQ(application->LastAppliedIndex, 3);
     }
 }
 
-void test_idempotent_stale_and_gap_sequences_reject_before_append(void**) {
+TEST(Idempotency, idempotent_stale_and_gap_sequences_reject_before_append) {
     TIdempotencyCluster cluster(3);
     cluster.Elect(1);
     cluster.Replicate(1);
@@ -1248,10 +1244,10 @@ void test_idempotent_stale_and_gap_sequences_reject_before_append(void**) {
     cluster.Replicate(1);
 
     const auto& application = *cluster.Applications[0];
-    assert_int_equal(application.State.Sessions.size(), 1);
-    assert_int_equal(application.State.Sessions.front().HighestSequence, 2);
-    assert_int_equal(application.ApplicationMutations, 2);
-    assert_true(application.State.ApplicationData == "work|next");
+    ASSERT_EQ(application.State.Sessions.size(), 1);
+    ASSERT_EQ(application.State.Sessions.front().HighestSequence, 2);
+    ASSERT_EQ(application.ApplicationMutations, 2);
+    ASSERT_TRUE(application.State.ApplicationData == "work|next");
     const auto committedLogIndex = cluster.Rafts[0]->GetState()->LastLogIndex;
     const auto savedSession = application.State.Sessions.front();
 
@@ -1263,15 +1259,15 @@ void test_idempotent_stale_and_gap_sequences_reject_before_append(void**) {
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
-        assert_true(rejected);
-        assert_true(client->Sent.empty());
-        assert_int_equal(cluster.Rafts[0]->GetState()->LastLogIndex, committedLogIndex);
-        assert_int_equal(application.ApplicationMutations, 2);
-        assert_true(application.State.ApplicationData == "work|next");
-        assert_int_equal(application.State.Sessions.front().HighestSequence, 2);
-        assert_int_equal(application.State.Sessions.front().LogIndex, savedSession.LogIndex);
-        assert_true(application.State.Sessions.front().PayloadDigest == savedSession.PayloadDigest);
-        assert_true(application.State.Sessions.front().ResponseData == savedSession.ResponseData);
+        ASSERT_TRUE(rejected);
+        ASSERT_TRUE(client->Sent.empty());
+        ASSERT_EQ(cluster.Rafts[0]->GetState()->LastLogIndex, committedLogIndex);
+        ASSERT_EQ(application.ApplicationMutations, 2);
+        ASSERT_TRUE(application.State.ApplicationData == "work|next");
+        ASSERT_EQ(application.State.Sessions.front().HighestSequence, 2);
+        ASSERT_EQ(application.State.Sessions.front().LogIndex, savedSession.LogIndex);
+        ASSERT_TRUE(application.State.Sessions.front().PayloadDigest == savedSession.PayloadDigest);
+        ASSERT_TRUE(application.State.Sessions.front().ResponseData == savedSession.ResponseData);
     };
     rejectWithoutAppend(63, 1); // Below the session high-water mark.
     rejectWithoutAppend(64, 4); // Skips sequence 3.
@@ -1286,14 +1282,14 @@ void test_idempotent_stale_and_gap_sequences_reject_before_append(void**) {
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
-    assert_true(rejected);
-    assert_true(client->Sent.empty());
-    assert_int_equal(cluster.Rafts[0]->GetState()->LastLogIndex, committedLogIndex);
-    assert_int_equal(application.State.Sessions.size(), 1);
-    assert_int_equal(application.ApplicationMutations, 2);
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(client->Sent.empty());
+    ASSERT_EQ(cluster.Rafts[0]->GetState()->LastLogIndex, committedLogIndex);
+    ASSERT_EQ(application.State.Sessions.size(), 1);
+    ASSERT_EQ(application.ApplicationMutations, 2);
 }
 
-void test_idempotent_request_rejects_unsupported_peer_before_append(void**) {
+TEST(Idempotency, idempotent_request_rejects_unsupported_peer_before_append) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 1;
     state->BindVoters({1, 2});
@@ -1306,22 +1302,22 @@ void test_idempotent_request_rejects_unsupported_peer_before_append(void**) {
     auto* volatileState = const_cast<TVolatileState*>(raft->GetVolatileState());
     volatileState->PeerCapabilities[2] = {
         .AppendAckSeqno = 1, .Term = state->CurrentTerm, .IdempotentLogEntries = false};
-    assert_false(raft->CanAppendIdempotentLogEntries());
+    ASSERT_FALSE(raft->CanAppendIdempotentLogEntries());
 
     auto client = std::make_shared<TIdempotencyPeer>();
     processor.OnIdempotentCommandRequest(IdempotentRequest(73), client);
 
-    assert_int_equal(state->LastLogIndex, 0);
-    assert_int_equal(rsm->IdempotentWrites, 0);
-    assert_int_equal(client->Sent.size(), 1);
+    ASSERT_EQ(state->LastLogIndex, 0);
+    ASSERT_EQ(rsm->IdempotentWrites, 0);
+    ASSERT_EQ(client->Sent.size(), 1);
     const auto response = client->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(response);
-    assert_int_equal(response->Cookie, 73);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Unsupported);
-    assert_int_equal(response->Index, 0);
+    ASSERT_EQ(response->Cookie, 73);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Unsupported);
+    ASSERT_EQ(response->Index, 0);
 }
 
-void test_idempotent_new_session_rejects_full_cache_before_append(void**) {
+TEST(Idempotency, idempotent_new_session_rejects_full_cache_before_append) {
     auto limits = TIdempotencySnapshotLimits{};
     limits.MaxActiveSessions = 1;
     TIdempotencyCluster cluster(3, limits);
@@ -1331,8 +1327,8 @@ void test_idempotent_new_session_rejects_full_cache_before_append(void**) {
     auto firstClient = std::make_shared<TIdempotencyPeer>();
     cluster.Processors[0]->OnIdempotentCommandRequest(IdempotentRequest(74), firstClient);
     cluster.Replicate(1);
-    assert_int_equal(cluster.Applications[0]->State.Sessions.size(), 1);
-    assert_int_equal(cluster.Applications[0]->ApplicationMutations, 1);
+    ASSERT_EQ(cluster.Applications[0]->State.Sessions.size(), 1);
+    ASSERT_EQ(cluster.Applications[0]->ApplicationMutations, 1);
     const auto committedLogIndex = cluster.Rafts[0]->GetState()->LastLogIndex;
 
     auto newSession = IdempotentRequest(75, "second-session");
@@ -1346,43 +1342,13 @@ void test_idempotent_new_session_rejects_full_cache_before_append(void**) {
         rejected = true;
     }
 
-    assert_true(rejected);
-    assert_true(client->Sent.empty());
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(client->Sent.empty());
     for (size_t node = 0; node < 3; ++node) {
-        assert_int_equal(cluster.Rafts[node]->GetState()->LastLogIndex, committedLogIndex);
-        assert_int_equal(cluster.Applications[node]->State.Sessions.size(), 1);
-        assert_int_equal(cluster.Applications[node]->ApplicationMutations, 1);
-        assert_true(cluster.Applications[node]->State.ApplicationData == "work");
+        ASSERT_EQ(cluster.Rafts[node]->GetState()->LastLogIndex, committedLogIndex);
+        ASSERT_EQ(cluster.Applications[node]->State.Sessions.size(), 1);
+        ASSERT_EQ(cluster.Applications[node]->ApplicationMutations, 1);
+        ASSERT_TRUE(cluster.Applications[node]->State.ApplicationData == "work");
     }
 }
-}
-
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_idempotency_snapshot_roundtrip_preserves_dedup_state),
-        cmocka_unit_test(test_idempotent_payload_digest_matches_sha256_vectors),
-        cmocka_unit_test(test_idempotent_log_record_roundtrip_and_rejects_corruption),
-        cmocka_unit_test(test_idempotency_control_log_record_roundtrip_and_rejects_corruption),
-        cmocka_unit_test(test_configuration_history_accepts_valid_idempotency_control_entries),
-        cmocka_unit_test(test_idempotency_control_is_proposed_and_atomically_applied_after_commit),
-        cmocka_unit_test(test_idempotency_control_which_no_longer_applies_is_skipped),
-        cmocka_unit_test(test_idempotency_control_reports_lost_leadership),
-        cmocka_unit_test(test_committed_idempotent_log_replay_uses_identity_and_application_entry),
-        cmocka_unit_test(test_idempotent_request_is_proposed_and_replied_after_application),
-        cmocka_unit_test(test_idempotent_request_forwards_through_sessionized_route),
-        cmocka_unit_test(test_forwarded_idempotent_request_is_not_forwarded_again_by_follower),
-        cmocka_unit_test(test_idempotent_request_without_idempotent_rsm_is_rejected),
-        cmocka_unit_test(test_idempotent_request_timeout_releases_reply_but_keeps_log_entry),
-        cmocka_unit_test(test_idempotent_log_requires_every_member_capability_including_joint_additions),
-        cmocka_unit_test(test_rsm_without_idempotency_rejects_tagged_append_entries),
-        cmocka_unit_test(test_idempotency_control_capability_is_advertised_and_recorded),
-        cmocka_unit_test(test_idempotent_rsm_snapshot_hook_validates_before_atomic_restore),
-        cmocka_unit_test(test_idempotent_retry_after_snapshot_recovery_and_leader_change_returns_cached_result),
-        cmocka_unit_test(test_duplicate_idempotent_entries_from_two_leaders_apply_once),
-        cmocka_unit_test(test_idempotent_sequence_reuse_with_different_payload_conflicts_without_mutation),
-        cmocka_unit_test(test_idempotent_stale_and_gap_sequences_reject_before_append),
-        cmocka_unit_test(test_idempotent_request_rejects_unsupported_peer_before_append),
-        cmocka_unit_test(test_idempotent_new_session_rejects_full_cache_before_append),
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

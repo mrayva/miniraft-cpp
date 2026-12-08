@@ -13,17 +13,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <gtest/gtest.h>
+#include "failure_format.h"
 namespace {
 template<class F> void Reject(F action) {
     bool rejected = false;
     try { action(); } catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
 struct TEndpoint : INode {
     std::function<void(TMessageHolder<TMessage>)> Callback;
@@ -81,7 +77,7 @@ struct TCluster {
     void Drain(bool duplicate = false) {
         size_t budget = 10000;
         while (!Packets.empty()) {
-            assert_true(budget-- > 0);
+            ASSERT_TRUE(budget-- > 0);
             auto message = Packets.front(); Packets.pop_front(); auto header = message.Cast<TMessageEx>();
             if (Isolated.contains(header->Src) || Isolated.contains(header->Dst)) continue;
             Nodes[header->Dst - 1]->Process(Now, message);
@@ -93,7 +89,7 @@ struct TCluster {
         Now += std::chrono::seconds(30); Nodes[id - 1]->ProcessTimeout(Now); Drain();
         Nodes[id - 1]->ProcessTimeout(Now); Drain();
         Nodes[id - 1]->ProcessTimeout(Now); Drain();
-        assert_int_equal(Nodes[id - 1]->CurrentStateName(), EState::LEADER);
+        ASSERT_EQ(Nodes[id - 1]->CurrentStateName(), EState::LEADER);
     }
     void Pump(uint32_t leader = 1, int rounds = 40, bool duplicate = false) {
         for (int i = 0; i < rounds; ++i) {
@@ -103,21 +99,21 @@ struct TCluster {
     }
     void Write(const std::string& key, const std::string& value) { Processors[0]->OnCommandRequest(Command(key, value), {}); Pump(); }
 };
-void test_invalid_learner_role_configurations_fail_before_binding(void**) {
+TEST(Learners, invalid_learner_role_configurations_fail_before_binding) {
     for (auto learners : {std::vector<uint32_t>{0}, std::vector<uint32_t>{4, 4},
          std::vector<uint32_t>{5}, std::vector<uint32_t>{1, 2, 3, 4}}) {
         auto state = std::make_shared<TState>();
         Reject([&] { TRaft raft(state, 1, Peers(1), learners); });
-        assert_true(state->GetBoundVoters().empty()); assert_int_equal(state->CurrentTerm, 1);
+        ASSERT_TRUE(state->GetBoundVoters().empty()); ASSERT_EQ(state->CurrentTerm, 1);
     }
 }
-void test_learner_never_campaigns_or_proposes_but_votes(void**) {
+TEST(Learners, learner_never_campaigns_or_proposes_but_votes) {
     std::vector<TMessageHolder<TRequestVoteResponse>> replies;
     auto peers = Peers(4);
     peers[1] = std::make_shared<TEndpoint>([&](auto message) { replies.push_back(message.template Cast<TRequestVoteResponse>()); });
     auto state = std::make_shared<TState>(); TRaft learner(state, 4, peers, {4});
     for (int i = 0; i < 5; ++i) learner.ProcessTimeout(ITimeSource::Time{} + std::chrono::hours(i + 1));
-    assert_int_equal(state->CurrentTerm, 1); assert_int_equal(state->VotedFor, 0);
+    ASSERT_EQ(state->CurrentTerm, 1); ASSERT_EQ(state->VotedFor, 0);
     Reject([&] { learner.Become(EState::CANDIDATE); }); Reject([&] { learner.Become(EState::LEADER); });
     Reject([&] { learner.Append(NewHoldedMessage<TLogEntry>()); });
     auto request = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 4, .Term = 5},
@@ -126,11 +122,11 @@ void test_learner_never_campaigns_or_proposes_but_votes(void**) {
     // Requests are processed without consulting the node's own role (Raft
     // dissertation, section 4.1): a learner may be a voter in the
     // candidate's newer configuration, so it votes for an up-to-date log.
-    assert_int_equal(replies.size(), 1); assert_true(replies[0]->VoteGranted);
-    assert_int_equal(state->CurrentTerm, 5); assert_int_equal(state->VotedFor, 1);
-    assert_int_equal(learner.CurrentStateName(), EState::FOLLOWER);
+    ASSERT_EQ(replies.size(), 1); ASSERT_TRUE(replies[0]->VoteGranted);
+    ASSERT_EQ(state->CurrentTerm, 5); ASSERT_EQ(state->VotedFor, 1);
+    ASSERT_EQ(learner.CurrentStateName(), EState::FOLLOWER);
 }
-void test_higher_term_leader_outside_local_voters_is_followed(void**) {
+TEST(Learners, higher_term_leader_outside_local_voters_is_followed) {
     // A node's configuration can predate the change that made the current
     // leader a voter. It follows that leader's AppendEntries anyway (Raft
     // dissertation, section 4.1); otherwise it never answers and cannot catch
@@ -141,12 +137,12 @@ void test_higher_term_leader_outside_local_voters_is_followed(void**) {
     const auto voters = node.GetVoterIds();
     node.Process(cluster.Now, NewHoldedMessage(TMessageEx{.Src = 4, .Dst = 1, .Term = 99},
         TAppendEntriesRequest{.PrevLogIndex = 0, .PrevLogTerm = 0, .LeaderId = 4}));
-    assert_int_equal(node.GetState()->CurrentTerm, 99);
-    assert_int_equal(node.CurrentStateName(), EState::FOLLOWER);
-    assert_int_equal(node.GetLeaderId(), 4);
-    assert_true(node.GetVoterIds() == voters);
+    ASSERT_EQ(node.GetState()->CurrentTerm, 99);
+    ASSERT_EQ(node.CurrentStateName(), EState::FOLLOWER);
+    ASSERT_EQ(node.GetLeaderId(), 4);
+    ASSERT_TRUE(node.GetVoterIds() == voters);
 }
-void test_voter_commit_quorums_ignore_arbitrary_learner_matches(void**) {
+TEST(Learners, voter_commit_quorums_ignore_arbitrary_learner_matches) {
     TState state; state.Append(NewHoldedMessage<TLogEntry>());
     for (uint32_t count = 1; count <= 8; ++count) for (uint32_t acknowledgements = 0; acknowledgements < count; ++acknowledgements) {
         std::vector<uint32_t> voters;
@@ -155,56 +151,56 @@ void test_voter_commit_quorums_ignore_arbitrary_learner_matches(void**) {
         for (uint32_t id = 2; id <= acknowledgements + 1; ++id) progress.MatchIndex[id] = 1;
         for (uint32_t id = count + 1; id <= count + 5; ++id) progress.MatchIndex[id] = 1;
         progress.CommitAdvance(voters, 1, state);
-        assert_int_equal(progress.CommitIndex, acknowledgements + 1 > count / 2 ? 1 : 0);
+        ASSERT_EQ(progress.CommitIndex, acknowledgements + 1 > count / 2 ? 1 : 0);
     }
 }
-void test_single_voter_commits_and_reads_without_learner_acknowledgements(void**) {
+TEST(Learners, single_voter_commits_and_reads_without_learner_acknowledgements) {
     auto state = std::make_shared<TState>();
     auto raft = std::make_shared<TRaft>(state, 1, Peers(1), std::vector<uint32_t>{2, 3, 4});
     auto app = std::make_shared<TKv>(); TRequestProcessor processor(raft, app, {});
-    raft->ProcessTimeout({}); assert_int_equal(raft->CurrentStateName(), EState::LEADER);
-    assert_int_equal(raft->GetNservers(), 1); assert_int_equal(raft->GetNpeers(), 3);
+    raft->ProcessTimeout({}); ASSERT_EQ(raft->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(raft->GetNservers(), 1); ASSERT_EQ(raft->GetNpeers(), 3);
     processor.OnCommandRequest(Command("a", "committed alone"), {});
     raft->ProcessTimeout({}); processor.ProcessCommitted();
-    assert_true(Read(*app, "a") == "committed alone");
+    ASSERT_TRUE(Read(*app, "a") == "committed alone");
     size_t replies = 0;
     auto client = std::make_shared<TEndpoint>([&](auto message) {
-        assert_int_equal(message.template Cast<TCommandResponse>()->ErrorCode, 0); ++replies;
+        ASSERT_EQ(message.template Cast<TCommandResponse>()->ErrorCode, 0); ++replies;
     });
     auto read = NewHoldedMessage<TReadKv>(sizeof(TReadKv) + 1);
     read->KeySize = 1; read->Data[0] = 'a'; read->Flags = TCommandRequest::EConsistent;
-    processor.OnCommandRequest(read, client); processor.ProcessWaiting(); assert_int_equal(replies, 1);
+    processor.OnCommandRequest(read, client); processor.ProcessWaiting(); ASSERT_EQ(replies, 1);
 }
-void test_learner_grants_cannot_elect_candidate_and_no_votes_are_solicited(void**) {
+TEST(Learners, learner_grants_cannot_elect_candidate_and_no_votes_are_solicited) {
     TCluster cluster; cluster.Isolated = {2, 3};
     cluster.Nodes[0]->ProcessTimeout(cluster.Now); cluster.Drain();
     auto grant = NewHoldedMessage(TMessageEx{.Src = 4, .Dst = 1, .Term = cluster.Nodes[0]->GetState()->CurrentTerm},
         TRequestVoteResponse{.VoteGranted = 1});
     cluster.Nodes[0]->Process(cluster.Now, grant); cluster.Nodes[0]->ProcessTimeout(cluster.Now);
-    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::CANDIDATE);
-    assert_int_equal(cluster.Nodes[0]->GetMinVotes(), 2);
-    for (auto id : cluster.VoteTargets) assert_true(id != 4);
+    ASSERT_EQ(cluster.Nodes[0]->CurrentStateName(), EState::CANDIDATE);
+    ASSERT_EQ(cluster.Nodes[0]->GetMinVotes(), 2);
+    for (auto id : cluster.VoteTargets) ASSERT_TRUE(id != 4);
     cluster.Isolated = {3}; cluster.Elect(1);
 }
-void test_learner_replication_cannot_commit_or_satisfy_strong_read(void**) {
+TEST(Learners, learner_replication_cannot_commit_or_satisfy_strong_read) {
     TCluster cluster; cluster.Elect(1); cluster.Pump();
     const auto before = cluster.Nodes[0]->GetVolatileState()->CommitIndex;
     cluster.Isolated = {2, 3}; cluster.Write("x", "new");
-    assert_true(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(4) > before);
-    assert_int_equal(cluster.Nodes[0]->GetVolatileState()->CommitIndex, before);
-    assert_true(Read(*cluster.Apps[0], "x").empty()); assert_true(Read(*cluster.Apps[3], "x").empty());
+    ASSERT_TRUE(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(4) > before);
+    ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->CommitIndex, before);
+    ASSERT_TRUE(Read(*cluster.Apps[0], "x").empty()); ASSERT_TRUE(Read(*cluster.Apps[3], "x").empty());
     size_t replies = 0;
     auto client = std::make_shared<TEndpoint>([&](auto message) {
         auto reply = message.template Cast<TCommandResponse>();
-        assert_int_equal(reply->Cookie, 77); assert_int_equal(reply->ErrorCode, 0); ++replies;
+        ASSERT_EQ(reply->Cookie, 77); ASSERT_EQ(reply->ErrorCode, 0); ++replies;
     });
     auto read = NewHoldedMessage<TReadKv>(sizeof(TReadKv) + 1);
     read->Flags = TCommandRequest::EConsistent; read->Cookie = 77; read->KeySize = 1; read->Data[0] = 'x';
-    cluster.Processors[0]->OnCommandRequest(read, client); cluster.Pump(1, 10); assert_int_equal(replies, 0);
+    cluster.Processors[0]->OnCommandRequest(read, client); cluster.Pump(1, 10); ASSERT_EQ(replies, 0);
     cluster.Isolated = {3}; cluster.Pump(1, 80);
-    assert_int_equal(replies, 1); assert_true(Read(*cluster.Apps[3], "x") == "new");
+    ASSERT_EQ(replies, 1); ASSERT_TRUE(Read(*cluster.Apps[3], "x") == "new");
 }
-void test_learner_commit_ack_needs_boundary_and_recent_answer(void**) {
+TEST(Learners, learner_commit_ack_needs_boundary_and_recent_answer) {
     TCluster cluster; cluster.Elect(1); cluster.Pump();
     auto leader = cluster.Nodes[0];
     const auto index = leader->Append(cluster.Apps[0]->Prepare(Command("pending", "value")));
@@ -212,35 +208,35 @@ void test_learner_commit_ack_needs_boundary_and_recent_answer(void**) {
     // The learner can have the complete log while the voters cannot yet commit
     // this entry. Its ACK proves the previous commit boundary.
     cluster.Isolated = {2, 3}; cluster.Pump(1, 40);
-    assert_int_equal(leader->GetVolatileState()->CommitIndex, index - 1);
-    assert_true(leader->GetVolatileState()->MatchIndex.at(4) >= index);
-    assert_true(leader->IsLearnerCaughtUp(4));
-    assert_true(leader->IsLearnerCommitAcknowledged(4));
+    ASSERT_EQ(leader->GetVolatileState()->CommitIndex, index - 1);
+    ASSERT_TRUE(leader->GetVolatileState()->MatchIndex.at(4) >= index);
+    ASSERT_TRUE(leader->IsLearnerCaughtUp(4));
+    ASSERT_TRUE(leader->IsLearnerCommitAcknowledged(4));
 
     // The voter majority commits while the learner is partitioned. Its
     // acknowledgement trails the new commit index, but it still covers the
     // promotion boundary, which client entries do not move.
     cluster.Isolated = {4}; cluster.Pump(1, 40);
-    assert_int_equal(leader->GetVolatileState()->CommitIndex, index);
-    assert_true(leader->GetVolatileState()->CommitAckIndex.at(4) < index);
-    assert_true(leader->GetVolatileState()->CommitAckIndex.at(4) >= leader->LearnerPromotionBoundary());
-    assert_true(leader->IsLearnerCommitAcknowledged(4));
+    ASSERT_EQ(leader->GetVolatileState()->CommitIndex, index);
+    ASSERT_TRUE(leader->GetVolatileState()->CommitAckIndex.at(4) < index);
+    ASSERT_TRUE(leader->GetVolatileState()->CommitAckIndex.at(4) >= leader->LearnerPromotionBoundary());
+    ASSERT_TRUE(leader->IsLearnerCommitAcknowledged(4));
 
     // A learner that has not answered within the leadership expiration is not
     // ready, however far it had caught up.
     const int rounds = int(TTimeout::LeadershipExpiration / std::chrono::milliseconds(100)) + 5;
     cluster.Pump(1, rounds);
-    assert_true(leader->IsLearnerCaughtUp(4));
-    assert_false(leader->IsLearnerCommitAcknowledged(4));
+    ASSERT_TRUE(leader->IsLearnerCaughtUp(4));
+    ASSERT_FALSE(leader->IsLearnerCommitAcknowledged(4));
 
     cluster.Isolated.clear(); cluster.Pump(1, 40);
-    assert_true(leader->IsLearnerCommitAcknowledged(4));
-    assert_int_equal(cluster.Apps[3]->LastAppliedIndex, index);
+    ASSERT_TRUE(leader->IsLearnerCommitAcknowledged(4));
+    ASSERT_EQ(cluster.Apps[3]->LastAppliedIndex, index);
 }
-void test_learner_commit_ack_requires_recent_append_success(void**) {
+TEST(Learners, learner_commit_ack_requires_recent_append_success) {
     TCluster cluster; cluster.Elect(1); cluster.Pump();
     auto leader = cluster.Nodes[0];
-    assert_true(leader->IsLearnerCommitAcknowledged(4));
+    ASSERT_TRUE(leader->IsLearnerCommitAcknowledged(4));
 
     // A successful catch-up reply does not stay current once the learner has
     // not answered for longer than the leadership expiration.
@@ -248,28 +244,28 @@ void test_learner_commit_ack_requires_recent_append_success(void**) {
     cluster.Now += std::chrono::seconds(30);
     leader->ProcessTimeout(cluster.Now);
     cluster.Drain();
-    assert_false(leader->IsLearnerCommitAcknowledged(4));
+    ASSERT_FALSE(leader->IsLearnerCommitAcknowledged(4));
 }
-void test_learner_snapshot_catchup_status_and_restart_preserve_role(void**) {
+TEST(Learners, learner_snapshot_catchup_status_and_restart_preserve_role) {
     TCluster cluster; cluster.Isolated = {4}; cluster.Elect(1);
     for (const std::string key : {"a", "b", "c"}) cluster.Write(key, std::string(60000, key[0]));
     auto snapshot = cluster.Nodes[0]->Compact();
-    assert_true(snapshot.Voters == (std::vector<uint32_t>{1, 2, 3}));
-    assert_false(cluster.Nodes[0]->IsLearnerCaughtUp(4)); cluster.Isolated.clear(); cluster.Pump(1, 100, true);
-    assert_int_equal(cluster.Apps[3]->Loads, 1); assert_true(cluster.Nodes[0]->IsLearnerCaughtUp(4));
-    assert_true(cluster.Nodes[0]->IsLearnerCommitAcknowledged(4));
-    assert_false(cluster.Nodes[0]->IsLearnerCaughtUp(2)); assert_false(cluster.Nodes[0]->IsLearnerCaughtUp(99));
-    assert_true(Read(*cluster.Apps[3], "c") == std::string(60000, 'c'));
+    ASSERT_TRUE(snapshot.Voters == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_FALSE(cluster.Nodes[0]->IsLearnerCaughtUp(4)); cluster.Isolated.clear(); cluster.Pump(1, 100, true);
+    ASSERT_EQ(cluster.Apps[3]->Loads, 1); ASSERT_TRUE(cluster.Nodes[0]->IsLearnerCaughtUp(4));
+    ASSERT_TRUE(cluster.Nodes[0]->IsLearnerCommitAcknowledged(4));
+    ASSERT_FALSE(cluster.Nodes[0]->IsLearnerCaughtUp(2)); ASSERT_FALSE(cluster.Nodes[0]->IsLearnerCaughtUp(99));
+    ASSERT_TRUE(Read(*cluster.Apps[3], "c") == std::string(60000, 'c'));
     cluster.Nodes[0]->Append(cluster.Apps[0]->Prepare(Command("tail", "later")));
-    assert_false(cluster.Nodes[0]->IsLearnerCaughtUp(4)); cluster.Pump();
-    assert_true(cluster.Nodes[0]->IsLearnerCaughtUp(4));
+    ASSERT_FALSE(cluster.Nodes[0]->IsLearnerCaughtUp(4)); cluster.Pump();
+    ASSERT_TRUE(cluster.Nodes[0]->IsLearnerCaughtUp(4));
     auto state = cluster.Nodes[3]->GetState(); cluster.Build(4, state);
     cluster.Nodes[3]->ProcessTimeout(cluster.Now + std::chrono::hours(1)); cluster.Pump();
-    assert_true(Read(*cluster.Apps[3], "tail") == "later");
-    assert_false(cluster.Nodes[3]->IsVoter(4)); assert_int_equal(state->VotedFor, 0);
-    assert_int_equal(cluster.Nodes[3]->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_TRUE(Read(*cluster.Apps[3], "tail") == "later");
+    ASSERT_FALSE(cluster.Nodes[3]->IsVoter(4)); ASSERT_EQ(state->VotedFor, 0);
+    ASSERT_EQ(cluster.Nodes[3]->CurrentStateName(), EState::FOLLOWER);
 }
-void test_fresh_learner_bootstraps_stable_and_joint_membership_snapshots(void**) {
+TEST(Learners, fresh_learner_bootstraps_stable_and_joint_membership_snapshots) {
     TKv image;
     const auto data = image.SaveSnapshot();
     auto deliver = [&](TSnapshot snapshot, const std::vector<uint32_t>& bootstrapVoters,
@@ -301,31 +297,31 @@ void test_fresh_learner_bootstraps_stable_and_joint_membership_snapshots(void**)
         memcpy(request->Data, encoded.data(), encoded.size());
         raft->Process({}, request);
 
-        assert_true(raft->GetLearnerIds() == (std::vector<uint32_t>{learnerId}));
-        assert_false(raft->IsVoter(learnerId));
+        ASSERT_TRUE(raft->GetLearnerIds() == (std::vector<uint32_t>{learnerId}));
+        ASSERT_FALSE(raft->IsVoter(learnerId));
         if (expectedInstall) {
-            assert_int_equal(replies.size(), 1);
+            ASSERT_EQ(replies.size(), 1);
             auto response = replies.back().Cast<TInstallSnapshotResponse>();
-            assert_true(response->Installed); assert_true(response->Success);
-            assert_true(*state->GetSnapshot() == snapshot);
-            assert_int_equal(state->SnapshotIndex, snapshot.Index);
-            assert_int_equal(state->CommitIndex, snapshot.Index);
-            assert_int_equal(application->LastAppliedIndex, snapshot.Index);
+            ASSERT_TRUE(response->Installed); ASSERT_TRUE(response->Success);
+            ASSERT_TRUE(*state->GetSnapshot() == snapshot);
+            ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+            ASSERT_EQ(state->CommitIndex, snapshot.Index);
+            ASSERT_EQ(application->LastAppliedIndex, snapshot.Index);
             auto expectedActive = snapshot.Voters;
             expectedActive.insert(expectedActive.end(), snapshot.JointVoters.begin(), snapshot.JointVoters.end());
             std::sort(expectedActive.begin(), expectedActive.end());
             expectedActive.erase(std::unique(expectedActive.begin(), expectedActive.end()), expectedActive.end());
-            assert_true(raft->GetVoterIds() == expectedActive);
-            assert_true(state->GetBoundVoters() == bootstrapVoters);
+            ASSERT_TRUE(raft->GetVoterIds() == expectedActive);
+            ASSERT_TRUE(state->GetBoundVoters() == bootstrapVoters);
         } else {
             // Bad voter metadata must be rejected by the higher-term preflight,
             // before it can change the learner's durable term or membership.
-            assert_true(replies.empty());
-            assert_int_equal(state->CurrentTerm, 1);
-            assert_int_equal(state->SnapshotIndex, 0);
-            assert_int_equal(state->CommitIndex, 0);
-            assert_int_equal(state->LastLogIndex, priorLog ? 1 : 0);
-            assert_int_equal(application->LastAppliedIndex, 0);
+            ASSERT_TRUE(replies.empty());
+            ASSERT_EQ(state->CurrentTerm, 1);
+            ASSERT_EQ(state->SnapshotIndex, 0);
+            ASSERT_EQ(state->CommitIndex, 0);
+            ASSERT_EQ(state->LastLogIndex, priorLog ? 1 : 0);
+            ASSERT_EQ(application->LastAppliedIndex, 0);
         }
     };
 
@@ -369,19 +365,19 @@ void test_fresh_learner_bootstraps_stable_and_joint_membership_snapshots(void**)
             raft->Process({}, request);
         };
         sendChunk(0, 4, false);
-        assert_int_equal(replies.size(), 1);
+        ASSERT_EQ(replies.size(), 1);
         auto prefixReply = replies.back().Cast<TInstallSnapshotResponse>();
-        assert_true(prefixReply->Success); assert_false(prefixReply->Installed);
-        assert_int_equal(prefixReply->NextOffset, 4);
+        ASSERT_TRUE(prefixReply->Success); ASSERT_FALSE(prefixReply->Installed);
+        ASSERT_EQ(prefixReply->NextOffset, 4);
         sendChunk(4, static_cast<uint32_t>(encoded.size() - 4), true);
-        assert_int_equal(replies.size(), 2);
+        ASSERT_EQ(replies.size(), 2);
         auto rejectedReply = replies.back().Cast<TInstallSnapshotResponse>();
-        assert_false(rejectedReply->Success); assert_false(rejectedReply->Installed);
-        assert_int_equal(rejectedReply->NextOffset, 0);
-        assert_int_equal(state->CurrentTerm, 1);
-        assert_int_equal(state->SnapshotIndex, 0);
-        assert_int_equal(state->CommitIndex, 0);
-        assert_int_equal(application->LastAppliedIndex, 0);
+        ASSERT_FALSE(rejectedReply->Success); ASSERT_FALSE(rejectedReply->Installed);
+        ASSERT_EQ(rejectedReply->NextOffset, 0);
+        ASSERT_EQ(state->CurrentTerm, 1);
+        ASSERT_EQ(state->SnapshotIndex, 0);
+        ASSERT_EQ(state->CommitIndex, 0);
+        ASSERT_EQ(application->LastAppliedIndex, 0);
     }
 
     TSnapshot wrongSet{5, 2, {1, 2, 4}, data};
@@ -393,7 +389,7 @@ void test_fresh_learner_bootstraps_stable_and_joint_membership_snapshots(void**)
     // the ordinary exact-configuration validation in force.
     deliver(stable, {1, 2, 3}, false, true);
 }
-void test_partial_snapshot_rechecks_fresh_learner_after_append(void**) {
+TEST(Learners, partial_snapshot_rechecks_fresh_learner_after_append) {
     std::vector<TMessageHolder<TMessage>> replies;
     TNodeDict peers{{1, std::make_shared<TEndpoint>([&](auto message) {
         replies.push_back(std::move(message));
@@ -418,11 +414,11 @@ void test_partial_snapshot_rechecks_fresh_learner_after_append(void**) {
         return replies.back().Cast<TInstallSnapshotResponse>();
     };
     const auto metadataBytes = encoded.size() - snapshot.Data.size() - sizeof(uint32_t);
-    assert_true(chunk(0, metadataBytes)->Success);
-    assert_int_equal(raft->GetLeaderId(), 1);
+    ASSERT_TRUE(chunk(0, metadataBytes)->Success);
+    ASSERT_EQ(raft->GetLeaderId(), 1);
     auto continuation = chunk(metadataBytes, 1);
-    assert_true(continuation->Success);
-    assert_false(continuation->Installed);
+    ASSERT_TRUE(continuation->Success);
+    ASSERT_FALSE(continuation->Installed);
 
     // A same-term append gives the learner existing log history without
     // changing its voter set or committing through the snapshot boundary.
@@ -433,79 +429,79 @@ void test_partial_snapshot_rechecks_fresh_learner_after_append(void**) {
     append.InitPayload(1);
     append.Payload[0] = entry;
     raft->Process({}, append);
-    assert_true(replies.back().Cast<TAppendEntriesResponse>()->Success);
-    assert_int_equal(state->LastLogIndex, 1);
-    assert_int_equal(state->CommitIndex, 0);
+    ASSERT_TRUE(replies.back().Cast<TAppendEntriesResponse>()->Success);
+    ASSERT_EQ(state->LastLogIndex, 1);
+    ASSERT_EQ(state->CommitIndex, 0);
 
     auto rejected = chunk(metadataBytes + 1, 1);
-    assert_false(rejected->Success);
-    assert_int_equal(rejected->NextOffset, 0);
-    assert_int_equal(state->SnapshotIndex, 0);
-    assert_int_equal(application->LastAppliedIndex, 0);
+    ASSERT_FALSE(rejected->Success);
+    ASSERT_EQ(rejected->NextOffset, 0);
+    ASSERT_EQ(state->SnapshotIndex, 0);
+    ASSERT_EQ(application->LastAppliedIndex, 0);
 }
 
-void test_restart_cannot_promote_learner_or_change_voters_but_can_add_transport(void**) {
+TEST(Learners, restart_cannot_promote_learner_or_change_voters_but_can_add_transport) {
     auto state = std::make_shared<TState>(); TRaft learner(state, 4, Peers(4), {4});
     const auto fields = static_cast<TStateFields>(*state);
     Reject([&] { TRaft promoted(state, 4, Peers(4)); });
-    assert_true(static_cast<TStateFields>(*state) == fields);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == fields);
     TRaft expanded(state, 4, Peers(4, 5), {4, 5});
-    assert_true(expanded.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_true(expanded.GetLearnerIds() == (std::vector<uint32_t>{4, 5}));
+    ASSERT_TRUE(expanded.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(expanded.GetLearnerIds() == (std::vector<uint32_t>{4, 5}));
     Reject([&] { state->BindVoters({1, 2, 3, 4}); });
     Reject([&] { state->InstallSnapshot({1, 1, {1, 2, 3, 4}, "changed voters"}); });
 }
-void test_nonfresh_unbound_store_requires_snapshot_proof_for_learners(void**) {
+TEST(Learners, nonfresh_unbound_store_requires_snapshot_proof_for_learners) {
     auto state = std::make_shared<TState>();
     state->CurrentTerm = 2; state->VotedFor = 1; state->Append(NewHoldedMessage<TLogEntry>());
     Reject([&] { TRaft learnerAware(state, 1, Peers(1), {4}); });
-    assert_true(state->GetBoundVoters().empty());
+    ASSERT_TRUE(state->GetBoundVoters().empty());
     TKv image; state->InstallSnapshot({1, 1, {1, 2, 3}, image.SaveSnapshot()});
     TRaft adopted(state, 1, Peers(1), {4});
-    assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
 }
-void test_online_learner_staging_snapshot_catchup_and_quorum_isolation(void**) {
+TEST(Learners, online_learner_staging_snapshot_catchup_and_quorum_isolation) {
     TCluster cluster(true); cluster.Elect(1);
     for (const std::string key : {"a", "b", "c"}) cluster.Write(key, std::string(60000, key[0]));
     auto leader = cluster.Nodes[0]; const auto fixed = leader->GetVoterIds();
-    const auto snapshot = leader->Compact(); assert_true(snapshot.Index > 1);
+    const auto snapshot = leader->Compact(); ASSERT_TRUE(snapshot.Index > 1);
     auto endpoint = std::make_shared<TEndpoint>([&](auto message) { cluster.Packets.push_back(std::move(message)); });
     const auto fields = static_cast<TStateFields>(*leader->GetState());
     Reject([&] { leader->AddLearnerTarget(2, endpoint); });
     leader->AddLearnerTarget(4, endpoint);
-    assert_true(static_cast<TStateFields>(*leader->GetState()) == fields);
-    assert_true(leader->GetState()->GetBoundVoters() == fixed);
-    assert_true(leader->GetVoterIds() == fixed); assert_int_equal(leader->GetNservers(), 3);
-    assert_int_equal(leader->GetNpeers(), 3); assert_false(leader->IsLearnerCaughtUp(4));
-    assert_true(leader->GetLearnerIds() == std::vector<uint32_t>({4}));
+    ASSERT_TRUE(static_cast<TStateFields>(*leader->GetState()) == fields);
+    ASSERT_TRUE(leader->GetState()->GetBoundVoters() == fixed);
+    ASSERT_TRUE(leader->GetVoterIds() == fixed); ASSERT_EQ(leader->GetNservers(), 3);
+    ASSERT_EQ(leader->GetNpeers(), 3); ASSERT_FALSE(leader->IsLearnerCaughtUp(4));
+    ASSERT_TRUE(leader->GetLearnerIds() == std::vector<uint32_t>({4}));
     cluster.Pump(1, 120, true);
-    assert_true(leader->IsLearnerCaughtUp(4)); assert_int_equal(cluster.Apps[3]->Loads, 1);
-    assert_true(Read(*cluster.Apps[3], "c") == std::string(60000, 'c'));
+    ASSERT_TRUE(leader->IsLearnerCaughtUp(4)); ASSERT_EQ(cluster.Apps[3]->Loads, 1);
+    ASSERT_TRUE(Read(*cluster.Apps[3], "c") == std::string(60000, 'c'));
     Reject([&] { TRaft promoted(leader->GetState(), 1, Peers(1)); });
-    assert_true(leader->GetState()->GetBoundVoters() == fixed);
+    ASSERT_TRUE(leader->GetState()->GetBoundVoters() == fixed);
     const auto before = leader->GetVolatileState()->CommitIndex;
     cluster.Isolated = {2, 3}; cluster.Write("uncommitted", "value");
-    assert_true(leader->GetVolatileState()->MatchIndex.at(4) > before);
-    assert_int_equal(leader->GetVolatileState()->CommitIndex, before);
-    assert_true(Read(*cluster.Apps[0], "uncommitted").empty());
+    ASSERT_TRUE(leader->GetVolatileState()->MatchIndex.at(4) > before);
+    ASSERT_EQ(leader->GetVolatileState()->CommitIndex, before);
+    ASSERT_TRUE(Read(*cluster.Apps[0], "uncommitted").empty());
     size_t replies = 0;
     auto client = std::make_shared<TEndpoint>([&](auto message) {
-        assert_int_equal(message.template Cast<TCommandResponse>()->ErrorCode, 0); ++replies;
+        ASSERT_EQ(message.template Cast<TCommandResponse>()->ErrorCode, 0); ++replies;
     });
     auto read = NewHoldedMessage<TReadKv>(sizeof(TReadKv) + 1);
     read->Flags = TCommandRequest::EConsistent; read->KeySize = 1; read->Data[0] = 'a';
     cluster.Processors[0]->OnCommandRequest(read, client); cluster.Pump(1, 10);
-    assert_int_equal(replies, 0);
+    ASSERT_EQ(replies, 0);
     cluster.Isolated = {3}; cluster.Pump(1, 80);
-    assert_int_equal(replies, 1);
-    assert_true(Read(*cluster.Apps[0], "uncommitted") == "value");
-    assert_true(leader->IsLearnerCaughtUp(4));
+    ASSERT_EQ(replies, 1);
+    ASSERT_TRUE(Read(*cluster.Apps[0], "uncommitted") == "value");
+    ASSERT_TRUE(leader->IsLearnerCaughtUp(4));
 }
-void test_online_learner_removal_and_stale_reply_after_readdition(void**) {
+TEST(Learners, online_learner_removal_and_stale_reply_after_readdition) {
     TCluster cluster(true); cluster.Elect(1); cluster.Pump();
     auto leader = cluster.Nodes[0];
     auto endpoint = std::make_shared<TEndpoint>([&](auto message) { cluster.Packets.push_back(std::move(message)); });
-    leader->AddLearnerTarget(4, endpoint); cluster.Pump(); assert_true(leader->IsLearnerCaughtUp(4));
+    leader->AddLearnerTarget(4, endpoint); cluster.Pump(); ASSERT_TRUE(leader->IsLearnerCaughtUp(4));
     leader->ApproveRead();
     TMessageHolder<TMessage> request;
     for (auto it = cluster.Packets.begin(); it != cluster.Packets.end(); ++it) {
@@ -514,7 +510,7 @@ void test_online_learner_removal_and_stale_reply_after_readdition(void**) {
             request = *it; cluster.Packets.erase(it); break;
         }
     }
-    assert_true(bool(request));
+    ASSERT_TRUE(bool(request));
     cluster.Nodes[3]->Process(cluster.Now, request);
     TMessageHolder<TMessage> delayed;
     for (auto it = cluster.Packets.begin(); it != cluster.Packets.end(); ++it) {
@@ -523,20 +519,20 @@ void test_online_learner_removal_and_stale_reply_after_readdition(void**) {
             delayed = *it; cluster.Packets.erase(it); break;
         }
     }
-    assert_true(bool(delayed)); cluster.Packets.clear();
-    assert_true(leader->RemoveLearnerTarget(4) == endpoint);
-    assert_true(leader->GetLearnerIds().empty()); assert_int_equal(leader->GetNpeers(), 2);
-    assert_false(leader->IsLearnerCaughtUp(4));
+    ASSERT_TRUE(bool(delayed)); cluster.Packets.clear();
+    ASSERT_TRUE(leader->RemoveLearnerTarget(4) == endpoint);
+    ASSERT_TRUE(leader->GetLearnerIds().empty()); ASSERT_EQ(leader->GetNpeers(), 2);
+    ASSERT_FALSE(leader->IsLearnerCaughtUp(4));
     leader->Process(cluster.Now, delayed); // no longer a configured peer
     leader->AddLearnerTarget(4, endpoint);
     cluster.Now += std::chrono::seconds(3); leader->ProcessTimeout(cluster.Now);
     leader->Process(cluster.Now, delayed); // old RPC identity cannot confirm the new target
-    assert_false(leader->IsLearnerCaughtUp(4));
-    assert_int_equal(leader->GetVolatileState()->MatchIndex.at(4), 0);
-    cluster.Drain(); cluster.Pump(); assert_true(leader->IsLearnerCaughtUp(4));
-    assert_true(leader->GetVoterIds() == std::vector<uint32_t>({1, 2, 3}));
+    ASSERT_FALSE(leader->IsLearnerCaughtUp(4));
+    ASSERT_EQ(leader->GetVolatileState()->MatchIndex.at(4), 0);
+    cluster.Drain(); cluster.Pump(); ASSERT_TRUE(leader->IsLearnerCaughtUp(4));
+    ASSERT_TRUE(leader->GetVoterIds() == std::vector<uint32_t>({1, 2, 3}));
 }
-void test_online_learner_removal_during_snapshot_and_delayed_ack(void**) {
+TEST(Learners, online_learner_removal_during_snapshot_and_delayed_ack) {
     TCluster cluster(true); cluster.Elect(1);
     for (const std::string key : {"a", "b", "c"}) cluster.Write(key, std::string(60000, key[0]));
     auto leader = cluster.Nodes[0]; leader->Compact();
@@ -546,7 +542,7 @@ void test_online_learner_removal_during_snapshot_and_delayed_ack(void**) {
             cluster.Now += std::chrono::seconds(3); leader->ProcessTimeout(cluster.Now);
             size_t budget = 1000;
             while (!cluster.Packets.empty()) {
-                assert_true(budget-- > 0);
+                EXPECT_TRUE(budget-- > 0);
                 auto message = cluster.Packets.front(); cluster.Packets.pop_front();
                 auto header = message.Cast<TMessageEx>();
                 if (header->Src == 1 && header->Dst == 4 && header->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_REQUEST))
@@ -555,7 +551,7 @@ void test_online_learner_removal_during_snapshot_and_delayed_ack(void**) {
                 cluster.Processors[header->Dst - 1]->ProcessCommitted();
             }
         }
-        fail_msg("Learner did not enter snapshot transfer"); return {};
+        ADD_FAILURE() << FormatFailure("Learner did not enter snapshot transfer"); return {};
     };
     leader->AddLearnerTarget(4, endpoint);
     auto first = nextSnapshot(); const auto firstSeq = first.Cast<TMessageEx>()->Seqno;
@@ -567,38 +563,38 @@ void test_online_learner_removal_during_snapshot_and_delayed_ack(void**) {
             delayed = *it; cluster.Packets.erase(it); break;
         }
     }
-    assert_true(bool(delayed)); assert_false(delayed.Cast<TInstallSnapshotResponse>()->Installed);
-    assert_true(leader->GetVolatileState()->SnapshotRpcs.contains(4));
-    assert_true(leader->RemoveLearnerTarget(4) == endpoint);
-    assert_false(leader->GetVolatileState()->SnapshotRpcs.contains(4)); cluster.Packets.clear();
+    ASSERT_TRUE(bool(delayed)); ASSERT_FALSE(delayed.Cast<TInstallSnapshotResponse>()->Installed);
+    ASSERT_TRUE(leader->GetVolatileState()->SnapshotRpcs.contains(4));
+    ASSERT_TRUE(leader->RemoveLearnerTarget(4) == endpoint);
+    ASSERT_FALSE(leader->GetVolatileState()->SnapshotRpcs.contains(4)); cluster.Packets.clear();
     leader->AddLearnerTarget(4, endpoint);
     auto replacement = nextSnapshot(); const auto replacementSeq = replacement.Cast<TMessageEx>()->Seqno;
-    assert_true(replacementSeq != firstSeq);
+    ASSERT_TRUE(replacementSeq != firstSeq);
     leader->Process(cluster.Now, delayed);
     const auto& pending = leader->GetVolatileState()->SnapshotRpcs.at(4);
-    assert_int_equal(pending.Seqno, replacementSeq); assert_int_equal(pending.Offset, 0);
+    ASSERT_EQ(pending.Seqno, replacementSeq); ASSERT_EQ(pending.Offset, 0);
     cluster.Nodes[3]->Process(cluster.Now, replacement); cluster.Drain(); cluster.Pump(1, 120, true);
-    assert_true(leader->IsLearnerCaughtUp(4)); assert_int_equal(cluster.Apps[3]->Loads, 1);
-    assert_true(Read(*cluster.Apps[3], "c") == std::string(60000, 'c'));
+    ASSERT_TRUE(leader->IsLearnerCaughtUp(4)); ASSERT_EQ(cluster.Apps[3]->Loads, 1);
+    ASSERT_TRUE(Read(*cluster.Apps[3], "c") == std::string(60000, 'c'));
 }
-void test_online_learner_requires_reconciliation_after_leader_change(void**) {
+TEST(Learners, online_learner_requires_reconciliation_after_leader_change) {
     TCluster cluster(true); cluster.Elect(1);
     auto endpoint = std::make_shared<TEndpoint>([&](auto message) { cluster.Packets.push_back(std::move(message)); });
     cluster.Nodes[0]->AddLearnerTarget(4, endpoint); cluster.Pump();
-    assert_true(cluster.Nodes[0]->IsLearnerCaughtUp(4));
+    ASSERT_TRUE(cluster.Nodes[0]->IsLearnerCaughtUp(4));
     cluster.Isolated = {1}; cluster.Elect(2); cluster.Pump(2);
-    assert_true(cluster.Nodes[1]->GetLearnerIds().empty());
-    assert_false(cluster.Nodes[1]->IsLearnerCaughtUp(4));
+    ASSERT_TRUE(cluster.Nodes[1]->GetLearnerIds().empty());
+    ASSERT_FALSE(cluster.Nodes[1]->IsLearnerCaughtUp(4));
     cluster.Nodes[1]->AddLearnerTarget(4, endpoint); cluster.Pump(2);
-    assert_true(cluster.Nodes[1]->IsLearnerCaughtUp(4));
+    ASSERT_TRUE(cluster.Nodes[1]->IsLearnerCaughtUp(4));
     cluster.Processors[1]->OnCommandRequest(Command("after", "failover"), {}); cluster.Pump(2, 80);
-    assert_true(Read(*cluster.Apps[3], "after") == "failover");
-    assert_true(cluster.Nodes[1]->GetVoterIds() == std::vector<uint32_t>({1, 2, 3}));
+    ASSERT_TRUE(Read(*cluster.Apps[3], "after") == "failover");
+    ASSERT_TRUE(cluster.Nodes[1]->GetVoterIds() == std::vector<uint32_t>({1, 2, 3}));
     cluster.Isolated.clear(); cluster.Pump(2, 80);
-    assert_int_equal(cluster.Nodes[0]->CurrentStateName(), EState::FOLLOWER);
-    assert_true(cluster.Nodes[0]->GetLearnerIds() == std::vector<uint32_t>({4}));
+    ASSERT_EQ(cluster.Nodes[0]->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_TRUE(cluster.Nodes[0]->GetLearnerIds() == std::vector<uint32_t>({4}));
 }
-void test_online_learner_staging_rejects_invalid_calls(void**) {
+TEST(Learners, online_learner_staging_rejects_invalid_calls) {
     auto state = std::make_shared<TState>(); auto raft = std::make_shared<TRaft>(state, 1, Peers(1, 3));
     auto endpoint = std::make_shared<TEndpoint>();
     Reject([&] { raft->AddLearnerTarget(4, endpoint); });
@@ -606,58 +602,58 @@ void test_online_learner_staging_rejects_invalid_calls(void**) {
     raft->ProcessTimeout({}); // candidate; no remote votes
     Reject([&] { raft->AddLearnerTarget(4, endpoint); });
     auto single = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
-    single->ProcessTimeout({}); assert_int_equal(single->CurrentStateName(), EState::LEADER);
+    single->ProcessTimeout({}); ASSERT_EQ(single->CurrentStateName(), EState::LEADER);
     for (uint32_t id : {0u, 1u}) Reject([&] { single->AddLearnerTarget(id, endpoint); });
     Reject([&] { single->AddLearnerTarget(2, {}); });
     single->AddLearnerTarget(2, endpoint);
     Reject([&] { single->AddLearnerTarget(2, endpoint); });
     Reject([&] { single->RemoveLearnerTarget(1); });
     Reject([&] { single->RemoveLearnerTarget(3); });
-    assert_true(single->GetVoterIds() == std::vector<uint32_t>({1}));
-    assert_int_equal(single->GetNservers(), 1); assert_int_equal(single->GetNpeers(), 1);
+    ASSERT_TRUE(single->GetVoterIds() == std::vector<uint32_t>({1}));
+    ASSERT_EQ(single->GetNservers(), 1); ASSERT_EQ(single->GetNpeers(), 1);
     auto unbound = std::make_shared<TState>(); unbound->CurrentTerm = 2;
     unbound->Append(NewHoldedMessage<TLogEntry>());
     TRaft oldStore(unbound, 1, {}); oldStore.ProcessTimeout({});
-    assert_int_equal(oldStore.CurrentStateName(), EState::LEADER);
-    assert_true(unbound->GetBoundVoters().empty());
+    ASSERT_EQ(oldStore.CurrentStateName(), EState::LEADER);
+    ASSERT_TRUE(unbound->GetBoundVoters().empty());
     Reject([&] { oldStore.AddLearnerTarget(2, endpoint); });
-    assert_true(oldStore.GetLearnerIds().empty()); assert_int_equal(oldStore.GetNpeers(), 0);
+    ASSERT_TRUE(oldStore.GetLearnerIds().empty()); ASSERT_EQ(oldStore.GetNpeers(), 0);
 }
-void test_local_peer_endpoint_registration_does_not_change_voter_membership(void**) {
+TEST(Learners, local_peer_endpoint_registration_does_not_change_voter_membership) {
     auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, Peers(1, 3));
     auto endpoint = std::make_shared<TEndpoint>();
     const auto voters = raft->GetVoterIds();
     const auto term = raft->GetState()->CurrentTerm;
     raft->RegisterPeerTarget(4, endpoint);
-    assert_true(raft->GetVoterIds() == voters);
-    assert_true(raft->GetLearnerIds() == (std::vector<uint32_t>{4}));
-    assert_int_equal(raft->GetNservers(), 3);
-    assert_int_equal(raft->GetNpeers(), 3);
+    ASSERT_TRUE(raft->GetVoterIds() == voters);
+    ASSERT_TRUE(raft->GetLearnerIds() == (std::vector<uint32_t>{4}));
+    ASSERT_EQ(raft->GetNservers(), 3);
+    ASSERT_EQ(raft->GetNpeers(), 3);
 
     // A locally registered endpoint stays a nonvoter: following its
     // higher-term AppendEntries (it may lead in a newer configuration) does
     // not change the voter set until a replicated entry promotes it.
     raft->Process({}, NewHoldedMessage(TMessageEx{.Src = 4, .Dst = 1, .Term = term + 10},
         TAppendEntriesRequest{.LeaderId = 4}));
-    assert_int_equal(raft->GetState()->CurrentTerm, term + 10);
-    assert_true(raft->GetVoterIds() == voters);
+    ASSERT_EQ(raft->GetState()->CurrentTerm, term + 10);
+    ASSERT_TRUE(raft->GetVoterIds() == voters);
     Reject([&] { raft->UnregisterPeerTarget(2); });
-    assert_true(raft->UnregisterPeerTarget(4) == endpoint);
-    assert_true(raft->GetVoterIds() == voters);
-    assert_true(raft->GetLearnerIds().empty());
-    assert_int_equal(raft->GetNpeers(), 2);
+    ASSERT_TRUE(raft->UnregisterPeerTarget(4) == endpoint);
+    ASSERT_TRUE(raft->GetVoterIds() == voters);
+    ASSERT_TRUE(raft->GetLearnerIds().empty());
+    ASSERT_EQ(raft->GetNpeers(), 2);
 }
-void test_recovered_hard_state_must_match_fixed_voters(void**) {
+TEST(Learners, recovered_hard_state_must_match_fixed_voters) {
     for (int mode = 0; mode < 2; ++mode) {
         auto state = std::make_shared<TState>();
         state->CurrentTerm = mode == 0 ? 2 : 0; state->VotedFor = mode == 0 ? 4 : 0;
         const auto before = static_cast<TStateFields>(*state);
         Reject([&] { TRaft invalid(state, 1, Peers(1, 3)); });
-        assert_true(static_cast<TStateFields>(*state) == before); assert_true(state->GetBoundVoters().empty());
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_TRUE(state->GetBoundVoters().empty());
     }
     for (uint32_t vote : {0u, 1u, 2u}) {
         auto state = std::make_shared<TState>(); state->CurrentTerm = 2; state->VotedFor = vote;
-        TRaft valid(state, 1, Peers(1, 3)); assert_int_equal(state->VotedFor, vote);
+        TRaft valid(state, 1, Peers(1, 3)); ASSERT_EQ(state->VotedFor, vote);
     }
 }
 #ifdef __linux__
@@ -669,11 +665,11 @@ struct TFiles {
             Directory = std::filesystem::temp_directory_path() /
                 ("miniraft-learners-" + std::to_string(getpid()) + "-" + std::to_string(next++));
         } while (std::filesystem::exists(Directory));
-        assert_true(std::filesystem::create_directory(Directory)); Name = (Directory / "raft").string();
+        EXPECT_TRUE(std::filesystem::create_directory(Directory)); Name = (Directory / "raft").string();
     }
     ~TFiles() { std::error_code ignored; std::filesystem::remove_all(Directory, ignored); }
 };
-void test_legacy_recovered_vote_outside_voters_preserves_storage(void**) {
+TEST(Learners, legacy_recovered_vote_outside_voters_preserves_storage) {
     TFiles files;
     { TDiskState state(files.Name, 1); state.CurrentTerm = 2; state.VotedFor = 4; state.Commit(); }
     std::vector<std::string> before;
@@ -684,14 +680,14 @@ void test_legacy_recovered_vote_outside_voters_preserves_storage(void**) {
     { auto state = std::make_shared<TDiskState>(files.Name, 1);
       const auto fields = static_cast<TStateFields>(*state);
       Reject([&] { TRaft invalid(state, 1, Peers(1, 3)); });
-      assert_true(static_cast<TStateFields>(*state) == fields); }
+      ASSERT_TRUE(static_cast<TStateFields>(*state) == fields); }
     size_t i = 0;
     for (auto suffix : {".entries.1", ".index.1", ".state.1"}) {
         std::ifstream input(files.Name + suffix, std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(input), {}) == before[i++]);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(input), {}) == before[i++]);
     }
 }
-void test_durable_recovered_vote_must_appear_in_retained_membership_history(void**) {
+TEST(Learners, durable_recovered_vote_must_appear_in_retained_membership_history) {
     auto checkCommittedHistoryVote = [](uint32_t vote, bool accepted) {
         TFiles files;
         {
@@ -713,8 +709,8 @@ void test_durable_recovered_vote_must_appear_in_retained_membership_history(void
             return;
         }
         TRaft raft(recovered, 2, Peers(2, 4), {4});
-        assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{2, 3, 4}));
-        assert_int_equal(recovered->VotedFor, vote);
+        ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{2, 3, 4}));
+        ASSERT_EQ(recovered->VotedFor, vote);
     };
 
     checkCommittedHistoryVote(1, true);  // Removed by the committed transition.
@@ -737,7 +733,7 @@ void test_durable_recovered_vote_must_appear_in_retained_membership_history(void
     // still rejected above.
     auto recovered = std::make_shared<TDurableState>(files.Name, 2);
     TRaft restarted(recovered, 2, Peers(2, 5), {4, 5});
-    assert_int_equal(recovered->VotedFor, 5);
+    ASSERT_EQ(recovered->VotedFor, 5);
 
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> afterFirst{1, 2, 3, 4};
@@ -757,8 +753,8 @@ void test_durable_recovered_vote_must_appear_in_retained_membership_history(void
     history = history.Advance(6, EncodeConfigurationEntry({EConfigurationPhase::Stable, 3, 5, 3,
         afterSecond, current}));
     const auto snapshot = history.MakeSnapshot("compacted membership history");
-    assert_true(snapshot.Voters == current);
-    assert_false(std::binary_search(snapshot.PreviousVoters.begin(), snapshot.PreviousVoters.end(), 4));
+    ASSERT_TRUE(snapshot.Voters == current);
+    ASSERT_FALSE(std::binary_search(snapshot.PreviousVoters.begin(), snapshot.PreviousVoters.end(), 4));
 
     auto checkSnapshotHistoryVote = [&snapshot, &current](uint32_t vote, bool accepted) {
         TFiles snapshotFiles;
@@ -776,18 +772,18 @@ void test_durable_recovered_vote_must_appear_in_retained_membership_history(void
             return;
         }
         TRaft raft(snapshotState, 2, Peers(2, 6), {4, 5, 6});
-        assert_true(raft.GetVoterIds() == current);
-        assert_int_equal(snapshotState->VotedFor, vote);
+        ASSERT_TRUE(raft.GetVoterIds() == current);
+        ASSERT_EQ(snapshotState->VotedFor, vote);
     };
     checkSnapshotHistoryVote(4, true); // Historical voter appears only in transition lineage.
     checkSnapshotHistoryVote(99, false);
 }
-void test_durable_voter_binding_is_atomic_before_first_vote(void**) {
+TEST(Learners, durable_voter_binding_is_atomic_before_first_vote) {
     using TStage = TDurableState::EStage;
     for (auto stage : {TStage::TempCreated, TStage::PayloadStarted, TStage::Written,
                        TStage::FileSynced, TStage::Renamed, TStage::DirectorySynced}) {
         TFiles files;
-        auto child = fork(); assert_true(child >= 0);
+        auto child = fork(); ASSERT_TRUE(child >= 0);
         if (!child) {
             bool armed = false;
             try { auto state = std::make_shared<TDurableState>(files.Name, 4, [&](auto point) { if (armed && point == stage) _exit(90); });
@@ -795,36 +791,36 @@ void test_durable_voter_binding_is_atomic_before_first_vote(void**) {
                 TRaft raft(state, 4, Peers(4), {4});
             } catch (...) { _exit(91); } _exit(92);
         }
-        int status = 0; assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status)); assert_int_equal(WEXITSTATUS(status), 90);
+        int status = 0; ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status)); ASSERT_EQ(WEXITSTATUS(status), 90);
         TDurableState state(files.Name, 4);
-        if (stage >= TStage::Renamed) assert_true(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-        else assert_true(state.GetBoundVoters().empty());
-        assert_int_equal(state.CurrentTerm, 1); assert_int_equal(state.VotedFor, 0); assert_int_equal(state.LastLogIndex, 0);
+        if (stage >= TStage::Renamed) ASSERT_TRUE(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        else ASSERT_TRUE(state.GetBoundVoters().empty());
+        ASSERT_EQ(state.CurrentTerm, 1); ASSERT_EQ(state.VotedFor, 0); ASSERT_EQ(state.LastLogIndex, 0);
     }
 }
-void test_trusted_legacy_voter_baseline_migrates_durable_state(void**) {
+TEST(Learners, trusted_legacy_voter_baseline_migrates_durable_state) {
     {
         TFiles files;
         {
             TDurableState fresh(files.Name, 1);
             std::string reason;
-            assert_false(fresh.CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
-            assert_true(!reason.empty());
+            ASSERT_FALSE(fresh.CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
+            ASSERT_TRUE(!reason.empty());
             Reject([&] { fresh.BindVotersFromTrustedBaseline({1, 2, 3}); });
         }
         auto recovered = std::make_shared<TDurableState>(files.Name, 1);
-        assert_int_equal(recovered->CurrentTerm, 1);
-        assert_int_equal(recovered->LastLogIndex, 0);
+        ASSERT_EQ(recovered->CurrentTerm, 1);
+        ASSERT_EQ(recovered->LastLogIndex, 0);
         std::string reason = "stale";
-        assert_true(recovered->CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
-        assert_true(reason.empty());
-        assert_true(recovered->GetBoundVoters().empty()); // The check is non-mutating.
+        ASSERT_TRUE(recovered->CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
+        ASSERT_TRUE(reason.empty());
+        ASSERT_TRUE(recovered->GetBoundVoters().empty()); // The check is non-mutating.
         Reject([&] { TRaft missingBaseline(recovered, 1, Peers(1, 3)); });
         recovered->BindVotersFromTrustedBaseline({1, 2, 3});
-        assert_true(recovered->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(recovered->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
         TRaft raft(recovered, 1, Peers(1, 3));
-        assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
     }
     {
         TFiles files; TStateFields before; std::string reason;
@@ -837,41 +833,41 @@ void test_trusted_legacy_voter_baseline_migrates_durable_state(void**) {
         const auto path = files.Name + ".durable.1";
         std::ifstream originalInput(path, std::ios::binary);
         const std::string original(std::istreambuf_iterator<char>(originalInput), {});
-        assert_true(original.substr(0, 8) == "MRFTD009");
+        ASSERT_TRUE(original.substr(0, 8) == "MRFTD009");
 
         {
             auto state = std::make_shared<TDurableState>(files.Name, 1);
-            assert_true(state->GetBoundVoters().empty());
+            ASSERT_TRUE(state->GetBoundVoters().empty());
             Reject([&] { state->BindVoters({1, 2, 3}); });
             reason.clear();
-            assert_false(state->CanBindVotersFromTrustedBaseline({2, 3}, &reason));
-            assert_true(reason.find("Stored vote is outside") != std::string::npos);
+            ASSERT_FALSE(state->CanBindVotersFromTrustedBaseline({2, 3}, &reason));
+            ASSERT_TRUE(reason.find("Stored vote is outside") != std::string::npos);
             Reject([&] { state->BindVotersFromTrustedBaseline({2, 3}); });
-            assert_true(static_cast<TStateFields>(*state) == before);
-            assert_true(state->GetBoundVoters().empty());
+            ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+            ASSERT_TRUE(state->GetBoundVoters().empty());
             std::ifstream unchanged(path, std::ios::binary);
-            assert_true(std::string(std::istreambuf_iterator<char>(unchanged), {}) == original);
+            ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(unchanged), {}) == original);
 
             reason.clear();
-            assert_true(state->CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
-            assert_true(reason.empty());
-            assert_true(static_cast<TStateFields>(*state) == before);
-            assert_true(state->GetBoundVoters().empty());
+            ASSERT_TRUE(state->CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
+            ASSERT_TRUE(reason.empty());
+            ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+            ASSERT_TRUE(state->GetBoundVoters().empty());
             std::ifstream dryRunUnchanged(path, std::ios::binary);
-            assert_true(std::string(std::istreambuf_iterator<char>(dryRunUnchanged), {}) == original);
+            ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(dryRunUnchanged), {}) == original);
 
             state->BindVotersFromTrustedBaseline({1, 2, 3});
-            assert_true(static_cast<TStateFields>(*state) == before);
-            assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-            assert_int_equal(state->RetainedLogTerm(1), 2);
+            ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+            ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+            ASSERT_EQ(state->RetainedLogTerm(1), 2);
         }
         { std::ifstream migrated(path, std::ios::binary); std::string magic(8, '\0');
-          migrated.read(magic.data(), magic.size()); assert_true(magic == "MRFTD009"); }
+          migrated.read(magic.data(), magic.size()); ASSERT_TRUE(magic == "MRFTD009"); }
         auto recovered = std::make_shared<TDurableState>(files.Name, 1);
-        assert_true(static_cast<TStateFields>(*recovered) == before);
-        assert_true(recovered->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(static_cast<TStateFields>(*recovered) == before);
+        ASSERT_TRUE(recovered->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
         TRaft raft(recovered, 1, Peers(1, 3));
-        assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
     }
     {
         TFiles files; TStateFields before; std::string application, reason;
@@ -888,39 +884,39 @@ void test_trusted_legacy_voter_baseline_migrates_durable_state(void**) {
         const auto path = files.Name + ".durable.1";
         std::ifstream originalInput(path, std::ios::binary);
         const std::string original(std::istreambuf_iterator<char>(originalInput), {});
-        assert_true(original.substr(0, 8) == "MRFTD009");
+        ASSERT_TRUE(original.substr(0, 8) == "MRFTD009");
 
         {
             auto state = std::make_shared<TDurableState>(files.Name, 1);
-            assert_false(state->CanBindVotersFromTrustedBaseline({1, 2}, &reason));
-            assert_true(reason.find("Legacy snapshot does not match") != std::string::npos);
+            ASSERT_FALSE(state->CanBindVotersFromTrustedBaseline({1, 2}, &reason));
+            ASSERT_TRUE(reason.find("Legacy snapshot does not match") != std::string::npos);
             Reject([&] { state->BindVotersFromTrustedBaseline({1, 2}); });
-            assert_true(static_cast<TStateFields>(*state) == before);
-            assert_true(state->GetBoundVoters().empty());
+            ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+            ASSERT_TRUE(state->GetBoundVoters().empty());
             std::ifstream unchanged(path, std::ios::binary);
-            assert_true(std::string(std::istreambuf_iterator<char>(unchanged), {}) == original);
+            ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(unchanged), {}) == original);
             reason.clear();
-            assert_true(state->CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
-            assert_true(reason.empty());
+            ASSERT_TRUE(state->CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
+            ASSERT_TRUE(reason.empty());
             std::ifstream dryRunUnchanged(path, std::ios::binary);
-            assert_true(std::string(std::istreambuf_iterator<char>(dryRunUnchanged), {}) == original);
+            ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(dryRunUnchanged), {}) == original);
             state->BindVotersFromTrustedBaseline({1, 2, 3});
-            assert_true(static_cast<TStateFields>(*state) == before);
-            assert_true(state->GetSnapshot()->MaterializeData() == application);
-            assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+            ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+            ASSERT_TRUE(state->GetSnapshot()->MaterializeData() == application);
+            ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
         }
         { std::ifstream migrated(path, std::ios::binary); std::string magic(8, '\0');
-          migrated.read(magic.data(), magic.size()); assert_true(magic == "MRFTD009"); }
+          migrated.read(magic.data(), magic.size()); ASSERT_TRUE(magic == "MRFTD009"); }
         auto recovered = std::make_shared<TDurableState>(files.Name, 1);
-        assert_true(static_cast<TStateFields>(*recovered) == before);
-        assert_true(recovered->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(static_cast<TStateFields>(*recovered) == before);
+        ASSERT_TRUE(recovered->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
         auto raft = std::make_shared<TRaft>(recovered, 1, Peers(1, 3));
         auto app = std::make_shared<TKv>(); TRequestProcessor processor(raft, app, {});
-        assert_true(Read(*app, "migrated") == "value");
-        assert_true(bool(recovered->Get(2)));
+        ASSERT_TRUE(Read(*app, "migrated") == "value");
+        ASSERT_TRUE(bool(recovered->Get(2)));
     }
 }
-void test_trusted_legacy_voter_baseline_refuses_configuration_logs(void**) {
+TEST(Learners, trusted_legacy_voter_baseline_refuses_configuration_logs) {
     TFiles files;
     {
         TDurableState legacy(files.Name, 1);
@@ -933,11 +929,11 @@ void test_trusted_legacy_voter_baseline_refuses_configuration_logs(void**) {
     const std::string original(std::istreambuf_iterator<char>(originalInput), {});
     auto state = std::make_shared<TDurableState>(files.Name, 1);
     Reject([&] { state->BindVotersFromTrustedBaseline({1, 2, 3}); });
-    assert_true(state->GetBoundVoters().empty()); assert_int_equal(state->LastLogIndex, 1);
+    ASSERT_TRUE(state->GetBoundVoters().empty()); ASSERT_EQ(state->LastLogIndex, 1);
     std::ifstream unchanged(path, std::ios::binary);
-    assert_true(std::string(std::istreambuf_iterator<char>(unchanged), {}) == original);
+    ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(unchanged), {}) == original);
 }
-void test_trusted_legacy_voter_baseline_must_precede_raft_startup(void**) {
+TEST(Learners, trusted_legacy_voter_baseline_must_precede_raft_startup) {
     TFiles files;
     {
         TDurableState legacy(files.Name, 1);
@@ -949,25 +945,25 @@ void test_trusted_legacy_voter_baseline_must_precede_raft_startup(void**) {
     const std::string original(std::istreambuf_iterator<char>(originalInput), {});
     auto state = std::make_shared<TDurableState>(files.Name, 1);
     Reject([&] { TRaft missingBaseline(state, 1, Peers(1, 3)); });
-    assert_true(state->GetBoundVoters().empty());
-    assert_int_equal(state->VotedFor, 1);
+    ASSERT_TRUE(state->GetBoundVoters().empty());
+    ASSERT_EQ(state->VotedFor, 1);
     std::ifstream unchanged(path, std::ios::binary);
-    assert_true(std::string(std::istreambuf_iterator<char>(unchanged), {}) == original);
+    ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(unchanged), {}) == original);
 
     state->BindVotersFromTrustedBaseline({1, 2, 3});
     auto raft = std::make_shared<TRaft>(state, 1, Peers(1, 3));
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
     std::ifstream migratedInput(path, std::ios::binary);
     const std::string migrated(std::istreambuf_iterator<char>(migratedInput), {});
     std::string reason;
-    assert_false(state->CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
-    assert_true(reason.find("before Raft startup") != std::string::npos);
+    ASSERT_FALSE(state->CanBindVotersFromTrustedBaseline({1, 2, 3}, &reason));
+    ASSERT_TRUE(reason.find("before Raft startup") != std::string::npos);
     Reject([&] { state->BindVotersFromTrustedBaseline({1, 2, 3}); });
     std::ifstream after(path, std::ios::binary);
-    assert_true(std::string(std::istreambuf_iterator<char>(after), {}) == migrated);
+    ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(after), {}) == migrated);
 }
-void test_trusted_legacy_voter_binding_is_atomic_at_each_publish_stage(void**) {
+TEST(Learners, trusted_legacy_voter_binding_is_atomic_at_each_publish_stage) {
     using TStage = TDurableState::EStage;
     const std::vector<TStage> stages = {TStage::TempCreated, TStage::PayloadStarted, TStage::Written,
         TStage::FileSynced, TStage::Renamed, TStage::DirectorySynced};
@@ -985,7 +981,7 @@ void test_trusted_legacy_voter_binding_is_atomic_at_each_publish_stage(void**) {
                     auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 2; legacy.Append(entry);
                 }
             }
-            auto child = fork(); assert_true(child >= 0);
+            auto child = fork(); ASSERT_TRUE(child >= 0);
             if (!child) {
                 try {
                     TDurableState state(files.Name, 1, [&](auto point) {
@@ -995,26 +991,26 @@ void test_trusted_legacy_voter_binding_is_atomic_at_each_publish_stage(void**) {
                 } catch (...) { _exit(91); }
                 _exit(92);
             }
-            int status = 0; assert_int_equal(waitpid(child, &status, 0), child);
-            assert_true(WIFEXITED(status)); assert_int_equal(WEXITSTATUS(status), 90);
+            int status = 0; ASSERT_EQ(waitpid(child, &status, 0), child);
+            ASSERT_TRUE(WIFEXITED(status)); ASSERT_EQ(WEXITSTATUS(status), 90);
 
             TDurableState recovered(files.Name, 1);
             if (stage < TStage::Renamed) {
-                assert_true(recovered.GetBoundVoters().empty());
-                assert_int_equal(recovered.LastLogIndex, withSnapshot ? 2 : 1);
+                ASSERT_TRUE(recovered.GetBoundVoters().empty());
+                ASSERT_EQ(recovered.LastLogIndex, withSnapshot ? 2 : 1);
             } else {
-                assert_true(recovered.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-                assert_int_equal(recovered.LastLogIndex, withSnapshot ? 2 : 1);
+                ASSERT_TRUE(recovered.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+                ASSERT_EQ(recovered.LastLogIndex, withSnapshot ? 2 : 1);
             }
             if (withSnapshot) {
-                assert_true(bool(recovered.GetSnapshot()));
-                assert_int_equal(recovered.SnapshotIndex, 1);
-                assert_int_equal(recovered.SnapshotTerm, 2);
+                ASSERT_TRUE(bool(recovered.GetSnapshot()));
+                ASSERT_EQ(recovered.SnapshotIndex, 1);
+                ASSERT_EQ(recovered.SnapshotTerm, 2);
             }
         }
     }
 }
-void test_durable_learner_snapshot_suffix_and_role_survive_restart(void**) {
+TEST(Learners, durable_learner_snapshot_suffix_and_role_survive_restart) {
     TFiles files;
     {
         auto state = std::make_shared<TDurableState>(files.Name, 4); TRaft raft(state, 4, Peers(4), {4});
@@ -1026,30 +1022,30 @@ void test_durable_learner_snapshot_suffix_and_role_survive_restart(void**) {
     Reject([&] { TRaft promoted(state, 4, Peers(4)); });
     auto raft = std::make_shared<TRaft>(state, 4, Peers(4), std::vector<uint32_t>{4});
     auto app = std::make_shared<TKv>(); TRequestProcessor processor(raft, app, {});
-    assert_true(Read(*app, "a") == "snapshot"); assert_true(Read(*app, "b").empty());
+    ASSERT_TRUE(Read(*app, "a") == "snapshot"); ASSERT_TRUE(Read(*app, "b").empty());
     auto heartbeat = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 4, .Term = 1},
         TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 1, .LeaderCommit = 2, .LeaderId = 1});
     raft->Process({}, heartbeat); processor.ProcessCommitted();
-    assert_true(Read(*app, "b") == "tail"); assert_int_equal(state->VotedFor, 0);
-    assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(Read(*app, "b") == "tail"); ASSERT_EQ(state->VotedFor, 0);
+    ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
 }
-void test_durable_v7_corrupt_commit_or_roles_fail_without_rewriting(void**) {
+TEST(Learners, durable_v7_corrupt_commit_or_roles_fail_without_rewriting) {
     for (size_t offset : {size_t(40), size_t(52), size_t(56), size_t(64)}) {
         TFiles files;
         { auto state = std::make_shared<TDurableState>(files.Name, 4); TRaft raft(state, 4, Peers(4), {4}); }
         const auto path = files.Name + ".durable.4";
         std::ifstream input(path, std::ios::binary); std::string bytes(std::istreambuf_iterator<char>(input), {}); input.close();
-        assert_true(bytes.substr(0, 8) == "MRFTD009");
+        ASSERT_TRUE(bytes.substr(0, 8) == "MRFTD009");
         const auto width = offset == 40 || offset == 64 ? 8 : 4;
         for (size_t i = offset; i < offset + width; ++i) bytes[i] = offset == 52 || offset == 56 ? 0 : char(0xff);
         const auto crc = NSnapshotCodec::Checksum(bytes.substr(0, 8) + bytes.substr(20));
         for (int i = 0; i < 4; ++i) bytes[16 + i] = char(crc >> (8 * i));
         { std::ofstream out(path, std::ios::binary); out.write(bytes.data(), bytes.size()); }
         Reject([&] { TDurableState invalid(files.Name, 4); });
-        std::ifstream after(path, std::ios::binary); assert_true(std::string(std::istreambuf_iterator<char>(after), {}) == bytes);
+        std::ifstream after(path, std::ios::binary); ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(after), {}) == bytes);
     }
 }
-void test_durable_snapshot_adoption_preserves_vote_log_and_application(void**) {
+TEST(Learners, durable_snapshot_adoption_preserves_vote_log_and_application) {
     TFiles files; TStateFields before; std::string application;
     {
         TDurableState state(files.Name, 1); TKv app;
@@ -1059,44 +1055,44 @@ void test_durable_snapshot_adoption_preserves_vote_log_and_application(void**) {
         state.Append(app.Prepare(Command("b", "tail"))); before = state;
     }
     const auto path = files.Name + ".durable.1";
-    { std::ifstream input(path, std::ios::binary); std::string magic(8, '\0'); input.read(magic.data(), 8); assert_true(magic == "MRFTD009"); }
+    { std::ifstream input(path, std::ios::binary); std::string magic(8, '\0'); input.read(magic.data(), 8); ASSERT_TRUE(magic == "MRFTD009"); }
     {
         auto state = std::make_shared<TDurableState>(files.Name, 1);
         auto raft = std::make_shared<TRaft>(state, 1, Peers(1), std::vector<uint32_t>{4});
-        assert_true(static_cast<TStateFields>(*state) == before);
-        assert_true(state->GetSnapshot()->MaterializeData() == application); assert_true(bool(state->Get(2)));
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+        ASSERT_TRUE(state->GetSnapshot()->MaterializeData() == application); ASSERT_TRUE(bool(state->Get(2)));
         auto app = std::make_shared<TKv>(); TRequestProcessor processor(raft, app, {});
-        assert_true(Read(*app, "a") == "snapshot"); assert_true(Read(*app, "b").empty());
+        ASSERT_TRUE(Read(*app, "a") == "snapshot"); ASSERT_TRUE(Read(*app, "b").empty());
         Reject([&] { TRaft promoted(state, 1, Peers(1)); });
     }
     TDurableState state(files.Name, 1);
-    assert_true(static_cast<TStateFields>(state) == before);
-    assert_true(state.GetSnapshot()->MaterializeData() == application);
-    assert_true(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(static_cast<TStateFields>(state) == before);
+    ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == application);
+    ASSERT_TRUE(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
 }
-void test_versioned_disk_backend_persists_learner_baseline(void**) {
+TEST(Learners, versioned_disk_backend_persists_learner_baseline) {
     TFiles files; auto state = std::make_shared<TDiskState>(files.Name, 4);
     TRaft raft(state, 4, Peers(4), {4});
-    assert_int_equal(state->CurrentTerm, 1); assert_int_equal(state->VotedFor, 0);
-    assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_true(raft.GetLearnerIds() == (std::vector<uint32_t>{4}));
+    ASSERT_EQ(state->CurrentTerm, 1); ASSERT_EQ(state->VotedFor, 0);
+    ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(raft.GetLearnerIds() == (std::vector<uint32_t>{4}));
 }
-void test_versioned_disk_leader_stages_learner_but_blocks_promotion_without_snapshot_support(void**) {
+TEST(Learners, versioned_disk_leader_stages_learner_but_blocks_promotion_without_snapshot_support) {
     TFiles files; auto state = std::make_shared<TDiskState>(files.Name, 1);
     TRaft raft(state, 1, {}); raft.ProcessTimeout({});
-    assert_int_equal(raft.CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(raft.CurrentStateName(), EState::LEADER);
     const auto fields = static_cast<TStateFields>(*state);
     raft.AddLearnerTarget(2, std::make_shared<TEndpoint>());
-    assert_true(static_cast<TStateFields>(*state) == fields);
-    assert_true(raft.GetLearnerIds() == (std::vector<uint32_t>{2})); assert_int_equal(raft.GetNpeers(), 1);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == fields);
+    ASSERT_TRUE(raft.GetLearnerIds() == (std::vector<uint32_t>{2})); ASSERT_EQ(raft.GetNpeers(), 1);
     const auto readiness = raft.CheckJointConfigurationReadiness({1, 2});
-    assert_false(readiness.Ready());
-    assert_true(readiness.AddedVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+    ASSERT_FALSE(readiness.Ready());
+    ASSERT_TRUE(readiness.AddedVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
 }
-void test_stale_snapshot_install_capability_does_not_satisfy_learner_admission(void**) {
+TEST(Learners, stale_snapshot_install_capability_does_not_satisfy_learner_admission) {
     TFiles files; auto state = std::make_shared<TDiskState>(files.Name, 1);
     TRaft raft(state, 1, {}); raft.ProcessTimeout({});
-    assert_int_equal(raft.CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(raft.CurrentStateName(), EState::LEADER);
     raft.AddLearnerTarget(2, std::make_shared<TEndpoint>());
 
     auto* volatileState = const_cast<TVolatileState*>(raft.GetVolatileState());
@@ -1106,77 +1102,35 @@ void test_stale_snapshot_install_capability_does_not_satisfy_learner_admission(v
         .ApplicationSnapshotInstall = true,
         .JointConsensus = true,
     };
-    assert_int_not_equal(volatileState->PeerCapabilities[2].Term, state->CurrentTerm);
+    ASSERT_NE(volatileState->PeerCapabilities[2].Term, state->CurrentTerm);
     const auto readiness = raft.CheckJointConfigurationReadiness({1, 2});
-    assert_false(readiness.Ready());
-    assert_true(readiness.AddedVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
-    assert_true(readiness.ChangesVoterSet);
-    assert_true(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport ==
+    ASSERT_FALSE(readiness.Ready());
+    ASSERT_TRUE(readiness.AddedVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+    ASSERT_TRUE(readiness.ChangesVoterSet);
+    ASSERT_TRUE(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport ==
         (std::vector<uint32_t>{1, 2}));
-    assert_true(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
+    ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
 }
-void test_online_learner_staging_does_not_change_durable_binding(void**) {
+TEST(Learners, online_learner_staging_does_not_change_durable_binding) {
     TFiles files; const auto path = files.Name + ".durable.1";
     {
         auto state = std::make_shared<TDurableState>(files.Name, 1); TRaft raft(state, 1, {});
-        raft.ProcessTimeout({}); assert_int_equal(raft.CurrentStateName(), EState::LEADER);
+        raft.ProcessTimeout({}); ASSERT_EQ(raft.CurrentStateName(), EState::LEADER);
         std::ifstream input(path, std::ios::binary); std::string before(std::istreambuf_iterator<char>(input), {}); input.close();
         auto endpoint = std::make_shared<TEndpoint>(); raft.AddLearnerTarget(2, endpoint);
-        assert_true(state->GetBoundVoters() == std::vector<uint32_t>({1}));
+        ASSERT_TRUE(state->GetBoundVoters() == std::vector<uint32_t>({1}));
         std::ifstream afterAdd(path, std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(afterAdd), {}) == before);
-        assert_true(raft.RemoveLearnerTarget(2) == endpoint);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(afterAdd), {}) == before);
+        ASSERT_TRUE(raft.RemoveLearnerTarget(2) == endpoint);
         std::ifstream afterRemove(path, std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(afterRemove), {}) == before);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(afterRemove), {}) == before);
         raft.AddLearnerTarget(2, endpoint); // Leave staged at process shutdown.
         std::ifstream afterReadd(path, std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(afterReadd), {}) == before);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(afterReadd), {}) == before);
     }
     auto recovered = std::make_shared<TDurableState>(files.Name, 1);
     TRaft raft(recovered, 1, {});
-    assert_true(raft.GetLearnerIds().empty()); assert_true(recovered->GetBoundVoters() == std::vector<uint32_t>({1}));
+    ASSERT_TRUE(raft.GetLearnerIds().empty()); ASSERT_TRUE(recovered->GetBoundVoters() == std::vector<uint32_t>({1}));
 }
 #endif
-}
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_invalid_learner_role_configurations_fail_before_binding),
-        cmocka_unit_test(test_learner_never_campaigns_or_proposes_but_votes),
-        cmocka_unit_test(test_higher_term_leader_outside_local_voters_is_followed),
-        cmocka_unit_test(test_voter_commit_quorums_ignore_arbitrary_learner_matches),
-        cmocka_unit_test(test_single_voter_commits_and_reads_without_learner_acknowledgements),
-        cmocka_unit_test(test_learner_grants_cannot_elect_candidate_and_no_votes_are_solicited),
-        cmocka_unit_test(test_learner_replication_cannot_commit_or_satisfy_strong_read),
-        cmocka_unit_test(test_learner_commit_ack_needs_boundary_and_recent_answer),
-        cmocka_unit_test(test_learner_commit_ack_requires_recent_append_success),
-        cmocka_unit_test(test_learner_snapshot_catchup_status_and_restart_preserve_role),
-        cmocka_unit_test(test_fresh_learner_bootstraps_stable_and_joint_membership_snapshots),
-        cmocka_unit_test(test_partial_snapshot_rechecks_fresh_learner_after_append),
-        cmocka_unit_test(test_restart_cannot_promote_learner_or_change_voters_but_can_add_transport),
-        cmocka_unit_test(test_nonfresh_unbound_store_requires_snapshot_proof_for_learners),
-        cmocka_unit_test(test_online_learner_staging_snapshot_catchup_and_quorum_isolation),
-        cmocka_unit_test(test_online_learner_removal_and_stale_reply_after_readdition),
-        cmocka_unit_test(test_online_learner_removal_during_snapshot_and_delayed_ack),
-        cmocka_unit_test(test_online_learner_requires_reconciliation_after_leader_change),
-        cmocka_unit_test(test_online_learner_staging_rejects_invalid_calls),
-        cmocka_unit_test(test_local_peer_endpoint_registration_does_not_change_voter_membership),
-        cmocka_unit_test(test_recovered_hard_state_must_match_fixed_voters),
-#ifdef __linux__
-        cmocka_unit_test(test_legacy_recovered_vote_outside_voters_preserves_storage),
-        cmocka_unit_test(test_durable_recovered_vote_must_appear_in_retained_membership_history),
-        cmocka_unit_test(test_durable_voter_binding_is_atomic_before_first_vote),
-        cmocka_unit_test(test_durable_learner_snapshot_suffix_and_role_survive_restart),
-        cmocka_unit_test(test_durable_v7_corrupt_commit_or_roles_fail_without_rewriting),
-        cmocka_unit_test(test_durable_snapshot_adoption_preserves_vote_log_and_application),
-        cmocka_unit_test(test_trusted_legacy_voter_baseline_migrates_durable_state),
-        cmocka_unit_test(test_trusted_legacy_voter_baseline_refuses_configuration_logs),
-        cmocka_unit_test(test_trusted_legacy_voter_baseline_must_precede_raft_startup),
-        cmocka_unit_test(test_trusted_legacy_voter_binding_is_atomic_at_each_publish_stage),
-        cmocka_unit_test(test_versioned_disk_backend_persists_learner_baseline),
-        cmocka_unit_test(test_versioned_disk_leader_stages_learner_but_blocks_promotion_without_snapshot_support),
-        cmocka_unit_test(test_stale_snapshot_install_capability_does_not_satisfy_learner_admission),
-        cmocka_unit_test(test_online_learner_staging_does_not_change_durable_binding),
-#endif
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

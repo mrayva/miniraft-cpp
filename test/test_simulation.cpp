@@ -53,12 +53,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <gtest/gtest.h>
 
 namespace {
 
@@ -1296,7 +1291,7 @@ void TClient::Send(TMessageHolder<TMessage> message) {
     Simulation->OnReply(std::move(message));
 }
 
-void test_randomized_cluster_simulation(void**) {
+TEST(Simulation, randomized_cluster_simulation) {
 #ifdef __linux__
     const auto seeds = EnvNumber("SIM_SEEDS", 20);
     const auto first = EnvNumber("SIM_FIRST_SEED", 1);
@@ -1343,7 +1338,7 @@ void test_randomized_cluster_simulation(void**) {
     std::error_code ignored;
     if (!failures) std::filesystem::remove_all(root, ignored);
     else std::cerr << "failing seeds keep their storage under " << root << "\n";
-    assert_int_equal(failures, 0);
+    ASSERT_EQ(failures, 0);
 #endif
 }
 
@@ -1351,7 +1346,7 @@ void test_randomized_cluster_simulation(void**) {
 // acknowledged a write (TSimulation::DeposedLeaderRead), from the state each
 // seed's random schedule leaves. SIM_SCENARIO_SEEDS sets the number of seeds
 // (default 20); SIM_STEPS the random steps before it (default 300).
-void test_deposed_leader_consistent_read(void**) {
+TEST(Simulation, deposed_leader_consistent_read) {
 #ifdef __linux__
     const auto seeds = EnvNumber("SIM_SCENARIO_SEEDS", 20);
     const auto steps = EnvNumber("SIM_STEPS", 300);
@@ -1382,14 +1377,14 @@ void test_deposed_leader_consistent_read(void**) {
         failures << " failures\n";
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
-    assert_int_equal(failures, 0);
-    assert_true(reached * 4 >= seeds);  // The scenario must stay reachable.
+    ASSERT_EQ(failures, 0);
+    ASSERT_TRUE(reached * 4 >= seeds);  // The scenario must stay reachable.
 #endif
 }
 
 // A candidate crashing before its new term and self-vote are durable
 // (TSimulation::CandidateCrashBeforeDurableVote), with asynchronous storage.
-void test_candidate_crash_before_durable_vote(void**) {
+TEST(Simulation, candidate_crash_before_durable_vote) {
 #ifdef __linux__
     const auto seeds = EnvNumber("SIM_SCENARIO_SEEDS", 20);
     const auto root = std::filesystem::temp_directory_path() / ("miniraft-candidate-crash-" +
@@ -1416,14 +1411,14 @@ void test_candidate_crash_before_durable_vote(void**) {
         " seeds, " << failures << " failures\n";
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
-    assert_int_equal(failures, 0);
-    assert_true(reached * 4 >= seeds);  // The scenario must stay reachable.
+    ASSERT_EQ(failures, 0);
+    ASSERT_TRUE(reached * 4 >= seeds);  // The scenario must stay reachable.
 #endif
 }
 
 // Leadership transfer with the old leader isolated in the middle of it
 // (TSimulation::IsolatedTransfer). SIM_SCENARIO_SEEDS and SIM_STEPS as above.
-void test_isolated_leadership_transfer(void**) {
+TEST(Simulation, isolated_leadership_transfer) {
 #ifdef __linux__
     const auto seeds = EnvNumber("SIM_SCENARIO_SEEDS", 20);
     const auto steps = EnvNumber("SIM_STEPS", 300);
@@ -1453,19 +1448,9 @@ void test_isolated_leadership_transfer(void**) {
         failures << " failures\n";
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
-    assert_int_equal(failures, 0);
-    assert_true(reached * 4 >= seeds);  // The scenario must stay reachable.
+    ASSERT_EQ(failures, 0);
+    ASSERT_TRUE(reached * 4 >= seeds);  // The scenario must stay reachable.
 #endif
 }
 
 } // namespace
-
-int main() {
-    const struct CMUnitTest tests[] = {
-        cmocka_unit_test(test_randomized_cluster_simulation),
-        cmocka_unit_test(test_deposed_leader_consistent_read),
-        cmocka_unit_test(test_isolated_leadership_transfer),
-        cmocka_unit_test(test_candidate_crash_before_durable_vote),
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
-}

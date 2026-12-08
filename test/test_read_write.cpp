@@ -37,12 +37,7 @@
 #include "../coroio/tests/mutual-auth.key"
 #endif
 
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <gtest/gtest.h>
 
 namespace {
 
@@ -81,16 +76,16 @@ NNet::TVoidTask ConnectSocketAndMark(NNet::TSocket& socket, bool& connected) {
 
 } // namespace
 
-void test_host_endpoint_parser_validates_all_fields(void**) {
+TEST(ReadWrite, host_endpoint_parser_validates_all_fields) {
     const THost uneven{"localhost:80:12345"};
-    assert_string_equal(uneven.Address.c_str(), "localhost");
-    assert_int_equal(uneven.Port, 80);
-    assert_int_equal(uneven.Id, 12345);
+    ASSERT_STREQ(uneven.Address.c_str(), "localhost");
+    ASSERT_EQ(uneven.Port, 80);
+    ASSERT_EQ(uneven.Id, 12345);
 
     const THost maximum{"[2001:db8::1]:65535:4294967295"};
-    assert_string_equal(maximum.Address.c_str(), "2001:db8::1");
-    assert_int_equal(maximum.Port, 65535);
-    assert_true(maximum.Id == UINT32_MAX);
+    ASSERT_STREQ(maximum.Address.c_str(), "2001:db8::1");
+    ASSERT_EQ(maximum.Port, 65535);
+    ASSERT_TRUE(maximum.Id == UINT32_MAX);
 
     for (const auto* endpoint : {"", "localhost", ":80:1", "localhost::1",
             "localhost:0:1", "localhost:65536:1", "localhost:80:0",
@@ -101,11 +96,11 @@ void test_host_endpoint_parser_validates_all_fields(void**) {
         bool rejected = false;
         try { (void)THost{endpoint}; }
         catch (const std::invalid_argument&) { rejected = true; }
-        assert_true(rejected);
+        ASSERT_TRUE(rejected);
     }
 }
 
-void test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation(void**) {
+TEST(ReadWrite, serialized_raft_worker_bounds_queue_and_recovers_after_saturation) {
     using namespace std::chrono_literals;
     std::recursive_mutex accessMutex;
 
@@ -177,21 +172,21 @@ void test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation(void
         rejectedAfterStop = true;
     }
 
-    assert_true(rejectedZeroCapacity);
-    assert_true(sawCallbackEnter);
-    assert_true(pendingWhileRunning == 1);
-    assert_true(queuedSecond);
-    assert_true(pendingWhileRunningAndQueued == 2);
-    assert_true(rejectedThird);
-    assert_true(firstReady);
-    assert_true(secondReady);
-    assert_true(pendingAfterStop == 0);
-    assert_true(rejectedAfterStop);
-    assert_int_equal(first.get(), 1);
-    assert_int_equal(second.get(), 2);
-    assert_int_equal(completionOrder.size(), 2);
-    assert_int_equal(completionOrder[0], 1);
-    assert_int_equal(completionOrder[1], 2);
+    ASSERT_TRUE(rejectedZeroCapacity);
+    ASSERT_TRUE(sawCallbackEnter);
+    ASSERT_TRUE(pendingWhileRunning == 1);
+    ASSERT_TRUE(queuedSecond);
+    ASSERT_TRUE(pendingWhileRunningAndQueued == 2);
+    ASSERT_TRUE(rejectedThird);
+    ASSERT_TRUE(firstReady);
+    ASSERT_TRUE(secondReady);
+    ASSERT_TRUE(pendingAfterStop == 0);
+    ASSERT_TRUE(rejectedAfterStop);
+    ASSERT_EQ(first.get(), 1);
+    ASSERT_EQ(second.get(), 2);
+    ASSERT_EQ(completionOrder.size(), 2);
+    ASSERT_EQ(completionOrder[0], 1);
+    ASSERT_EQ(completionOrder[1], 2);
 }
 
 #ifdef __linux__
@@ -200,7 +195,7 @@ void test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation(void
 // updates the poller in its destructor, and the poller is not thread-safe
 // (found by the KV fault harness as SIGSEGV in TPollerBase::WakeupReadyHandles;
 // ThreadSanitizer showed ~TNode running on the worker).
-void test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread(void**) {
+TEST(ReadWrite, serialized_raft_worker_releases_finished_jobs_on_the_caller_thread) {
     struct TProbe {
         explicit TProbe(std::atomic<std::thread::id>* out) : Out(out) { }
         ~TProbe() { Out->store(std::this_thread::get_id()); }
@@ -214,9 +209,9 @@ void test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread(voi
     probe.reset(); // The job now holds the only reference.
     future.get();
     worker.WaitUntilIdle();
-    assert_true(released.load() == std::thread::id{});
+    ASSERT_TRUE(released.load() == std::thread::id{});
     worker.ReleaseFinishedJobs();
-    assert_true(released.load() == std::this_thread::get_id());
+    ASSERT_TRUE(released.load() == std::this_thread::get_id());
 
     // Submit releases earlier finished jobs on the submitting thread too.
     std::atomic<std::thread::id> second{};
@@ -225,16 +220,16 @@ void test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread(voi
     probe.reset();
     future.get();
     worker.WaitUntilIdle();
-    assert_true(second.load() == std::thread::id{});
+    ASSERT_TRUE(second.load() == std::thread::id{});
     worker.Submit([] {}).get();
-    assert_true(second.load() == std::this_thread::get_id());
+    ASSERT_TRUE(second.load() == std::this_thread::get_id());
 }
 
 // A connection node whose last reference is dropped on the Raft worker, for
 // example by request-processor state such as a pending forwarded reply, is
 // destroyed on the poller thread (found by the ThreadSanitizer job of the KV
 // fault harness: ~TNode ran on the worker via ~TForwardedCommandReplyNode).
-void test_node_graveyard_destroys_on_the_poller_thread(void**) {
+TEST(ReadWrite, node_graveyard_destroys_on_the_poller_thread) {
     struct TProbe {
         explicit TProbe(std::atomic<std::thread::id>* out) : Out(out) { }
         ~TProbe() { Out->store(std::this_thread::get_id()); }
@@ -246,21 +241,21 @@ void test_node_graveyard_destroys_on_the_poller_thread(void**) {
         [graveyard](TProbe* object) { graveyard->Retire(object); });
     std::thread other([probe = std::move(probe)]() mutable { probe.reset(); });
     other.join();
-    assert_true(destroyed.load() == std::thread::id{});
-    assert_int_equal(graveyard->PendingCount(), 1);
+    ASSERT_TRUE(destroyed.load() == std::thread::id{});
+    ASSERT_EQ(graveyard->PendingCount(), 1);
     graveyard->Release();
-    assert_true(destroyed.load() == std::this_thread::get_id());
-    assert_int_equal(graveyard->PendingCount(), 0);
+    ASSERT_TRUE(destroyed.load() == std::this_thread::get_id());
+    ASSERT_EQ(graveyard->PendingCount(), 0);
 
     // On the poller thread the deleter destroys at once.
     std::atomic<std::thread::id> direct{};
     probe = std::shared_ptr<TProbe>(new TProbe(&direct),
         [graveyard](TProbe* object) { graveyard->Retire(object); });
     probe.reset();
-    assert_true(direct.load() == std::this_thread::get_id());
+    ASSERT_TRUE(direct.load() == std::this_thread::get_id());
 }
 
-void test_idempotent_client_times_out_and_retries_same_operation(void**) {
+TEST(ReadWrite, idempotent_client_times_out_and_retries_same_operation) {
     using namespace std::chrono_literals;
     struct TStore : IIdempotentClientStateStore {
         std::optional<TIdempotentClientSessionState> Saved;
@@ -277,7 +272,7 @@ void test_idempotent_client_times_out_and_retries_same_operation(void**) {
     listener.Listen();
     sockaddr_in bound{};
     socklen_t length = sizeof(bound);
-    assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &length), 0);
+    ASSERT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &length), 0);
     NNet::TAddress address{"127.0.0.1", ntohs(bound.sin_port)};
     TMessageHolder<TIdempotentCommandRequest> first, retried;
     auto server = [](NNet::TSocket& listener, auto& first, auto& retried) -> NNet::TFuture<void> {
@@ -300,7 +295,7 @@ void test_idempotent_client_times_out_and_retries_same_operation(void**) {
     const auto drive = [&](const auto& task) {
         const auto until = NNet::TClock::now() + 3s;
         while (!task.done() && NNet::TClock::now() < until) loop.Step();
-        assert_true(task.done());
+        ASSERT_TRUE(task.done());
     };
     std::unique_ptr<NNet::TSocket> active;
     bool connected = false;
@@ -311,23 +306,23 @@ void test_idempotent_client_times_out_and_retries_same_operation(void**) {
     bool timedOut = false;
     try { (void)stalled.await_resume(); }
     catch (const std::exception& e) { timedOut = std::string_view(e.what()).find("exchange timed out") != std::string_view::npos; }
-    assert_true(timedOut);
-    assert_false(connected);
-    assert_true(store->Saved && store->Saved->HasPending);
+    ASSERT_TRUE(timedOut);
+    ASSERT_FALSE(connected);
+    ASSERT_TRUE(store->Saved && store->Saved->HasPending);
 
     NNet::TIdempotentClient retryClient(loop.Poller(), address, active, connected, session);
     auto retry = retryClient.RetryPending();
     drive(retry);
-    assert_int_equal(retry.await_resume()->Index, 42);
+    ASSERT_EQ(retry.await_resume()->Index, 42);
     drive(server);
     server.await_resume();
-    assert_true(first && retried);
-    assert_int_equal(first->Len, retried->Len);
-    assert_memory_equal(first.Mes, retried.Mes, first->Len);
-    assert_false(store->Saved->HasPending);
+    ASSERT_TRUE(first && retried);
+    ASSERT_EQ(first->Len, retried->Len);
+    ASSERT_EQ(0, std::memcmp(first.Mes, retried.Mes, first->Len));
+    ASSERT_FALSE(store->Saved->HasPending);
 }
 
-void test_server_poller_progresses_while_worker_callback_is_blocked(void**) {
+TEST(ReadWrite, server_poller_progresses_while_worker_callback_is_blocked) {
     using namespace std::chrono_literals;
     struct TGate {
         std::mutex Mutex;
@@ -353,7 +348,7 @@ void test_server_poller_progresses_while_worker_callback_is_blocked(void**) {
     listener.Listen();
     sockaddr_in bound{};
     socklen_t boundSize = sizeof(bound);
-    assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    ASSERT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
     const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
 
     auto gate = std::make_shared<TGate>();
@@ -405,14 +400,14 @@ void test_server_poller_progresses_while_worker_callback_is_blocked(void**) {
     StopServerAndMark(server, stopped);
     const auto stopDeadline = NNet::TClock::now() + 3s;
     while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-    assert_true(stopped);
-    assert_true(timerFired);
-    assert_true(callbackStillBlocked);
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(timerFired);
+    ASSERT_TRUE(callbackStillBlocked);
 }
 
 // One failed tick must not end the timer task: without later ticks this node
 // would never elect itself, send heartbeats or expire requests.
-void test_server_tick_task_survives_a_failed_tick(void**) {
+TEST(ReadWrite, server_tick_task_survives_a_failed_tick) {
     using namespace std::chrono_literals;
     struct TFailingState final : TState {
         std::atomic<int> Commits = 0;
@@ -441,8 +436,8 @@ void test_server_tick_task_survives_a_failed_tick(void**) {
     StopServerAndMark(server, stopped);
     const auto stopDeadline = NNet::TClock::now() + 3s;
     while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-    assert_true(stopped);
-    assert_true(commits >= 2);
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(commits >= 2);
 }
 
 #ifdef __linux__
@@ -451,7 +446,7 @@ void test_server_tick_task_survives_a_failed_tick(void**) {
 // processed within milliseconds, not after the reader's one-second backoff.
 // A connection that fails within a second still costs the full second, so a
 // peer that accepts and closes cannot make the reader spin.
-void test_reader_reads_a_replacement_connection_at_once(void**) {
+TEST(ReadWrite, reader_reads_a_replacement_connection_at_once) {
     using namespace std::chrono_literals;
     const auto previousPipe = ::signal(SIGPIPE, SIG_IGN);
     NNet::TLoop<NNet::TPoll> loop;
@@ -463,14 +458,14 @@ void test_reader_reads_a_replacement_connection_at_once(void**) {
     // Peer 2 is played by hand: a non-blocking listener that answers each
     // capability probe and ignores every other frame.
     const int peerListener = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    assert_true(peerListener >= 0);
+    ASSERT_TRUE(peerListener >= 0);
     sockaddr_in peerAddress{};
     peerAddress.sin_family = AF_INET;
     peerAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    assert_int_equal(::bind(peerListener, reinterpret_cast<sockaddr*>(&peerAddress), sizeof(peerAddress)), 0);
-    assert_int_equal(::listen(peerListener, 8), 0);
+    ASSERT_EQ(::bind(peerListener, reinterpret_cast<sockaddr*>(&peerAddress), sizeof(peerAddress)), 0);
+    ASSERT_EQ(::listen(peerListener, 8), 0);
     socklen_t peerAddressSize = sizeof(peerAddress);
-    assert_int_equal(::getsockname(peerListener, reinterpret_cast<sockaddr*>(&peerAddress), &peerAddressSize), 0);
+    ASSERT_EQ(::getsockname(peerListener, reinterpret_cast<sockaddr*>(&peerAddress), &peerAddressSize), 0);
 
     auto timeSource = std::make_shared<TTimeSource>();
     auto peer = std::make_shared<TNode<NNet::TSocket>>(
@@ -507,7 +502,7 @@ void test_reader_reads_a_replacement_connection_at_once(void**) {
                     TPeerCapabilitiesRequest::SessionizedForwarding |
                     TPeerCapabilitiesRequest::SnapshotTransferManifest);
                 response->ConnectionId = request.ConnectionId;
-                assert_int_equal(::write(connection, response.Mes, response->Len), ssize_t(response->Len));
+                ASSERT_EQ(::write(connection, response.Mes, response->Len), ssize_t(response->Len));
                 answeredAt = std::chrono::steady_clock::now();
             }
             received.erase(0, header.Len);
@@ -523,13 +518,13 @@ void test_reader_reads_a_replacement_connection_at_once(void**) {
         answeredAt = {};
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (!negotiated(after) && std::chrono::steady_clock::now() < deadline) step();
-        assert_true(negotiated(after));
-        assert_true(answeredAt != std::chrono::steady_clock::time_point{});
+        EXPECT_TRUE(negotiated(after));
+        EXPECT_TRUE(answeredAt != std::chrono::steady_clock::time_point{});
         return std::chrono::steady_clock::now() - answeredAt;
     };
     const auto resetConnection = [&] {
         linger reset{1, 0};
-        assert_int_equal(::setsockopt(connection, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+        ASSERT_EQ(::setsockopt(connection, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
         ::close(connection);
         connection = -1;
     };
@@ -556,16 +551,16 @@ void test_reader_reads_a_replacement_connection_at_once(void**) {
     ::signal(SIGPIPE, previousPipe);
     // Checked once the server has stopped, so a failure cannot leave it
     // running into the next test.
-    assert_true(stopped);
-    assert_true(afterLongLived < 100ms);
-    assert_true(afterShortLived >= 800ms);
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(afterLongLived < 100ms);
+    ASSERT_TRUE(afterShortLived >= 800ms);
 }
 #endif
 
 #ifdef __linux__
 // accept() can fail transiently, for example when descriptors run out. The
 // listener must keep accepting once the condition clears.
-void test_server_keeps_accepting_after_accept_failure(void**) {
+TEST(ReadWrite, server_keeps_accepting_after_accept_failure) {
     using namespace std::chrono_literals;
     struct TCountingRsm final : TDummyRsm {
         std::atomic<int> Requests = 0;
@@ -581,7 +576,7 @@ void test_server_keeps_accepting_after_accept_failure(void**) {
     listener.Listen();
     sockaddr_in bound{};
     socklen_t boundSize = sizeof(bound);
-    assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    ASSERT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
     const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
     auto rsm = std::make_shared<TCountingRsm>();
     auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
@@ -596,21 +591,21 @@ void test_server_keeps_accepting_after_accept_failure(void**) {
     };
 
     rlimit limit{};
-    assert_int_equal(getrlimit(RLIMIT_NOFILE, &limit), 0);
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit), 0);
     const int lowestFree = ::dup(0);
-    assert_true(lowestFree >= 0);
+    ASSERT_TRUE(lowestFree >= 0);
     ::close(lowestFree);
     // A sanitizer build prints a harmless "CHECK failed ... pipe(fds)" line
     // while descriptors are exhausted: UBSan's vptr check probes memory with
     // a pipe when the accept loop catches the error. The test still passes.
     rlimit exhausted = limit;
     exhausted.rlim_cur = lowestFree;
-    assert_int_equal(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
     sendRequest(client);
     const auto failureWindow = NNet::TClock::now() + 250ms;
     while (NNet::TClock::now() < failureWindow) loop.Step();
     const int requestsWhileExhausted = rsm->Requests;
-    assert_int_equal(setrlimit(RLIMIT_NOFILE, &limit), 0);
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
 
     const auto deadline = NNet::TClock::now() + 3s;
     while (!rsm->Requests && NNet::TClock::now() < deadline) loop.Step();
@@ -620,9 +615,9 @@ void test_server_keeps_accepting_after_accept_failure(void**) {
     StopServerAndMark(server, stopped);
     const auto stopDeadline = NNet::TClock::now() + 3s;
     while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-    assert_true(stopped);
-    assert_int_equal(requestsWhileExhausted, 0);
-    assert_int_equal(requests, 1);
+    ASSERT_TRUE(stopped);
+    ASSERT_EQ(requestsWhileExhausted, 0);
+    ASSERT_EQ(requests, 1);
 }
 #endif
 
@@ -630,7 +625,7 @@ void test_server_keeps_accepting_after_accept_failure(void**) {
 // A server grants the durable-resume and large-image capabilities only when
 // its Raft supports them; the other snapshot transfer features are always
 // granted when asked for.
-void test_server_grants_snapshot_capabilities_only_when_supported(void**) {
+TEST(ReadWrite, server_grants_snapshot_capabilities_only_when_supported) {
     using namespace std::chrono_literals;
     struct TLargeModeRsm final : TDummyRsm, IStreamingSnapshotRsm, IStreamingSnapshotInstallRsm {
         std::shared_ptr<const ISnapshotSource> OpenSnapshotSource(uint64_t) const override { return {}; }
@@ -639,7 +634,7 @@ void test_server_grants_snapshot_capabilities_only_when_supported(void**) {
     };
     char directoryTemplate[] = "/tmp/miniraft-capabilities-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -690,15 +685,15 @@ void test_server_grants_snapshot_capabilities_only_when_supported(void**) {
         StopServerAndMark(server, stopped);
         const auto stopDeadline = NNet::TClock::now() + 3s;
         while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-        assert_true(stopped);
-        assert_true(features.has_value());
+        EXPECT_TRUE(stopped);
+        EXPECT_TRUE(features.has_value());
         return *features;
     };
     constexpr auto alwaysGranted = requested & ~(TPeerCapabilitiesRequest::SnapshotTransferDurableResume |
         TPeerCapabilitiesRequest::SnapshotTransferLarge);
 
     // In memory, without staging: neither.
-    assert_int_equal(granted(std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{}),
+    ASSERT_EQ(granted(std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{}),
         std::make_shared<TDummyRsm>()), alwaysGranted);
 
     // Durable, with staging, in large-image mode: both.
@@ -708,13 +703,13 @@ void test_server_grants_snapshot_capabilities_only_when_supported(void**) {
     limits.SnapshotStagingBudget = std::make_shared<TSnapshotInstallBudget>();
     limits.MaxLargeSnapshotImageBytes = uint64_t(64) << 30;
     auto state = std::make_shared<TDurableState>((directory / "raft").string(), 1);
-    assert_int_equal(granted(std::make_shared<TRaft>(state, 1, TNodeDict{}, std::vector<uint32_t>{}, limits),
+    ASSERT_EQ(granted(std::make_shared<TRaft>(state, 1, TNodeDict{}, std::vector<uint32_t>{}, limits),
         std::make_shared<TLargeModeRsm>()), requested);
 
     // Durable with staging but not in large-image mode: durable resume only.
     limits.MaxLargeSnapshotImageBytes = 0;
     auto plainState = std::make_shared<TDurableState>((directory / "raft2").string(), 1);
-    assert_int_equal(granted(std::make_shared<TRaft>(plainState, 1, TNodeDict{}, std::vector<uint32_t>{}, limits),
+    ASSERT_EQ(granted(std::make_shared<TRaft>(plainState, 1, TNodeDict{}, std::vector<uint32_t>{}, limits),
         std::make_shared<TLargeModeRsm>()), alwaysGranted | TPeerCapabilitiesRequest::SnapshotTransferDurableResume);
 }
 #endif
@@ -722,7 +717,7 @@ void test_server_grants_snapshot_capabilities_only_when_supported(void**) {
 #ifdef __linux__
 // The poller must learn that worker jobs finished without waiting on a timer.
 // Polling in 1 ms steps would need at least 500 ms here.
-void test_worker_completion_does_not_wait_on_a_timer(void**) {
+TEST(ReadWrite, worker_completion_does_not_wait_on_a_timer) {
     using namespace std::chrono_literals;
     NNet::TLoop<NNet::TPoll> loop;
     NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
@@ -745,14 +740,14 @@ void test_worker_completion_does_not_wait_on_a_timer(void**) {
     (void)task;
     while (completed < tasks && NNet::TClock::now() < start + 5s) loop.Step();
     const auto elapsed = NNet::TClock::now() - start;
-    assert_int_equal(completed, tasks);
-    assert_true(elapsed < 400ms);
+    ASSERT_EQ(completed, tasks);
+    ASSERT_TRUE(elapsed < 400ms);
 }
 #endif
 
 // A caller may drop a task before its job finishes. The job still runs and the
 // destroyed coroutine must not be resumed.
-void test_dropped_serialized_raft_task_is_not_resumed(void**) {
+TEST(ReadWrite, dropped_serialized_raft_task_is_not_resumed) {
     using namespace std::chrono_literals;
     NNet::TLoop<NNet::TPoll> loop;
     loop.Poller().SetMaxDuration(1ms);
@@ -783,8 +778,8 @@ void test_dropped_serialized_raft_task_is_not_resumed(void**) {
     release.set_value();
     const auto deadline = NNet::TClock::now() + 3s;
     while (!laterCompleted && NNet::TClock::now() < deadline) loop.Step();
-    assert_true(laterCompleted);
-    assert_int_equal(jobs.load(), 2);
+    ASSERT_TRUE(laterCompleted);
+    ASSERT_EQ(jobs.load(), 2);
 }
 
 #ifdef __linux__
@@ -839,7 +834,7 @@ struct TGroupCommitServer {
         listener.Listen();
         sockaddr_in bound{};
         socklen_t boundSize = sizeof(bound);
-        assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+        EXPECT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
         Address.emplace(reinterpret_cast<sockaddr*>(&bound), boundSize);
         State = std::make_shared<TDurableState>((Directory.Path / "raft").string(), 1,
             [this](TDurableState::EStage stage) {
@@ -912,7 +907,7 @@ std::vector<uint32_t> Cookies(uint32_t count) {
 
 // Writes queued behind one another must share a log publication, and each still
 // gets its reply only after it is committed.
-void test_server_groups_concurrent_writes_into_one_publication(void**) {
+TEST(ReadWrite, server_groups_concurrent_writes_into_one_publication) {
     using namespace std::chrono_literals;
     TGroupCommitServer fixture;
     constexpr int writers = 8;
@@ -932,14 +927,14 @@ void test_server_groups_concurrent_writes_into_one_publication(void**) {
     fixture.RunUntil([&] { return replies.size() == writers; });
     const int used = fixture.Publications - before;
 
-    assert_true(fixture.Stop());
-    assert_int_equal(replies.size(), writers);
-    assert_true(used >= 1 && used <= 2);
+    ASSERT_TRUE(fixture.Stop());
+    ASSERT_EQ(replies.size(), writers);
+    ASSERT_TRUE(used >= 1 && used <= 2);
 }
 
 // One connection's writes share publications too, including more of them than a
 // connection may have queued at once, and replies keep the request order.
-void test_server_groups_pipelined_writes_from_one_connection(void**) {
+TEST(ReadWrite, server_groups_pipelined_writes_from_one_connection) {
     using namespace std::chrono_literals;
     TGroupCommitServer fixture;
     constexpr uint32_t writes = 200;
@@ -955,16 +950,16 @@ void test_server_groups_pipelined_writes_from_one_connection(void**) {
     fixture.RunUntil([&] { return replies.size() == writes || closed; });
     const int used = fixture.Publications - before;
 
-    assert_true(fixture.Stop());
-    assert_false(closed);
-    assert_true(replies == Cookies(writes));
-    assert_true(used >= 1 && used <= 20);
+    ASSERT_TRUE(fixture.Stop());
+    ASSERT_FALSE(closed);
+    ASSERT_TRUE(replies == Cookies(writes));
+    ASSERT_TRUE(used >= 1 && used <= 20);
 }
 
 // An application write that throws is left unapplied and retried on later
 // ticks. The failure is not the connection's: it stays open and every write
 // on it is answered.
-void test_server_retries_a_failed_application_write(void**) {
+TEST(ReadWrite, server_retries_a_failed_application_write) {
     // With group commit the write is applied after a flush; without it, while
     // its connection's request is handled.
     for (const bool groupCommit : {true, false}) {
@@ -979,15 +974,15 @@ void test_server_retries_a_failed_application_write(void**) {
         const int remaining = TGroupCommitServer::TRsm::WriteFailures;
         TGroupCommitServer::TRsm::WriteFailures = 0;
 
-        assert_true(fixture.Stop());
-        assert_false(closed);
-        assert_true(replies == (std::vector<uint32_t>{1, 2}));
-        assert_int_equal(remaining, 0);
+        ASSERT_TRUE(fixture.Stop());
+        ASSERT_FALSE(closed);
+        ASSERT_TRUE(replies == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(remaining, 0);
     }
 }
 
 // Requests already queued behind one which fails must not run.
-void test_server_stops_a_connection_at_its_first_failed_request(void**) {
+TEST(ReadWrite, server_stops_a_connection_at_its_first_failed_request) {
     using namespace std::chrono_literals;
     TGroupCommitServer fixture;
     NNet::TSocket socket(*fixture.Address, fixture.Loop.Poller());
@@ -1008,14 +1003,14 @@ void test_server_stops_a_connection_at_its_first_failed_request(void**) {
     PipelineWrites(other, {7}, otherReplies, otherClosed);
     fixture.RunUntil([&] { return !otherReplies.empty() || otherClosed; });
 
-    assert_true(fixture.Stop());
-    assert_true(sawClose);
-    assert_true(otherReplies == std::vector<uint32_t>{7});
-    assert_int_equal(fixture.State->LastLogIndex, before + 2);
+    ASSERT_TRUE(fixture.Stop());
+    ASSERT_TRUE(sawClose);
+    ASSERT_TRUE(otherReplies == std::vector<uint32_t>{7});
+    ASSERT_EQ(fixture.State->LastLogIndex, before + 2);
 }
 
 // Stopping with a full connection window must still drain every task.
-void test_server_stops_with_pipelined_requests_queued(void**) {
+TEST(ReadWrite, server_stops_with_pipelined_requests_queued) {
     using namespace std::chrono_literals;
     TGroupCommitServer fixture;
     NNet::TSocket socket(*fixture.Address, fixture.Loop.Poller());
@@ -1031,12 +1026,12 @@ void test_server_stops_with_pipelined_requests_queued(void**) {
     const bool waitedForWorker = !stopped;
     fixture.Release.set_value();
 
-    assert_true(fixture.RunUntil([&] { return stopped; }));
-    assert_true(waitedForWorker);
+    ASSERT_TRUE(fixture.RunUntil([&] { return stopped; }));
+    ASSERT_TRUE(waitedForWorker);
 }
 #endif
 
-void test_serialized_raft_task_keeps_poller_timers_running(void**) {
+TEST(ReadWrite, serialized_raft_task_keeps_poller_timers_running) {
     using namespace std::chrono_literals;
     struct TGate {
         std::mutex Mutex;
@@ -1106,14 +1101,14 @@ void test_serialized_raft_task_keeps_poller_timers_running(void**) {
     StopServerAndMark(server, stopped);
     const auto stopDeadline = NNet::TClock::now() + 3s;
     while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-    assert_true(stopped);
-    assert_true(taskCompleted);
-    assert_true(gate->ReceivedRaft);
-    assert_true(timerFired);
-    assert_true(callbackStillBlocked);
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(taskCompleted);
+    ASSERT_TRUE(gate->ReceivedRaft);
+    ASSERT_TRUE(timerFired);
+    ASSERT_TRUE(callbackStillBlocked);
 }
 
-void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
+TEST(ReadWrite, server_binds_peer_rpc_source_to_authenticated_identity) {
     using namespace std::chrono_literals;
     using TTlsSocket = NNet::TRetirableSslSocket<NNet::TSocket>;
     struct TRecordingPeer final : INode {
@@ -1130,7 +1125,7 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     const auto tempDir = std::filesystem::temp_directory_path() /
         ("miniraft-peer-mtls-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(tempDir));
+    ASSERT_TRUE(std::filesystem::create_directory(tempDir));
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1143,10 +1138,10 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     {
         std::ofstream cert(certPath, std::ios::binary);
         std::ofstream key(keyPath, std::ios::binary);
-        assert_true(cert.good() && key.good());
+        ASSERT_TRUE(cert.good() && key.good());
         cert << testMutualAuthCert;
         key << testMutualAuthKey;
-        assert_true(cert.good() && key.good());
+        ASSERT_TRUE(cert.good() && key.good());
     }
     const auto certFile = certPath.string();
     const auto keyFile = keyPath.string();
@@ -1168,7 +1163,7 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     rawListener.Listen();
     sockaddr_in bound{};
     socklen_t boundSize = sizeof(bound);
-    assert_int_equal(::getsockname(rawListener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    ASSERT_EQ(::getsockname(rawListener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
     const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
 
     std::atomic<uint32_t> identityResolutions{0};
@@ -1208,7 +1203,7 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     const auto drive = [&](const auto& task, std::chrono::milliseconds timeout = 3s) {
         const auto deadline = NNet::TClock::now() + timeout;
         while (!task.done() && NNet::TClock::now() < deadline) loop.Step();
-        assert_true(task.done());
+        ASSERT_TRUE(task.done());
     };
 
     // The connection is authenticated as peer 2, so a valid RPC claiming peer
@@ -1221,7 +1216,7 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     while (identityResolutions.load(std::memory_order_relaxed) < 1 &&
             NNet::TClock::now() < spoofedDeadline)
         loop.Step();
-    assert_true(identityResolutions.load(std::memory_order_relaxed) == 1);
+    ASSERT_TRUE(identityResolutions.load(std::memory_order_relaxed) == 1);
     const auto spoofedResponseDeadline = NNet::TClock::now() + 2s;
     while (peerThree->PreVoteResponses.load(std::memory_order_relaxed) == 0 &&
             NNet::TClock::now() < spoofedResponseDeadline)
@@ -1229,7 +1224,7 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     const bool spoofedRequestWasRejected =
         peerThree->PreVoteResponses.load(std::memory_order_relaxed) == 0;
     spoofed.Close();
-    assert_true(spoofedRequestWasRejected);
+    ASSERT_TRUE(spoofedRequestWasRejected);
 
     // The certificate maps to node 2, so a matching claimed source reaches Raft.
     TTlsSocket authenticated(NNet::TSocket(address, loop.Poller()), *clientContext);
@@ -1334,9 +1329,9 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     StopServerAndMark(outboundServer, outboundStopped);
     const auto outboundStopDeadline = NNet::TClock::now() + 3s;
     while (!outboundStopped && NNet::TClock::now() < outboundStopDeadline) loop.Step();
-    assert_true(outboundStopped);
-    assert_true(wrongReplacementIdentityRejected);
-    assert_true(replacementRetired);
+    ASSERT_TRUE(outboundStopped);
+    ASSERT_TRUE(wrongReplacementIdentityRejected);
+    ASSERT_TRUE(replacementRetired);
 
     // A TLS client without a certificate must be disconnected before any Raft
     // response is produced. TLS 1.3 may let the client finish its side of the
@@ -1365,24 +1360,24 @@ void test_server_binds_peer_rpc_source_to_authenticated_identity(void**) {
     StopServerAndMark(server, stopped);
     const auto stopDeadline = NNet::TClock::now() + 3s;
     while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-    assert_true(stopped);
-    assert_true(matchingRequestReachedRaft);
-    assert_true(resolverSawBothConnections);
-    assert_true(wrongEndpointIdentitiesRejected);
-    assert_true(missingCertificateRejected);
-    assert_true(identityResolutions.load(std::memory_order_relaxed) == 2);
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(matchingRequestReachedRaft);
+    ASSERT_TRUE(resolverSawBothConnections);
+    ASSERT_TRUE(wrongEndpointIdentitiesRejected);
+    ASSERT_TRUE(missingCertificateRejected);
+    ASSERT_TRUE(identityResolutions.load(std::memory_order_relaxed) == 2);
 }
 
 // Forwarding is a peer protocol: with a resolver, only a connection that
 // authenticated as a configured peer may use it.
-void test_server_accepts_forwarded_requests_only_from_configured_peers(void**) {
+TEST(ReadWrite, server_accepts_forwarded_requests_only_from_configured_peers) {
     using namespace std::chrono_literals;
     using TTlsSocket = NNet::TRetirableSslSocket<NNet::TSocket>;
 
     const auto tempDir = std::filesystem::temp_directory_path() /
         ("miniraft-forwarded-mtls-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(tempDir));
+    ASSERT_TRUE(std::filesystem::create_directory(tempDir));
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -1395,10 +1390,10 @@ void test_server_accepts_forwarded_requests_only_from_configured_peers(void**) {
     {
         std::ofstream cert(certFile, std::ios::binary);
         std::ofstream key(keyFile, std::ios::binary);
-        assert_true(cert.good() && key.good());
+        ASSERT_TRUE(cert.good() && key.good());
         cert << testMutualAuthCert;
         key << testMutualAuthKey;
-        assert_true(cert.good() && key.good());
+        ASSERT_TRUE(cert.good() && key.good());
     }
     auto clientContext = std::make_shared<NNet::TSslContext>(
         NNet::TSslContext::MutualTlsClient(certFile.c_str(), certFile.c_str(), keyFile.c_str()));
@@ -1417,7 +1412,7 @@ void test_server_accepts_forwarded_requests_only_from_configured_peers(void**) {
         rawListener.Listen();
         sockaddr_in bound{};
         socklen_t boundSize = sizeof(bound);
-        assert_int_equal(::getsockname(rawListener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+        EXPECT_EQ(::getsockname(rawListener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
         const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
 
         // A real node, so that the server counts it as a configured peer. It
@@ -1462,20 +1457,20 @@ void test_server_accepts_forwarded_requests_only_from_configured_peers(void**) {
         StopServerAndMark(server, stopped);
         const auto stopDeadline = NNet::TClock::now() + 3s;
         while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-        assert_true(stopped);
+        EXPECT_TRUE(stopped);
         return finished && answered;
     };
 
     // Authenticated as peer 2, and 2 is configured: the server answers.
-    assert_true(forwardedAnswered(2, 2u));
+    ASSERT_TRUE(forwardedAnswered(2, 2u));
     // Authenticated as peer 2, but only peer 3 is configured.
-    assert_false(forwardedAnswered(3, 2u));
+    ASSERT_FALSE(forwardedAnswered(3, 2u));
     // The resolver does not recognize the connection at all.
-    assert_false(forwardedAnswered(2, std::nullopt));
+    ASSERT_FALSE(forwardedAnswered(2, std::nullopt));
 }
 #endif
 
-void test_required_peer_authentication_needs_a_resolver(void**) {
+TEST(ReadWrite, required_peer_authentication_needs_a_resolver) {
     NNet::TLoop<NNet::TPoll> loop;
     auto timeSource = std::make_shared<TTimeSource>();
     const auto make = [&](EPeerAuthMode mode, bool withResolver) {
@@ -1492,18 +1487,19 @@ void test_required_peer_authentication_needs_a_resolver(void**) {
         try { make(mode, withResolver); } catch (const std::invalid_argument&) { return true; }
         return false;
     };
-    assert_true(refused(EPeerAuthMode::Required, false));
-    assert_false(refused(EPeerAuthMode::Required, true));
+    ASSERT_TRUE(refused(EPeerAuthMode::Required, false));
+    ASSERT_FALSE(refused(EPeerAuthMode::Required, true));
     // Disabled is the legacy behavior, with or without a resolver.
-    assert_false(refused(EPeerAuthMode::Disabled, false));
-    assert_false(refused(EPeerAuthMode::Disabled, true));
+    ASSERT_FALSE(refused(EPeerAuthMode::Disabled, false));
+    ASSERT_FALSE(refused(EPeerAuthMode::Disabled, true));
 }
 
 // The client listener serves client requests only. Each kind of message is sent
 // to the main listener (where a resolver names the sender as configured peer 2)
 // and to the client listener; the reply type, or 0 when the server closed the
 // connection, shows what each one does.
-void test_client_listener_refuses_peer_messages(void**) {
+#ifdef __linux__
+TEST(ReadWrite, client_listener_refuses_peer_messages) {
     using namespace std::chrono_literals;
     NNet::TLoop<NNet::TPoll> loop;
     loop.Poller().SetMaxDuration(1ms);
@@ -1514,7 +1510,7 @@ void test_client_listener_refuses_peer_messages(void**) {
         listener.Listen();
         sockaddr_in bound{};
         socklen_t boundSize = sizeof(bound);
-        assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+        EXPECT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
         return std::make_pair(std::move(listener), NNet::TAddress(reinterpret_cast<sockaddr*>(&bound), boundSize));
     };
     auto [mainListener, mainAddress] = listen();
@@ -1584,28 +1580,30 @@ void test_client_listener_refuses_peer_messages(void**) {
     const auto response = [](EMessageType type) { return uint32_t(type); };
 
     // Client requests are answered on both listeners.
-    assert_int_equal(replyType(mainAddress, command), response(EMessageType::COMMAND_RESPONSE));
-    assert_int_equal(replyType(clientAddress, command), response(EMessageType::COMMAND_RESPONSE));
+    ASSERT_EQ(replyType(mainAddress, command), response(EMessageType::COMMAND_RESPONSE));
+    ASSERT_EQ(replyType(clientAddress, command), response(EMessageType::COMMAND_RESPONSE));
     // Peer messages are answered on the main listener and close the client one.
-    assert_int_equal(replyType(mainAddress, forwarded), response(EMessageType::FORWARDED_COMMAND_RESPONSE));
-    assert_int_equal(replyType(clientAddress, forwarded), 0);
-    assert_int_equal(replyType(mainAddress, probe), response(EMessageType::PEER_CAPABILITIES_RESPONSE));
-    assert_int_equal(replyType(clientAddress, probe), 0);
+    ASSERT_EQ(replyType(mainAddress, forwarded), response(EMessageType::FORWARDED_COMMAND_RESPONSE));
+    ASSERT_EQ(replyType(clientAddress, forwarded), 0);
+    ASSERT_EQ(replyType(mainAddress, probe), response(EMessageType::PEER_CAPABILITIES_RESPONSE));
+    ASSERT_EQ(replyType(clientAddress, probe), 0);
     // A Raft message is answered to the peer's own endpoint, never on the inbound
     // connection, so only the closed client connection can be seen here.
-    assert_int_equal(replyType(clientAddress, preVote), 0);
+    ASSERT_EQ(replyType(clientAddress, preVote), 0);
 
     bool stopped = false;
     StopServerAndMark(server, stopped);
     const auto stopDeadline = NNet::TClock::now() + 3s;
     while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-    assert_true(stopped);
+    ASSERT_TRUE(stopped);
 }
+#endif
 
 // With peers-only on the main listener, a connection the resolver cannot name is
 // closed on its first message, even a plain client request; the client listener
 // keeps answering clients.
-void test_peers_only_main_listener_closes_unresolved_connections(void**) {
+#ifdef __linux__
+TEST(ReadWrite, peers_only_main_listener_closes_unresolved_connections) {
     using namespace std::chrono_literals;
     NNet::TLoop<NNet::TPoll> loop;
     loop.Poller().SetMaxDuration(1ms);
@@ -1616,7 +1614,7 @@ void test_peers_only_main_listener_closes_unresolved_connections(void**) {
         listener.Listen();
         sockaddr_in bound{};
         socklen_t boundSize = sizeof(bound);
-        assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+        EXPECT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
         return std::make_pair(std::move(listener), NNet::TAddress(reinterpret_cast<sockaddr*>(&bound), boundSize));
     };
     auto [mainListener, mainAddress] = listen();
@@ -1662,19 +1660,21 @@ void test_peers_only_main_listener_closes_unresolved_connections(void**) {
         client.Close();
         return finished && type == uint32_t(EMessageType::COMMAND_RESPONSE);
     };
-    assert_true(commandAnswered(mainAddress, true));    // A named peer is served.
-    assert_false(commandAnswered(mainAddress, false));  // Anyone else is closed on.
+    ASSERT_TRUE(commandAnswered(mainAddress, true));    // A named peer is served.
+    ASSERT_FALSE(commandAnswered(mainAddress, false));  // Anyone else is closed on.
     // The client listener never asks the resolver and still serves clients.
-    assert_true(commandAnswered(clientAddress, false));
+    ASSERT_TRUE(commandAnswered(clientAddress, false));
 
     bool stopped = false;
     StopServerAndMark(server, stopped);
     const auto stopDeadline = NNet::TClock::now() + 3s;
     while (!stopped && NNet::TClock::now() < stopDeadline) loop.Step();
-    assert_true(stopped);
+    ASSERT_TRUE(stopped);
 }
+#endif
 
-void test_client_listener_and_peers_only_setup(void**) {
+#ifdef __linux__
+TEST(ReadWrite, client_listener_and_peers_only_setup) {
     NNet::TLoop<NNet::TPoll> loop;
     auto timeSource = std::make_shared<TTimeSource>();
     const auto listen = [&] {
@@ -1695,17 +1695,18 @@ void test_client_listener_and_peers_only_setup(void**) {
     auto without = makeServer(false);
     bool refused = false;
     try { without->SetPeersOnlyOnMainListener(); } catch (const std::invalid_argument&) { refused = true; }
-    assert_true(refused);
+    ASSERT_TRUE(refused);
     auto with = makeServer(true);
     with->SetClientListener(listen());
     with->SetPeersOnlyOnMainListener();
 }
+#endif
 
 // Replies for one client can all come due in a single tick, before the poller
 // has drained any of them. An accepted connection must hold a full admission
 // window, and a client beyond its bound must lose its connection rather than
 // have Send() throw through the request processor.
-void test_client_connection_reply_burst_does_not_throw(void**) {
+TEST(ReadWrite, client_connection_reply_burst_does_not_throw) {
     NNet::TLoop<NNet::TPoll> loop;
     auto& poller = loop.Poller();
     auto timeSource = std::make_shared<TTimeSource>();
@@ -1715,16 +1716,16 @@ void test_client_connection_reply_burst_does_not_throw(void**) {
     const auto admitted = TRequestProcessor::TAdmissionLimits{}.MaxPendingRequests;
     for (size_t i = 0; i < admitted; ++i)
         client.Send(NewHoldedMessage<TCommandResponse>());
-    assert_false(client.IsRetired());
+    ASSERT_FALSE(client.IsRetired());
 
     for (size_t i = 0; i < TNode<NNet::TSocket>::MaxQueuedReplyMessages; ++i)
         client.Send(NewHoldedMessage<TCommandResponse>());
-    assert_false(client.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_FALSE(client.TrySend(NewHoldedMessage<TCommandResponse>()));
     client.Drain(); // Retirement happens on the poller thread.
-    assert_true(client.IsRetired());
+    ASSERT_TRUE(client.IsRetired());
 }
 
-void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
+TEST(ReadWrite, node_send_queue_bounds_data_and_coalesces_raft_retries) {
     NNet::TLoop<NNet::TPoll> loop;
     auto& poller = loop.Poller();
     auto timeSource = std::make_shared<TTimeSource>();
@@ -1736,48 +1737,48 @@ void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
 
     auto countBounded = makeNode();
     for (size_t i = 0; i < TNode<NNet::TSocket>::MaxQueuedDataMessages; ++i)
-        assert_true(countBounded.TrySend(NewHoldedMessage<TCommandResponse>()));
-    assert_false(countBounded.TrySend(NewHoldedMessage<TCommandResponse>()));
+        ASSERT_TRUE(countBounded.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_FALSE(countBounded.TrySend(NewHoldedMessage<TCommandResponse>()));
     bool sendRejected = false;
     try { countBounded.Send(NewHoldedMessage<TCommandResponse>()); }
     catch (const TNodeQueueFull&) { sendRejected = true; }
-    assert_true(sendRejected);
+    ASSERT_TRUE(sendRejected);
 
     auto byteBounded = makeNode();
     constexpr size_t halfBudget = TNode<NNet::TSocket>::MaxQueuedDataBytes / 2;
     const auto largeReply = [&] {
         return NewHoldedMessage<TCommandResponse>(halfBudget);
     };
-    assert_true(byteBounded.TrySend(largeReply()));
-    assert_true(byteBounded.TrySend(largeReply()));
-    assert_false(byteBounded.TrySend(largeReply()));
+    ASSERT_TRUE(byteBounded.TrySend(largeReply()));
+    ASSERT_TRUE(byteBounded.TrySend(largeReply()));
+    ASSERT_FALSE(byteBounded.TrySend(largeReply()));
 
     auto coalesced = makeNode();
     for (uint64_t i = 1; i <= 1000; ++i) {
         auto request = NewHoldedMessage<TAppendEntriesRequest>();
         request->Term = i;
-        assert_true(coalesced.TrySend(std::move(request)));
+        ASSERT_TRUE(coalesced.TrySend(std::move(request)));
     }
-    assert_true(coalesced.TrySend(NewHoldedMessage<TConfigurationBarrierRequest>()));
-    assert_true(coalesced.TrySend(NewHoldedMessage<TRequestVoteRequest>()));
+    ASSERT_TRUE(coalesced.TrySend(NewHoldedMessage<TConfigurationBarrierRequest>()));
+    ASSERT_TRUE(coalesced.TrySend(NewHoldedMessage<TRequestVoteRequest>()));
 
     auto retired = makeNode();
     retired.Retire();
-    assert_false(retired.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_FALSE(retired.TrySend(NewHoldedMessage<TCommandResponse>()));
     retired.Send(NewHoldedMessage<TCommandResponse>()); // Preserve retired Send's no-op behavior.
 
     auto aggregateBudget = std::make_shared<TOutboundQueueBudget>(TOutboundQueueLimits{1, 1024});
     auto aggregateFirst = makeNode();
     auto aggregateSecond = makeNode();
-    assert_true(aggregateFirst.AttachQueueBudget(aggregateBudget));
-    assert_true(aggregateSecond.AttachQueueBudget(aggregateBudget));
-    assert_true(aggregateFirst.TrySend(NewHoldedMessage<TAppendEntriesRequest>()));
-    assert_false(aggregateSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_TRUE(aggregateFirst.AttachQueueBudget(aggregateBudget));
+    ASSERT_TRUE(aggregateSecond.AttachQueueBudget(aggregateBudget));
+    ASSERT_TRUE(aggregateFirst.TrySend(NewHoldedMessage<TAppendEntriesRequest>()));
+    ASSERT_FALSE(aggregateSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
     // Replacing a coalesced retry keeps the shared reservation at one message.
-    assert_true(aggregateFirst.TrySend(NewHoldedMessage<TAppendEntriesRequest>()));
-    assert_false(aggregateSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_TRUE(aggregateFirst.TrySend(NewHoldedMessage<TAppendEntriesRequest>()));
+    ASSERT_FALSE(aggregateSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
     aggregateFirst.Retire();
-    assert_true(aggregateSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_TRUE(aggregateSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
     aggregateSecond.Retire();
 
     // Independent server-local limits also reserve from one process budget.
@@ -1788,14 +1789,14 @@ void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
         TOutboundQueueLimits{4, 1024}, processBudget);
     auto processFirst = makeNode();
     auto processSecond = makeNode();
-    assert_true(processFirst.AttachQueueBudget(firstServerBudget));
-    assert_true(processSecond.AttachQueueBudget(secondServerBudget));
-    assert_true(processFirst.TrySend(NewHoldedMessage<TCommandResponse>(700)));
+    ASSERT_TRUE(processFirst.AttachQueueBudget(firstServerBudget));
+    ASSERT_TRUE(processSecond.AttachQueueBudget(secondServerBudget));
+    ASSERT_TRUE(processFirst.TrySend(NewHoldedMessage<TCommandResponse>(700)));
     // A node retains its reservation even if the server-local owner goes away.
     firstServerBudget.reset();
-    assert_false(processSecond.TrySend(NewHoldedMessage<TCommandResponse>(700)));
+    ASSERT_FALSE(processSecond.TrySend(NewHoldedMessage<TCommandResponse>(700)));
     processFirst.Retire();
-    assert_true(processSecond.TrySend(NewHoldedMessage<TCommandResponse>(700)));
+    ASSERT_TRUE(processSecond.TrySend(NewHoldedMessage<TCommandResponse>(700)));
     processSecond.Retire();
 
     auto measuredReply = NewHoldedMessage<TCommandResponse>();
@@ -1803,21 +1804,21 @@ void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
         TOutboundQueueLimits{2, measuredReply->Len});
     auto byteFirst = makeNode();
     auto byteSecond = makeNode();
-    assert_true(byteFirst.AttachQueueBudget(byteBudget));
-    assert_true(byteSecond.AttachQueueBudget(byteBudget));
-    assert_true(byteFirst.TrySend(std::move(measuredReply)));
-    assert_false(byteSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_TRUE(byteFirst.AttachQueueBudget(byteBudget));
+    ASSERT_TRUE(byteSecond.AttachQueueBudget(byteBudget));
+    ASSERT_TRUE(byteFirst.TrySend(std::move(measuredReply)));
+    ASSERT_FALSE(byteSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
     byteFirst.Retire();
-    assert_true(byteSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_TRUE(byteSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
     byteSecond.Retire();
 
     auto allocationBudget = std::make_shared<TOutboundQueueBudget>(TOutboundQueueLimits{
         1, sizeof(TCommandResponse)});
     auto allocationBounded = makeNode();
-    assert_true(allocationBounded.AttachQueueBudget(allocationBudget));
+    ASSERT_TRUE(allocationBounded.AttachQueueBudget(allocationBudget));
     auto overallocated = NewHoldedMessage<TCommandResponse>(1024);
     overallocated->Len = sizeof(TCommandResponse);
-    assert_false(allocationBounded.TrySend(std::move(overallocated)));
+    ASSERT_FALSE(allocationBounded.TrySend(std::move(overallocated)));
 
     auto batch = NewHoldedMessage<TAppendEntriesRequest>();
     batch->Nentries = 1;
@@ -1829,8 +1830,8 @@ void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
     auto holderBudget = std::make_shared<TOutboundQueueBudget>(TOutboundQueueLimits{
         1, wireBytes + holderBytes - 1});
     auto holderBounded = makeNode();
-    assert_true(holderBounded.AttachQueueBudget(holderBudget));
-    assert_false(holderBounded.TrySend(std::move(batch)));
+    ASSERT_TRUE(holderBounded.AttachQueueBudget(holderBudget));
+    ASSERT_FALSE(holderBounded.TrySend(std::move(batch)));
 
     struct TImmediatePoller {
         NNet::TValueTask<void> Sleep(std::chrono::milliseconds) { co_return; }
@@ -1868,12 +1869,12 @@ void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
     auto drainBudget = std::make_shared<TOutboundQueueBudget>(TOutboundQueueLimits{1, 1024});
     TNode<TImmediateSocket> drainFirst("drain-first", TImmediateSocket{}, timeSource);
     TNode<TImmediateSocket> drainSecond("drain-second", TImmediateSocket{}, timeSource);
-    assert_true(drainFirst.AttachQueueBudget(drainBudget));
-    assert_true(drainSecond.AttachQueueBudget(drainBudget));
-    assert_true(drainFirst.TrySend(NewHoldedMessage<TCommandResponse>()));
-    assert_false(drainSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_TRUE(drainFirst.AttachQueueBudget(drainBudget));
+    ASSERT_TRUE(drainSecond.AttachQueueBudget(drainBudget));
+    ASSERT_TRUE(drainFirst.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_FALSE(drainSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
     drainFirst.Drain(); // Successful completion returns its aggregate reservation.
-    assert_true(drainSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_TRUE(drainSecond.TrySend(NewHoldedMessage<TCommandResponse>()));
 
     // A worker may produce Raft replies while the poller owns the node's
     // writer. Concurrent retries of the same traffic classes must coalesce
@@ -1882,9 +1883,9 @@ void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
     auto writeGate = std::make_shared<TWriteGate>();
     TNode<TBlockingSocket> concurrent("concurrent", TBlockingSocket{writeGate}, timeSource);
     TNode<TImmediateSocket> concurrentContender("concurrent-contender", TImmediateSocket{}, timeSource);
-    assert_true(concurrent.AttachQueueBudget(concurrentBudget));
-    assert_true(concurrentContender.AttachQueueBudget(concurrentBudget));
-    assert_true(concurrent.TrySend(NewHoldedMessage<TAppendEntriesRequest>()));
+    ASSERT_TRUE(concurrent.AttachQueueBudget(concurrentBudget));
+    ASSERT_TRUE(concurrentContender.AttachQueueBudget(concurrentBudget));
+    ASSERT_TRUE(concurrent.TrySend(NewHoldedMessage<TAppendEntriesRequest>()));
     std::thread drainThread([&] { concurrent.Drain(); });
     std::unique_lock writerLock(writeGate->Mutex);
     const bool writerSuspended = writeGate->Condition.wait_for(
@@ -1897,7 +1898,7 @@ void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
         }
         writeGate->Condition.notify_all();
         drainThread.join();
-        assert_true(writerSuspended);
+        ASSERT_TRUE(writerSuspended);
         return;
     }
 
@@ -1942,15 +1943,15 @@ void test_node_send_queue_bounds_data_and_coalesces_raft_retries(void**) {
     writeGate->Condition.notify_all();
     for (auto& producer : producers) producer.join();
     drainThread.join();
-    assert_true(producersCompletedWhileWriterBlocked);
-    assert_true(accepted.load(std::memory_order_relaxed) == 4000);
+    ASSERT_TRUE(producersCompletedWhileWriterBlocked);
+    ASSERT_TRUE(accepted.load(std::memory_order_relaxed) == 4000);
     // The in-flight request and one retry per class consume all four
     // aggregate slots until the writer completes both batches.
-    assert_true(contenderWasRejectedWhileWriterBlocked);
-    assert_true(concurrentContender.TrySend(NewHoldedMessage<TCommandResponse>()));
+    ASSERT_TRUE(contenderWasRejectedWhileWriterBlocked);
+    ASSERT_TRUE(concurrentContender.TrySend(NewHoldedMessage<TCommandResponse>()));
 }
 
-void test_message_send_recv(void**) {
+TEST(ReadWrite, message_send_recv) {
     auto mes = MakeEntry("MESSAGE");
 
     NNet::TLoop<NNet::TPoll> loop;
@@ -1984,14 +1985,14 @@ void test_message_send_recv(void**) {
     }
 
     auto maybeCasted = received.Maybe<TLogEntry>();
-    assert_true(maybeCasted);
+    ASSERT_TRUE(maybeCasted);
     auto casted = maybeCasted.Cast();
-    assert_string_equal(mes->Data, casted->Data);
+    ASSERT_STREQ(mes->Data, casted->Data);
 
     h1.destroy(); h2.destroy();
 }
 
-void test_read_write(void**) {
+TEST(ReadWrite, read_write) {
     auto mes = MakeEntry("MESSAGE");
 
     NNet::TLoop<NNet::TPoll> loop;
@@ -2021,14 +2022,14 @@ void test_read_write(void**) {
     }
 
     auto maybeCasted = received.Maybe<TLogEntry>();
-    assert_true(maybeCasted);
+    ASSERT_TRUE(maybeCasted);
     auto casted = maybeCasted.Cast();
-    assert_string_equal(mes->Data, casted->Data);
+    ASSERT_STREQ(mes->Data, casted->Data);
 
     h1.destroy(); h2.destroy();
 }
 
-void test_read_write_payload(void**) {
+TEST(ReadWrite, read_write_payload) {
     auto mes = NewHoldedMessage<TAppendEntriesRequest>();
     char buf[1024];
     mes.InitPayload(1337);
@@ -2065,14 +2066,14 @@ void test_read_write_payload(void**) {
     }
 
     auto maybeCasted = received.Maybe<TAppendEntriesRequest>();
-    assert_true(maybeCasted);
+    ASSERT_TRUE(maybeCasted);
     auto casted = maybeCasted.Cast();
-    assert_int_equal(mes->Nentries, casted->Nentries);
+    ASSERT_EQ(mes->Nentries, casted->Nentries);
 
     h1.destroy(); h2.destroy();
 }
 
-void test_server_stages_and_removes_runtime_learner(void**) {
+TEST(ReadWrite, server_stages_and_removes_runtime_learner) {
     NNet::TLoop<NNet::TPoll> loop;
     auto timeSource = std::make_shared<TTimeSource>();
     auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
@@ -2088,30 +2089,30 @@ void test_server_stages_and_removes_runtime_learner(void**) {
     auto endpoint = makeEndpoint();
 
     server.AddLearnerTarget(2, endpoint);
-    assert_true(raft->GetLearnerIds() == std::vector<uint32_t>({2}));
-    assert_int_equal(raft->GetNpeers(), 1);
-    assert_int_equal(raft->GetNservers(), 1);
+    ASSERT_TRUE(raft->GetLearnerIds() == std::vector<uint32_t>({2}));
+    ASSERT_EQ(raft->GetNpeers(), 1);
+    ASSERT_EQ(raft->GetNservers(), 1);
     const auto readiness = server.CheckJointConfigurationReadiness({1, 2});
-    assert_true(readiness.IsLeader);
-    assert_false(readiness.HasDurableMembershipStorage);
-    assert_true(readiness.MissingPeerTargets.empty());
-    assert_true(readiness.AddedVotersWithoutCommitAck == std::vector<uint32_t>({2}));
-    assert_false(readiness.Ready());
+    ASSERT_TRUE(readiness.IsLeader);
+    ASSERT_FALSE(readiness.HasDurableMembershipStorage);
+    ASSERT_TRUE(readiness.MissingPeerTargets.empty());
+    ASSERT_TRUE(readiness.AddedVotersWithoutCommitAck == std::vector<uint32_t>({2}));
+    ASSERT_FALSE(readiness.Ready());
 
     const auto lastIndexBeforeRejectedChanges = raft->GetLastIndex();
     bool changeRejected = false;
     try { server.ProposeJointConfiguration({1, 2}); }
     catch (const std::logic_error&) { changeRejected = true; }
-    assert_true(changeRejected);
+    ASSERT_TRUE(changeRejected);
     changeRejected = false;
     try { server.FinalizeConfiguration(); }
     catch (const std::logic_error&) { changeRejected = true; }
-    assert_true(changeRejected);
+    ASSERT_TRUE(changeRejected);
     changeRejected = false;
     try { server.TransferLeadership(2); }
     catch (const std::logic_error&) { changeRejected = true; }
-    assert_true(changeRejected);
-    assert_int_equal(raft->GetLastIndex(), lastIndexBeforeRejectedChanges);
+    ASSERT_TRUE(changeRejected);
+    ASSERT_EQ(raft->GetLastIndex(), lastIndexBeforeRejectedChanges);
 
     bool duplicateRejected = false;
     try {
@@ -2119,13 +2120,13 @@ void test_server_stages_and_removes_runtime_learner(void**) {
     } catch (const std::invalid_argument&) {
         duplicateRejected = true;
     }
-    assert_true(duplicateRejected);
-    assert_true(raft->GetLearnerIds() == std::vector<uint32_t>({2}));
+    ASSERT_TRUE(duplicateRejected);
+    ASSERT_TRUE(raft->GetLearnerIds() == std::vector<uint32_t>({2}));
 
     auto removed = server.RemoveLearnerTarget(2);
-    assert_true(removed == endpoint);
-    assert_true(raft->GetLearnerIds().empty());
-    assert_int_equal(raft->GetNpeers(), 0);
+    ASSERT_TRUE(removed == endpoint);
+    ASSERT_TRUE(raft->GetLearnerIds().empty());
+    ASSERT_EQ(raft->GetNpeers(), 0);
 
     raft->Become(EState::FOLLOWER);
     bool nonleaderRejected = false;
@@ -2134,28 +2135,28 @@ void test_server_stages_and_removes_runtime_learner(void**) {
     } catch (const std::logic_error&) {
         nonleaderRejected = true;
     }
-    assert_true(nonleaderRejected);
-    assert_true(raft->GetLearnerIds().empty());
-    assert_int_equal(raft->GetNpeers(), 0);
+    ASSERT_TRUE(nonleaderRejected);
+    ASSERT_TRUE(raft->GetLearnerIds().empty());
+    ASSERT_EQ(raft->GetNpeers(), 0);
 
     auto followerEndpoint = makeEndpoint();
     server.RegisterPeerTarget(3, followerEndpoint);
-    assert_true(raft->GetLearnerIds() == std::vector<uint32_t>({3}));
-    assert_int_equal(raft->GetNservers(), 1);
-    assert_int_equal(raft->GetNpeers(), 1);
-    assert_true(server.UnregisterPeerTarget(3) == followerEndpoint);
-    assert_true(raft->GetLearnerIds().empty());
-    assert_int_equal(raft->GetNpeers(), 0);
+    ASSERT_TRUE(raft->GetLearnerIds() == std::vector<uint32_t>({3}));
+    ASSERT_EQ(raft->GetNservers(), 1);
+    ASSERT_EQ(raft->GetNpeers(), 1);
+    ASSERT_TRUE(server.UnregisterPeerTarget(3) == followerEndpoint);
+    ASSERT_TRUE(raft->GetLearnerIds().empty());
+    ASSERT_EQ(raft->GetNpeers(), 0);
 
     raft->Become(EState::LEADER);
     auto retryEndpoint = makeEndpoint();
     server.AddLearnerTarget(3, retryEndpoint);
-    assert_true(raft->GetLearnerIds() == std::vector<uint32_t>({3}));
-    assert_true(server.RemoveLearnerTarget(3) == retryEndpoint);
-    assert_true(raft->GetLearnerIds().empty());
+    ASSERT_TRUE(raft->GetLearnerIds() == std::vector<uint32_t>({3}));
+    ASSERT_TRUE(server.RemoveLearnerTarget(3) == retryEndpoint);
+    ASSERT_TRUE(raft->GetLearnerIds().empty());
 }
 
-void test_server_stop_joins_accept_and_timer_tasks(void**) {
+TEST(ReadWrite, server_stop_joins_accept_and_timer_tasks) {
     NNet::TLoop<NNet::TPoll> loop;
     auto timeSource = std::make_shared<TTimeSource>();
     auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
@@ -2164,31 +2165,31 @@ void test_server_stop_joins_accept_and_timer_tasks(void**) {
     listener.Listen();
     sockaddr_in bound{};
     socklen_t boundSize = sizeof(bound);
-    assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    ASSERT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
     const NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
     TRaftServer<NNet::TSocket> server(
         loop.Poller(), std::move(listener), raft, std::make_shared<TDummyRsm>(), TNodeDict{}, timeSource);
 
     server.Serve();
-    assert_false(server.IsStopped());
+    ASSERT_FALSE(server.IsStopped());
     NNet::TSocket client(address, loop.Poller());
     bool connected = false;
     ConnectSocketAndMark(client, connected);
     for (size_t step = 0; step < 1000 && !connected; ++step)
         loop.Step();
-    assert_true(connected);
+    ASSERT_TRUE(connected);
     loop.Step(); // Let the accepted connection enter its pending message read.
 
     bool stopped = false;
     StopServerAndMark(server, stopped);
-    assert_false(stopped);
+    ASSERT_FALSE(stopped);
     for (size_t step = 0; step < 1000 && !stopped; ++step)
         loop.Step();
-    assert_true(stopped);
-    assert_true(server.IsStopped());
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(server.IsStopped());
 }
 
-void test_server_forwards_successful_membership_operations(void**) {
+TEST(ReadWrite, server_forwards_successful_membership_operations) {
 #ifdef __linux__
     struct TMembershipRsm : IRsm {
         TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest>, uint64_t) override { return {}; }
@@ -2215,7 +2216,7 @@ void test_server_forwards_successful_membership_operations(void**) {
 
     const auto dir = std::filesystem::temp_directory_path() / ("miniraft-server-membership-success-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         NNet::TLoop<NNet::TPoll> loop;
         auto timeSource = std::make_shared<TManualTimeSource>();
@@ -2267,12 +2268,12 @@ void test_server_forwards_successful_membership_operations(void**) {
         auto oldLeaderServer = makeServer(rafts[1], peers[1]);
         auto newLeaderServer = makeServer(rafts[2], peers[2]);
         for (unsigned i = 0; i < 8 && !rafts[1]->IsLearnerCommitAcknowledged(3); ++i) tick(1);
-        assert_true(rafts[1]->IsLearnerCommitAcknowledged(3));
-        assert_true(oldLeaderServer->CheckJointConfigurationReadiness(newVoters).Ready());
+        ASSERT_TRUE(rafts[1]->IsLearnerCommitAcknowledged(3));
+        ASSERT_TRUE(oldLeaderServer->CheckJointConfigurationReadiness(newVoters).Ready());
 
         const auto jointIndex = oldLeaderServer->ProposeJointConfiguration(newVoters);
         for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < jointIndex; ++i) tick(1);
-        assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, jointIndex);
+        ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, jointIndex);
         for (unsigned i = 0; i < 8; ++i) {
             bool propagated = true;
             for (uint32_t id = 2; id <= 3; ++id)
@@ -2281,25 +2282,25 @@ void test_server_forwards_successful_membership_operations(void**) {
             tick(1);
         }
         for (uint32_t id = 1; id <= 3; ++id)
-            assert_true(rafts[id]->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+            ASSERT_TRUE(rafts[id]->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
 
         for (unsigned i = 0; i < 8 &&
             (rafts[1]->GetVolatileState()->MatchIndex.at(2) < states[1]->LastLogIndex ||
              rafts[1]->GetVolatileState()->CommitAckIndex.at(2) < rafts[1]->GetVolatileState()->CommitIndex); ++i)
             tick(1);
         oldLeaderServer->TransferLeadership(2);
-        assert_true(rafts[1]->CurrentStateName() == EState::FOLLOWER);
-        assert_true(endpoints[1][2]->SawTimeoutNow);
+        ASSERT_TRUE(rafts[1]->CurrentStateName() == EState::FOLLOWER);
+        ASSERT_TRUE(endpoints[1][2]->SawTimeoutNow);
         for (unsigned i = 0; i < 4 && rafts[2]->CurrentStateName() != EState::LEADER; ++i) tick(2);
-        assert_true(rafts[2]->CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(rafts[2]->CurrentStateName() == EState::LEADER);
 
         for (unsigned i = 0; i < 8 &&
             rafts[2]->GetVolatileState()->CommitIndex < states[2]->LastLogIndex; ++i)
             tick(2);
-        assert_true(rafts[2]->GetVolatileState()->CommitIndex > jointIndex);
+        ASSERT_TRUE(rafts[2]->GetVolatileState()->CommitIndex > jointIndex);
         const auto stableIndex = newLeaderServer->FinalizeConfiguration();
         for (unsigned i = 0; i < 8 && rafts[2]->GetVolatileState()->CommitIndex < stableIndex; ++i) tick(2);
-        assert_int_equal(rafts[2]->GetVolatileState()->CommitIndex, stableIndex);
+        ASSERT_EQ(rafts[2]->GetVolatileState()->CommitIndex, stableIndex);
         for (unsigned i = 0; i < 8; ++i) {
             bool propagated = true;
             for (uint32_t id = 1; id <= 3; ++id)
@@ -2308,9 +2309,9 @@ void test_server_forwards_successful_membership_operations(void**) {
             tick(2);
         }
         for (uint32_t id = 1; id <= 3; ++id) {
-            assert_true(rafts[id]->GetVoterIds() == newVoters);
-            assert_true(rafts[id]->IsVoter(id) == (id != 1));
-            assert_true(states[id]->GetBoundVoters() == oldVoters);
+            ASSERT_TRUE(rafts[id]->GetVoterIds() == newVoters);
+            ASSERT_TRUE(rafts[id]->IsVoter(id) == (id != 1));
+            ASSERT_TRUE(states[id]->GetBoundVoters() == oldVoters);
         }
     }
     std::error_code ignored;
@@ -2691,22 +2692,22 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
     return 0;
 }
 
-void test_server_transitions_membership_and_installs_joint_snapshot_over_socket_transport(void**) {
+TEST(ReadWrite, server_transitions_membership_and_installs_joint_snapshot_over_socket_transport) {
     const auto dir = std::filesystem::temp_directory_path() /
         ("miniraft-socket-joint-snapshot-membership-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const auto child = ::fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) _exit(RunSocketJointSnapshotMembershipTest(dir));
 
     int status = 0;
-    assert_int_equal(::waitpid(child, &status, 0), child);
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
-    assert_true(WIFEXITED(status));
+    ASSERT_TRUE(WIFEXITED(status));
     if (WEXITSTATUS(status) != 0)
         std::cerr << "Socket membership integration failed at stage " << WEXITSTATUS(status) << '\n';
-    assert_int_equal(WEXITSTATUS(status), 0);
+    ASSERT_EQ(WEXITSTATUS(status), 0);
 }
 
 int RunServingServerMembershipReaderTest(const std::filesystem::path& dir) {
@@ -2886,65 +2887,19 @@ int RunServingServerMembershipReaderTest(const std::filesystem::path& dir) {
     });
 }
 
-void test_serving_server_retires_demoted_joint_voter_reader(void**) {
+TEST(ReadWrite, serving_server_retires_demoted_joint_voter_reader) {
     const auto dir = std::filesystem::temp_directory_path() /
         ("miniraft-serving-membership-reader-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const auto child = ::fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) _exit(RunServingServerMembershipReaderTest(dir));
 
     int status = 0;
-    assert_int_equal(::waitpid(child, &status, 0), child);
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 0);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 0);
 }
 #endif
-
-int main() {
-    const struct CMUnitTest tests[] = {
-        cmocka_unit_test(test_host_endpoint_parser_validates_all_fields),
-        cmocka_unit_test(test_serialized_raft_worker_bounds_queue_and_recovers_after_saturation),
-        cmocka_unit_test(test_serialized_raft_worker_releases_finished_jobs_on_the_caller_thread),
-        cmocka_unit_test(test_node_graveyard_destroys_on_the_poller_thread),
-        cmocka_unit_test(test_client_connection_reply_burst_does_not_throw),
-        cmocka_unit_test(test_server_tick_task_survives_a_failed_tick),
-        cmocka_unit_test(test_dropped_serialized_raft_task_is_not_resumed),
-#ifdef __linux__
-        cmocka_unit_test(test_worker_completion_does_not_wait_on_a_timer),
-        cmocka_unit_test(test_server_groups_concurrent_writes_into_one_publication),
-        cmocka_unit_test(test_server_groups_pipelined_writes_from_one_connection),
-        cmocka_unit_test(test_server_stops_a_connection_at_its_first_failed_request),
-        cmocka_unit_test(test_server_retries_a_failed_application_write),
-        cmocka_unit_test(test_server_stops_with_pipelined_requests_queued),
-#endif
-#ifdef __linux__
-        cmocka_unit_test(test_reader_reads_a_replacement_connection_at_once),
-        cmocka_unit_test(test_server_keeps_accepting_after_accept_failure),
-        cmocka_unit_test(test_server_grants_snapshot_capabilities_only_when_supported),
-#endif
-        cmocka_unit_test(test_node_send_queue_bounds_data_and_coalesces_raft_retries),
-        cmocka_unit_test(test_message_send_recv),
-        cmocka_unit_test(test_read_write),
-        cmocka_unit_test(test_read_write_payload),
-        cmocka_unit_test(test_server_stages_and_removes_runtime_learner),
-        cmocka_unit_test(test_server_stop_joins_accept_and_timer_tasks),
-        cmocka_unit_test(test_server_forwards_successful_membership_operations),
-        cmocka_unit_test(test_required_peer_authentication_needs_a_resolver),
-#ifdef __linux__
-        cmocka_unit_test(test_idempotent_client_times_out_and_retries_same_operation),
-        cmocka_unit_test(test_server_poller_progresses_while_worker_callback_is_blocked),
-        cmocka_unit_test(test_serialized_raft_task_keeps_poller_timers_running),
-        cmocka_unit_test(test_server_binds_peer_rpc_source_to_authenticated_identity),
-        cmocka_unit_test(test_server_accepts_forwarded_requests_only_from_configured_peers),
-        cmocka_unit_test(test_client_listener_and_peers_only_setup),
-        cmocka_unit_test(test_client_listener_refuses_peer_messages),
-        cmocka_unit_test(test_peers_only_main_listener_closes_unresolved_connections),
-        cmocka_unit_test(test_server_transitions_membership_and_installs_joint_snapshot_over_socket_transport),
-        cmocka_unit_test(test_serving_server_retires_demoted_joint_voter_reader),
-#endif
-    };
-    return cmocka_run_group_tests(tests, NULL, NULL);
-};

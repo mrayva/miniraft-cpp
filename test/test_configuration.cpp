@@ -13,18 +13,14 @@
 #include <functional>
 #include <iterator>
 #include <string>
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <gtest/gtest.h>
+#include "failure_format.h"
 #include <algorithm>
 namespace {
 template<class F> void Reject(F f) {
     bool rejected = false;
     try { f(); } catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
 TConfigurationRecord Joint() {
     return {EConfigurationPhase::Joint, 3, 2, 2, {1, 2, 3}, {3, 4, 5}};
@@ -85,79 +81,79 @@ TRaft::TLogLimits WithoutCompactionCertificates() {
     return limits;
 }
 
-void test_raft_accepts_full_width_voter_ids(void**) {
+TEST(Configuration, raft_accepts_full_width_voter_ids) {
     constexpr uint32_t highId = 0x80000001u;
     auto state = std::make_shared<TState>();
     TNodeDict peers{{1, std::make_shared<TEndpoint>()}};
     TRaft raft(state, highId, peers);
-    assert_true(raft.GetId() == highId);
-    assert_true(raft.IsVoter(highId));
-    assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{1, highId}));
+    ASSERT_TRUE(raft.GetId() == highId);
+    ASSERT_TRUE(raft.IsVoter(highId));
+    ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{1, highId}));
     Reject([&] { TRaft invalid(std::make_shared<TState>(), -1, peers); });
 }
-void test_configuration_snapshot_projection_and_history_resume(void**) {
+TEST(Configuration, configuration_snapshot_projection_and_history_resume) {
     auto initial = TConfigurationHistory::Stable({1, 2, 3}, 0, 0, 0, 0);
     Reject([&] { initial.MakeSnapshot("empty boundary"); });
     auto prefix = initial.Observe(1, Ordinary(1));
     const auto bootstrap = prefix.MakeSnapshot("bootstrap");
-    assert_true(EncodeSnapshot(bootstrap).substr(0, 8) == "MRFTS001");
-    assert_int_equal(bootstrap.Index, 1); assert_int_equal(bootstrap.Term, 1);
-    assert_false(bootstrap.HasConfigurationMetadata());
+    ASSERT_TRUE(EncodeSnapshot(bootstrap).substr(0, 8) == "MRFTS001");
+    ASSERT_EQ(bootstrap.Index, 1); ASSERT_EQ(bootstrap.Term, 1);
+    ASSERT_FALSE(bootstrap.HasConfigurationMetadata());
     auto joint = Joint(); joint.Term = 2; joint.PreviousIndex = joint.PreviousTerm = 0;
     auto pending = prefix.Advance(2, EncodeConfigurationEntry(joint)).Observe(3, Ordinary(2));
     const auto pendingSnapshot = pending.MakeSnapshot(std::string("j\0x", 3));
     const auto jointBytes = EncodeSnapshot(pendingSnapshot);
-    assert_true(jointBytes.substr(0, 8) == "MRFTS007");
-    assert_true(pendingSnapshot.HasConfigurationLineage());
-    assert_true(pendingSnapshot.PreviousVoters == joint.OldVoters);
-    assert_int_equal(pendingSnapshot.PreviousConfigurationIndex, 0);
-    assert_int_equal(pendingSnapshot.PreviousConfigurationTerm, 0);
-    assert_int_equal(pendingSnapshot.PreviousJointIndex, 2);
-    assert_int_equal(pendingSnapshot.PreviousJointTerm, 2);
+    ASSERT_TRUE(jointBytes.substr(0, 8) == "MRFTS007");
+    ASSERT_TRUE(pendingSnapshot.HasConfigurationLineage());
+    ASSERT_TRUE(pendingSnapshot.PreviousVoters == joint.OldVoters);
+    ASSERT_EQ(pendingSnapshot.PreviousConfigurationIndex, 0);
+    ASSERT_EQ(pendingSnapshot.PreviousConfigurationTerm, 0);
+    ASSERT_EQ(pendingSnapshot.PreviousJointIndex, 2);
+    ASSERT_EQ(pendingSnapshot.PreviousJointTerm, 2);
     auto restoredJoint = TConfigurationHistory::FromJointSnapshot(DecodeSnapshot(jointBytes));
-    assert_int_equal(restoredJoint.ThroughIndex(), 3); assert_int_equal(restoredJoint.ConfigurationIndex(), 2);
-    assert_true(restoredJoint.OldVoters() == joint.OldVoters); assert_true(restoredJoint.NewVoters() == joint.NewVoters);
-    assert_true(restoredJoint.PreviousVoters() == joint.OldVoters);
+    ASSERT_EQ(restoredJoint.ThroughIndex(), 3); ASSERT_EQ(restoredJoint.ConfigurationIndex(), 2);
+    ASSERT_TRUE(restoredJoint.OldVoters() == joint.OldVoters); ASSERT_TRUE(restoredJoint.NewVoters() == joint.NewVoters);
+    ASSERT_TRUE(restoredJoint.PreviousVoters() == joint.OldVoters);
     auto final = joint; final.Phase = EConfigurationPhase::Stable; final.Term = 3;
     final.PreviousIndex = 2; final.PreviousTerm = 2;
     auto stable = restoredJoint.Advance(4, EncodeConfigurationEntry(final));
     const auto stableSnapshot = stable.MakeSnapshot("stable");
     const auto stableBytes = EncodeSnapshot(stableSnapshot);
-    assert_true(stableBytes.substr(0, 8) == "MRFTS006");
-    assert_true(stableSnapshot.ConfigurationTransitions.size() == 1);
-    assert_true(DecodeSnapshot(stableBytes) == stableSnapshot);
+    ASSERT_TRUE(stableBytes.substr(0, 8) == "MRFTS006");
+    ASSERT_TRUE(stableSnapshot.ConfigurationTransitions.size() == 1);
+    ASSERT_TRUE(DecodeSnapshot(stableBytes) == stableSnapshot);
     auto truncatedHistory = stableSnapshot;
     truncatedHistory.ConfigurationTransitions.back().StableIndex = 0;
     truncatedHistory.ConfigurationTransitions.back().StableTerm = 0;
     Reject([&] { EncodeSnapshot(truncatedHistory); });
-    assert_true(stableSnapshot.HasStablePredecessor());
-    assert_true(stableSnapshot.PreviousVoters == joint.OldVoters);
-    assert_int_equal(stableSnapshot.PreviousJointIndex, 2);
-    assert_int_equal(stableSnapshot.PreviousJointTerm, joint.Term);
+    ASSERT_TRUE(stableSnapshot.HasStablePredecessor());
+    ASSERT_TRUE(stableSnapshot.PreviousVoters == joint.OldVoters);
+    ASSERT_EQ(stableSnapshot.PreviousJointIndex, 2);
+    ASSERT_EQ(stableSnapshot.PreviousJointTerm, joint.Term);
     auto restoredStable = TConfigurationHistory::FromStableSnapshot(DecodeSnapshot(stableBytes));
-    assert_int_equal(restoredStable.ConfigurationIndex(), 4); assert_int_equal(restoredStable.ConfigurationTerm(), 3);
-    assert_true(restoredStable.OldVoters() == joint.NewVoters); assert_false(restoredStable.IsJoint());
+    ASSERT_EQ(restoredStable.ConfigurationIndex(), 4); ASSERT_EQ(restoredStable.ConfigurationTerm(), 3);
+    ASSERT_TRUE(restoredStable.OldVoters() == joint.NewVoters); ASSERT_FALSE(restoredStable.IsJoint());
     TConfigurationRecord next{EConfigurationPhase::Joint, 3, 4, 3, joint.NewVoters, {3, 4, 6}};
     auto resumed = restoredStable.Advance(5, EncodeConfigurationEntry(next));
-    assert_true(resumed.IsJoint()); assert_true(resumed.NewVoters() == next.NewVoters);
+    ASSERT_TRUE(resumed.IsJoint()); ASSERT_TRUE(resumed.NewVoters() == next.NewVoters);
     const auto resumedJoint = resumed.MakeSnapshot("second transition");
-    assert_true(EncodeSnapshot(resumedJoint).substr(0, 8) == "MRFTS007");
-    assert_true(DecodeSnapshot(EncodeSnapshot(resumedJoint)) == resumedJoint);
-    assert_true(pending.NewVoters() == joint.NewVoters); assert_false(stable.IsJoint());
+    ASSERT_TRUE(EncodeSnapshot(resumedJoint).substr(0, 8) == "MRFTS007");
+    ASSERT_TRUE(DecodeSnapshot(EncodeSnapshot(resumedJoint)) == resumedJoint);
+    ASSERT_TRUE(pending.NewVoters() == joint.NewVoters); ASSERT_FALSE(stable.IsJoint());
     TState jointState; jointState.BindVoters(pendingSnapshot.Voters);
     jointState.CurrentTerm = pendingSnapshot.Term;
     jointState.InstallSnapshot(pendingSnapshot);
-    assert_true(*jointState.GetSnapshot() == pendingSnapshot);
+    ASSERT_TRUE(*jointState.GetSnapshot() == pendingSnapshot);
     TState stableState; stableState.BindVoters(stableSnapshot.Voters);
     stableState.CurrentTerm = stableSnapshot.Term;
     stableState.InstallSnapshot(stableSnapshot);
-    assert_true(*stableState.GetSnapshot() == stableSnapshot);
+    ASSERT_TRUE(*stableState.GetSnapshot() == stableSnapshot);
     TState unbound; unbound.CurrentTerm = pendingSnapshot.Term;
     Reject([&] { unbound.InstallSnapshot(pendingSnapshot); });
     unbound.Snapshot = std::make_shared<TSnapshot>(pendingSnapshot);
     Reject([&] { unbound.BindVoters(pendingSnapshot.Voters); });
 }
-void test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots(void**) {
+TEST(Configuration, generated_membership_sets_roundtrip_and_bootstrap_from_snapshots) {
     uint32_t random = UINT32_C(0x6d2b79f5);
     auto nextRandom = [&] {
         random ^= random << 13;
@@ -178,7 +174,7 @@ void test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots(void*
             if (voter == leaderId) leaderEndpoint = endpoint;
             peers.emplace(voter, std::move(endpoint));
         }
-        assert_true(bool(leaderEndpoint));
+        ASSERT_TRUE(bool(leaderEndpoint));
 
         std::vector<uint32_t> learners{LearnerId};
         for (const auto peer : peerVoters)
@@ -207,25 +203,25 @@ void test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots(void*
             request->LeaderId = leaderId;
             memcpy(request->Data, bytes.data() + offset, count);
             raft->Process(ITimeSource::Time{}, request);
-            assert_false(leaderEndpoint->Messages.empty());
+            EXPECT_FALSE(leaderEndpoint->Messages.empty());
             return leaderEndpoint->Messages.back().Cast<TInstallSnapshotResponse>();
         };
 
         const auto firstCount = uint32_t(std::min<size_t>(ChunkBytes, bytes.size()));
         if (bytes.size() > firstCount) {
             const auto gap = sendChunk(firstCount, 1, 1);
-            assert_false(gap->Success);
-            assert_int_equal(gap->NextOffset, 0);
+            ASSERT_FALSE(gap->Success);
+            ASSERT_EQ(gap->NextOffset, 0);
             leaderEndpoint->Messages.clear();
         }
         const auto accepted = sendChunk(0, firstCount, 2);
-        assert_true(accepted->Success);
-        assert_false(accepted->Installed);
-        assert_int_equal(accepted->NextOffset, firstCount);
+        ASSERT_TRUE(accepted->Success);
+        ASSERT_FALSE(accepted->Installed);
+        ASSERT_EQ(accepted->NextOffset, firstCount);
         const auto duplicate = sendChunk(0, firstCount, 2);
-        assert_true(duplicate->Success);
-        assert_false(duplicate->Installed);
-        assert_int_equal(duplicate->NextOffset, firstCount);
+        ASSERT_TRUE(duplicate->Success);
+        ASSERT_FALSE(duplicate->Installed);
+        ASSERT_EQ(duplicate->NextOffset, firstCount);
 
         uint64_t offset = firstCount;
         uint32_t seqno = 3;
@@ -238,7 +234,7 @@ void test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots(void*
             raft = std::make_shared<TRaft>(state, LearnerId, peers, learners);
             application = std::make_shared<TSnapshotRsm>();
             processor = std::make_unique<TRequestProcessor>(raft, application, peers);
-            assert_int_equal(application->LastAppliedIndex, 0);
+            ASSERT_EQ(application->LastAppliedIndex, 0);
             leaderEndpoint->Messages.clear();
             offset = 0;
             seqno = 1;
@@ -247,16 +243,16 @@ void test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots(void*
         while (offset < bytes.size()) {
             const auto count = uint32_t(std::min<uint64_t>(ChunkBytes, bytes.size() - offset));
             const auto response = sendChunk(offset, count, seqno++);
-            assert_true(response->Success);
-            assert_int_equal(response->NextOffset, offset + count);
-            assert_int_equal(response->Installed, offset + count == bytes.size());
+            ASSERT_TRUE(response->Success);
+            ASSERT_EQ(response->NextOffset, offset + count);
+            ASSERT_EQ(response->Installed, offset + count == bytes.size());
             offset += count;
         }
-        assert_int_equal(state->SnapshotIndex, snapshot.Index);
-        assert_int_equal(state->CommitIndex, snapshot.Index);
-        assert_int_equal(application->LastAppliedIndex, snapshot.Index);
-        assert_true(state->GetSnapshot() && *state->GetSnapshot() == snapshot);
-        assert_false(raft->IsVoter(LearnerId));
+        ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+        ASSERT_EQ(state->CommitIndex, snapshot.Index);
+        ASSERT_EQ(application->LastAppliedIndex, snapshot.Index);
+        ASSERT_TRUE(state->GetSnapshot() && *state->GetSnapshot() == snapshot);
+        ASSERT_FALSE(raft->IsVoter(LearnerId));
 
         processor.reset();
         raft.reset();
@@ -273,9 +269,9 @@ void test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots(void*
             expectedActiveVoters.erase(std::unique(expectedActiveVoters.begin(), expectedActiveVoters.end()),
                 expectedActiveVoters.end());
         }
-        assert_true(raft->GetVoterIds() == expectedActiveVoters);
-        assert_false(raft->IsVoter(LearnerId));
-        assert_int_equal(application->LastAppliedIndex, snapshot.Index);
+        ASSERT_TRUE(raft->GetVoterIds() == expectedActiveVoters);
+        ASSERT_FALSE(raft->IsVoter(LearnerId));
+        ASSERT_EQ(application->LastAppliedIndex, snapshot.Index);
     };
 
     auto history = TConfigurationHistory::Stable({1, 2, 3}, 0, 0, 0, 0)
@@ -307,10 +303,10 @@ void test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots(void*
         history = history.Advance(jointIndex, EncodeConfigurationEntry(joint));
         const auto jointImage = history.MakeSnapshot(std::to_string(history.ThroughIndex()));
         const auto decodedJoint = DecodeSnapshot(EncodeSnapshot(jointImage));
-        assert_true(decodedJoint == jointImage);
+        ASSERT_TRUE(decodedJoint == jointImage);
         history = TConfigurationHistory::FromJointSnapshot(decodedJoint);
-        assert_true(history.IsJoint());
-        assert_true(history.NewVoters() == nextVoters);
+        ASSERT_TRUE(history.IsJoint());
+        ASSERT_TRUE(history.NewVoters() == nextVoters);
         if (transition < 12) {
             auto peerVoters = decodedJoint.Voters;
             peerVoters.insert(peerVoters.end(), decodedJoint.JointVoters.begin(),
@@ -329,19 +325,19 @@ void test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots(void*
         history = history.Advance(stableIndex, EncodeConfigurationEntry(stable));
         const auto stableImage = history.MakeSnapshot(std::to_string(history.ThroughIndex()));
         const auto decodedStable = DecodeSnapshot(EncodeSnapshot(stableImage));
-        assert_true(decodedStable == stableImage);
+        ASSERT_TRUE(decodedStable == stableImage);
         history = TConfigurationHistory::FromStableSnapshot(decodedStable);
-        assert_false(history.IsJoint());
-        assert_true(history.OldVoters() == nextVoters);
-        assert_int_equal(history.ConfigurationIndex(), stableIndex);
-        assert_int_equal(history.ConfigurationTransitions().size(), transition + 1);
+        ASSERT_FALSE(history.IsJoint());
+        ASSERT_TRUE(history.OldVoters() == nextVoters);
+        ASSERT_EQ(history.ConfigurationIndex(), stableIndex);
+        ASSERT_EQ(history.ConfigurationTransitions().size(), transition + 1);
         if (transition < 12)
             bootstrapFreshLearner(decodedStable, decodedStable.Voters, decodedStable.Voters,
                 decodedStable.Voters.front(),
                 transition % 2 != 0);
     }
 }
-void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void**) {
+TEST(Configuration, configuration_history_rolls_bounded_transition_suffix_and_resumes) {
     const std::vector<uint32_t> firstSet{1, 2, 3};
     const std::vector<uint32_t> secondSet{2, 3, 4};
     auto history = TConfigurationHistory::Stable(firstSet, 0, 0, 0, 0)
@@ -363,7 +359,7 @@ void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void
         history = history.Advance(stableIndex, EncodeConfigurationEntry(joint));
         if (transition == 1)
             oldestRetainedAnchor = history.MakeSnapshot(std::to_string(history.ThroughIndex()));
-        assert_true(history.ConfigurationTransitions().size() ==
+        ASSERT_TRUE(history.ConfigurationTransitions().size() ==
             std::min<size_t>(transition, TSnapshot::MaxConfigurationTransitions));
         if (transition == 255) stableAt255 = history.MakeSnapshot(std::to_string(history.ThroughIndex()));
         if (transition == 256) stableAt256 = history.MakeSnapshot(std::to_string(history.ThroughIndex()));
@@ -371,19 +367,19 @@ void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void
     }
 
     const auto& retained = history.ConfigurationTransitions();
-    assert_int_equal(retained.size(), TSnapshot::MaxConfigurationTransitions);
+    ASSERT_EQ(retained.size(), TSnapshot::MaxConfigurationTransitions);
     // The oldest retained edge is a valid suffix anchor at the stable boundary
     // immediately after the evicted transition.
-    assert_true(retained.front().PreviousConfigurationIndex == 3);
-    assert_true(retained.front().PreviousConfigurationTerm == 3);
-    assert_true(retained.back().StableIndex == history.ConfigurationIndex());
-    assert_true(retained.back().StableTerm == history.ConfigurationTerm());
+    ASSERT_TRUE(retained.front().PreviousConfigurationIndex == 3);
+    ASSERT_TRUE(retained.front().PreviousConfigurationTerm == 3);
+    ASSERT_TRUE(retained.back().StableIndex == history.ConfigurationIndex());
+    ASSERT_TRUE(retained.back().StableTerm == history.ConfigurationTerm());
     const auto encodedAt256 = EncodeSnapshot(*stableAt256);
-    assert_true(encodedAt256.substr(0, 8) == "MRFTS008");
-    assert_true(DecodeSnapshot(encodedAt256) == *stableAt256);
+    ASSERT_TRUE(encodedAt256.substr(0, 8) == "MRFTS008");
+    ASSERT_TRUE(DecodeSnapshot(encodedAt256) == *stableAt256);
     const auto encodedAt257 = EncodeSnapshot(*stableAt257);
-    assert_true(encodedAt257.substr(0, 8) == "MRFTS010");
-    assert_true(DecodeSnapshot(encodedAt257) == *stableAt257);
+    ASSERT_TRUE(encodedAt257.substr(0, 8) == "MRFTS010");
+    ASSERT_TRUE(DecodeSnapshot(encodedAt257) == *stableAt257);
 
     auto boundaryJointHistory = TConfigurationHistory::FromStableSnapshot(*stableAt255);
     const auto boundaryJointIndex = boundaryJointHistory.ThroughIndex() + 1;
@@ -395,8 +391,8 @@ void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void
         EncodeConfigurationEntry(boundaryJoint));
     const auto jointAt256 = boundaryJointHistory.MakeSnapshot("joint boundary");
     const auto encodedJointAt256 = EncodeSnapshot(jointAt256);
-    assert_true(encodedJointAt256.substr(0, 8) == "MRFTS009");
-    assert_true(DecodeSnapshot(encodedJointAt256) == jointAt256);
+    ASSERT_TRUE(encodedJointAt256.substr(0, 8) == "MRFTS009");
+    ASSERT_TRUE(DecodeSnapshot(encodedJointAt256) == jointAt256);
     auto extendedJointHistory = TConfigurationHistory::FromStableSnapshot(*stableAt256);
     const auto extendedJointIndex = extendedJointHistory.ThroughIndex() + 1;
     const auto extendedJointVoters = extendedJointHistory.OldVoters() == firstSet ? secondSet : firstSet;
@@ -407,50 +403,50 @@ void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void
         EncodeConfigurationEntry(extendedJoint));
     const auto jointAt257 = extendedJointHistory.MakeSnapshot("joint extended boundary");
     const auto encodedJointAt257 = EncodeSnapshot(jointAt257);
-    assert_true(encodedJointAt257.substr(0, 8) == "MRFTS011");
-    assert_true(DecodeSnapshot(encodedJointAt257) == jointAt257);
+    ASSERT_TRUE(encodedJointAt257.substr(0, 8) == "MRFTS011");
+    ASSERT_TRUE(DecodeSnapshot(encodedJointAt257) == jointAt257);
 
     const auto stableImage = history.MakeSnapshot(std::to_string(history.ThroughIndex()));
     const auto encodedStableImage = EncodeSnapshot(stableImage);
-    assert_true(encodedStableImage.substr(0, 8) == "MRFTS010");
-    assert_true(DecodeSnapshot(encodedStableImage) == stableImage);
+    ASSERT_TRUE(encodedStableImage.substr(0, 8) == "MRFTS010");
+    ASSERT_TRUE(DecodeSnapshot(encodedStableImage) == stableImage);
     const auto legacyPeerStableEncoding = PrepareSnapshotEncoding(
         stableImage, TSnapshot::MaxExtendedConfigurationTransitions);
     std::string legacyPeerStableImage(SnapshotEncodingSize(*legacyPeerStableEncoding), '\0');
     CopySnapshotEncodingRange(stableImage, *legacyPeerStableEncoding, 0,
         legacyPeerStableImage.data(), legacyPeerStableImage.size());
-    assert_true(legacyPeerStableImage.substr(0, 8) == "MRFTS008");
-    assert_int_equal(DecodeSnapshot(legacyPeerStableImage).ConfigurationTransitions.size(), 256);
+    ASSERT_TRUE(legacyPeerStableImage.substr(0, 8) == "MRFTS008");
+    ASSERT_EQ(DecodeSnapshot(legacyPeerStableImage).ConfigurationTransitions.size(), 256);
     const auto olderPeerStableEncoding = PrepareSnapshotEncoding(
         stableImage, TSnapshot::MaxLegacyConfigurationTransitions);
     std::string olderPeerStableImage(SnapshotEncodingSize(*olderPeerStableEncoding), '\0');
     CopySnapshotEncodingRange(stableImage, *olderPeerStableEncoding, 0,
         olderPeerStableImage.data(), olderPeerStableImage.size());
     const auto decodedOlderStable = DecodeSnapshot(olderPeerStableImage);
-    assert_true(olderPeerStableImage.substr(0, 8) == "MRFTS006");
-    assert_int_equal(decodedOlderStable.ConfigurationTransitions.size(), 32);
-    assert_true(std::equal(decodedOlderStable.ConfigurationTransitions.begin(),
+    ASSERT_TRUE(olderPeerStableImage.substr(0, 8) == "MRFTS006");
+    ASSERT_EQ(decodedOlderStable.ConfigurationTransitions.size(), 32);
+    ASSERT_TRUE(std::equal(decodedOlderStable.ConfigurationTransitions.begin(),
         decodedOlderStable.ConfigurationTransitions.end(), stableImage.ConfigurationTransitions.end() - 32));
     const auto lineageOnlyStableEncoding = PrepareSnapshotEncoding(stableImage, 0);
     std::string lineageOnlyStableImage(SnapshotEncodingSize(*lineageOnlyStableEncoding), '\0');
     CopySnapshotEncodingRange(stableImage, *lineageOnlyStableEncoding, 0,
         lineageOnlyStableImage.data(), lineageOnlyStableImage.size());
     const auto decodedLineageOnlyStable = DecodeSnapshot(lineageOnlyStableImage);
-    assert_true(lineageOnlyStableImage.substr(0, 8) == "MRFTS004");
-    assert_true(decodedLineageOnlyStable.ConfigurationTransitions.empty());
-    assert_true(decodedLineageOnlyStable.HasStablePredecessor());
-    assert_true(decodedLineageOnlyStable.PreviousVoters == stableImage.PreviousVoters);
+    ASSERT_TRUE(lineageOnlyStableImage.substr(0, 8) == "MRFTS004");
+    ASSERT_TRUE(decodedLineageOnlyStable.ConfigurationTransitions.empty());
+    ASSERT_TRUE(decodedLineageOnlyStable.HasStablePredecessor());
+    ASSERT_TRUE(decodedLineageOnlyStable.PreviousVoters == stableImage.PreviousVoters);
     const auto baseStableEncoding = PrepareSnapshotEncoding(stableImage, 0, false);
     std::string baseStableImage(SnapshotEncodingSize(*baseStableEncoding), '\0');
     CopySnapshotEncodingRange(stableImage, *baseStableEncoding, 0,
         baseStableImage.data(), baseStableImage.size());
     const auto decodedBaseStable = DecodeSnapshot(baseStableImage);
-    assert_true(baseStableImage.substr(0, 8) == "MRFTS003");
-    assert_true(decodedBaseStable.StableConfiguration);
-    assert_true(decodedBaseStable.ConfigurationTransitions.empty());
-    assert_true(!decodedBaseStable.HasConfigurationLineage());
-    assert_int_equal(decodedBaseStable.ConfigurationIndex, stableImage.ConfigurationIndex);
-    assert_int_equal(decodedBaseStable.ConfigurationTerm, stableImage.ConfigurationTerm);
+    ASSERT_TRUE(baseStableImage.substr(0, 8) == "MRFTS003");
+    ASSERT_TRUE(decodedBaseStable.StableConfiguration);
+    ASSERT_TRUE(decodedBaseStable.ConfigurationTransitions.empty());
+    ASSERT_TRUE(!decodedBaseStable.HasConfigurationLineage());
+    ASSERT_EQ(decodedBaseStable.ConfigurationIndex, stableImage.ConfigurationIndex);
+    ASSERT_EQ(decodedBaseStable.ConfigurationTerm, stableImage.ConfigurationTerm);
     auto legacyHistoryImage = encodedStableImage;
     memcpy(legacyHistoryImage.data(), "MRFTS006", 8);
     const auto legacyChecksum = NSnapshotCodec::Checksum(
@@ -472,7 +468,7 @@ void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void
     // configuration or raise its term.
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-window-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto staleState = std::make_shared<TDurableState>((dir / "stale").string(), 1);
     staleState->BindVoters(firstSet);
     staleState->CurrentTerm = 2;
@@ -532,25 +528,25 @@ void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void
         retainedRaft->Process({}, retainedRequest);
         offset += count;
     }
-    assert_int_equal(retainedState->CurrentTerm, stableImage.Term + 1);
-    assert_true(*retainedState->GetSnapshot() == stableImage);
-    assert_true(retainedState->GetBoundVoters() == firstSet);
-    assert_true(retainedRaft->GetVoterIds() == secondSet);
-    assert_int_equal(retainedApplication->LastAppliedIndex, stableImage.Index);
+    ASSERT_EQ(retainedState->CurrentTerm, stableImage.Term + 1);
+    ASSERT_TRUE(*retainedState->GetSnapshot() == stableImage);
+    ASSERT_TRUE(retainedState->GetBoundVoters() == firstSet);
+    ASSERT_TRUE(retainedRaft->GetVoterIds() == secondSet);
+    ASSERT_EQ(retainedApplication->LastAppliedIndex, stableImage.Index);
 
     sendToStale(bytes);
-    assert_int_equal(staleState->CurrentTerm, 2);
-    assert_true(!staleState->GetSnapshot());
-    assert_int_equal(application->LastAppliedIndex, 0);
-    assert_true(endpoints[4]->Messages.empty());
+    ASSERT_EQ(staleState->CurrentTerm, 2);
+    ASSERT_TRUE(!staleState->GetSnapshot());
+    ASSERT_EQ(application->LastAppliedIndex, 0);
+    ASSERT_TRUE(endpoints[4]->Messages.empty());
 
     // A base-format image without lineage must not bypass the same proof
     // requirement when it omits the transition history entirely.
     sendToStale(baseStableImage);
-    assert_int_equal(staleState->CurrentTerm, 2);
-    assert_true(!staleState->GetSnapshot());
-    assert_int_equal(application->LastAppliedIndex, 0);
-    assert_true(endpoints[4]->Messages.empty());
+    ASSERT_EQ(staleState->CurrentTerm, 2);
+    ASSERT_TRUE(!staleState->GetSnapshot());
+    ASSERT_EQ(application->LastAppliedIndex, 0);
+    ASSERT_TRUE(endpoints[4]->Messages.empty());
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
@@ -563,46 +559,46 @@ void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void
     resumed = resumed.Advance(nextJointIndex, EncodeConfigurationEntry(nextJoint));
     const auto jointImage = resumed.MakeSnapshot(std::to_string(resumed.ThroughIndex()));
     const auto encodedJointImage = EncodeSnapshot(jointImage);
-    assert_true(encodedJointImage.substr(0, 8) == "MRFTS011");
-    assert_int_equal(jointImage.ConfigurationTransitions.size(), TSnapshot::MaxConfigurationTransitions);
-    assert_true(DecodeSnapshot(encodedJointImage) == jointImage);
+    ASSERT_TRUE(encodedJointImage.substr(0, 8) == "MRFTS011");
+    ASSERT_EQ(jointImage.ConfigurationTransitions.size(), TSnapshot::MaxConfigurationTransitions);
+    ASSERT_TRUE(DecodeSnapshot(encodedJointImage) == jointImage);
     const auto legacyPeerJointEncoding = PrepareSnapshotEncoding(
         jointImage, TSnapshot::MaxExtendedConfigurationTransitions);
     std::string legacyPeerJointImage(SnapshotEncodingSize(*legacyPeerJointEncoding), '\0');
     CopySnapshotEncodingRange(jointImage, *legacyPeerJointEncoding, 0,
         legacyPeerJointImage.data(), legacyPeerJointImage.size());
-    assert_true(legacyPeerJointImage.substr(0, 8) == "MRFTS009");
-    assert_int_equal(DecodeSnapshot(legacyPeerJointImage).ConfigurationTransitions.size(), 256);
+    ASSERT_TRUE(legacyPeerJointImage.substr(0, 8) == "MRFTS009");
+    ASSERT_EQ(DecodeSnapshot(legacyPeerJointImage).ConfigurationTransitions.size(), 256);
     const auto olderPeerJointEncoding = PrepareSnapshotEncoding(
         jointImage, TSnapshot::MaxLegacyConfigurationTransitions);
     std::string olderPeerJointImage(SnapshotEncodingSize(*olderPeerJointEncoding), '\0');
     CopySnapshotEncodingRange(jointImage, *olderPeerJointEncoding, 0,
         olderPeerJointImage.data(), olderPeerJointImage.size());
     const auto decodedOlderJoint = DecodeSnapshot(olderPeerJointImage);
-    assert_true(olderPeerJointImage.substr(0, 8) == "MRFTS007");
-    assert_int_equal(decodedOlderJoint.ConfigurationTransitions.size(), 32);
-    assert_true(std::equal(decodedOlderJoint.ConfigurationTransitions.begin(),
+    ASSERT_TRUE(olderPeerJointImage.substr(0, 8) == "MRFTS007");
+    ASSERT_EQ(decodedOlderJoint.ConfigurationTransitions.size(), 32);
+    ASSERT_TRUE(std::equal(decodedOlderJoint.ConfigurationTransitions.begin(),
         decodedOlderJoint.ConfigurationTransitions.end(), jointImage.ConfigurationTransitions.end() - 32));
     const auto lineageOnlyJointEncoding = PrepareSnapshotEncoding(jointImage, 0);
     std::string lineageOnlyJointImage(SnapshotEncodingSize(*lineageOnlyJointEncoding), '\0');
     CopySnapshotEncodingRange(jointImage, *lineageOnlyJointEncoding, 0,
         lineageOnlyJointImage.data(), lineageOnlyJointImage.size());
     const auto decodedLineageOnlyJoint = DecodeSnapshot(lineageOnlyJointImage);
-    assert_true(lineageOnlyJointImage.substr(0, 8) == "MRFTS005");
-    assert_true(decodedLineageOnlyJoint.ConfigurationTransitions.empty());
-    assert_true(decodedLineageOnlyJoint.HasConfigurationLineage());
-    assert_true(decodedLineageOnlyJoint.PreviousVoters == jointImage.PreviousVoters);
+    ASSERT_TRUE(lineageOnlyJointImage.substr(0, 8) == "MRFTS005");
+    ASSERT_TRUE(decodedLineageOnlyJoint.ConfigurationTransitions.empty());
+    ASSERT_TRUE(decodedLineageOnlyJoint.HasConfigurationLineage());
+    ASSERT_TRUE(decodedLineageOnlyJoint.PreviousVoters == jointImage.PreviousVoters);
     const auto baseJointEncoding = PrepareSnapshotEncoding(jointImage, 0, false);
     std::string baseJointImage(SnapshotEncodingSize(*baseJointEncoding), '\0');
     CopySnapshotEncodingRange(jointImage, *baseJointEncoding, 0,
         baseJointImage.data(), baseJointImage.size());
     const auto decodedBaseJoint = DecodeSnapshot(baseJointImage);
-    assert_true(baseJointImage.substr(0, 8) == "MRFTS002");
-    assert_true(decodedBaseJoint.IsJoint());
-    assert_true(decodedBaseJoint.ConfigurationTransitions.empty());
-    assert_true(!decodedBaseJoint.HasConfigurationLineage());
-    assert_int_equal(decodedBaseJoint.ConfigurationIndex, jointImage.ConfigurationIndex);
-    assert_int_equal(decodedBaseJoint.ConfigurationTerm, jointImage.ConfigurationTerm);
+    ASSERT_TRUE(baseJointImage.substr(0, 8) == "MRFTS002");
+    ASSERT_TRUE(decodedBaseJoint.IsJoint());
+    ASSERT_TRUE(decodedBaseJoint.ConfigurationTransitions.empty());
+    ASSERT_TRUE(!decodedBaseJoint.HasConfigurationLineage());
+    ASSERT_EQ(decodedBaseJoint.ConfigurationIndex, jointImage.ConfigurationIndex);
+    ASSERT_EQ(decodedBaseJoint.ConfigurationTerm, jointImage.ConfigurationTerm);
 
     // Exercise MRFTS011 through the runtime metadata probe and fresh-learner
     // install path, not only through the standalone codec.
@@ -639,64 +635,64 @@ void test_configuration_history_rolls_bounded_transition_suffix_and_resumes(void
         learnerRaft->Process({}, install);
         offset += count;
     }
-    assert_true(!bootstrapResponses.empty());
+    ASSERT_TRUE(!bootstrapResponses.empty());
     auto response = bootstrapResponses.back().Cast<TInstallSnapshotResponse>();
-    assert_true(response->Success); assert_true(response->Installed);
-    assert_true(*learnerState->GetSnapshot() == jointImage);
-    assert_int_equal(learnerState->CurrentTerm, jointImage.Term + 1);
-    assert_true(learnerRaft->GetVoterIds() == bootstrapVoters);
-    assert_true(learnerRaft->GetLearnerIds() == (std::vector<uint32_t>{learnerId}));
-    assert_true(learnerState->GetBoundVoters() == bootstrapVoters);
-    assert_int_equal(learnerApplication->LastAppliedIndex, jointImage.Index);
+    ASSERT_TRUE(response->Success); ASSERT_TRUE(response->Installed);
+    ASSERT_TRUE(*learnerState->GetSnapshot() == jointImage);
+    ASSERT_EQ(learnerState->CurrentTerm, jointImage.Term + 1);
+    ASSERT_TRUE(learnerRaft->GetVoterIds() == bootstrapVoters);
+    ASSERT_TRUE(learnerRaft->GetLearnerIds() == (std::vector<uint32_t>{learnerId}));
+    ASSERT_TRUE(learnerState->GetBoundVoters() == bootstrapVoters);
+    ASSERT_EQ(learnerApplication->LastAppliedIndex, jointImage.Index);
 }
-void test_history_validates_joint_stable_chain_and_independent_rollback(void**) {
+TEST(Configuration, history_validates_joint_stable_chain_and_independent_rollback) {
     auto initial = TConfigurationHistory::Stable({1, 2, 3}, 0, 0, 0, 0);
     auto prefix = initial.Observe(1, Ordinary(1));
     auto joint = Joint(); joint.Term = 2; joint.PreviousIndex = joint.PreviousTerm = 0;
     auto pending = prefix.Advance(2, EncodeConfigurationEntry(joint));
-    assert_true(pending.IsJoint());
-    assert_true(pending.OldVoters() == joint.OldVoters); assert_true(pending.NewVoters() == joint.NewVoters);
-    assert_int_equal(pending.ConfigurationIndex(), 2); assert_int_equal(pending.ConfigurationTerm(), 2);
+    ASSERT_TRUE(pending.IsJoint());
+    ASSERT_TRUE(pending.OldVoters() == joint.OldVoters); ASSERT_TRUE(pending.NewVoters() == joint.NewVoters);
+    ASSERT_EQ(pending.ConfigurationIndex(), 2); ASSERT_EQ(pending.ConfigurationTerm(), 2);
     auto scanned = pending.Observe(3, Ordinary(2));
     auto final = joint; final.Phase = EConfigurationPhase::Stable; final.Term = 3;
     final.PreviousIndex = 2; final.PreviousTerm = 2;
     auto stable = scanned.Advance(4, EncodeConfigurationEntry(final));
-    assert_false(stable.IsJoint()); assert_true(stable.OldVoters() == joint.NewVoters);
-    assert_int_equal(stable.ConfigurationIndex(), 4); assert_int_equal(stable.ThroughTerm(), 3);
+    ASSERT_FALSE(stable.IsJoint()); ASSERT_TRUE(stable.OldVoters() == joint.NewVoters);
+    ASSERT_EQ(stable.ConfigurationIndex(), 4); ASSERT_EQ(stable.ThroughTerm(), 3);
     // A replacement branch starts from the unchanged prior prefix.
     auto replacement = joint; replacement.Term = 3; replacement.NewVoters = {3, 5, 6};
     auto alternate = prefix.Advance(2, EncodeConfigurationEntry(replacement));
-    assert_true(alternate.NewVoters() == replacement.NewVoters);
-    assert_true(pending.NewVoters() == joint.NewVoters);
-    assert_false(prefix.IsJoint()); assert_int_equal(prefix.ThroughIndex(), 1);
+    ASSERT_TRUE(alternate.NewVoters() == replacement.NewVoters);
+    ASSERT_TRUE(pending.NewVoters() == joint.NewVoters);
+    ASSERT_FALSE(prefix.IsJoint()); ASSERT_EQ(prefix.ThroughIndex(), 1);
 }
-void test_configuration_scan_compares_full_configuration_state(void**) {
+TEST(Configuration, configuration_scan_compares_full_configuration_state) {
     auto committed = TConfigurationHistory::Stable({1, 2, 3}, 7, 3, 9, 4);
     auto differentVoters = TConfigurationHistory::Stable({1, 2, 4}, 7, 3, 9, 4);
     TConfigurationScan voterMismatch{committed, differentVoters};
-    assert_true(voterMismatch.HasUncommittedConfiguration());
+    ASSERT_TRUE(voterMismatch.HasUncommittedConfiguration());
 
     TSnapshot jointSnapshot{9, 4, {1, 2, 3}, "opaque"};
     jointSnapshot.JointVoters = {3, 4, 5};
     jointSnapshot.ConfigurationIndex = 7; jointSnapshot.ConfigurationTerm = 3;
     auto joint = TConfigurationHistory::FromJointSnapshot(jointSnapshot);
     TConfigurationScan phaseMismatch{committed, joint};
-    assert_true(phaseMismatch.HasUncommittedConfiguration());
+    ASSERT_TRUE(phaseMismatch.HasUncommittedConfiguration());
 
     TConfigurationScan unchanged{committed, committed};
-    assert_false(unchanged.HasUncommittedConfiguration());
+    ASSERT_FALSE(unchanged.HasUncommittedConfiguration());
 }
-void test_history_from_joint_snapshot_requires_a_consistent_identity(void**) {
+TEST(Configuration, history_from_joint_snapshot_requires_a_consistent_identity) {
     TSnapshot snapshot{8, 4, {1, 2, 3}, "opaque"};
     snapshot.JointVoters = {3, 4, 5}; snapshot.ConfigurationIndex = 5; snapshot.ConfigurationTerm = 3;
     auto history = TConfigurationHistory::FromJointSnapshot(snapshot);
-    assert_true(history.IsJoint()); assert_int_equal(history.ConfigurationIndex(), 5);
-    assert_int_equal(history.ConfigurationTerm(), 3); assert_int_equal(history.ThroughIndex(), 8);
-    assert_int_equal(history.ThroughTerm(), 4);
+    ASSERT_TRUE(history.IsJoint()); ASSERT_EQ(history.ConfigurationIndex(), 5);
+    ASSERT_EQ(history.ConfigurationTerm(), 3); ASSERT_EQ(history.ThroughIndex(), 8);
+    ASSERT_EQ(history.ThroughTerm(), 4);
     auto final = Joint(); final.Phase = EConfigurationPhase::Stable; final.Term = 4;
     final.PreviousIndex = 5; final.PreviousTerm = 3;
     auto stable = history.Advance(9, EncodeConfigurationEntry(final));
-    assert_false(stable.IsJoint()); assert_true(stable.OldVoters() == final.NewVoters);
+    ASSERT_FALSE(stable.IsJoint()); ASSERT_TRUE(stable.OldVoters() == final.NewVoters);
     auto fixed = snapshot; fixed.JointVoters.clear(); fixed.ConfigurationIndex = fixed.ConfigurationTerm = 0;
     Reject([&] { TConfigurationHistory::FromJointSnapshot(fixed); });
     auto inconsistent = snapshot; inconsistent.ConfigurationIndex = inconsistent.Index;
@@ -705,7 +701,7 @@ void test_history_from_joint_snapshot_requires_a_consistent_identity(void**) {
     Reject([&] { TConfigurationHistory::Stable({1}, 5, 1, 4, 3); });
     Reject([&] { TConfigurationHistory::Stable({1}, 0, 0, 1, 0); });
 }
-void test_history_rejects_skips_wrong_predecessors_and_term_regression(void**) {
+TEST(Configuration, history_rejects_skips_wrong_predecessors_and_term_regression) {
     auto base = TConfigurationHistory::Stable({1, 2, 3}, 0, 0, 0, 0);
     auto joint = Joint(); joint.Term = 2; joint.PreviousIndex = joint.PreviousTerm = 0;
     auto entry = EncodeConfigurationEntry(joint);
@@ -732,10 +728,10 @@ void test_history_rejects_skips_wrong_predecessors_and_term_regression(void**) {
     auto exhausted = TConfigurationHistory::Stable({1}, 0, 0, uint64_t(INT64_MAX), 1);
     Reject([&] { exhausted.Observe(UINT64_MAX, Ordinary(1)); });
     Reject([&] { exhausted.Advance(UINT64_MAX, entry); });
-    assert_false(prefix.IsJoint()); assert_int_equal(prefix.ThroughIndex(), 1);
-    assert_true(pending.IsJoint()); assert_int_equal(pending.ThroughIndex(), 2);
+    ASSERT_FALSE(prefix.IsJoint()); ASSERT_EQ(prefix.ThroughIndex(), 1);
+    ASSERT_TRUE(pending.IsJoint()); ASSERT_EQ(pending.ThroughIndex(), 2);
 }
-void test_scan_requires_each_configuration_predecessor_to_be_committed(void**) {
+TEST(Configuration, scan_requires_each_configuration_predecessor_to_be_committed) {
     TState state; state.CurrentTerm = 4;
     state.Append(Ordinary(1));
     const TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1}, {1, 2}};
@@ -751,12 +747,12 @@ void test_scan_requires_each_configuration_predecessor_to_be_committed(void**) {
     Reject([&] { ScanConfigurationHistory(state, baseline, 2); });
 
     const auto scan = ScanConfigurationHistory(state, baseline, 3);
-    assert_false(scan.Committed.IsJoint());
-    assert_true(scan.Committed.OldVoters() == stable.NewVoters);
-    assert_true(scan.Latest.IsJoint());
-    assert_true(scan.Latest.OldVoters() == nextJoint.OldVoters);
-    assert_true(scan.Latest.NewVoters() == nextJoint.NewVoters);
-    assert_true(scan.HasUncommittedConfiguration());
+    ASSERT_FALSE(scan.Committed.IsJoint());
+    ASSERT_TRUE(scan.Committed.OldVoters() == stable.NewVoters);
+    ASSERT_TRUE(scan.Latest.IsJoint());
+    ASSERT_TRUE(scan.Latest.OldVoters() == nextJoint.OldVoters);
+    ASSERT_TRUE(scan.Latest.NewVoters() == nextJoint.NewVoters);
+    ASSERT_TRUE(scan.HasUncommittedConfiguration());
 }
 struct TCountingState : TState {
     mutable unsigned Gets = 0;
@@ -765,7 +761,7 @@ struct TCountingState : TState {
 struct TMismatchedMetadataState : TState {
     uint64_t RetainedLogTerm(int64_t index) const override { return TState::RetainedLogTerm(index) + 1; }
 };
-void test_scan_separates_commit_and_replaced_suffix(void**) {
+TEST(Configuration, scan_separates_commit_and_replaced_suffix) {
     TCountingState state; state.CurrentTerm = 3;
     auto large = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 1024 * 1024); large->Term = 1;
     TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1}, {1, 2}};
@@ -775,22 +771,22 @@ void test_scan_separates_commit_and_replaced_suffix(void**) {
     state.Append(Ordinary(2)); state.Append(EncodeConfigurationEntry(final));
     auto base = TConfigurationHistory::Stable({1}, 0, 0, 0, 0);
     auto scan = ScanConfigurationHistory(state, base, 2);
-    assert_true(scan.Committed.IsJoint()); assert_int_equal(scan.Committed.ThroughIndex(), 2);
-    assert_false(scan.Latest.IsJoint()); assert_true(scan.Latest.OldVoters() == final.NewVoters);
-    assert_true(scan.HasUncommittedConfiguration()); assert_int_equal(state.Gets, 2);
+    ASSERT_TRUE(scan.Committed.IsJoint()); ASSERT_EQ(scan.Committed.ThroughIndex(), 2);
+    ASSERT_FALSE(scan.Latest.IsJoint()); ASSERT_TRUE(scan.Latest.OldVoters() == final.NewVoters);
+    ASSERT_TRUE(scan.HasUncommittedConfiguration()); ASSERT_EQ(state.Gets, 2);
     const auto committedImage = scan.Committed.MakeSnapshot("committed image");
-    assert_true(committedImage.IsJoint()); assert_int_equal(committedImage.Index, 2);
-    assert_int_equal(committedImage.ConfigurationIndex, 2);
+    ASSERT_TRUE(committedImage.IsJoint()); ASSERT_EQ(committedImage.Index, 2);
+    ASSERT_EQ(committedImage.ConfigurationIndex, 2);
     scan = ScanConfigurationHistory(state, base, 4);
-    assert_false(scan.HasUncommittedConfiguration()); assert_int_equal(scan.Committed.ThroughIndex(), 4);
+    ASSERT_FALSE(scan.HasUncommittedConfiguration()); ASSERT_EQ(scan.Committed.ThroughIndex(), 4);
     state.RemoveLast();
     scan = ScanConfigurationHistory(state, base, 2);
-    assert_true(scan.Latest.IsJoint()); assert_false(scan.HasUncommittedConfiguration());
+    ASSERT_TRUE(scan.Latest.IsJoint()); ASSERT_FALSE(scan.HasUncommittedConfiguration());
     state.Append(EncodeConfigurationEntry(final));
     Reject([&] { ScanConfigurationHistory(state, base, 1); });
     Reject([&] { base.ObserveMetadata(1, 1, TLogEntry::EConfiguration); });
     Reject([&] { base.ObserveMetadata(2, 1, 0); });
-    assert_int_equal(base.ObserveMetadata(1, 1, TLogEntry::EStub).ThroughIndex(), 1);
+    ASSERT_EQ(base.ObserveMetadata(1, 1, TLogEntry::EStub).ThroughIndex(), 1);
 
     TState unknownFlags;
     unknownFlags.CurrentTerm = 2;
@@ -799,7 +795,7 @@ void test_scan_separates_commit_and_replaced_suffix(void**) {
     unknownFlags.Append(std::move(unknown));
     Reject([&] { ScanConfigurationHistory(unknownFlags, base, 0); });
 }
-void test_scan_from_joint_snapshot_and_rejects_mismatched_baselines(void**) {
+TEST(Configuration, scan_from_joint_snapshot_and_rejects_mismatched_baselines) {
     TSnapshot snapshot{2, 2, {1, 2}, "image"};
     snapshot.JointVoters = {2, 3}; snapshot.ConfigurationIndex = 2; snapshot.ConfigurationTerm = 2;
     // The original binding is retained while the snapshot describes an active
@@ -810,34 +806,34 @@ void test_scan_from_joint_snapshot_and_rejects_mismatched_baselines(void**) {
     state.Append(EncodeConfigurationEntry(final));
     auto base = TConfigurationHistory::FromJointSnapshot(snapshot);
     auto scan = ScanConfigurationHistory(state, base, 2);
-    assert_true(scan.Committed.IsJoint()); assert_false(scan.Latest.IsJoint());
-    assert_true(scan.Latest.OldVoters() == final.NewVoters); assert_true(scan.HasUncommittedConfiguration());
-    assert_false(ScanConfigurationHistory(state, base, 4).HasUncommittedConfiguration());
+    ASSERT_TRUE(scan.Committed.IsJoint()); ASSERT_FALSE(scan.Latest.IsJoint());
+    ASSERT_TRUE(scan.Latest.OldVoters() == final.NewVoters); ASSERT_TRUE(scan.HasUncommittedConfiguration());
+    ASSERT_FALSE(ScanConfigurationHistory(state, base, 4).HasUncommittedConfiguration());
     Reject([&] { ScanConfigurationHistory(state, base, 1); });
     Reject([&] { ScanConfigurationHistory(state, base, 5); });
     Reject([&] { ScanConfigurationHistory(state, TConfigurationHistory::Stable({1, 2}, 0, 0, 2, 2), 2); });
     auto wrong = snapshot; wrong.JointVoters = {2, 4};
     Reject([&] { ScanConfigurationHistory(state, TConfigurationHistory::FromJointSnapshot(wrong), 2); });
     state.BoundVoters = {1, 2, 4};
-    assert_true(ScanConfigurationHistory(state, base, 2).Committed.IsJoint());
+    ASSERT_TRUE(ScanConfigurationHistory(state, base, 2).Committed.IsJoint());
     state.BoundVoters = {7, 8};
     state.LastLogTerm = 2;
     Reject([&] { ScanConfigurationHistory(state, base, 2); });
 }
-void test_scan_from_stable_configuration_snapshot(void**) {
+TEST(Configuration, scan_from_stable_configuration_snapshot) {
     TSnapshot snapshot{5, 2, {1, 2}, "image"}; snapshot.StableConfiguration = true;
     snapshot.ConfigurationIndex = 4; snapshot.ConfigurationTerm = 2;
     auto decoded = DecodeSnapshot(EncodeSnapshot(snapshot));
     auto baseline = TConfigurationHistory::FromStableSnapshot(decoded);
-    assert_false(baseline.IsJoint()); assert_int_equal(baseline.ConfigurationIndex(), 4);
+    ASSERT_FALSE(baseline.IsJoint()); ASSERT_EQ(baseline.ConfigurationIndex(), 4);
     TState state; state.BindVoters({7, 8});
     state.CurrentTerm = 2; state.InstallSnapshot(decoded);
     state.CurrentTerm = 3;
     TConfigurationRecord joint{EConfigurationPhase::Joint, 3, 4, 2, {1, 2}, {2, 3}};
     state.Append(EncodeConfigurationEntry(joint));
     auto scan = ScanConfigurationHistory(state, baseline, 5);
-    assert_false(scan.Committed.IsJoint()); assert_true(scan.Latest.IsJoint());
-    assert_true(scan.HasUncommittedConfiguration());
+    ASSERT_FALSE(scan.Committed.IsJoint()); ASSERT_TRUE(scan.Latest.IsJoint());
+    ASSERT_TRUE(scan.HasUncommittedConfiguration());
     auto wrong = TConfigurationHistory::Stable({1, 2}, 0, 0, 5, 2);
     Reject([&] { ScanConfigurationHistory(state, wrong, 5); });
     wrong = TConfigurationHistory::Stable({1, 2}, 4, 1, 5, 2);
@@ -849,7 +845,7 @@ void test_scan_from_stable_configuration_snapshot(void**) {
     state.RemoveLast(); state.Append(EncodeConfigurationEntry(wrongPredecessor));
     Reject([&] { ScanConfigurationHistory(state, baseline, 5); });
 }
-void test_scan_fails_closed_on_invalid_suffix(void**) {
+TEST(Configuration, scan_fails_closed_on_invalid_suffix) {
     TState state; state.CurrentTerm = 3;
     auto base = TConfigurationHistory::Stable({1}, 0, 0, 0, 0);
     state.Append(Ordinary(2));
@@ -857,7 +853,7 @@ void test_scan_fails_closed_on_invalid_suffix(void**) {
     state.Append(EncodeConfigurationEntry(wrong));
     const auto fields = static_cast<TStateFields>(state);
     Reject([&] { ScanConfigurationHistory(state, base, 1); });
-    assert_true(static_cast<TStateFields>(state) == fields); assert_int_equal(base.ThroughIndex(), 0);
+    ASSERT_TRUE(static_cast<TStateFields>(state) == fields); ASSERT_EQ(base.ThroughIndex(), 0);
     state.Log.back() = Ordinary(1); state.LastLogTerm = 1;
     Reject([&] { ScanConfigurationHistory(state, base, 1); });
     state.Log.back() = Ordinary(3); state.LastLogTerm = 3;
@@ -874,25 +870,25 @@ void test_scan_fails_closed_on_invalid_suffix(void**) {
     mismatch.Append(EncodeConfigurationEntry(joint));
     Reject([&] { ScanConfigurationHistory(mismatch, base, 0); });
 }
-void test_configuration_roundtrips_both_phases_and_bounded_maximum(void**) {
+TEST(Configuration, configuration_roundtrips_both_phases_and_bounded_maximum) {
     auto record = Joint();
     for (auto phase : {EConfigurationPhase::Joint, EConfigurationPhase::Stable}) {
         record.Phase = phase;
         auto entry = EncodeConfigurationEntry(record);
-        assert_int_equal(entry->Flags, TLogEntry::EConfiguration);
-        assert_true(DecodeConfigurationEntry(entry) == record);
+        ASSERT_EQ(entry->Flags, TLogEntry::EConfiguration);
+        ASSERT_TRUE(DecodeConfigurationEntry(entry) == record);
     }
     record = {EConfigurationPhase::Joint, 1, 0, 0, {1}, {1, 2}};
-    assert_true(DecodeConfigurationEntry(EncodeConfigurationEntry(record)) == record);
+    ASSERT_TRUE(DecodeConfigurationEntry(EncodeConfigurationEntry(record)) == record);
     record.OldVoters.clear(); record.NewVoters.clear();
     for (uint32_t id = 1; id <= TSnapshot::MaxVoters; ++id) {
         record.OldVoters.push_back(id); record.NewVoters.push_back(id + TSnapshot::MaxVoters);
     }
     auto max = EncodeConfigurationEntry(record);
-    assert_int_equal(max->Len, sizeof(TLogEntry) + 48 + 8 * TSnapshot::MaxVoters);
-    assert_true(DecodeConfigurationEntry(max) == record);
+    ASSERT_EQ(max->Len, sizeof(TLogEntry) + 48 + 8 * TSnapshot::MaxVoters);
+    ASSERT_TRUE(DecodeConfigurationEntry(max) == record);
 }
-void test_configuration_rejects_invalid_fields_and_valid_crc_corruption(void**) {
+TEST(Configuration, configuration_rejects_invalid_fields_and_valid_crc_corruption) {
     for (int mode = 0; mode < 12; ++mode) {
         auto record = Joint();
         if (mode == 0) record.Phase = EConfigurationPhase(0);
@@ -928,7 +924,7 @@ void test_configuration_rejects_invalid_fields_and_valid_crc_corruption(void**) 
     bad = Copy(original); bad->Len += 1; Reject([&] { DecodeConfigurationEntry(bad); });
     bad = Copy(original); bad.InitPayload(1); Reject([&] { DecodeConfigurationEntry(bad); });
 }
-void test_configuration_rpc_and_proposal_are_rejected_before_mutation(void**) {
+TEST(Configuration, configuration_rpc_and_proposal_are_rejected_before_mutation) {
     auto peer = std::make_shared<TEndpoint>(); auto state = std::make_shared<TState>();
     TRaft follower(state, 2, {{1, peer}});
     auto record = Joint(); record.Term = 2; record.PreviousIndex = record.PreviousTerm = 0;
@@ -938,26 +934,26 @@ void test_configuration_rpc_and_proposal_are_rejected_before_mutation(void**) {
     request.InitPayload(1); request.Payload[0] = config;
     const auto before = static_cast<TStateFields>(*state);
     follower.Process({}, request);
-    assert_true(static_cast<TStateFields>(*state) == before); assert_int_equal(peer->Sent, 0);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_EQ(peer->Sent, 0);
     config->Flags |= TLogEntry::EStub; follower.Process({}, request);
-    assert_true(static_cast<TStateFields>(*state) == before); assert_int_equal(peer->Sent, 0);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before); ASSERT_EQ(peer->Sent, 0);
     auto normal = NewHoldedMessage<TLogEntry>(); normal->Term = 2; request.Payload[0] = normal;
-    follower.Process({}, request); assert_int_equal(state->CurrentTerm, 2); assert_int_equal(state->LastLogIndex, 1);
-    assert_int_equal(peer->Sent, 1);
+    follower.Process({}, request); ASSERT_EQ(state->CurrentTerm, 2); ASSERT_EQ(state->LastLogIndex, 1);
+    ASSERT_EQ(peer->Sent, 1);
     auto leaderState = std::make_shared<TState>(); TRaft leader(leaderState, 1, {});
-    leader.ProcessTimeout({}); assert_int_equal(leader.CurrentStateName(), EState::LEADER);
+    leader.ProcessTimeout({}); ASSERT_EQ(leader.CurrentStateName(), EState::LEADER);
     const auto leaderBefore = static_cast<TStateFields>(*leaderState);
     auto proposed = EncodeConfigurationEntry(record);
     Reject([&] { leader.Append(proposed); });
-    assert_true(static_cast<TStateFields>(*leaderState) == leaderBefore); assert_int_equal(proposed->Term, 2);
+    ASSERT_TRUE(static_cast<TStateFields>(*leaderState) == leaderBefore); ASSERT_EQ(proposed->Term, 2);
     Reject([&] { leader.ProposeJointConfiguration({1, 2}); }); // Volatile stores cannot authorize a live change.
-    assert_true(static_cast<TStateFields>(*leaderState) == leaderBefore);
+    ASSERT_TRUE(static_cast<TStateFields>(*leaderState) == leaderBefore);
 }
-void test_follower_can_register_future_voter_endpoint_before_joint_entry(void**) {
+TEST(Configuration, follower_can_register_future_voter_endpoint_before_joint_entry) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-peer-provisioning-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto leaderEndpoint = std::make_shared<TEndpoint>();
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
@@ -973,37 +969,37 @@ void test_follower_can_register_future_voter_endpoint_before_joint_entry(void**)
         };
 
         const auto beforeProvisioning = follower.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(beforeProvisioning.MissingPeerTargets == (std::vector<uint32_t>{3}));
-        assert_false(beforeProvisioning.Ready());
+        ASSERT_TRUE(beforeProvisioning.MissingPeerTargets == (std::vector<uint32_t>{3}));
+        ASSERT_FALSE(beforeProvisioning.Ready());
 
         const auto beforeMissingEndpoint = static_cast<TStateFields>(*state);
         follower.Process({}, makeRequest());
-        assert_true(static_cast<TStateFields>(*state) == beforeMissingEndpoint);
-        assert_int_equal(leaderEndpoint->Sent, 0);
-        assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeMissingEndpoint);
+        ASSERT_EQ(leaderEndpoint->Sent, 0);
+        ASSERT_TRUE(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
 
         follower.RegisterPeerTarget(3, std::make_shared<TEndpoint>());
-        assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-        assert_true(follower.GetLearnerIds() == (std::vector<uint32_t>{3}));
+        ASSERT_TRUE(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(follower.GetLearnerIds() == (std::vector<uint32_t>{3}));
         const auto afterProvisioning = follower.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(afterProvisioning.MissingPeerTargets.empty());
-        assert_false(afterProvisioning.Ready()); // A follower cannot propose the transition.
+        ASSERT_TRUE(afterProvisioning.MissingPeerTargets.empty());
+        ASSERT_FALSE(afterProvisioning.Ready()); // A follower cannot propose the transition.
         follower.Process({}, makeRequest());
-        assert_int_equal(state->CurrentTerm, 2);
-        assert_int_equal(state->LastLogIndex, 1);
-        assert_true(follower.IsVoter(3)); // The received joint entry activates both sets.
-        assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_EQ(state->CurrentTerm, 2);
+        ASSERT_EQ(state->LastLogIndex, 1);
+        ASSERT_TRUE(follower.IsVoter(3)); // The received joint entry activates both sets.
+        ASSERT_TRUE(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
         Reject([&] { follower.UnregisterPeerTarget(3); }); // Active joint voters cannot be detached.
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_joint_configuration_readiness_reports_log_and_index_capacity(void**) {
+TEST(Configuration, joint_configuration_readiness_reports_log_and_index_capacity) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-readiness-capacity-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "capacity").string(), 1);
         state->BindVoters({1});
@@ -1023,15 +1019,15 @@ void test_joint_configuration_readiness_reports_log_and_index_capacity(void**) {
         volatileState->AppendSuccessTime[2] = {};
 
         const auto readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.IsLeader);
-        assert_true(readiness.HasDurableMembershipStorage);
-        assert_true(readiness.HasStableConfiguration);
-        assert_true(readiness.HasCommittedCurrentTermEntry);
-        assert_true(readiness.ChangesVoterSet);
-        assert_true(readiness.MissingPeerTargets.empty());
-        assert_true(readiness.AddedVotersWithoutCommitAck.empty());
-        assert_false(readiness.HasLogCapacity);
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.IsLeader);
+        ASSERT_TRUE(readiness.HasDurableMembershipStorage);
+        ASSERT_TRUE(readiness.HasStableConfiguration);
+        ASSERT_TRUE(readiness.HasCommittedCurrentTermEntry);
+        ASSERT_TRUE(readiness.ChangesVoterSet);
+        ASSERT_TRUE(readiness.MissingPeerTargets.empty());
+        ASSERT_TRUE(readiness.AddedVotersWithoutCommitAck.empty());
+        ASSERT_FALSE(readiness.HasLogCapacity);
+        ASSERT_FALSE(readiness.Ready());
     }
     {
         const auto jointEntry = EncodeConfigurationEntry(TConfigurationRecord{
@@ -1056,18 +1052,18 @@ void test_joint_configuration_readiness_reports_log_and_index_capacity(void**) {
         volatileState->AppendSuccessTime[2] = {};
 
         const auto readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.IsLeader);
-        assert_true(readiness.HasDurableMembershipStorage);
-        assert_true(readiness.HasStableConfiguration);
-        assert_true(readiness.HasCommittedCurrentTermEntry);
-        assert_true(readiness.ChangesVoterSet);
-        assert_true(readiness.MissingPeerTargets.empty());
-        assert_true(readiness.AddedVotersWithoutCommitAck.empty());
-        assert_false(readiness.HasLogCapacity);
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.IsLeader);
+        ASSERT_TRUE(readiness.HasDurableMembershipStorage);
+        ASSERT_TRUE(readiness.HasStableConfiguration);
+        ASSERT_TRUE(readiness.HasCommittedCurrentTermEntry);
+        ASSERT_TRUE(readiness.ChangesVoterSet);
+        ASSERT_TRUE(readiness.MissingPeerTargets.empty());
+        ASSERT_TRUE(readiness.AddedVotersWithoutCommitAck.empty());
+        ASSERT_FALSE(readiness.HasLogCapacity);
+        ASSERT_FALSE(readiness.Ready());
         const auto before = static_cast<TStateFields>(*state);
         Reject([&] { raft.ProposeJointConfiguration({1, 2}); });
-        assert_true(static_cast<TStateFields>(*state) == before);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
     }
     {
         auto state = std::make_shared<TDurableState>((dir / "exhausted").string(), 1);
@@ -1089,15 +1085,15 @@ void test_joint_configuration_readiness_reports_log_and_index_capacity(void**) {
         volatileState->AppendSuccessTime[2] = {};
 
         const auto readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.IsLeader);
-        assert_true(readiness.HasDurableMembershipStorage);
-        assert_true(readiness.HasStableConfiguration);
-        assert_true(readiness.HasCommittedCurrentTermEntry);
-        assert_true(readiness.ChangesVoterSet);
-        assert_true(readiness.MissingPeerTargets.empty());
-        assert_true(readiness.AddedVotersWithoutCommitAck.empty());
-        assert_false(readiness.HasLogCapacity);
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.IsLeader);
+        ASSERT_TRUE(readiness.HasDurableMembershipStorage);
+        ASSERT_TRUE(readiness.HasStableConfiguration);
+        ASSERT_TRUE(readiness.HasCommittedCurrentTermEntry);
+        ASSERT_TRUE(readiness.ChangesVoterSet);
+        ASSERT_TRUE(readiness.MissingPeerTargets.empty());
+        ASSERT_TRUE(readiness.AddedVotersWithoutCommitAck.empty());
+        ASSERT_FALSE(readiness.HasLogCapacity);
+        ASSERT_FALSE(readiness.Ready());
     }
     {
         auto state = std::make_shared<TDurableState>((dir / "reserve-stable").string(), 1);
@@ -1107,7 +1103,7 @@ void test_joint_configuration_readiness_reports_log_and_index_capacity(void**) {
             EConfigurationPhase::Joint, 1, 0, 0, {1}, {1, 2}});
         const auto stable = EncodeConfigurationEntry(TConfigurationRecord{
             EConfigurationPhase::Stable, 1, 1, 1, {1}, {1, 2}});
-        assert_int_equal(joint->Len, stable->Len);
+        ASSERT_EQ(joint->Len, stable->Len);
         state->Append(joint);
         state->CommitIndex = state->LastLogIndex;
         state->Commit();
@@ -1121,22 +1117,22 @@ void test_joint_configuration_readiness_reports_log_and_index_capacity(void**) {
 
         auto applicationEntry = NewHoldedMessage<TLogEntry>(stable->Len);
         Reject([&] { raft.Append(applicationEntry); }); // Preserve room for the stable successor.
-        assert_int_equal(state->LastLogIndex, 1);
+        ASSERT_EQ(state->LastLogIndex, 1);
         const auto stableIndex = raft.FinalizeConfiguration();
-        assert_int_equal(stableIndex, 2);
-        assert_true(DecodeConfigurationEntry(state->Get(2)).Phase == EConfigurationPhase::Stable);
+        ASSERT_EQ(stableIndex, 2);
+        ASSERT_TRUE(DecodeConfigurationEntry(state->Get(2)).Phase == EConfigurationPhase::Stable);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_compaction_membership_readiness_reports_acknowledgement_blockers(void**) {
+TEST(Configuration, compaction_membership_readiness_reports_acknowledgement_blockers) {
 #ifdef __linux__
     const std::vector<uint32_t> originalVoters{1, 2, 3};
     const std::vector<uint32_t> activeVoters{1, 2};
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-compaction-readiness-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         state->BindVoters(originalVoters);
@@ -1159,74 +1155,74 @@ void test_compaction_membership_readiness_reports_acknowledgement_blockers(void*
         volatileState->PeerCapabilities[2].Term = state->CurrentTerm;
 
         auto readiness = raft.CheckCompactionMembershipReadiness();
-        assert_int_equal(readiness.ConfigurationIndex, 3);
-        assert_true(readiness.IsLeader);
-        assert_true(readiness.IsActiveVoter);
-        assert_false(readiness.RequiresLeaderAcknowledgementBarrier);
-        assert_true(readiness.ActiveVotersWithoutConfigurationAck == (std::vector<uint32_t>{2}));
-        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
-        assert_true(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{2}));
-        assert_false(readiness.Ready());
+        ASSERT_EQ(readiness.ConfigurationIndex, 3);
+        ASSERT_TRUE(readiness.IsLeader);
+        ASSERT_TRUE(readiness.IsActiveVoter);
+        ASSERT_FALSE(readiness.RequiresLeaderAcknowledgementBarrier);
+        ASSERT_TRUE(readiness.ActiveVotersWithoutConfigurationAck == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(readiness.Ready());
         std::string compactionError;
         try { (void)raft.Compact(); }
         catch (const std::logic_error& error) { compactionError = error.what(); }
-        assert_string_equal(compactionError.c_str(),
+        ASSERT_STREQ(compactionError.c_str(),
             "Compaction requires every active voter to advertise InstallSnapshot support");
 
         volatileState->PeerCapabilities[2].InstallSnapshot = false;
         readiness = raft.CheckCompactionMembershipReadiness();
-        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
         volatileState->PeerCapabilities[2].InstallSnapshot = true;
         readiness = raft.CheckCompactionMembershipReadiness();
-        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport.empty());
-        assert_true(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{2}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport.empty());
+        ASSERT_TRUE(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(readiness.Ready());
         compactionError.clear();
         try { (void)raft.Compact(); }
         catch (const std::logic_error& error) { compactionError = error.what(); }
-        assert_string_equal(compactionError.c_str(),
+        ASSERT_STREQ(compactionError.c_str(),
             "Compaction requires every active voter to support application snapshot installation");
         volatileState->PeerCapabilities[2].ApplicationSnapshotInstall = true;
         volatileState->CommitAckIndex[2] = 3;
         volatileState->PeerCapabilities[2].Term = state->CurrentTerm - 1;
         readiness = raft.CheckCompactionMembershipReadiness();
-        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
-        assert_true(readiness.ActiveVotersWithoutConfigurationAck.empty());
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(readiness.ActiveVotersWithoutConfigurationAck.empty());
+        ASSERT_FALSE(readiness.Ready());
         compactionError.clear();
         try { (void)raft.Compact(); }
         catch (const std::logic_error& error) { compactionError = error.what(); }
-        assert_string_equal(compactionError.c_str(),
+        ASSERT_STREQ(compactionError.c_str(),
             "Compaction requires every active voter to advertise InstallSnapshot support");
         volatileState->PeerCapabilities[2].Term = state->CurrentTerm;
         readiness = raft.CheckCompactionMembershipReadiness();
-        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport.empty());
-        assert_true(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport.empty());
-        assert_true(readiness.Ready());
+        ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport.empty());
+        ASSERT_TRUE(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport.empty());
+        ASSERT_TRUE(readiness.Ready());
 
         raft.Become(EState::FOLLOWER);
         volatileState->PeerCapabilities.clear();
         readiness = raft.CheckCompactionMembershipReadiness();
-        assert_true(readiness.ActiveVotersWithoutSnapshotInstallSupport.empty());
-        assert_true(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport.empty());
-        assert_true(readiness.RequiresLeaderAcknowledgementBarrier);
-        assert_false(readiness.HasLeaderAcknowledgementBarrier);
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport.empty());
+        ASSERT_TRUE(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport.empty());
+        ASSERT_TRUE(readiness.RequiresLeaderAcknowledgementBarrier);
+        ASSERT_FALSE(readiness.HasLeaderAcknowledgementBarrier);
+        ASSERT_FALSE(readiness.Ready());
         volatileState->CompactionSafeConfigurationIndex = 3;
         volatileState->CompactionSafeConfigurationTerm = state->CurrentTerm;
         readiness = raft.CheckCompactionMembershipReadiness();
-        assert_true(readiness.HasLeaderAcknowledgementBarrier);
-        assert_true(readiness.Ready());
+        ASSERT_TRUE(readiness.HasLeaderAcknowledgementBarrier);
+        ASSERT_TRUE(readiness.Ready());
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_new_voter_requires_snapshot_install_capability(void**) {
+TEST(Configuration, new_voter_requires_snapshot_install_capability) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-readiness-snapshot-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         state->BindVoters({1});
@@ -1246,60 +1242,60 @@ void test_new_voter_requires_snapshot_install_capability(void**) {
         volatileState->AppendSuccessTime[2] = {};
 
         auto readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.AddedVotersWithoutCommitAck.empty());
-        assert_true(readiness.AddedVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
-        assert_true(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport ==
+        ASSERT_TRUE(readiness.AddedVotersWithoutCommitAck.empty());
+        ASSERT_TRUE(readiness.AddedVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport ==
             (std::vector<uint32_t>{2}));
-        assert_true(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(readiness.Ready());
         const auto before = static_cast<TStateFields>(*state);
         Reject([&] { raft.ProposeJointConfiguration({1, 2}); });
-        assert_true(static_cast<TStateFields>(*state) == before);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
 
         volatileState->PeerCapabilities[2].AppendAckSeqno = 5;
         volatileState->PeerCapabilities[2].Term = state->CurrentTerm;
         volatileState->PeerCapabilities[2].InstallSnapshot = true;
         readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.AddedVotersWithoutSnapshotInstallSupport.empty());
-        assert_true(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
-        assert_true(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport ==
+        ASSERT_TRUE(readiness.AddedVotersWithoutSnapshotInstallSupport.empty());
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport ==
             (std::vector<uint32_t>{2}));
-        assert_false(readiness.Ready());
+        ASSERT_FALSE(readiness.Ready());
 
         volatileState->PeerCapabilities[2].JointConsensus = true;
         volatileState->PeerCapabilities[2].Term = state->CurrentTerm - 1;
         readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(readiness.Ready());
 
         volatileState->PeerCapabilities[2].Term = state->CurrentTerm;
         readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(readiness.Ready());
         volatileState->PeerCapabilities[2].JointElectionFence = true;
         readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.VotersWithoutJointConsensusSupport.empty());
-        assert_true(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{2}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport.empty());
+        ASSERT_TRUE(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(readiness.Ready());
 
         volatileState->PeerCapabilities[2].ApplicationSnapshotInstall = true;
         readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport.empty());
-        assert_true(readiness.Ready());
+        ASSERT_TRUE(readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport.empty());
+        ASSERT_TRUE(readiness.Ready());
 
         // A newer append still in flight does not make the catch-up proof
         // stale: under steady writes one nearly always is. A learner that has
         // not answered within the leadership expiration is not ready.
         volatileState->LastSentSeqno[2] = 6;
         readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.AddedVotersWithoutCommitAck.empty());
+        ASSERT_TRUE(readiness.AddedVotersWithoutCommitAck.empty());
         volatileState->AppendSuccessTime[2] = ITimeSource::Time{} - std::chrono::hours(1);
         readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.AddedVotersWithoutCommitAck == (std::vector<uint32_t>{2}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.AddedVotersWithoutCommitAck == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(readiness.Ready());
         const auto beforeStaleProposal = static_cast<TStateFields>(*state);
         Reject([&] { raft.ProposeJointConfiguration({1, 2}); });
-        assert_true(static_cast<TStateFields>(*state) == beforeStaleProposal);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeStaleProposal);
         volatileState->AppendSuccessTime[2] = {};
 
         volatileState->ReadAckSeqno[2] = 6;
@@ -1307,19 +1303,19 @@ void test_new_voter_requires_snapshot_install_capability(void**) {
         volatileState->AppendSuccessTime[2] = {};
         volatileState->PeerCapabilities[2].AppendAckSeqno = 6;
         readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.AddedVotersWithoutCommitAck.empty());
-        assert_true(readiness.Ready());
-        assert_int_equal(raft.ProposeJointConfiguration({1, 2}), 2);
+        ASSERT_TRUE(readiness.AddedVotersWithoutCommitAck.empty());
+        ASSERT_TRUE(readiness.Ready());
+        ASSERT_EQ(raft.ProposeJointConfiguration({1, 2}), 2);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_joint_configuration_requires_every_member_capability(void**) {
+TEST(Configuration, joint_configuration_requires_every_member_capability) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-readiness-existing-voter-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         state->BindVoters({1, 3});
@@ -1351,11 +1347,11 @@ void test_joint_configuration_requires_every_member_capability(void**) {
         };
 
         auto readiness = raft.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2, 3}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2, 3}));
+        ASSERT_FALSE(readiness.Ready());
         const auto before = static_cast<TStateFields>(*state);
         Reject([&] { raft.ProposeJointConfiguration({1, 2, 3}); });
-        assert_true(static_cast<TStateFields>(*state) == before);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
 
         volatileState->PeerCapabilities[3] = {
             .AppendAckSeqno = 1,
@@ -1363,45 +1359,45 @@ void test_joint_configuration_requires_every_member_capability(void**) {
             .JointConsensus = true,
         };
         readiness = raft.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2, 3}));
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{2, 3}));
         volatileState->PeerCapabilities[2].JointElectionFence = true;
         readiness = raft.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{3}));
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport == (std::vector<uint32_t>{3}));
         volatileState->PeerCapabilities[3].JointElectionFence = true;
         readiness = raft.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(readiness.VotersWithoutJointConsensusSupport.empty());
-        assert_true(readiness.MembersWithoutIdempotentLogSupport == (std::vector<uint32_t>{3}));
-        assert_true(readiness.MembersWithoutIdempotencyControlSupport == (std::vector<uint32_t>{3}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport.empty());
+        ASSERT_TRUE(readiness.MembersWithoutIdempotentLogSupport == (std::vector<uint32_t>{3}));
+        ASSERT_TRUE(readiness.MembersWithoutIdempotencyControlSupport == (std::vector<uint32_t>{3}));
+        ASSERT_FALSE(readiness.Ready());
         const auto beforeMissingLogSupport = static_cast<TStateFields>(*state);
         Reject([&] { raft.ProposeJointConfiguration({1, 2, 3}); });
-        assert_true(static_cast<TStateFields>(*state) == beforeMissingLogSupport);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeMissingLogSupport);
 
         volatileState->PeerCapabilities[3].IdempotentLogEntries = true;
         readiness = raft.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(readiness.MembersWithoutIdempotentLogSupport.empty());
-        assert_true(readiness.MembersWithoutIdempotencyControlSupport == (std::vector<uint32_t>{3}));
-        assert_false(readiness.Ready());
+        ASSERT_TRUE(readiness.MembersWithoutIdempotentLogSupport.empty());
+        ASSERT_TRUE(readiness.MembersWithoutIdempotencyControlSupport == (std::vector<uint32_t>{3}));
+        ASSERT_FALSE(readiness.Ready());
         const auto beforeMissingControlSupport = static_cast<TStateFields>(*state);
         Reject([&] { raft.ProposeJointConfiguration({1, 2, 3}); });
-        assert_true(static_cast<TStateFields>(*state) == beforeMissingControlSupport);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeMissingControlSupport);
 
         volatileState->PeerCapabilities[3].IdempotencyControlEntries = true;
         volatileState->PeerCapabilities[3].ApplicationSnapshotInstall = true;
         readiness = raft.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(readiness.Ready());
+        ASSERT_TRUE(readiness.Ready());
         const auto jointIndex = raft.ProposeJointConfiguration({1, 2, 3});
-        assert_int_equal(jointIndex, state->LastLogIndex);
+        ASSERT_EQ(jointIndex, state->LastLogIndex);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_joint_removal_can_progress_without_removed_voter_capability(void**) {
+TEST(Configuration, joint_removal_can_progress_without_removed_voter_capability) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-remove-offline-voter-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         state->BindVoters({1, 2, 3});
@@ -1428,85 +1424,85 @@ void test_joint_removal_can_progress_without_removed_voter_capability(void**) {
 
         volatileState->PeerCapabilities[2].JointElectionFence = false;
         const auto insufficientFenceQuorum = raft.CheckJointConfigurationReadiness({1});
-        assert_false(insufficientFenceQuorum.HasOldSideJointElectionFenceQuorum);
-        assert_true(insufficientFenceQuorum.OldVotersWithoutJointElectionFence ==
+        ASSERT_FALSE(insufficientFenceQuorum.HasOldSideJointElectionFenceQuorum);
+        ASSERT_TRUE(insufficientFenceQuorum.OldVotersWithoutJointElectionFence ==
             (std::vector<uint32_t>{2, 3}));
-        assert_false(insufficientFenceQuorum.Ready());
+        ASSERT_FALSE(insufficientFenceQuorum.Ready());
         const auto beforeInsufficientFenceProposal = static_cast<TStateFields>(*state);
         Reject([&] { raft.ProposeJointConfiguration({1}); });
-        assert_true(static_cast<TStateFields>(*state) == beforeInsufficientFenceProposal);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeInsufficientFenceProposal);
 
         volatileState->PeerCapabilities[2].JointElectionFence = true;
 
         const auto readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.MissingPeerTargets.empty());
-        assert_true(readiness.VotersWithoutJointConsensusSupport.empty());
-        assert_true(readiness.HasOldSideJointElectionFenceQuorum);
-        assert_true(readiness.OldVotersWithoutJointElectionFence == (std::vector<uint32_t>{3}));
-        assert_true(readiness.Ready());
+        ASSERT_TRUE(readiness.MissingPeerTargets.empty());
+        ASSERT_TRUE(readiness.VotersWithoutJointConsensusSupport.empty());
+        ASSERT_TRUE(readiness.HasOldSideJointElectionFenceQuorum);
+        ASSERT_TRUE(readiness.OldVotersWithoutJointElectionFence == (std::vector<uint32_t>{3}));
+        ASSERT_TRUE(readiness.Ready());
 
         const auto jointIndex = raft.ProposeJointConfiguration({1, 2});
-        assert_int_equal(jointIndex, 2);
+        ASSERT_EQ(jointIndex, 2);
         raft.ProcessTimeout(ITimeSource::Time{});
-        assert_false(retainedPeer->Messages.empty());
+        ASSERT_FALSE(retainedPeer->Messages.empty());
         auto request = retainedPeer->Messages.back().Cast<TAppendEntriesRequest>();
         const auto matchIndex = request->PrevLogIndex + request->Nentries;
-        assert_int_equal(matchIndex, jointIndex);
-        assert_true(request->LeaderCommit & TAppendEntriesRequest::JointElectionFenceLeader);
+        ASSERT_EQ(matchIndex, jointIndex);
+        ASSERT_TRUE(request->LeaderCommit & TAppendEntriesRequest::JointElectionFenceLeader);
         raft.Process(ITimeSource::Time{} + std::chrono::milliseconds(1), NewHoldedMessage(
             TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm, .Seqno = request->Seqno},
             TAppendEntriesResponse{.MatchIndex = matchIndex, .Success = 1,
                 .Padding = TAppendEntriesResponse::SupportsJointConsensus |
                     TAppendEntriesResponse::SupportsApplicationSnapshotInstall}));
-        assert_int_equal(raft.GetVolatileState()->CommitIndex, 1);
-        assert_int_equal(state->CommitIndex, 1);
+        ASSERT_EQ(raft.GetVolatileState()->CommitIndex, 1);
+        ASSERT_EQ(state->CommitIndex, 1);
 
         const auto firstAckSeqno = request->Seqno;
         const auto fenceAckTime = ITimeSource::Time{} + std::chrono::seconds(3);
         raft.ProcessTimeout(fenceAckTime);
         request = retainedPeer->Messages.back().Cast<TAppendEntriesRequest>();
-        assert_int_equal(request->PrevLogIndex + request->Nentries, jointIndex);
-        assert_true(request->Seqno > firstAckSeqno);
+        ASSERT_EQ(request->PrevLogIndex + request->Nentries, jointIndex);
+        ASSERT_TRUE(request->Seqno > firstAckSeqno);
         raft.Process(fenceAckTime + std::chrono::milliseconds(1), NewHoldedMessage(
             TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm, .Seqno = request->Seqno},
             TAppendEntriesResponse{.MatchIndex = jointIndex, .Success = 1,
                 .Padding = TAppendEntriesResponse::SupportsJointConsensus |
                     TAppendEntriesResponse::SupportsJointElectionFence |
                     TAppendEntriesResponse::SupportsApplicationSnapshotInstall}));
-        assert_int_equal(raft.GetVolatileState()->MatchIndex.at(2), jointIndex);
-        assert_true(raft.GetVolatileState()->PeerCapabilities.at(2).JointElectionFence);
-        assert_int_equal(raft.GetVolatileState()->CommitIndex, jointIndex);
-        assert_int_equal(state->CommitIndex, jointIndex);
-        assert_false(removedPeer->Messages.empty()); // The peer gets the entry but never acknowledges it.
-        assert_int_equal(removedPeer->Messages.back().Cast<TAppendEntriesRequest>()->Dst, 3);
+        ASSERT_EQ(raft.GetVolatileState()->MatchIndex.at(2), jointIndex);
+        ASSERT_TRUE(raft.GetVolatileState()->PeerCapabilities.at(2).JointElectionFence);
+        ASSERT_EQ(raft.GetVolatileState()->CommitIndex, jointIndex);
+        ASSERT_EQ(state->CommitIndex, jointIndex);
+        ASSERT_FALSE(removedPeer->Messages.empty()); // The peer gets the entry but never acknowledges it.
+        ASSERT_EQ(removedPeer->Messages.back().Cast<TAppendEntriesRequest>()->Dst, 3);
 
         const auto stableIndex = raft.FinalizeConfiguration();
-        assert_int_equal(stableIndex, 3);
+        ASSERT_EQ(stableIndex, 3);
         const auto later = ITimeSource::Time{} + std::chrono::seconds(10);
         raft.ProcessTimeout(later);
         request = retainedPeer->Messages.back().Cast<TAppendEntriesRequest>();
         const auto stableMatchIndex = request->PrevLogIndex + request->Nentries;
-        assert_int_equal(stableMatchIndex, stableIndex);
+        ASSERT_EQ(stableMatchIndex, stableIndex);
         raft.Process(later + std::chrono::milliseconds(1), NewHoldedMessage(
             TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm, .Seqno = request->Seqno},
             TAppendEntriesResponse{.MatchIndex = stableMatchIndex, .Success = 1,
                 .Padding = TAppendEntriesResponse::SupportsJointConsensus |
                     TAppendEntriesResponse::SupportsJointElectionFence |
                     TAppendEntriesResponse::SupportsApplicationSnapshotInstall}));
-        assert_int_equal(raft.GetVolatileState()->CommitIndex, stableIndex);
-        assert_int_equal(state->CommitIndex, stableIndex);
-        assert_false(raft.IsVoter(3));
-        assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(raft.GetVolatileState()->CommitIndex, stableIndex);
+        ASSERT_EQ(state->CommitIndex, stableIndex);
+        ASSERT_FALSE(raft.IsVoter(3));
+        ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_joint_configuration_rejects_legacy_election_requests(void**) {
+TEST(Configuration, joint_configuration_rejects_legacy_election_requests) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-vote-fence-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
         state->BindVoters({1, 2, 3});
@@ -1521,7 +1517,7 @@ void test_joint_configuration_rejects_legacy_election_requests(void**) {
         TNodeDict peers{{1, oldCandidate}, {2, std::make_shared<TEndpoint>()},
             {3, std::make_shared<TEndpoint>()}, {5, std::make_shared<TEndpoint>()}};
         TRaft raft(state, 4, peers, {4});
-        assert_true(raft.GetConfigurationState().Committed.IsJoint());
+        ASSERT_TRUE(raft.GetConfigurationState().Committed.IsJoint());
 
         // A voter from the old side may campaign during joint consensus only
         // if it understands that elections need both majorities. Old binaries
@@ -1534,18 +1530,18 @@ void test_joint_configuration_rejects_legacy_election_requests(void**) {
         auto legacyVote = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 4, .Term = 2},
             TRequestVoteRequest{.LastLogIndex = 1, .LastLogTerm = 1, .CandidateId = 1});
         raft.Process({}, legacyVote);
-        assert_int_equal(state->CurrentTerm, 1);
-        assert_int_equal(state->VotedFor, 0);
-        assert_true(oldCandidate->Messages.empty());
+        ASSERT_EQ(state->CurrentTerm, 1);
+        ASSERT_EQ(state->VotedFor, 0);
+        ASSERT_TRUE(oldCandidate->Messages.empty());
 
         auto capableVote = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 4, .Term = 2},
             TRequestVoteRequest{.LastLogIndex = 1, .LastLogTerm = 1, .CandidateId = 1,
                 .Padding = TRequestVoteRequest::JointConsensusCapable});
         raft.Process({}, capableVote);
-        assert_int_equal(state->CurrentTerm, 2);
-        assert_int_equal(state->VotedFor, 1);
-        assert_false(oldCandidate->Messages.empty());
-        assert_true(oldCandidate->Messages.back().Cast<TRequestVoteResponse>()->VoteGranted);
+        ASSERT_EQ(state->CurrentTerm, 2);
+        ASSERT_EQ(state->VotedFor, 1);
+        ASSERT_FALSE(oldCandidate->Messages.empty());
+        ASSERT_TRUE(oldCandidate->Messages.back().Cast<TRequestVoteResponse>()->VoteGranted);
 
         auto legacyStable = TConfigurationRecord{EConfigurationPhase::Stable, 2, 1, 1,
             {1, 2, 3}, {3, 4, 5}};
@@ -1557,7 +1553,7 @@ void test_joint_configuration_rejects_legacy_election_requests(void**) {
         legacyAppend.InitPayload(1);
         legacyAppend.Payload[0] = legacyStableEntry;
         raft.Process({}, legacyAppend);
-        assert_int_equal(state->LastLogIndex, 1);
+        ASSERT_EQ(state->LastLogIndex, 1);
 
         auto capableAppend = NewHoldedMessage(
             TMessageEx{.Src = 3, .Dst = 4, .Term = 2, .Seqno = 2},
@@ -1567,7 +1563,7 @@ void test_joint_configuration_rejects_legacy_election_requests(void**) {
         capableAppend.InitPayload(1);
         capableAppend.Payload[0] = legacyStableEntry;
         raft.Process({}, capableAppend);
-        assert_int_equal(state->LastLogIndex, 2);
+        ASSERT_EQ(state->LastLogIndex, 2);
 
         auto legacySnapshot = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + 1);
         legacySnapshot->Src = 3;
@@ -1581,17 +1577,17 @@ void test_joint_configuration_rejects_legacy_election_requests(void**) {
         legacySnapshot->Done = TInstallSnapshotRequest::DoneFlag;
         legacySnapshot->Data[0] = 'x';
         raft.Process({}, legacySnapshot);
-        assert_int_equal(state->CurrentTerm, 2);
+        ASSERT_EQ(state->CurrentTerm, 2);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_versioned_disk_state_can_start_voter_removal(void**) {
+TEST(Configuration, versioned_disk_state_can_start_voter_removal) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-disk-membership-removal-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDiskState>((dir / "raft").string(), 1);
         state->BindVoters({1, 2, 3});
@@ -1619,20 +1615,20 @@ void test_versioned_disk_state_can_start_voter_removal(void**) {
         };
 
         const auto readiness = raft.CheckJointConfigurationReadiness({1, 2});
-        assert_true(readiness.HasDurableMembershipStorage);
-        assert_true(readiness.Ready());
+        ASSERT_TRUE(readiness.HasDurableMembershipStorage);
+        ASSERT_TRUE(readiness.Ready());
         const auto jointIndex = raft.ProposeJointConfiguration({1, 2});
-        assert_int_equal(jointIndex, 2);
-        assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_EQ(jointIndex, 2);
+        ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }
-void test_new_voter_leader_can_forward_prior_term_joint_entry(void**) {
+TEST(Configuration, new_voter_leader_can_forward_prior_term_joint_entry) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-new-side-joint-forward-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto oldLeader = std::make_shared<TEndpoint>();
     auto sharedVoter = std::make_shared<TEndpoint>();
     auto newLeader = std::make_shared<TEndpoint>();
@@ -1661,8 +1657,8 @@ void test_new_voter_leader_can_forward_prior_term_joint_entry(void**) {
     // A new-side voter cannot originate this joint entry in its own term.
     const auto beforeSameTerm = static_cast<TStateFields>(*state);
     follower.Process({}, makeRequest(2));
-    assert_true(static_cast<TStateFields>(*state) == beforeSameTerm);
-    assert_int_equal(newLeader->Sent, 0);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeSameTerm);
+    ASSERT_EQ(newLeader->Sent, 0);
 
     // Nor can a node outside both sets originate it. (Any later leader may
     // forward it once it is from an earlier term.)
@@ -1672,8 +1668,8 @@ void test_new_voter_leader_can_forward_prior_term_joint_entry(void**) {
     outsiderRequest.InitPayload(1);
     outsiderRequest.Payload[0] = EncodeConfigurationEntry(joint);
     follower.Process({}, std::move(outsiderRequest));
-    assert_true(static_cast<TStateFields>(*state) == beforeSameTerm);
-    assert_int_equal(outsider->Sent, 0);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeSameTerm);
+    ASSERT_EQ(outsider->Sent, 0);
 
     // Nor can a new-side node originate a joint entry with the correct old
     // voters but a false predecessor identity in its own term. (A later term's
@@ -1687,8 +1683,8 @@ void test_new_voter_leader_can_forward_prior_term_joint_entry(void**) {
     unrelatedRequest.InitPayload(1);
     unrelatedRequest.Payload[0] = EncodeConfigurationEntry(unrelatedJoint);
     follower.Process({}, std::move(unrelatedRequest));
-    assert_true(static_cast<TStateFields>(*state) == beforeSameTerm);
-    assert_int_equal(outsider->Sent, 0);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeSameTerm);
+    ASSERT_EQ(outsider->Sent, 0);
 
     // A real new-side leader may replace a conflicting, uncommitted joint
     // suffix. The committed stable predecessor remains the trust anchor.
@@ -1712,20 +1708,20 @@ void test_new_voter_leader_can_forward_prior_term_joint_entry(void**) {
     replacementRequest.InitPayload(1);
     replacementRequest.Payload[0] = EncodeConfigurationEntry(replacementJoint);
     pendingFollower.Process({}, replacementRequest);
-    assert_int_equal(pendingState->CurrentTerm, 4);
-    assert_int_equal(pendingState->LastLogIndex, 1);
-    assert_true(DecodeConfigurationEntry(pendingState->Get(1)) == replacementJoint);
-    assert_true(pendingFollower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 6, 7}));
+    ASSERT_EQ(pendingState->CurrentTerm, 4);
+    ASSERT_EQ(pendingState->LastLogIndex, 1);
+    ASSERT_TRUE(DecodeConfigurationEntry(pendingState->Get(1)) == replacementJoint);
+    ASSERT_TRUE(pendingFollower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 6, 7}));
 
     // After election in a later term, that voter may forward the prior-term
     // entry so a lagging new voter can learn the joint configuration.
     follower.Process({}, makeRequest(3));
-    assert_int_equal(state->CurrentTerm, 3);
-    assert_int_equal(state->LastLogIndex, 1);
-    assert_int_equal(state->CommitIndex, 1);
-    assert_true(follower.IsVoter(4));
-    assert_true(follower.IsVoter(5));
-    assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    ASSERT_EQ(state->CurrentTerm, 3);
+    ASSERT_EQ(state->LastLogIndex, 1);
+    ASSERT_EQ(state->CommitIndex, 1);
+    ASSERT_TRUE(follower.IsVoter(4));
+    ASSERT_TRUE(follower.IsVoter(5));
+    ASSERT_TRUE(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
 
     // A leader still in the old set can relay a stable successor created by a
     // new-set leader in an earlier term, letting the transfer target catch up.
@@ -1738,10 +1734,10 @@ void test_new_voter_leader_can_forward_prior_term_joint_entry(void**) {
     stableForward.InitPayload(1);
     stableForward.Payload[0] = EncodeConfigurationEntry(stable);
     follower.Process({}, std::move(stableForward));
-    assert_int_equal(state->LastLogIndex, 2);
-    assert_int_equal(state->CommitIndex, 1); // The successor is pending, but already governs this node's quorum.
-    assert_true(DecodeConfigurationEntry(state->Get(2)) == stable);
-    assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{3, 4, 5}));
+    ASSERT_EQ(state->LastLogIndex, 2);
+    ASSERT_EQ(state->CommitIndex, 1); // The successor is pending, but already governs this node's quorum.
+    ASSERT_TRUE(DecodeConfigurationEntry(state->Get(2)) == stable);
+    ASSERT_TRUE(follower.GetVoterIds() == (std::vector<uint32_t>{3, 4, 5}));
 
     // But an old-side leader still cannot originate a stable successor.
     auto sameTermStable = stable;
@@ -1755,19 +1751,19 @@ void test_new_voter_leader_can_forward_prior_term_joint_entry(void**) {
     const auto beforeInvalidStable = static_cast<TStateFields>(*state);
     const auto oldLeaderReplies = oldLeader->Sent;
     follower.Process({}, std::move(invalidStable));
-    assert_true(static_cast<TStateFields>(*state) == beforeInvalidStable);
-    assert_true(DecodeConfigurationEntry(state->Get(2)) == stable);
-    assert_int_equal(oldLeader->Sent, oldLeaderReplies);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeInvalidStable);
+    ASSERT_TRUE(DecodeConfigurationEntry(state->Get(2)) == stable);
+    ASSERT_EQ(oldLeader->Sent, oldLeaderReplies);
 
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_new_side_election_replays_joint_entry_to_old_peer(void**) {
+TEST(Configuration, new_side_election_replays_joint_entry_to_old_peer) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-election-replay-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const std::vector<uint32_t> original{1, 2, 3};
     const TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0,
         original, {3, 4, 5}};
@@ -1835,12 +1831,12 @@ void test_new_side_election_replays_joint_entry_to_old_peer(void**) {
 
     const_cast<TVolatileState*>(leader->GetVolatileState())->SetElectionDue(now);
     leader->ProcessTimeout(now);
-    assert_true(leader->CurrentStateName() == EState::CANDIDATE);
+    ASSERT_TRUE(leader->CurrentStateName() == EState::CANDIDATE);
     auto grantPreVote = [&](uint32_t voter, const std::shared_ptr<TEndpoint>& endpoint) {
         const auto request = std::find_if(endpoint->Messages.rbegin(), endpoint->Messages.rend(), [](const auto& item) {
             return item->Type == uint32_t(EMessageType::PRE_VOTE_REQUEST);
         });
-        assert_true(request != endpoint->Messages.rend());
+        ASSERT_TRUE(request != endpoint->Messages.rend());
         const auto preVote = request->Cast<TPreVoteRequest>();
         leader->Process(now,
             NewHoldedMessage(TMessageEx{.Src = voter, .Dst = 4, .Term = preVote->Term,
@@ -1854,7 +1850,7 @@ void test_new_side_election_replays_joint_entry_to_old_peer(void**) {
         const auto request = std::find_if(endpoint->Messages.rbegin(), endpoint->Messages.rend(), [](const auto& item) {
             return item->Type == uint32_t(EMessageType::REQUEST_VOTE_REQUEST);
         });
-        assert_true(request != endpoint->Messages.rend());
+        ASSERT_TRUE(request != endpoint->Messages.rend());
         const auto ex = request->Cast<TMessageEx>();
         leader->Process(now + std::chrono::milliseconds(1),
             NewHoldedMessage(TMessageEx{.Src = voter, .Dst = 4, .Term = ex->Term, .Seqno = ex->Seqno},
@@ -1864,37 +1860,37 @@ void test_new_side_election_replays_joint_entry_to_old_peer(void**) {
     grantVote(3, toThree); // Together with self 4, this forms both joint majorities.
     now += std::chrono::milliseconds(2);
     leader->ProcessTimeout(now);
-    assert_true(leader->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(leader->CurrentStateName() == EState::LEADER);
 
     // The replication requests must carry the prior-term joint record. The
     // old-config peer also answers a probe without it, so there may be more
     // than one request.
-    assert_true(replayedJoint);
-    assert_int_equal(appendPrevIndex, 0);
-    assert_int_equal(appendTerm, 3);
-    assert_int_equal(appendPayloadSize, appendEntryCount);
-    assert_int_equal(appendLeaderCommit & ~TAppendEntriesRequest::JointElectionFenceLeader, 1);
-    assert_true(appendLeaderCommit & TAppendEntriesRequest::JointElectionFenceLeader);
-    assert_int_equal(appendLeaderId, 4);
-    assert_int_equal(forwardedConfigurationTerm, 2);
-    assert_true(appendEntryCount >= 1);
-    assert_true(followerReplies >= 1);
-    assert_true(followerState->LastLogIndex >= jointIndex);
-    assert_true(follower.IsVoter(4));
-    assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
-    assert_int_equal(followerState->CurrentTerm, leaderState->CurrentTerm);
-    assert_int_equal(followerState->CommitIndex, jointIndex);
-    assert_true(leader->GetVolatileState()->MatchIndex.at(2) >= jointIndex);
+    ASSERT_TRUE(replayedJoint);
+    ASSERT_EQ(appendPrevIndex, 0);
+    ASSERT_EQ(appendTerm, 3);
+    ASSERT_EQ(appendPayloadSize, appendEntryCount);
+    ASSERT_EQ(appendLeaderCommit & ~TAppendEntriesRequest::JointElectionFenceLeader, 1);
+    ASSERT_TRUE(appendLeaderCommit & TAppendEntriesRequest::JointElectionFenceLeader);
+    ASSERT_EQ(appendLeaderId, 4);
+    ASSERT_EQ(forwardedConfigurationTerm, 2);
+    ASSERT_TRUE(appendEntryCount >= 1);
+    ASSERT_TRUE(followerReplies >= 1);
+    ASSERT_TRUE(followerState->LastLogIndex >= jointIndex);
+    ASSERT_TRUE(follower.IsVoter(4));
+    ASSERT_TRUE(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    ASSERT_EQ(followerState->CurrentTerm, leaderState->CurrentTerm);
+    ASSERT_EQ(followerState->CommitIndex, jointIndex);
+    ASSERT_TRUE(leader->GetVolatileState()->MatchIndex.at(2) >= jointIndex);
 
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_new_stable_leader_replays_transition_to_lagging_joiner(void**) {
+TEST(Configuration, new_stable_leader_replays_transition_to_lagging_joiner) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-stable-election-replay-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> active{3, 4, 5};
     const TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, original, active};
@@ -1942,11 +1938,11 @@ void test_new_stable_leader_replays_transition_to_lagging_joiner(void**) {
 
     const_cast<TVolatileState*>(leader->GetVolatileState())->SetElectionDue(now);
     leader->ProcessTimeout(now);
-    assert_true(leader->CurrentStateName() == EState::CANDIDATE);
+    ASSERT_TRUE(leader->CurrentStateName() == EState::CANDIDATE);
     const auto preVoteRequest = std::find_if(toThree->Messages.rbegin(), toThree->Messages.rend(), [](const auto& item) {
         return item->Type == uint32_t(EMessageType::PRE_VOTE_REQUEST);
     });
-    assert_true(preVoteRequest != toThree->Messages.rend());
+    ASSERT_TRUE(preVoteRequest != toThree->Messages.rend());
     const auto preVoteHeader = preVoteRequest->Cast<TPreVoteRequest>();
     leader->Process(now, NewHoldedMessage(
         TMessageEx{.Src = 3, .Dst = 4, .Term = preVoteHeader->Term, .Seqno = preVoteHeader->Seqno},
@@ -1955,38 +1951,38 @@ void test_new_stable_leader_replays_transition_to_lagging_joiner(void**) {
     const auto voteRequest = std::find_if(toThree->Messages.rbegin(), toThree->Messages.rend(), [](const auto& item) {
         return item->Type == uint32_t(EMessageType::REQUEST_VOTE_REQUEST);
     });
-    assert_true(voteRequest != toThree->Messages.rend());
+    ASSERT_TRUE(voteRequest != toThree->Messages.rend());
     const auto voteHeader = voteRequest->Cast<TMessageEx>();
     leader->Process(now + std::chrono::milliseconds(1),
         NewHoldedMessage(TMessageEx{.Src = 3, .Dst = 4, .Term = voteHeader->Term,
             .Seqno = voteHeader->Seqno}, TRequestVoteResponse{.VoteGranted = 1}));
     now += std::chrono::milliseconds(2);
     leader->ProcessTimeout(now);
-    assert_true(leader->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(leader->CurrentStateName() == EState::LEADER);
 
     // The stable-only cursor must include its retained predecessor joint entry,
     // otherwise this staged learner cannot recognize the new-side leader. The
     // bounded append batch sends the stable successor in a later round.
-    assert_true(replayedJoint);
-    assert_false(replayedStable);
+    ASSERT_TRUE(replayedJoint);
+    ASSERT_FALSE(replayedStable);
     now += std::chrono::seconds(1);
     leader->ProcessTimeout(now);
-    assert_true(replayedStable);
-    assert_true(follower.IsVoter(5));
-    assert_true(follower.GetVoterIds() == active);
-    assert_int_equal(followerState->CurrentTerm, leaderState->CurrentTerm);
-    assert_int_equal(followerState->CommitIndex, 2);
-    assert_true(leader->GetVolatileState()->MatchIndex.at(5) >= 2);
+    ASSERT_TRUE(replayedStable);
+    ASSERT_TRUE(follower.IsVoter(5));
+    ASSERT_TRUE(follower.GetVoterIds() == active);
+    ASSERT_EQ(followerState->CurrentTerm, leaderState->CurrentTerm);
+    ASSERT_EQ(followerState->CommitIndex, 2);
+    ASSERT_TRUE(leader->GetVolatileState()->MatchIndex.at(5) >= 2);
 
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_runtime_peer_provisioning_commits_joint_membership_across_replicas(void**) {
+TEST(Configuration, runtime_peer_provisioning_commits_joint_membership_across_replicas) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-runtime-joint-provisioning-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto leaderToJoining = std::make_shared<TEndpoint>();
         auto leaderToFollower = std::make_shared<TEndpoint>();
@@ -2015,9 +2011,9 @@ void test_runtime_peer_provisioning_commits_joint_membership_across_replicas(voi
 
         const auto initialVoters = follower.GetVoterIds();
         follower.RegisterPeerTarget(2, followerToJoining);
-        assert_true(follower.GetVoterIds() == initialVoters);
-        assert_true(follower.GetLearnerIds() == (std::vector<uint32_t>{2}));
-        assert_int_equal(follower.GetNpeers(), 2);
+        ASSERT_TRUE(follower.GetVoterIds() == initialVoters);
+        ASSERT_TRUE(follower.GetLearnerIds() == (std::vector<uint32_t>{2}));
+        ASSERT_EQ(follower.GetNpeers(), 2);
 
         const auto start = ITimeSource::Time{};
         auto timeout = [&](std::chrono::seconds offset) {
@@ -2028,42 +2024,42 @@ void test_runtime_peer_provisioning_commits_joint_membership_across_replicas(voi
         leader.ProcessTimeout(rpcNow); // Start pre-vote for old voters {1, 3}.
         leader.ProcessTimeout(rpcNow); // Pre-vote quorum starts the durable election.
         leader.ProcessTimeout(rpcNow); // Process the synchronous vote and become leader.
-        assert_true(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
         const auto beforeLearnerAck = leader.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(beforeLearnerAck.IsLeader);
-        assert_true(beforeLearnerAck.AddedVotersWithoutCommitAck == (std::vector<uint32_t>{2}));
-        assert_false(beforeLearnerAck.Ready());
+        ASSERT_TRUE(beforeLearnerAck.IsLeader);
+        ASSERT_TRUE(beforeLearnerAck.AddedVotersWithoutCommitAck == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(beforeLearnerAck.Ready());
         leaderToJoining->Route = routeLeaderToJoining;
         timeout(std::chrono::seconds(30)); // Replicate and commit the current-term leader entry.
         timeout(std::chrono::seconds(40)); // The joining learner acknowledges the commit boundary.
-        assert_true(leader.IsLearnerCommitAcknowledged(2));
+        ASSERT_TRUE(leader.IsLearnerCommitAcknowledged(2));
 
         const auto ready = leader.CheckJointConfigurationReadiness({1, 2, 3});
-        assert_true(ready.Ready());
-        assert_true(ready.HasLogCapacity);
-        assert_true(ready.MissingPeerTargets.empty());
-        assert_true(ready.AddedVotersWithoutCommitAck.empty());
-        assert_true(ready.AddedVotersWithoutSnapshotInstallSupport.empty());
+        ASSERT_TRUE(ready.Ready());
+        ASSERT_TRUE(ready.HasLogCapacity);
+        ASSERT_TRUE(ready.MissingPeerTargets.empty());
+        ASSERT_TRUE(ready.AddedVotersWithoutCommitAck.empty());
+        ASSERT_TRUE(ready.AddedVotersWithoutSnapshotInstallSupport.empty());
 
         const auto jointIndex = leader.ProposeJointConfiguration({1, 2, 3});
         timeout(std::chrono::seconds(50));
-        assert_int_equal(leader.GetVolatileState()->CommitIndex, jointIndex);
-        assert_true(follower.IsVoter(2));
-        assert_true(joining.IsVoter(2));
-        assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-        assert_true(joining.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_EQ(leader.GetVolatileState()->CommitIndex, jointIndex);
+        ASSERT_TRUE(follower.IsVoter(2));
+        ASSERT_TRUE(joining.IsVoter(2));
+        ASSERT_TRUE(follower.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(joining.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
 
         timeout(std::chrono::seconds(60)); // Propagate the committed joint watermark.
-        assert_int_equal(followerState->CommitIndex, jointIndex);
-        assert_int_equal(joiningState->CommitIndex, jointIndex);
+        ASSERT_EQ(followerState->CommitIndex, jointIndex);
+        ASSERT_EQ(joiningState->CommitIndex, jointIndex);
         const auto stableIndex = leader.FinalizeConfiguration();
         timeout(std::chrono::seconds(70));
-        assert_int_equal(leader.GetVolatileState()->CommitIndex, stableIndex);
+        ASSERT_EQ(leader.GetVolatileState()->CommitIndex, stableIndex);
         timeout(std::chrono::seconds(80));
-        assert_int_equal(followerState->CommitIndex, stableIndex);
-        assert_int_equal(joiningState->CommitIndex, stableIndex);
+        ASSERT_EQ(followerState->CommitIndex, stableIndex);
+        ASSERT_EQ(joiningState->CommitIndex, stableIndex);
         for (const auto* raft : {&leader, &follower, &joining})
-            assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+            ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -2076,11 +2072,11 @@ void test_runtime_peer_provisioning_commits_joint_membership_across_replicas(voi
 // leader's commit index by one entry. Readiness asks for a boundary that
 // writes do not move (LearnerPromotionBoundary), so it holds throughout; it
 // used to require the current commit index and was never met.
-void test_learner_promotion_ready_under_steady_writes(void**) {
+TEST(Configuration, learner_promotion_ready_under_steady_writes) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-steady-write-readiness-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         // Queued delivery, as on a network: nothing is processed inside Send.
         std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
@@ -2115,10 +2111,10 @@ void test_learner_promotion_ready_under_steady_writes(void**) {
         };
         now = ITimeSource::Time{} + std::chrono::seconds(20);
         for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
-        assert_true(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
         heartbeat(std::chrono::seconds(30));
         heartbeat(std::chrono::seconds(40));
-        assert_true(leader.CheckJointConfigurationReadiness({1, 2, 3}).Ready());
+        ASSERT_TRUE(leader.CheckJointConfigurationReadiness({1, 2, 3}).Ready());
 
         // A client entry arrives before every heartbeat, which replicates it
         // with the previous commit index; the answers commit it.
@@ -2129,11 +2125,11 @@ void test_learner_promotion_ready_under_steady_writes(void**) {
             leader.Append(std::move(entry));
             heartbeat(std::chrono::seconds(50 + round));
             const auto& volatileState = *leader.GetVolatileState();
-            assert_int_equal(volatileState.CommitIndex, leaderState->LastLogIndex);
-            assert_int_equal(volatileState.MatchIndex.at(2), leaderState->LastLogIndex);
-            assert_int_equal(volatileState.CommitAckIndex.at(2), volatileState.CommitIndex - 1);
-            assert_true(leader.IsLearnerCommitAcknowledged(2));
-            assert_true(leader.CheckJointConfigurationReadiness({1, 2, 3}).Ready());
+            ASSERT_EQ(volatileState.CommitIndex, leaderState->LastLogIndex);
+            ASSERT_EQ(volatileState.MatchIndex.at(2), leaderState->LastLogIndex);
+            ASSERT_EQ(volatileState.CommitAckIndex.at(2), volatileState.CommitIndex - 1);
+            ASSERT_TRUE(leader.IsLearnerCommitAcknowledged(2));
+            ASSERT_TRUE(leader.CheckJointConfigurationReadiness({1, 2, 3}).Ready());
         }
     }
     std::error_code ignored;
@@ -2144,11 +2140,11 @@ void test_learner_promotion_ready_under_steady_writes(void**) {
 // log, so the leader drains (Raft dissertation 3.10): it refuses client writes
 // until the target catches up, then hands over. A target that does not catch
 // up within an election timeout ends the drain and writes resume.
-void test_transfer_drains_writes_until_target_catches_up(void**) {
+TEST(Configuration, transfer_drains_writes_until_target_catches_up) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-transfer-drain-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
         bool targetReachable = true;
@@ -2190,30 +2186,30 @@ void test_transfer_drains_writes_until_target_catches_up(void**) {
         };
         now = ITimeSource::Time{} + std::chrono::seconds(20);
         for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
-        assert_true(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
         tick(std::chrono::seconds(30));
         tick(std::chrono::seconds(40));
         // Leave the old leader out of the new set, so it must transfer.
         const auto jointIndex = leader.ProposeJointConfiguration({2, 3});
         tick(std::chrono::seconds(41));
         tick(std::chrono::seconds(42));
-        assert_int_equal(leader.GetVolatileState()->CommitIndex, jointIndex);
+        ASSERT_EQ(leader.GetVolatileState()->CommitIndex, jointIndex);
 
         // An unreachable target: the drain refuses writes, then ends.
         targetReachable = false;
         (void)write(1);
         tick(std::chrono::seconds(43));
         leader.TransferLeadership(2, now);
-        assert_true(leader.IsDrainingForTransfer());
-        assert_true(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.IsDrainingForTransfer());
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
         bool refused = false;
         try { (void)write(2); } catch (const TLeadershipTransferInProgress&) { refused = true; }
-        assert_true(refused);
+        ASSERT_TRUE(refused);
         leader.TransferLeadership(2, now);  // Waiting already: nothing changes.
-        assert_true(leader.IsDrainingForTransfer());
+        ASSERT_TRUE(leader.IsDrainingForTransfer());
         tick(std::chrono::seconds(43) + TTimeout::Election);
-        assert_false(leader.IsDrainingForTransfer());
-        assert_true(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_FALSE(leader.IsDrainingForTransfer());
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
         targetReachable = true;
         tick(std::chrono::seconds(50));
         (void)write(3);
@@ -2225,24 +2221,24 @@ void test_transfer_drains_writes_until_target_catches_up(void**) {
             tick(std::chrono::seconds(51 + round));
         }
         (void)write(20);
-        assert_true(leader.GetVolatileState()->MatchIndex.at(2) < leaderState->LastLogIndex);
+        ASSERT_TRUE(leader.GetVolatileState()->MatchIndex.at(2) < leaderState->LastLogIndex);
         leader.TransferLeadership(2, now);
-        assert_true(leader.IsDrainingForTransfer());
+        ASSERT_TRUE(leader.IsDrainingForTransfer());
         refused = false;
         try { (void)write(21); } catch (const TLeadershipTransferInProgress&) { refused = true; }
-        assert_true(refused);
+        ASSERT_TRUE(refused);
         const auto lastIndex = leaderState->LastLogIndex;
         for (int round = 1; round <= 10 && leader.CurrentStateName() == EState::LEADER; ++round)
             tick(std::chrono::seconds(55) + std::chrono::milliseconds(200 * round));
-        assert_true(leader.CurrentStateName() == EState::FOLLOWER);
-        assert_false(leader.IsDrainingForTransfer());
+        ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
+        ASSERT_FALSE(leader.IsDrainingForTransfer());
         // The target campaigns on TimeoutNow and counts its votes on its timer.
         for (int i = 0; i < 3 && target.CurrentStateName() != EState::LEADER; ++i) {
             target.ProcessTimeout(now);
             deliverAll();
         }
-        assert_true(target.CurrentStateName() == EState::LEADER);
-        assert_true(targetState->LastLogIndex >= lastIndex);
+        ASSERT_TRUE(target.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(targetState->LastLogIndex >= lastIndex);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -2252,11 +2248,11 @@ void test_transfer_drains_writes_until_target_catches_up(void**) {
 // configuration, not only away from a leader that a joint change removes.
 // Under steady writes it drains first, as for removal; learners and the
 // leader itself are not targets.
-void test_transfer_between_voters_of_stable_configuration(void**) {
+TEST(Configuration, transfer_between_voters_of_stable_configuration) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-stable-transfer-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
         auto endpoint = [&](uint32_t to) {
@@ -2292,14 +2288,14 @@ void test_transfer_between_voters_of_stable_configuration(void**) {
         };
         now = ITimeSource::Time{} + std::chrono::seconds(20);
         for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
-        assert_true(leader.CurrentStateName() == EState::LEADER);
-        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 3}));
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.GetVoterIds() == (std::vector<uint32_t>{1, 3}));
         tick(std::chrono::seconds(30));
         tick(std::chrono::seconds(40));
 
         Reject([&] { leader.TransferLeadership(2, now); });  // A learner.
         Reject([&] { leader.TransferLeadership(1, now); });  // Itself.
-        assert_false(leader.IsDrainingForTransfer());
+        ASSERT_FALSE(leader.IsDrainingForTransfer());
 
         for (int round = 0; round < 5; ++round) {
             (void)write(round + 1);
@@ -2307,25 +2303,25 @@ void test_transfer_between_voters_of_stable_configuration(void**) {
         }
         (void)write(10);
         leader.TransferLeadership(3, now);
-        assert_true(leader.IsDrainingForTransfer());
+        ASSERT_TRUE(leader.IsDrainingForTransfer());
         const auto lastIndex = leaderState->LastLogIndex;
         for (int round = 1; round <= 10 && leader.CurrentStateName() == EState::LEADER; ++round)
             tick(std::chrono::seconds(45) + std::chrono::milliseconds(200 * round));
-        assert_true(leader.CurrentStateName() == EState::FOLLOWER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
         for (int i = 0; i < 3 && voter.CurrentStateName() != EState::LEADER; ++i) {
             voter.ProcessTimeout(now);
             deliverAll();
         }
-        assert_true(voter.CurrentStateName() == EState::LEADER);
-        assert_true(voterState->CurrentTerm > leaderState->CurrentTerm - 1);
-        assert_true(voterState->LastLogIndex >= lastIndex);
+        ASSERT_TRUE(voter.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(voterState->CurrentTerm > leaderState->CurrentTerm - 1);
+        ASSERT_TRUE(voterState->LastLogIndex >= lastIndex);
 
         // The new leader replicates to the old one, which follows it.
         now += std::chrono::seconds(1);
         voter.ProcessTimeout(now);
         deliverAll();
-        assert_int_equal(leader.GetLeaderId(), 3);
-        assert_int_equal(leaderState->CurrentTerm, voterState->CurrentTerm);
+        ASSERT_EQ(leader.GetLeaderId(), 3);
+        ASSERT_EQ(leaderState->CurrentTerm, voterState->CurrentTerm);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -2334,7 +2330,7 @@ void test_transfer_between_voters_of_stable_configuration(void**) {
 // Election priority, as in NuRaft: a leader yields to a reachable voter of
 // higher priority, never to a learner or an unreachable voter, and that voter
 // does not yield on, since leadership moves only to higher priorities.
-void test_leader_yields_to_higher_priority_voter(void**) {
+TEST(Configuration, leader_yields_to_higher_priority_voter) {
 #ifdef __linux__
     {
         TRaft::TLogLimits invalid;
@@ -2343,7 +2339,7 @@ void test_leader_yields_to_higher_priority_voter(void**) {
     }
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-priority-yield-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
         bool voterReachable = false;
@@ -2379,7 +2375,7 @@ void test_leader_yields_to_higher_priority_voter(void**) {
         voterReachable = true;
         now = ITimeSource::Time{} + std::chrono::seconds(20);
         for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
-        assert_true(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
         voterReachable = false;
 
         // Unreachable for two yield attempts (one per election timeout),
@@ -2389,8 +2385,8 @@ void test_leader_yields_to_higher_priority_voter(void**) {
             leader.ProcessTimeout(now);
             deliverAll();
         }
-        assert_true(leader.CurrentStateName() == EState::LEADER);
-        assert_false(leader.IsDrainingForTransfer());
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_FALSE(leader.IsDrainingForTransfer());
 
         // Reachable: the leader yields to 3 within a few election timeouts.
         voterReachable = true;
@@ -2399,13 +2395,13 @@ void test_leader_yields_to_higher_priority_voter(void**) {
             leader.ProcessTimeout(now);
             deliverAll();
         }
-        assert_true(leader.CurrentStateName() == EState::FOLLOWER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
         for (int i = 0; i < 3 && voter.CurrentStateName() != EState::LEADER; ++i) {
             voter.ProcessTimeout(now);
             deliverAll();
         }
-        assert_true(voter.CurrentStateName() == EState::LEADER);
-        assert_true(learner.CurrentStateName() != EState::LEADER);
+        ASSERT_TRUE(voter.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(learner.CurrentStateName() != EState::LEADER);
 
         // Node 3 has the highest voter priority: it keeps leading.
         const auto term = voterState->CurrentTerm;
@@ -2415,8 +2411,8 @@ void test_leader_yields_to_higher_priority_voter(void**) {
             leader.ProcessTimeout(now);
             deliverAll();
         }
-        assert_true(voter.CurrentStateName() == EState::LEADER);
-        assert_int_equal(voterState->CurrentTerm, term);
+        ASSERT_TRUE(voter.CurrentStateName() == EState::LEADER);
+        ASSERT_EQ(voterState->CurrentTerm, term);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -2424,15 +2420,15 @@ void test_leader_yields_to_higher_priority_voter(void**) {
 }
 // A membership target entry round-trips, rejects corruption and invalid
 // targets, and is never a plain application entry.
-void test_membership_target_entry_encoding(void**) {
+TEST(Configuration, membership_target_entry_encoding) {
     TMembershipTarget target;
     target.Voters = {1, 2, 4};
     target.Endpoints = {{4, "10.0.0.4:7004"}};
     target.Retire = {3};
     auto entry = EncodeMembershipTargetLogEntry(target, 7);
-    assert_int_equal(entry->Flags, TLogEntry::EMembershipTarget);
-    assert_int_equal(entry->Term, 7);
-    assert_true(DecodeMembershipTargetLogEntry(entry) == target);
+    ASSERT_EQ(entry->Flags, TLogEntry::EMembershipTarget);
+    ASSERT_EQ(entry->Term, 7);
+    ASSERT_TRUE(DecodeMembershipTargetLogEntry(entry) == target);
 
     auto corrupted = EncodeMembershipTargetLogEntry(target, 7);
     corrupted->Data[6] ^= 1;
@@ -2443,15 +2439,15 @@ void test_membership_target_entry_encoding(void**) {
 
     // A compare-and-set expectation switches to version 2; without one the
     // bytes stay version 1.
-    assert_int_equal(uint8_t(EncodeMembershipTarget(target)[0]), 1);
+    ASSERT_EQ(uint8_t(EncodeMembershipTarget(target)[0]), 1);
     auto expecting = target;
     expecting.ExpectedConfigurationIndex = 0;
     const auto expectingBytes = EncodeMembershipTarget(expecting);
-    assert_int_equal(uint8_t(expectingBytes[0]), 2);
-    assert_true(DecodeMembershipTarget(expectingBytes) == expecting);
+    ASSERT_EQ(uint8_t(expectingBytes[0]), 2);
+    ASSERT_TRUE(DecodeMembershipTarget(expectingBytes) == expecting);
 
     const auto saved = EncodeCommittedMembershipTarget(42, target);
-    assert_true(DecodeCommittedMembershipTarget(saved) == std::make_pair(uint64_t(42), target));
+    ASSERT_TRUE(DecodeCommittedMembershipTarget(saved) == std::make_pair(uint64_t(42), target));
     auto damaged = saved;
     damaged.back() ^= 1;
     Reject([&] { (void)DecodeCommittedMembershipTarget(damaged); });
@@ -2468,11 +2464,11 @@ void test_membership_target_entry_encoding(void**) {
 // support this term, and only for voters it knows or that come with an
 // endpoint. The committed target reaches every replica, and the library
 // reconciler drives the cluster to it: here, learner 2 becomes a voter.
-void test_committed_membership_target_is_reconciled(void**) {
+TEST(Configuration, committed_membership_target_is_reconciled) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-membership-target-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
         auto endpoint = [&](uint32_t to) {
@@ -2502,23 +2498,23 @@ void test_committed_membership_target_is_reconciled(void**) {
             deliverAll();
         };
         now = ITimeSource::Time{} + std::chrono::seconds(20);
-        assert_false(leader.CanAppendMembershipTargets());
+        ASSERT_FALSE(leader.CanAppendMembershipTargets());
         for (int i = 0; i < 3; ++i) { leader.ProcessTimeout(now); deliverAll(); }
-        assert_true(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
         TMembershipTarget target;
         target.Voters = {1, 2, 3};
         for (int i = 0; i < 4; ++i) tick();
-        assert_true(leader.CanAppendMembershipTargets());
+        ASSERT_TRUE(leader.CanAppendMembershipTargets());
         // A member that answered this term without support blocks the entry
         // until it answers with support; one not heard from does not block.
         auto* volatileState = const_cast<TVolatileState*>(leader.GetVolatileState());
         volatileState->PeerCapabilities[2].MembershipTargets = false;
-        assert_false(leader.CanAppendMembershipTargets());
+        ASSERT_FALSE(leader.CanAppendMembershipTargets());
         Reject([&] { leader.ProposeMembershipTarget(target); });
         volatileState->PeerCapabilities.erase(2);
-        assert_true(leader.CanAppendMembershipTargets());
+        ASSERT_TRUE(leader.CanAppendMembershipTargets());
         for (int i = 0; i < 4; ++i) tick();
-        assert_true(leader.CanAppendMembershipTargets());
+        ASSERT_TRUE(leader.CanAppendMembershipTargets());
 
         Reject([&] { leader.ProposeMembershipTarget(TMembershipTarget{{1, 2, 3, 9}, {}, {}}); });
         Reject([&] { voter.ProposeMembershipTarget(target); });  // Not the leader.
@@ -2526,9 +2522,9 @@ void test_committed_membership_target_is_reconciled(void**) {
         // The follower learns the commit index with the next heartbeat.
         for (int i = 0; i < 8; ++i) tick();
         const auto onLeader = leader.GetCommittedMembershipTarget();
-        assert_true(onLeader && onLeader->first == index && onLeader->second == target);
+        ASSERT_TRUE(onLeader && onLeader->first == index && onLeader->second == target);
         const auto onVoter = voter.GetCommittedMembershipTarget();
-        assert_true(onVoter && onVoter->first == index && onVoter->second == target);
+        ASSERT_TRUE(onVoter && onVoter->first == index && onVoter->second == target);
 
         // The reconciler proposes the joint configuration, finalizes it, and
         // reports the target active.
@@ -2537,9 +2533,9 @@ void test_committed_membership_target_is_reconciled(void**) {
             status = ReconcileMembershipStep(leader, onLeader->second.Voters, now);
             tick();
         }
-        assert_string_equal(status.c_str(), "voters 1,2,3 active");
-        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-        assert_true(learner.IsVoter(2));
+        ASSERT_STREQ(status.c_str(), "voters 1,2,3 active");
+        ASSERT_TRUE(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(learner.IsVoter(2));
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -2549,11 +2545,11 @@ void test_committed_membership_target_is_reconciled(void**) {
 // proposes an encoded target and answers with its index once it commits;
 // invalid targets and unknown voters are refused with a reason; a status
 // request is answered by any node.
-void test_membership_requests_through_request_processor(void**) {
+TEST(Configuration, membership_requests_through_request_processor) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-membership-request-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
         auto endpoint = [&](uint32_t to) {
@@ -2593,7 +2589,7 @@ void test_membership_requests_through_request_processor(void**) {
         };
         now = ITimeSource::Time{} + std::chrono::seconds(20);
         for (int i = 0; i < 3; ++i) { leader->ProcessTimeout(now); deliverAll(); }
-        assert_true(leader->CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader->CurrentStateName() == EState::LEADER);
         for (int i = 0; i < 4; ++i) tick();
 
         std::vector<TMessageHolder<TCommandResponse>> replies;
@@ -2613,15 +2609,15 @@ void test_membership_requests_through_request_processor(void**) {
         // Refused at once, with a reason: an unknown voter, a corrupt target.
         request(leaderProcessor, TCommandRequest::EMembership,
             EncodeMembershipTarget(TMembershipTarget{{1, 2, 9}, {}, {}}), 1);
-        assert_int_equal(replies.size(), 1);
-        assert_int_equal(replies.back()->Cookie, 1);
-        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
-        assert_true(text(replies.back()).find("9") != std::string::npos);
+        ASSERT_EQ(replies.size(), 1);
+        ASSERT_EQ(replies.back()->Cookie, 1);
+        ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        ASSERT_TRUE(text(replies.back()).find("9") != std::string::npos);
         auto corrupt = EncodeMembershipTarget(TMembershipTarget{{1, 2, 3}, {}, {}});
         corrupt[5] ^= 1;
         request(leaderProcessor, TCommandRequest::EMembership, corrupt, 2);
-        assert_int_equal(replies.size(), 2);
-        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        ASSERT_EQ(replies.size(), 2);
+        ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Unsupported);
         Reject([&] { request(leaderProcessor, TCommandRequest::EMembership | TCommandRequest::EWrite, "", 3); });
 
         // Compare-and-set: refused unless the committed configuration entry
@@ -2629,9 +2625,9 @@ void test_membership_requests_through_request_processor(void**) {
         auto stale = TMembershipTarget{{1, 2, 3}, {}, {}};
         stale.ExpectedConfigurationIndex = 5;
         request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(stale), 6);
-        assert_int_equal(replies.size(), 3);
-        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
-        assert_true(text(replies.back()).find("not the expected 5") != std::string::npos);
+        ASSERT_EQ(replies.size(), 3);
+        ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        ASSERT_TRUE(text(replies.back()).find("not the expected 5") != std::string::npos);
         replies.pop_back();
 
         // A move keeps the voters, so the configuration never changes: a second
@@ -2640,34 +2636,34 @@ void test_membership_requests_through_request_processor(void**) {
         auto moveA = TMembershipTarget{{1, 3}, {{3, "10.0.0.3:1"}}, {}};
         moveA.ExpectedConfigurationIndex = 0;
         request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveA), 20);
-        assert_int_equal(replies.size(), 2);
+        ASSERT_EQ(replies.size(), 2);
         auto moveB = TMembershipTarget{{1, 3}, {{3, "10.0.0.3:2"}}, {}};
         moveB.ExpectedConfigurationIndex = 0;
         request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveB), 21);
-        assert_int_equal(replies.size(), 3);
-        assert_int_equal(replies.back()->Cookie, 21);
-        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
-        assert_true(text(replies.back()).find("in progress") != std::string::npos);
+        ASSERT_EQ(replies.size(), 3);
+        ASSERT_EQ(replies.back()->Cookie, 21);
+        ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        ASSERT_TRUE(text(replies.back()).find("in progress") != std::string::npos);
         replies.pop_back();
         for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
-        assert_int_equal(replies.size(), 3);
-        assert_int_equal(replies.back()->Cookie, 20);
-        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+        ASSERT_EQ(replies.size(), 3);
+        ASSERT_EQ(replies.back()->Cookie, 20);
+        ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Success);
         replies.pop_back();
         // Once committed, a request from the same configuration is accepted again.
         const auto afterMove = leader->GetCommittedMembershipTarget();
-        assert_true(afterMove && afterMove->second.Endpoints == moveA.Endpoints);
+        ASSERT_TRUE(afterMove && afterMove->second.Endpoints == moveA.Endpoints);
         // A later target about another member keeps that endpoint: the log holds
         // only the newest target, and a restarted node reads nothing older.
         auto moveC = TMembershipTarget{{1, 3}, {{1, "10.0.0.1:9"}}, {}};
         moveC.ExpectedConfigurationIndex = 0;
         request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(moveC), 22);
         for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
-        assert_int_equal(replies.size(), 3);
-        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+        ASSERT_EQ(replies.size(), 3);
+        ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Success);
         replies.pop_back();
         const auto afterSecond = leader->GetCommittedMembershipTarget();
-        assert_true(afterSecond && afterSecond->second.Endpoints ==
+        ASSERT_TRUE(afterSecond && afterSecond->second.Endpoints ==
             (std::vector<TMembershipEndpoint>{{1, "10.0.0.1:9"}, {3, "10.0.0.3:1"}}));
         // A learner that is still a known peer keeps its endpoint through later
         // targets, until a target retires it.
@@ -2675,45 +2671,45 @@ void test_membership_requests_through_request_processor(void**) {
             next.ExpectedConfigurationIndex = 0;
             request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(next), cookie);
             for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
-            assert_int_equal(replies.size(), 3);
-            assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+            EXPECT_EQ(replies.size(), 3);
+            EXPECT_EQ(replies.back()->ErrorCode, TCommandResponse::Success);
             replies.pop_back();
             return leader->GetCommittedMembershipTarget()->second.Endpoints;
         };
         using TEndpoints = std::vector<TMembershipEndpoint>;
-        assert_true(propose(TMembershipTarget{{1, 3}, {{2, "10.0.0.2:5"}}, {}}, 23) ==
+        ASSERT_TRUE(propose(TMembershipTarget{{1, 3}, {{2, "10.0.0.2:5"}}, {}}, 23) ==
             (TEndpoints{{1, "10.0.0.1:9"}, {2, "10.0.0.2:5"}, {3, "10.0.0.3:1"}}));
-        assert_true(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:7"}}, {}}, 24) ==
+        ASSERT_TRUE(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:7"}}, {}}, 24) ==
             (TEndpoints{{1, "10.0.0.1:9"}, {2, "10.0.0.2:5"}, {3, "10.0.0.3:7"}}));
-        assert_true(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:8"}}, {2}}, 25) ==
+        ASSERT_TRUE(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:8"}}, {2}}, 25) ==
             (TEndpoints{{1, "10.0.0.1:9"}, {3, "10.0.0.3:8"}}));
         // An endpoint for an unknown node that is not a voter is not carried.
-        assert_true(propose(TMembershipTarget{{1, 3}, {{9, "10.0.0.9:1"}}, {}}, 26) ==
+        ASSERT_TRUE(propose(TMembershipTarget{{1, 3}, {{9, "10.0.0.9:1"}}, {}}, 26) ==
             (TEndpoints{{1, "10.0.0.1:9"}, {3, "10.0.0.3:8"}, {9, "10.0.0.9:1"}}));
-        assert_true(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {}}, 27) ==
+        ASSERT_TRUE(propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {}}, 27) ==
             (TEndpoints{{1, "10.0.0.1:9"}, {3, "10.0.0.3:9"}}));
         // A pending retirement is not cancelled by a later target while the node
         // still has that peer; one for a peer it does not have is not carried.
         const auto retired = [&] { return leader->GetCommittedMembershipTarget()->second.Retire; };
-        assert_true(retired() == (std::vector<uint32_t>{2}));  // Carried from the target that retired it.
+        ASSERT_TRUE(retired() == (std::vector<uint32_t>{2}));  // Carried from the target that retired it.
         propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {9}}, 28);
-        assert_true(retired() == (std::vector<uint32_t>{2, 9}));
+        ASSERT_TRUE(retired() == (std::vector<uint32_t>{2, 9}));
         propose(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:9"}}, {}}, 29);
-        assert_true(retired() == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(retired() == (std::vector<uint32_t>{2}));
         // A target that names the peer's endpoint again (a re-add) does not inherit its retirement.
-        assert_true(propose(TMembershipTarget{{1, 3}, {{2, "10.0.0.2:6"}, {3, "10.0.0.3:9"}}, {}}, 30) ==
+        ASSERT_TRUE(propose(TMembershipTarget{{1, 3}, {{2, "10.0.0.2:6"}, {3, "10.0.0.3:9"}}, {}}, 30) ==
             (TEndpoints{{1, "10.0.0.1:9"}, {2, "10.0.0.2:6"}, {3, "10.0.0.3:9"}}));
-        assert_true(retired().empty());
+        ASSERT_TRUE(retired().empty());
 
         // Accepted: answered with the entry's index once it commits.
         auto expected = TMembershipTarget{{1, 2, 3}, {}, {}};
         expected.ExpectedConfigurationIndex = 0;
         request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(expected), 4);
-        assert_int_equal(replies.size(), 2);
+        ASSERT_EQ(replies.size(), 2);
         for (int i = 0; i < 4 && replies.size() == 2; ++i) tick();
-        assert_int_equal(replies.size(), 3);
-        assert_int_equal(replies.back()->Cookie, 4);
-        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Success);
+        ASSERT_EQ(replies.size(), 3);
+        ASSERT_EQ(replies.back()->Cookie, 4);
+        ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Success);
 
         // That target is not reached yet (the configuration is still 1,3):
         // another request built from the same configuration would replace it
@@ -2721,49 +2717,49 @@ void test_membership_requests_through_request_processor(void**) {
         auto concurrent = TMembershipTarget{{1, 3}, {}, {}};
         concurrent.ExpectedConfigurationIndex = 0;
         request(leaderProcessor, TCommandRequest::EMembership, EncodeMembershipTarget(concurrent), 8);
-        assert_int_equal(replies.size(), 4);
-        assert_int_equal(replies.back()->ErrorCode, TCommandResponse::Unsupported);
-        assert_true(text(replies.back()).find("in progress") != std::string::npos);
+        ASSERT_EQ(replies.size(), 4);
+        ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+        ASSERT_TRUE(text(replies.back()).find("in progress") != std::string::npos);
         replies.pop_back();
         // Compacting past the entry before anything read it keeps the target.
         for (int i = 0; i < 8 && !leader->CheckCompactionMembershipReadiness().Ready(); ++i) tick();
-        assert_true(leader->CheckCompactionMembershipReadiness().Ready());
+        ASSERT_TRUE(leader->CheckCompactionMembershipReadiness().Ready());
         const auto snapshot = leader->CompactShared();
-        assert_true(snapshot->Index >= replies.back()->Index);
+        ASSERT_TRUE(snapshot->Index >= replies.back()->Index);
         const auto compacted = leader->GetCommittedMembershipTarget();
-        assert_true(compacted && compacted->first == replies.back()->Index);
-        assert_int_equal(leaderApp->LastAppliedIndex, leader->GetVolatileState()->CommitIndex);
+        ASSERT_TRUE(compacted && compacted->first == replies.back()->Index);
+        ASSERT_EQ(leaderApp->LastAppliedIndex, leader->GetVolatileState()->CommitIndex);
 
         // Snapshots do not carry targets: the leader appends one copy past
         // its snapshot, so a follower catching up from it still gets one.
         for (int i = 0; i < 4; ++i) tick();
         const auto committed = leader->GetCommittedMembershipTarget();
-        assert_true(committed && committed->first > snapshot->Index && committed->second == compacted->second);
-        assert_false(committed->second.ExpectedConfigurationIndex.has_value());  // Not logged.
+        ASSERT_TRUE(committed && committed->first > snapshot->Index && committed->second == compacted->second);
+        ASSERT_FALSE(committed->second.ExpectedConfigurationIndex.has_value());  // Not logged.
         const auto leaderState = leader->GetState();
         int copies = 0;
         for (auto index = leaderState->SnapshotIndex + 1; index <= leaderState->LastLogIndex; ++index)
             copies += leaderState->RetainedLogFlags(int64_t(index)) == TLogEntry::EMembershipTarget;
-        assert_int_equal(copies, 1);
+        ASSERT_EQ(copies, 1);
 
         // Status, on a follower, once it learned the commit.
         for (int i = 0; i < 8; ++i) tick();
         request(voterProcessor, TCommandRequest::EMembershipStatus, "", 5);
-        assert_int_equal(replies.size(), 4);
-        assert_int_equal(replies.back()->Cookie, 5);
+        ASSERT_EQ(replies.size(), 4);
+        ASSERT_EQ(replies.back()->Cookie, 5);
         const auto report = text(replies.back());
-        assert_true(report.find("leader 1\n") != std::string::npos);
-        assert_true(report.find("configuration 0 1,3\n") != std::string::npos);
-        assert_true(report.find("target " + std::to_string(committed->first) + " 1,2,3\n") != std::string::npos);
+        ASSERT_TRUE(report.find("leader 1\n") != std::string::npos);
+        ASSERT_TRUE(report.find("configuration 0 1,3\n") != std::string::npos);
+        ASSERT_TRUE(report.find("target " + std::to_string(committed->first) + " 1,2,3\n") != std::string::npos);
 
         // A target saved before a restart: an older one is ignored, a newer
         // one adopted, and later scans do not revert it.
         voter->SeedCommittedMembershipTarget(1, TMembershipTarget{{1, 3}, {}, {}});
-        assert_true(voter->GetCommittedMembershipTarget()->second == committed->second);
+        ASSERT_TRUE(voter->GetCommittedMembershipTarget()->second == committed->second);
         const auto newer = voter->GetVolatileState()->CommitIndex + 100;
         voter->SeedCommittedMembershipTarget(newer, TMembershipTarget{{1, 3}, {}, {2}});
         for (int i = 0; i < 2; ++i) tick();
-        assert_int_equal(voter->GetCommittedMembershipTarget()->first, newer);
+        ASSERT_EQ(voter->GetCommittedMembershipTarget()->first, newer);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -2793,7 +2789,7 @@ struct TDeferredState : TState {
 // once its election term and self-vote are durable. Otherwise a crash could
 // recover the previous term, and it would lead the same term again with a
 // different log (simulation seed 1071 with SIM_ASYNC_STORAGE=1).
-void test_sole_voter_leads_only_once_its_term_is_durable(void**) {
+TEST(Configuration, sole_voter_leads_only_once_its_term_is_durable) {
     auto deferred = std::make_shared<TDeferredState>();
     TRaft raft(deferred, 1, TNodeDict{});
     ITimeSource::Time now{};
@@ -2803,25 +2799,25 @@ void test_sole_voter_leads_only_once_its_term_is_durable(void**) {
         raft.ProcessTimeout(now);
     }
     const auto electionTerm = deferred->CurrentTerm;
-    assert_int_equal(electionTerm, initialTerm + 1);
-    assert_true(raft.CurrentStateName() == EState::CANDIDATE);
-    assert_true(deferred->DurableTicket() < deferred->MutationTicket());
+    ASSERT_EQ(electionTerm, initialTerm + 1);
+    ASSERT_TRUE(raft.CurrentStateName() == EState::CANDIDATE);
+    ASSERT_TRUE(deferred->DurableTicket() < deferred->MutationTicket());
     for (int i = 0; i < 5; ++i) {
         now += std::chrono::milliseconds(10);
         raft.ProcessTimeout(now);
-        assert_true(raft.CurrentStateName() != EState::LEADER);
+        ASSERT_TRUE(raft.CurrentStateName() != EState::LEADER);
     }
     deferred->Durable = deferred->Ticket;
     raft.ProcessTimeout(now);
-    assert_true(raft.CurrentStateName() == EState::LEADER);
-    assert_int_equal(deferred->CurrentTerm, electionTerm);
+    ASSERT_TRUE(raft.CurrentStateName() == EState::LEADER);
+    ASSERT_EQ(deferred->CurrentTerm, electionTerm);
 }
 
 // Messages that report durable state wait for it: a vote grant, a candidate's
 // vote requests (its new term and self-vote) and a successful AppendEntries
 // response are held until the store reports their ticket durable; pre-votes
 // and rejections are not.
-void test_durable_messages_wait_for_their_tickets(void**) {
+TEST(Configuration, durable_messages_wait_for_their_tickets) {
     std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> queue;
     auto endpoint = [&](uint32_t to) {
         auto result = std::make_shared<TEndpoint>();
@@ -2871,16 +2867,16 @@ void test_durable_messages_wait_for_their_tickets(void**) {
     queue.erase(std::remove_if(queue.begin(), queue.end(), [](const auto& item) { return item.first == 3; }),
         queue.end());                // Node 2 answers first.
     deliverAll();
-    assert_int_equal(slow.PendingDurableMessages(), 1);
-    assert_false(fromSlow(EMessageType::REQUEST_VOTE_RESPONSE));
+    ASSERT_EQ(slow.PendingDurableMessages(), 1);
+    ASSERT_FALSE(fromSlow(EMessageType::REQUEST_VOTE_RESPONSE));
     deferred->Durable = deferred->Ticket;
     slow.ReleaseDurableMessages();
-    assert_int_equal(slow.PendingDurableMessages(), 0);
-    assert_true(fromSlow(EMessageType::REQUEST_VOTE_RESPONSE));
+    ASSERT_EQ(slow.PendingDurableMessages(), 0);
+    ASSERT_TRUE(fromSlow(EMessageType::REQUEST_VOTE_RESPONSE));
     deliverAll();
     leader.ProcessTimeout(now);
     deliverAll();
-    assert_true(leader.CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
 
     // 2. A successful AppendEntries response waits for the appended entry.
     deferred->Durable = deferred->Ticket;
@@ -2891,12 +2887,12 @@ void test_durable_messages_wait_for_their_tickets(void**) {
     now += std::chrono::seconds(1);
     leader.ProcessTimeout(now);
     deliverExceptFromSlow(EMessageType::APPEND_ENTRIES_RESPONSE);
-    assert_true(slow.GetState()->LastLogIndex == leader.GetState()->LastLogIndex);
-    assert_true(slow.PendingDurableMessages() > 0);
-    assert_false(fromSlow(EMessageType::APPEND_ENTRIES_RESPONSE));
+    ASSERT_TRUE(slow.GetState()->LastLogIndex == leader.GetState()->LastLogIndex);
+    ASSERT_TRUE(slow.PendingDurableMessages() > 0);
+    ASSERT_FALSE(fromSlow(EMessageType::APPEND_ENTRIES_RESPONSE));
     deferred->Durable = deferred->Ticket;
     slow.ReleaseDurableMessages();
-    assert_true(fromSlow(EMessageType::APPEND_ENTRIES_RESPONSE));
+    ASSERT_TRUE(fromSlow(EMessageType::APPEND_ENTRIES_RESPONSE));
     deliverAll();
 
     // 3. A candidate's vote requests wait for its new term and self-vote;
@@ -2905,7 +2901,7 @@ void test_durable_messages_wait_for_their_tickets(void**) {
     queue.clear();
     now += std::chrono::minutes(5);
     slow.ProcessTimeout(now);        // Pre-vote, sent at once.
-    assert_true(fromSlow(EMessageType::PRE_VOTE_REQUEST));
+    ASSERT_TRUE(fromSlow(EMessageType::PRE_VOTE_REQUEST));
     auto betweenSlowAndOther = [&] {
         while (!queue.empty()) {
             auto [to, message] = std::move(queue.front());
@@ -2917,19 +2913,19 @@ void test_durable_messages_wait_for_their_tickets(void**) {
     betweenSlowAndOther();           // Node 3 grants the pre-vote.
     const auto termBefore = deferred->CurrentTerm;
     slow.ProcessTimeout(now);        // Election: new term and self-vote.
-    assert_true(deferred->CurrentTerm > termBefore);
-    assert_false(fromSlow(EMessageType::REQUEST_VOTE_REQUEST));
-    assert_true(slow.PendingDurableMessages() > 0);
+    ASSERT_TRUE(deferred->CurrentTerm > termBefore);
+    ASSERT_FALSE(fromSlow(EMessageType::REQUEST_VOTE_REQUEST));
+    ASSERT_TRUE(slow.PendingDurableMessages() > 0);
     deferred->Durable = deferred->Ticket;
     slow.ReleaseDurableMessages();
-    assert_true(fromSlow(EMessageType::REQUEST_VOTE_REQUEST));
+    ASSERT_TRUE(fromSlow(EMessageType::REQUEST_VOTE_REQUEST));
 }
 
-void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
+TEST(Configuration, removed_member_rejoins_from_fresh_snapshot_after_compaction) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-rejoin-after-compaction-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
 
     const std::vector<uint32_t> originalVoters{1, 2, 3};
     auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
@@ -2959,9 +2955,9 @@ void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
     TRequestProcessor leaderProcessor(leader, leaderApp, {});
     auto now = ITimeSource::Time{} + std::chrono::seconds(20);
     leader->ProcessTimeout(now); // The remaining single voter becomes leader.
-    assert_true(leader->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(leader->CurrentStateName() == EState::LEADER);
     leaderProcessor.ProcessCommitted();
-    assert_true(leaderState->CommitIndex > snapshot.Index);
+    ASSERT_TRUE(leaderState->CommitIndex > snapshot.Index);
 
     auto sendSnapshot = [&](TRaft& receiver, uint32_t receiverId, uint64_t term,
             const TSnapshot& image, uint32_t senderId) {
@@ -2999,18 +2995,18 @@ void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
     mismatchedLineage.PreviousVoters = {1, 3};
     mismatchedLineage.ConfigurationTransitions.back().OldVoters = {1, 3};
     sendSnapshot(*stale, 2, leaderState->CurrentTerm, mismatchedLineage, 1);
-    assert_int_equal(staleState->CurrentTerm, 1);
-    assert_true(staleToLeader->Messages.empty());
+    ASSERT_EQ(staleState->CurrentTerm, 1);
+    ASSERT_TRUE(staleToLeader->Messages.empty());
     // A sender absent from the image may be the leader of a later term that
     // joined after it was taken, so it is not rejected for that alone; see
     // test_leader_absent_from_image_can_send_history.
     sendSnapshot(*stale, 2, leaderState->CurrentTerm, snapshot, 1);
-    assert_true(*staleState->GetSnapshot() == snapshot);
-    assert_true(staleState->GetBoundVoters() == originalVoters);
-    assert_true(staleToLeader->Messages.size() == 1);
-    assert_true(staleToLeader->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
-    assert_false(stale->IsVoter(2));
-    assert_true(stale->GetVoterIds() == (std::vector<uint32_t>{1}));
+    ASSERT_TRUE(*staleState->GetSnapshot() == snapshot);
+    ASSERT_TRUE(staleState->GetBoundVoters() == originalVoters);
+    ASSERT_TRUE(staleToLeader->Messages.size() == 1);
+    ASSERT_TRUE(staleToLeader->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+    ASSERT_FALSE(stale->IsVoter(2));
+    ASSERT_TRUE(stale->GetVoterIds() == (std::vector<uint32_t>{1}));
 
     // Preserve that old store and replace the retired process with a fresh
     // learner configured from the current {1} voter set. It can bootstrap from
@@ -3022,13 +3018,13 @@ void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
     auto joiningApp = std::make_shared<TSnapshotRsm>();
     TRequestProcessor joiningProcessor(joining, joiningApp, {{1, joiningToLeader}});
     sendSnapshot(*joining, 2, leaderState->CurrentTerm, snapshot, 1);
-    assert_true(!joiningToLeader->Messages.empty());
+    ASSERT_TRUE(!joiningToLeader->Messages.empty());
     auto installed = joiningToLeader->Messages.back().Cast<TInstallSnapshotResponse>();
-    assert_true(installed->Success); assert_true(installed->Installed);
-    assert_true(joining->GetVoterIds() == (std::vector<uint32_t>{1}));
-    assert_false(joining->IsVoter(2));
-    assert_true(joiningState->GetBoundVoters() == (std::vector<uint32_t>{1}));
-    assert_true(*joiningState->GetSnapshot() == snapshot);
+    ASSERT_TRUE(installed->Success); ASSERT_TRUE(installed->Installed);
+    ASSERT_TRUE(joining->GetVoterIds() == (std::vector<uint32_t>{1}));
+    ASSERT_FALSE(joining->IsVoter(2));
+    ASSERT_TRUE(joiningState->GetBoundVoters() == (std::vector<uint32_t>{1}));
+    ASSERT_TRUE(*joiningState->GetSnapshot() == snapshot);
 
     auto leaderToJoining = std::make_shared<TEndpoint>();
     leaderToJoining->Route = [&](auto message) {
@@ -3047,32 +3043,32 @@ void test_removed_member_rejoins_from_fresh_snapshot_after_compaction(void**) {
         joiningProcessor.ProcessCommitted();
     };
     for (unsigned i = 0; i < 8 && !leader->IsLearnerCommitAcknowledged(2); ++i) tick();
-    assert_true(leader->IsLearnerCommitAcknowledged(2));
+    ASSERT_TRUE(leader->IsLearnerCommitAcknowledged(2));
 
     const auto jointIndex = leader->ProposeJointConfiguration({1, 2});
     for (unsigned i = 0; i < 8 && leader->GetVolatileState()->CommitIndex < jointIndex; ++i) tick();
-    assert_int_equal(leader->GetVolatileState()->CommitIndex, jointIndex);
+    ASSERT_EQ(leader->GetVolatileState()->CommitIndex, jointIndex);
     for (unsigned i = 0; i < 4 && joiningState->CommitIndex < jointIndex; ++i) tick();
-    assert_int_equal(joiningState->CommitIndex, jointIndex);
-    assert_true(joining->IsVoter(2));
+    ASSERT_EQ(joiningState->CommitIndex, jointIndex);
+    ASSERT_TRUE(joining->IsVoter(2));
 
     const auto stableIndex = leader->FinalizeConfiguration();
     for (unsigned i = 0; i < 8 && leader->GetVolatileState()->CommitIndex < stableIndex; ++i) tick();
-    assert_int_equal(leader->GetVolatileState()->CommitIndex, stableIndex);
+    ASSERT_EQ(leader->GetVolatileState()->CommitIndex, stableIndex);
     for (unsigned i = 0; i < 4 && joiningState->CommitIndex < stableIndex; ++i) tick();
-    assert_int_equal(joiningState->CommitIndex, stableIndex);
-    assert_true(leader->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-    assert_true(joining->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_EQ(joiningState->CommitIndex, stableIndex);
+    ASSERT_TRUE(leader->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_TRUE(joining->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
 
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin(void**) {
+TEST(Configuration, quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-offline-voter-compaction-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const std::vector<uint32_t> originalVoters{1, 2, 3};
     std::array<std::shared_ptr<TDurableState>, 4> states{};
     std::array<std::shared_ptr<TRaft>, 4> rafts{};
@@ -3141,74 +3137,74 @@ void test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin(voi
     rafts[1]->ProcessTimeout(now + std::chrono::milliseconds(1)); // Start real election.
     now += std::chrono::milliseconds(2);
     rafts[1]->ProcessTimeout(now); // Voter 2's real grant elects node 1.
-    assert_true(rafts[1]->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(rafts[1]->CurrentStateName() == EState::LEADER);
     for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < 1; ++i) tick();
-    assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, 1);
+    ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, 1);
     offline = true; // Voter 3 advertised compatible joint-consensus support before isolation.
 
     const auto jointIndex = rafts[1]->ProposeJointConfiguration({1, 2});
     for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < jointIndex; ++i) tick();
-    assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, jointIndex);
-    assert_true(rafts[1]->GetVoterIds() == originalVoters); // Both sets still govern the joint phase.
-    assert_true(states[3]->CommitIndex < jointIndex);
+    ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, jointIndex);
+    ASSERT_TRUE(rafts[1]->GetVoterIds() == originalVoters); // Both sets still govern the joint phase.
+    ASSERT_TRUE(states[3]->CommitIndex < jointIndex);
     const auto beforeBlockedCompaction = states[1]->SnapshotIndex;
     Reject([&] { rafts[1]->Compact(); }); // The offline active voter cannot be skipped safely.
-    assert_int_equal(states[1]->SnapshotIndex, beforeBlockedCompaction);
+    ASSERT_EQ(states[1]->SnapshotIndex, beforeBlockedCompaction);
     restartRetired(); // Recover the stale durable voter before it receives the transition snapshot.
-    assert_true(rafts[3]->IsVoter(3));
-    assert_true(rafts[3]->GetVoterIds() == originalVoters);
+    ASSERT_TRUE(rafts[3]->IsVoter(3));
+    ASSERT_TRUE(rafts[3]->GetVoterIds() == originalVoters);
 
     const auto stableIndex = rafts[1]->FinalizeConfiguration();
     for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < stableIndex; ++i) tick();
-    assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, stableIndex);
+    ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, stableIndex);
     for (unsigned i = 0; i < 8 && states[2]->CommitIndex < stableIndex; ++i) tick();
-    assert_int_equal(states[2]->CommitIndex, stableIndex);
-    assert_true(rafts[1]->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_EQ(states[2]->CommitIndex, stableIndex);
+    ASSERT_TRUE(rafts[1]->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
     for (unsigned i = 0; i < 8 &&
         rafts[2]->GetVolatileState()->CompactionSafeConfigurationIndex < stableIndex; ++i) tick();
-    assert_true(rafts[2]->GetVolatileState()->CompactionSafeConfigurationIndex >= stableIndex);
-    assert_true(rafts[1]->GetVolatileState()->CommitAckIndex.at(2) >= stableIndex);
+    ASSERT_TRUE(rafts[2]->GetVolatileState()->CompactionSafeConfigurationIndex >= stableIndex);
+    ASSERT_TRUE(rafts[1]->GetVolatileState()->CommitAckIndex.at(2) >= stableIndex);
 
     const auto snapshot = rafts[1]->Compact();
-    assert_true(snapshot.StableConfiguration);
-    assert_true(snapshot.Voters == (std::vector<uint32_t>{1, 2}));
-    assert_int_equal(snapshot.ConfigurationIndex, stableIndex);
-    assert_int_equal(states[1]->SnapshotIndex, stableIndex);
+    ASSERT_TRUE(snapshot.StableConfiguration);
+    ASSERT_TRUE(snapshot.Voters == (std::vector<uint32_t>{1, 2}));
+    ASSERT_EQ(snapshot.ConfigurationIndex, stableIndex);
+    ASSERT_EQ(states[1]->SnapshotIndex, stableIndex);
     // Voter 3 needs the snapshot. (NextIndex may still be past it, over
     // batches pipelined into the outage, until the RPC timeout resets it.)
-    assert_true(rafts[1]->GetVolatileState()->MatchIndex.at(3) < snapshot.Index);
+    ASSERT_TRUE(rafts[1]->GetVolatileState()->MatchIndex.at(3) < snapshot.Index);
 
     // The retired process comes back only after compaction. The proven stable
     // transition installs it as a learner while preserving its original
     // durable voter binding; it does not silently restore its old vote.
     offline = false;
     for (unsigned i = 0; i < 12 && states[3]->SnapshotIndex < snapshot.Index; ++i) tick();
-    assert_true(snapshotRequestsToRetired > 0);
-    assert_true(snapshotRepliesFromRetired > 0);
-    assert_true(successfulSnapshotReplies > 0);
-    assert_true(lastSnapshotOffset > 0);
-    assert_int_equal(states[3]->SnapshotIndex, snapshot.Index);
-    assert_false(rafts[3]->IsVoter(3));
-    assert_true(rafts[3]->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-    assert_true(states[3]->GetBoundVoters() == originalVoters);
-    assert_true(*states[3]->GetSnapshot() == snapshot);
+    ASSERT_TRUE(snapshotRequestsToRetired > 0);
+    ASSERT_TRUE(snapshotRepliesFromRetired > 0);
+    ASSERT_TRUE(successfulSnapshotReplies > 0);
+    ASSERT_TRUE(lastSnapshotOffset > 0);
+    ASSERT_EQ(states[3]->SnapshotIndex, snapshot.Index);
+    ASSERT_FALSE(rafts[3]->IsVoter(3));
+    ASSERT_TRUE(rafts[3]->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_TRUE(states[3]->GetBoundVoters() == originalVoters);
+    ASSERT_TRUE(*states[3]->GetSnapshot() == snapshot);
 
     restartRetired(); // The installed membership and learner role must also survive a crash.
-    assert_false(rafts[3]->IsVoter(3));
-    assert_true(rafts[3]->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-    assert_true(states[3]->GetBoundVoters() == originalVoters);
-    assert_true(*states[3]->GetSnapshot() == snapshot);
-    assert_int_equal(applications[3]->LastAppliedIndex, snapshot.Index);
+    ASSERT_FALSE(rafts[3]->IsVoter(3));
+    ASSERT_TRUE(rafts[3]->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_TRUE(states[3]->GetBoundVoters() == originalVoters);
+    ASSERT_TRUE(*states[3]->GetSnapshot() == snapshot);
+    ASSERT_EQ(applications[3]->LastAppliedIndex, snapshot.Index);
 
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap(void**) {
+TEST(Configuration, removed_member_rejoins_through_fresh_joint_snapshot_bootstrap) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-rejoin-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         const std::vector<uint32_t> originalVoters{1, 3};
         TSnapshot jointSnapshot{5, 3, {1}, "5"};
@@ -3243,9 +3239,9 @@ void test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap(void**) 
             return request;
         };
         stale->Process({}, makeInstallRequest(3));
-        assert_true(static_cast<TStateFields>(*staleState) == beforeStaleInstall);
-        assert_true(staleState->GetBoundVoters() == originalVoters);
-        assert_true(staleToLeader->Messages.empty());
+        ASSERT_TRUE(static_cast<TStateFields>(*staleState) == beforeStaleInstall);
+        ASSERT_TRUE(staleState->GetBoundVoters() == originalVoters);
+        ASSERT_TRUE(staleToLeader->Messages.empty());
 
         auto leaderState = std::make_shared<TDurableState>((dir / "leader").string(), 1);
         leaderState->BindVoters(originalVoters);
@@ -3307,27 +3303,27 @@ void test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap(void**) 
             freshProcessor.ProcessCommitted();
         };
         for (unsigned i = 0; i < 8 && !freshState->GetSnapshot(); ++i) tick();
-        assert_true(bool(freshState->GetSnapshot()));
-        assert_true(*freshState->GetSnapshot() == jointSnapshot);
-        assert_true(freshState->GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
-        assert_true(fresh->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-        assert_false(fresh->IsVoter(3));
-        assert_int_equal(freshApp->LastAppliedIndex, jointSnapshot.Index);
+        ASSERT_TRUE(bool(freshState->GetSnapshot()));
+        ASSERT_TRUE(*freshState->GetSnapshot() == jointSnapshot);
+        ASSERT_TRUE(freshState->GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(fresh->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_FALSE(fresh->IsVoter(3));
+        ASSERT_EQ(freshApp->LastAppliedIndex, jointSnapshot.Index);
         for (unsigned i = 0; i < 8 && !leader->IsLearnerCommitAcknowledged(3); ++i) tick();
-        assert_true(leader->IsLearnerCommitAcknowledged(3));
+        ASSERT_TRUE(leader->IsLearnerCommitAcknowledged(3));
 
         // Complete the in-progress {1} -> {1, 2} transition while the returning
         // node remains a learner, then catch it up to the stable boundary.
         const auto transitionStable = leader->FinalizeConfiguration();
         for (unsigned i = 0; i < 8 && leader->GetVolatileState()->CommitIndex < transitionStable; ++i) tick();
-        assert_int_equal(leader->GetVolatileState()->CommitIndex, transitionStable);
+        ASSERT_EQ(leader->GetVolatileState()->CommitIndex, transitionStable);
         for (unsigned i = 0; i < 4 && (followerState->CommitIndex < transitionStable ||
                 freshState->CommitIndex < transitionStable); ++i) tick();
-        assert_int_equal(followerState->CommitIndex, transitionStable);
-        assert_int_equal(freshState->CommitIndex, transitionStable);
-        assert_true(leader->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-        assert_true(fresh->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-        assert_false(fresh->IsVoter(3));
+        ASSERT_EQ(followerState->CommitIndex, transitionStable);
+        ASSERT_EQ(freshState->CommitIndex, transitionStable);
+        ASSERT_TRUE(leader->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(fresh->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_FALSE(fresh->IsVoter(3));
 
         auto followerToFresh = std::make_shared<TEndpoint>();
         followerToFresh->Route = [&](auto message) {
@@ -3336,39 +3332,39 @@ void test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap(void**) 
         };
         follower->RegisterPeerTarget(3, followerToFresh);
         for (unsigned i = 0; i < 8 && !leader->IsLearnerCommitAcknowledged(3); ++i) tick();
-        assert_true(leader->IsLearnerCommitAcknowledged(3));
+        ASSERT_TRUE(leader->IsLearnerCommitAcknowledged(3));
 
         // Re-add the removed ID only after snapshot bootstrap and stable catch-up.
         const auto rejoinJoint = leader->ProposeJointConfiguration({1, 2, 3});
         for (unsigned i = 0; i < 8 && leader->GetVolatileState()->CommitIndex < rejoinJoint; ++i) tick();
-        assert_int_equal(leader->GetVolatileState()->CommitIndex, rejoinJoint);
+        ASSERT_EQ(leader->GetVolatileState()->CommitIndex, rejoinJoint);
         for (unsigned i = 0; i < 4 && (followerState->CommitIndex < rejoinJoint ||
                 freshState->CommitIndex < rejoinJoint); ++i) tick();
-        assert_int_equal(followerState->CommitIndex, rejoinJoint);
-        assert_int_equal(freshState->CommitIndex, rejoinJoint);
-        assert_true(fresh->IsVoter(3));
+        ASSERT_EQ(followerState->CommitIndex, rejoinJoint);
+        ASSERT_EQ(freshState->CommitIndex, rejoinJoint);
+        ASSERT_TRUE(fresh->IsVoter(3));
 
         const auto rejoinStable = leader->FinalizeConfiguration();
         for (unsigned i = 0; i < 8 && leader->GetVolatileState()->CommitIndex < rejoinStable; ++i) tick();
-        assert_int_equal(leader->GetVolatileState()->CommitIndex, rejoinStable);
+        ASSERT_EQ(leader->GetVolatileState()->CommitIndex, rejoinStable);
         for (unsigned i = 0; i < 4 && (followerState->CommitIndex < rejoinStable ||
                 freshState->CommitIndex < rejoinStable); ++i) tick();
-        assert_int_equal(followerState->CommitIndex, rejoinStable);
-        assert_int_equal(freshState->CommitIndex, rejoinStable);
+        ASSERT_EQ(followerState->CommitIndex, rejoinStable);
+        ASSERT_EQ(freshState->CommitIndex, rejoinStable);
         for (const auto* raft : {leader.get(), follower.get(), fresh.get()})
-            assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-        assert_true(fresh->IsVoter(3));
-        assert_true(fresh->GetLearnerIds().empty());
+            ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(fresh->IsVoter(3));
+        ASSERT_TRUE(fresh->GetLearnerIds().empty());
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_fresh_joint_snapshot_rejoin_recovers_voter_role_after_restart(void**) {
+TEST(Configuration, fresh_joint_snapshot_rejoin_recovers_voter_role_after_restart) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-rejoin-recovery-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto path = (dir / "raft").string();
     TSnapshot jointSnapshot{5, 3, {1}, "5"};
     jointSnapshot.JointVoters = {1, 2};
@@ -3405,22 +3401,22 @@ void test_fresh_joint_snapshot_rejoin_recovers_voter_role_after_restart(void**) 
 
     {
         auto state = std::make_shared<TDurableState>(path, 3);
-        assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
-        assert_true(*state->GetSnapshot() == jointSnapshot);
-        assert_int_equal(state->CommitIndex, 8);
+        ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(*state->GetSnapshot() == jointSnapshot);
+        ASSERT_EQ(state->CommitIndex, 8);
         TNodeDict peers{{1, std::make_shared<TEndpoint>()}, {2, std::make_shared<TEndpoint>()}};
         auto baseline = TConfigurationHistory::FromJointSnapshot(*state->GetSnapshot());
         auto scan = ScanCommittedConfigurationHistory(*state, baseline);
-        assert_false(scan.HasUncommittedConfiguration());
-        assert_true(scan.Committed.OldVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_FALSE(scan.HasUncommittedConfiguration());
+        ASSERT_TRUE(scan.Committed.OldVoters() == (std::vector<uint32_t>{1, 2, 3}));
         auto raft = std::make_shared<TRaft>(state, 3, peers);
-        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-        assert_true(raft->IsVoter(3));
+        ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(raft->IsVoter(3));
         auto application = std::make_shared<TSnapshotRsm>();
         TRequestProcessor processor(raft, application, peers);
         processor.ProcessCommitted();
-        assert_int_equal(application->LastAppliedIndex, 8);
-        assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(application->LastAppliedIndex, 8);
+        ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
     }
 
     std::error_code ignored;
@@ -3428,11 +3424,11 @@ void test_fresh_joint_snapshot_rejoin_recovers_voter_role_after_restart(void**) 
 #endif
 }
 
-void test_joint_membership_addition_and_finalization_replicate_deterministically(void**) {
+TEST(Configuration, joint_membership_addition_and_finalization_replicate_deterministically) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-live-config-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     {
         auto toLearner = std::make_shared<TEndpoint>();
@@ -3464,92 +3460,92 @@ void test_joint_membership_addition_and_finalization_replicate_deterministically
         invalidRequest.InitPayload(1); invalidRequest.Payload[0] = EncodeConfigurationEntry(invalid);
         const auto beforeInvalidRequest = static_cast<TStateFields>(*learnerState);
         learner.Process(now, invalidRequest);
-        assert_true(static_cast<TStateFields>(*learnerState) == beforeInvalidRequest);
-        assert_int_equal(toLeader->Sent, 0);
+        ASSERT_TRUE(static_cast<TStateFields>(*learnerState) == beforeInvalidRequest);
+        ASSERT_EQ(toLeader->Sent, 0);
 
         leader.ProcessTimeout(now);
-        assert_true(leader.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
         leaderTimeout(std::chrono::seconds(10));
-        assert_true(leader.IsLearnerCommitAcknowledged(2));
+        ASSERT_TRUE(leader.IsLearnerCommitAcknowledged(2));
 
         const auto beforeRejectedProposal = static_cast<TStateFields>(*leaderState);
         Reject([&] { leader.ProposeJointConfiguration({1}); }); // A transition must change the voter set.
-        assert_true(static_cast<TStateFields>(*leaderState) == beforeRejectedProposal);
+        ASSERT_TRUE(static_cast<TStateFields>(*leaderState) == beforeRejectedProposal);
         const auto jointIndex = leader.ProposeJointConfiguration({1, 2});
-        assert_int_equal(jointIndex, 2);
-        assert_true(leader.IsVoter(2));
-        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(jointIndex, 2);
+        ASSERT_TRUE(leader.IsVoter(2));
+        ASSERT_TRUE(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
 
         leaderTimeout(std::chrono::seconds(20));
-        assert_true(learner.IsVoter(2));
-        assert_int_equal(leader.GetVolatileState()->CommitIndex, jointIndex);
-        assert_int_equal(learnerState->CommitIndex, 1); // The commit watermark needs another RPC.
+        ASSERT_TRUE(learner.IsVoter(2));
+        ASSERT_EQ(leader.GetVolatileState()->CommitIndex, jointIndex);
+        ASSERT_EQ(learnerState->CommitIndex, 1); // The commit watermark needs another RPC.
         leaderTimeout(std::chrono::seconds(30));
-        assert_int_equal(learnerState->CommitIndex, jointIndex);
+        ASSERT_EQ(learnerState->CommitIndex, jointIndex);
 
         const auto stableIndex = leader.FinalizeConfiguration();
-        assert_int_equal(stableIndex, 3);
+        ASSERT_EQ(stableIndex, 3);
         leaderTimeout(std::chrono::seconds(40));
-        assert_int_equal(leader.GetVolatileState()->CommitIndex, stableIndex);
-        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(leader.GetVolatileState()->CommitIndex, stableIndex);
+        ASSERT_TRUE(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
         leaderTimeout(std::chrono::seconds(50));
-        assert_int_equal(learnerState->CommitIndex, stableIndex);
-        assert_true(leader.GetLearnerIds().empty());
-        assert_true(learner.IsVoter(2));
-        assert_true(learner.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(learnerState->CommitIndex, stableIndex);
+        ASSERT_TRUE(leader.GetLearnerIds().empty());
+        ASSERT_TRUE(learner.IsVoter(2));
+        ASSERT_TRUE(learner.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
 
         // Removing a different voter still requires both old and new
         // majorities until the stable successor commits.
         const auto removalJoint = leader.ProposeJointConfiguration({1});
-        assert_int_equal(removalJoint, 4);
+        ASSERT_EQ(removalJoint, 4);
         auto membership = leader.GetConfigurationState();
-        assert_false(membership.Committed.IsJoint());
-        assert_true(membership.Committed.OldVoters() == (std::vector<uint32_t>{1, 2}));
-        assert_true(membership.Latest.IsJoint());
-        assert_true(membership.Latest.NewVoters() == (std::vector<uint32_t>{1}));
-        assert_true(membership.HasUncommittedConfiguration());
-        assert_true(leader.IsVoter(2));
+        ASSERT_FALSE(membership.Committed.IsJoint());
+        ASSERT_TRUE(membership.Committed.OldVoters() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(membership.Latest.IsJoint());
+        ASSERT_TRUE(membership.Latest.NewVoters() == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(membership.HasUncommittedConfiguration());
+        ASSERT_TRUE(leader.IsVoter(2));
         leaderTimeout(std::chrono::seconds(60));
-        assert_int_equal(leader.GetVolatileState()->CommitIndex, removalJoint);
+        ASSERT_EQ(leader.GetVolatileState()->CommitIndex, removalJoint);
         membership = leader.GetConfigurationState();
-        assert_true(membership.Committed.IsJoint());
-        assert_false(membership.HasUncommittedConfiguration());
+        ASSERT_TRUE(membership.Committed.IsJoint());
+        ASSERT_FALSE(membership.HasUncommittedConfiguration());
         leaderTimeout(std::chrono::seconds(70));
-        assert_int_equal(learnerState->CommitIndex, removalJoint);
+        ASSERT_EQ(learnerState->CommitIndex, removalJoint);
         const auto removalStable = leader.FinalizeConfiguration();
-        assert_int_equal(removalStable, 5);
+        ASSERT_EQ(removalStable, 5);
         membership = leader.GetConfigurationState();
-        assert_true(membership.Committed.IsJoint());
-        assert_false(membership.Latest.IsJoint());
-        assert_true(membership.Latest.OldVoters() == (std::vector<uint32_t>{1}));
-        assert_true(membership.HasUncommittedConfiguration());
+        ASSERT_TRUE(membership.Committed.IsJoint());
+        ASSERT_FALSE(membership.Latest.IsJoint());
+        ASSERT_TRUE(membership.Latest.OldVoters() == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(membership.HasUncommittedConfiguration());
         // The appended stable successor already governs the quorum.
-        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(leader.GetVoterIds() == (std::vector<uint32_t>{1}));
         leaderTimeout(std::chrono::seconds(80));
-        assert_int_equal(leader.GetVolatileState()->CommitIndex, removalStable);
+        ASSERT_EQ(leader.GetVolatileState()->CommitIndex, removalStable);
         membership = leader.GetConfigurationState();
-        assert_false(membership.Committed.IsJoint());
-        assert_false(membership.HasUncommittedConfiguration());
-        assert_true(membership.Committed.OldVoters() == (std::vector<uint32_t>{1}));
-        assert_false(leader.IsVoter(2));
+        ASSERT_FALSE(membership.Committed.IsJoint());
+        ASSERT_FALSE(membership.HasUncommittedConfiguration());
+        ASSERT_TRUE(membership.Committed.OldVoters() == (std::vector<uint32_t>{1}));
+        ASSERT_FALSE(leader.IsVoter(2));
         leaderTimeout(std::chrono::seconds(90));
-        assert_int_equal(learnerState->CommitIndex, removalStable);
-        assert_false(leader.IsVoter(2));
-        assert_false(learner.IsVoter(2));
-        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1}));
-        assert_true(learner.GetVoterIds() == (std::vector<uint32_t>{1}));
+        ASSERT_EQ(learnerState->CommitIndex, removalStable);
+        ASSERT_FALSE(leader.IsVoter(2));
+        ASSERT_FALSE(learner.IsVoter(2));
+        ASSERT_TRUE(leader.GetVoterIds() == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(learner.GetVoterIds() == (std::vector<uint32_t>{1}));
 
         // Promote the caught-up learner while jointly retaining the old leader,
         // then transfer leadership so the stable successor can remove it.
         const auto leaderRemovalJoint = leader.ProposeJointConfiguration({2});
-        assert_int_equal(leaderRemovalJoint, 6);
+        ASSERT_EQ(leaderRemovalJoint, 6);
         leaderTimeout(std::chrono::seconds(100));
-        assert_int_equal(leader.GetVolatileState()->CommitIndex, leaderRemovalJoint);
+        ASSERT_EQ(leader.GetVolatileState()->CommitIndex, leaderRemovalJoint);
         rpcNow = now + std::chrono::seconds(100);
         // The commit watermark has not reached node 2 yet; a transfer now would
         // wait for it (test_transfer_drains_writes_until_target_catches_up).
         leaderTimeout(std::chrono::seconds(104));
-        assert_int_equal(learnerState->CommitIndex, leaderRemovalJoint);
+        ASSERT_EQ(learnerState->CommitIndex, leaderRemovalJoint);
         Reject([&] { learner.UnregisterPeerTarget(1); }); // Old-set voters remain active throughout joint consensus.
         const auto beforeOldLeaderFinalization = static_cast<TStateFields>(*learnerState);
         const auto jointTerm = leaderState->LogTerm(leaderRemovalJoint);
@@ -3564,7 +3560,7 @@ void test_joint_membership_addition_and_finalization_replicate_deterministically
         invalidFinalization.InitPayload(1);
         invalidFinalization.Payload[0] = oldLeaderStable;
         learner.Process(rpcNow, invalidFinalization);
-        assert_true(static_cast<TStateFields>(*learnerState) == beforeOldLeaderFinalization);
+        ASSERT_TRUE(static_cast<TStateFields>(*learnerState) == beforeOldLeaderFinalization);
 
         const auto beforeInvalidTransfer = static_cast<TStateFields>(*learnerState);
         auto invalidTransfer = NewHoldedMessage(
@@ -3576,40 +3572,40 @@ void test_joint_membership_addition_and_finalization_replicate_deterministically
                 .ConfigurationIndex = leaderRemovalJoint, .ConfigurationTerm = leaderState->LogTerm(leaderRemovalJoint),
             });
         learner.Process(rpcNow, invalidTransfer);
-        assert_true(static_cast<TStateFields>(*learnerState) == beforeInvalidTransfer);
-        assert_true(learner.CurrentStateName() == EState::FOLLOWER);
+        ASSERT_TRUE(static_cast<TStateFields>(*learnerState) == beforeInvalidTransfer);
+        ASSERT_TRUE(learner.CurrentStateName() == EState::FOLLOWER);
         rpcNow = now + std::chrono::seconds(105);
         leader.TransferLeadership(2, rpcNow);
-        assert_true(leader.CurrentStateName() == EState::FOLLOWER);
-        assert_true(learner.CurrentStateName() == EState::CANDIDATE);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
+        ASSERT_TRUE(learner.CurrentStateName() == EState::CANDIDATE);
 
         learnerTimeout(now + std::chrono::seconds(105) + std::chrono::milliseconds(1));
-        assert_true(learner.CurrentStateName() == EState::LEADER);
-        assert_true(leader.CurrentStateName() == EState::FOLLOWER);
+        ASSERT_TRUE(learner.CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
         learnerTimeout(now + std::chrono::seconds(106)); // Commit the new leader's current-term entry.
-        assert_int_equal(learner.GetVolatileState()->CommitIndex, learnerState->LastLogIndex);
+        ASSERT_EQ(learner.GetVolatileState()->CommitIndex, learnerState->LastLogIndex);
         const auto leaderRemovalStable = learner.FinalizeConfiguration();
-        assert_int_equal(leaderRemovalStable, 8);
+        ASSERT_EQ(leaderRemovalStable, 8);
         learnerTimeout(now + std::chrono::seconds(107));
         learnerTimeout(now + std::chrono::seconds(110));
-        assert_false(learner.IsVoter(1)); assert_true(learner.IsVoter(2));
-        assert_false(leader.IsVoter(1)); assert_true(leader.IsVoter(2));
-        assert_true(learner.GetVoterIds() == (std::vector<uint32_t>{2}));
-        assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{2}));
-        assert_true(learner.UnregisterPeerTarget(1) == toLeader);
-        assert_int_equal(learner.GetNpeers(), 0);
-        assert_true(learner.GetVoterIds() == (std::vector<uint32_t>{2}));
+        ASSERT_FALSE(learner.IsVoter(1)); ASSERT_TRUE(learner.IsVoter(2));
+        ASSERT_FALSE(leader.IsVoter(1)); ASSERT_TRUE(leader.IsVoter(2));
+        ASSERT_TRUE(learner.GetVoterIds() == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(leader.GetVoterIds() == (std::vector<uint32_t>{2}));
+        ASSERT_TRUE(learner.UnregisterPeerTarget(1) == toLeader);
+        ASSERT_EQ(learner.GetNpeers(), 0);
+        ASSERT_TRUE(learner.GetVoterIds() == (std::vector<uint32_t>{2}));
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_live_joint_transition_waits_for_both_nontrivial_majorities(void**) {
+TEST(Configuration, live_joint_transition_waits_for_both_nontrivial_majorities) {
 #ifdef __linux__
     auto run = [](bool newMajorityFirst, bool disjoint) {
         auto dir = std::filesystem::temp_directory_path() / ("miniraft-live-joint-quorum-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
             (disjoint ? "-disjoint" : "-overlap") + (newMajorityFirst ? "-new" : "-old"));
-        assert_true(std::filesystem::create_directory(dir));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
         {
             auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
             std::unordered_map<uint32_t, std::shared_ptr<TEndpoint>> endpoints;
@@ -3638,14 +3634,14 @@ void test_live_joint_transition_waits_for_both_nontrivial_majorities(void**) {
                 NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = electionTerm},
                     TRequestVoteResponse{.VoteGranted = 1}));
             leader.ProcessTimeout(start + std::chrono::milliseconds(4));
-            assert_true(leader.CurrentStateName() == EState::LEADER);
+            ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
 
             auto ackLatestAppend = [&](uint32_t source, std::chrono::milliseconds offset) {
                 auto& messages = endpoints.at(source)->Messages;
                 const auto request = std::find_if(messages.rbegin(), messages.rend(), [](const auto& message) {
                     return message->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
                 });
-                assert_true(request != messages.rend());
+                EXPECT_TRUE(request != messages.rend());
                 auto append = request->Cast<TAppendEntriesRequest>();
                 const auto matchIndex = append->PrevLogIndex + append->Nentries;
                 leader.Process(start + offset,
@@ -3663,51 +3659,51 @@ void test_live_joint_transition_waits_for_both_nontrivial_majorities(void**) {
                 const auto request = std::find_if(messages.rbegin(), messages.rend(), [](const auto& message) {
                     return message->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
                 });
-                assert_true(request != messages.rend());
+                EXPECT_TRUE(request != messages.rend());
                 auto append = request->Cast<TAppendEntriesRequest>();
                 return append->PrevLogIndex + append->Nentries;
             };
 
-            assert_int_equal(ackLatestAppend(2, std::chrono::milliseconds(3)), 1);
-            assert_int_equal(leader.GetVolatileState()->CommitIndex, 1);
+            ASSERT_EQ(ackLatestAppend(2, std::chrono::milliseconds(3)), 1);
+            ASSERT_EQ(leader.GetVolatileState()->CommitIndex, 1);
             leader.ApproveRead(); // Send the learners a fresh committed watermark.
             for (auto id : addedVoters) {
-                assert_int_equal(ackLatestAppend(id, std::chrono::milliseconds(4)), 1);
-                assert_true(leader.IsLearnerCommitAcknowledged(id));
+                ASSERT_EQ(ackLatestAppend(id, std::chrono::milliseconds(4)), 1);
+                ASSERT_TRUE(leader.IsLearnerCommitAcknowledged(id));
             }
-            assert_int_equal(ackLatestAppend(3, std::chrono::milliseconds(5)), 1);
+            ASSERT_EQ(ackLatestAppend(3, std::chrono::milliseconds(5)), 1);
 
             const auto newVoters = disjoint
                 ? std::vector<uint32_t>{4, 5, 6} : std::vector<uint32_t>{3, 4, 5};
             const auto jointIndex = leader.ProposeJointConfiguration(newVoters);
-            assert_int_equal(jointIndex, 2);
+            ASSERT_EQ(jointIndex, 2);
             // Send the joint entry to voter 3 but withhold its ACK. It is
             // shared only in the overlapping case.
             leader.ProcessTimeout(start + std::chrono::seconds(3));
             leader.ProcessTimeout(start + std::chrono::seconds(3) + std::chrono::milliseconds(2));
-            assert_int_equal(latestAppendMatchIndex(3), jointIndex);
+            ASSERT_EQ(latestAppendMatchIndex(3), jointIndex);
             for (auto id : std::vector<uint32_t>{2, 4, 5})
-                assert_int_equal(latestAppendMatchIndex(id), jointIndex);
-            if (disjoint) assert_int_equal(latestAppendMatchIndex(6), jointIndex);
+                ASSERT_EQ(latestAppendMatchIndex(id), jointIndex);
+            if (disjoint) ASSERT_EQ(latestAppendMatchIndex(6), jointIndex);
 
             if (newMajorityFirst) {
                 // The new-set majority cannot commit without an old majority.
                 ackLatestAppend(4, std::chrono::seconds(3) + std::chrono::milliseconds(4));
                 ackLatestAppend(5, std::chrono::seconds(3) + std::chrono::milliseconds(4));
-                assert_int_equal(leader.GetVolatileState()->CommitIndex, 1);
+                ASSERT_EQ(leader.GetVolatileState()->CommitIndex, 1);
                 ackLatestAppend(2, std::chrono::seconds(3) + std::chrono::milliseconds(5));
             } else {
                 // The old-set majority {1, 2} cannot commit without a new majority.
                 ackLatestAppend(2, std::chrono::seconds(3) + std::chrono::milliseconds(4));
-                assert_int_equal(leader.GetVolatileState()->CommitIndex, 1);
+                ASSERT_EQ(leader.GetVolatileState()->CommitIndex, 1);
                 ackLatestAppend(4, std::chrono::seconds(3) + std::chrono::milliseconds(4));
-                assert_int_equal(leader.GetVolatileState()->CommitIndex, 1);
+                ASSERT_EQ(leader.GetVolatileState()->CommitIndex, 1);
                 ackLatestAppend(5, std::chrono::seconds(3) + std::chrono::milliseconds(5));
             }
-            assert_int_equal(leader.GetVolatileState()->CommitIndex, jointIndex);
-            assert_true(leader.IsVoter(1));
-            assert_true(leader.IsVoter(5));
-            assert_true(leader.GetVoterIds() == (disjoint
+            ASSERT_EQ(leader.GetVolatileState()->CommitIndex, jointIndex);
+            ASSERT_TRUE(leader.IsVoter(1));
+            ASSERT_TRUE(leader.IsVoter(5));
+            ASSERT_TRUE(leader.GetVoterIds() == (disjoint
                 ? std::vector<uint32_t>{1, 2, 3, 4, 5, 6}
                 : std::vector<uint32_t>{1, 2, 3, 4, 5}));
         }
@@ -3727,7 +3723,7 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-live-membership-faults-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
         std::to_string(scenario));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const std::vector<uint32_t> oldVoters{1, 2, 3};
     const std::vector<uint32_t> initialLearners{4, 5, 6};
     std::vector<uint32_t> addedVoters;
@@ -3811,7 +3807,7 @@ void run_live_membership_failure_scenario(uint32_t scenario,
                     rafts[to]->Process(now, std::move(duplicate));
                     processors[to]->ProcessCommitted();
                     holdDuplicateSnapshotReplies = false;
-                    assert_int_equal(heldDuplicateSnapshotReplies.size(), size_t(2));
+                    ASSERT_EQ(heldDuplicateSnapshotReplies.size(), size_t(2));
                     duplicatedSnapshotChunk = true;
                     while (!heldDuplicateSnapshotReplies.empty()) {
                         auto reply = std::move(heldDuplicateSnapshotReplies.back());
@@ -3848,31 +3844,31 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     rafts[1]->ProcessTimeout(now);
     tick(1);
     tick(1);
-    assert_true(rafts[1]->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(rafts[1]->CurrentStateName() == EState::LEADER);
     for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < 1; ++i) tick(1);
-    assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, 1);
+    ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, 1);
     for (unsigned i = 0; i < 8; ++i) {
         bool ready = true;
         for (auto id : addedVoters) ready = ready && rafts[1]->IsLearnerCommitAcknowledged(id);
         if (ready) break;
         tick(1);
     }
-    for (auto id : addedVoters) assert_true(rafts[1]->IsLearnerCommitAcknowledged(id));
+    for (auto id : addedVoters) ASSERT_TRUE(rafts[1]->IsLearnerCommitAcknowledged(id));
 
     isolateNewMajority = true;
     const auto jointIndex = rafts[1]->ProposeJointConfiguration(newVoters);
     for (unsigned i = 0; i < 4 && rafts[1]->GetVolatileState()->CommitIndex < jointIndex; ++i) tick(1);
-    assert_true(rafts[1]->GetVolatileState()->CommitIndex < jointIndex);
-    assert_int_equal(states[2]->CommitIndex, jointIndex - 1);
-    assert_int_equal(states[4]->CommitIndex, jointIndex - 1);
+    ASSERT_TRUE(rafts[1]->GetVolatileState()->CommitIndex < jointIndex);
+    ASSERT_EQ(states[2]->CommitIndex, jointIndex - 1);
+    ASSERT_EQ(states[4]->CommitIndex, jointIndex - 1);
     for (uint32_t id = 2; id <= 6; ++id)
-        assert_true((rafts[1]->GetVolatileState()->MatchIndex.at(id) >= jointIndex) ==
+        ASSERT_TRUE((rafts[1]->GetVolatileState()->MatchIndex.at(id) >= jointIndex) ==
             !std::binary_search(blockedJointReplicas.begin(), blockedJointReplicas.end(), id));
-    assert_true((states[4]->LastLogIndex >= jointIndex) ==
+    ASSERT_TRUE((states[4]->LastLogIndex >= jointIndex) ==
         !std::binary_search(blockedJointReplicas.begin(), blockedJointReplicas.end(), 4));
     isolateNewMajority = false;
     for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < jointIndex; ++i) tick(1);
-    assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, jointIndex);
+    ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, jointIndex);
     for (unsigned i = 0; i < 8; ++i) {
         bool propagated = true;
         for (uint32_t id = 2; id <= 6; ++id) propagated = propagated && states[id]->CommitIndex >= jointIndex;
@@ -3884,66 +3880,66 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     std::sort(jointVoters.begin(), jointVoters.end());
     jointVoters.erase(std::unique(jointVoters.begin(), jointVoters.end()), jointVoters.end());
     for (uint32_t id = 1; id <= 6; ++id) {
-        assert_true(rafts[id]->IsVoter(id) ==
+        ASSERT_TRUE(rafts[id]->IsVoter(id) ==
             std::binary_search(jointVoters.begin(), jointVoters.end(), id));
-        assert_true(rafts[id]->GetVoterIds() == jointVoters);
+        ASSERT_TRUE(rafts[id]->GetVoterIds() == jointVoters);
     }
 
     // Compact while the committed configuration is joint, then interrupt
     // installation on voter 6 and restart it with endpoints for both voter sets.
     for (unsigned i = 0; i < 8 && !rafts[1]->CheckCompactionMembershipReadiness().Ready(); ++i)
         tick(1);
-    assert_true(rafts[1]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(rafts[1]->CheckCompactionMembershipReadiness().Ready());
     isolateSnapshotReceiver = true;
     const auto jointSnapshotTail = rafts[1]->Append(Ordinary(states[1]->CurrentTerm));
     for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < jointSnapshotTail; ++i)
         tick(1);
-    assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, jointSnapshotTail);
-    assert_int_equal(states[6]->CommitIndex, jointIndex);
+    ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, jointSnapshotTail);
+    ASSERT_EQ(states[6]->CommitIndex, jointIndex);
     const auto jointSnapshot = rafts[1]->Compact();
     const auto jointSnapshotIndex = jointSnapshot.Index;
-    assert_true(jointSnapshot.IsJoint());
-    assert_false(jointSnapshot.StableConfiguration);
-    assert_true(jointSnapshot.Voters == oldVoters);
-    assert_true(jointSnapshot.JointVoters == newVoters);
-    assert_int_equal(jointSnapshot.ConfigurationIndex, jointIndex);
-    assert_true(jointSnapshotIndex > jointIndex);
+    ASSERT_TRUE(jointSnapshot.IsJoint());
+    ASSERT_FALSE(jointSnapshot.StableConfiguration);
+    ASSERT_TRUE(jointSnapshot.Voters == oldVoters);
+    ASSERT_TRUE(jointSnapshot.JointVoters == newVoters);
+    ASSERT_EQ(jointSnapshot.ConfigurationIndex, jointIndex);
+    ASSERT_TRUE(jointSnapshotIndex > jointIndex);
 
     // Give the replacement leader its own copy of the same joint snapshot.
     for (unsigned i = 0; i < 8 && states[4]->CommitIndex < jointSnapshotTail; ++i) tick(1);
-    assert_int_equal(states[4]->CommitIndex, jointSnapshotTail);
+    ASSERT_EQ(states[4]->CommitIndex, jointSnapshotTail);
     for (unsigned i = 0; i < 8 && !rafts[4]->CheckCompactionMembershipReadiness().Ready(); ++i)
         tick(1);
-    assert_true(rafts[4]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(rafts[4]->CheckCompactionMembershipReadiness().Ready());
     const auto followerJointSnapshot = rafts[4]->Compact();
-    assert_int_equal(followerJointSnapshot.Index, jointSnapshotIndex);
-    assert_true(followerJointSnapshot.IsJoint());
-    assert_true(followerJointSnapshot.Voters == oldVoters);
-    assert_true(followerJointSnapshot.JointVoters == newVoters);
+    ASSERT_EQ(followerJointSnapshot.Index, jointSnapshotIndex);
+    ASSERT_TRUE(followerJointSnapshot.IsJoint());
+    ASSERT_TRUE(followerJointSnapshot.Voters == oldVoters);
+    ASSERT_TRUE(followerJointSnapshot.JointVoters == newVoters);
 
     snapshotSenderId = 1;
     holdSnapshotChunks = true;
     isolateSnapshotReceiver = false;
     for (unsigned i = 0; i < 8 && heldSnapshotChunks.empty(); ++i) tick(1);
-    assert_false(heldSnapshotChunks.empty());
+    ASSERT_FALSE(heldSnapshotChunks.empty());
     auto partialJointChunk = std::move(heldSnapshotChunks.front());
     heldSnapshotChunks.erase(heldSnapshotChunks.begin());
-    assert_int_equal(partialJointChunk.Cast<TInstallSnapshotRequest>()->Offset, 0);
-    assert_false(partialJointChunk.Cast<TInstallSnapshotRequest>()->Done & TInstallSnapshotRequest::DoneFlag);
+    ASSERT_EQ(partialJointChunk.Cast<TInstallSnapshotRequest>()->Offset, 0);
+    ASSERT_FALSE(partialJointChunk.Cast<TInstallSnapshotRequest>()->Done & TInstallSnapshotRequest::DoneFlag);
     rafts[6]->Process(now, std::move(partialJointChunk));
     processors[6]->ProcessCommitted();
-    assert_int_equal(states[6]->SnapshotIndex, 0);
-    assert_int_equal(applications[6]->LastAppliedIndex, jointIndex);
+    ASSERT_EQ(states[6]->SnapshotIndex, 0);
+    ASSERT_EQ(applications[6]->LastAppliedIndex, jointIndex);
 
     // Preserve a later chunk from the old leader. The restarted follower must
     // reject it after leadership changes, then accept a clean transfer from 4.
     for (unsigned i = 0; i < 8 && heldSnapshotChunks.empty(); ++i) tick(1);
-    assert_false(heldSnapshotChunks.empty());
+    ASSERT_FALSE(heldSnapshotChunks.empty());
     auto staleJointChunk = std::move(heldSnapshotChunks.front());
     heldSnapshotChunks.erase(heldSnapshotChunks.begin());
-    assert_int_equal(staleJointChunk.Cast<TInstallSnapshotRequest>()->Offset,
+    ASSERT_EQ(staleJointChunk.Cast<TInstallSnapshotRequest>()->Offset,
         TInstallSnapshotRequest::MaxChunkBytes);
-    assert_false(staleJointChunk.Cast<TInstallSnapshotRequest>()->Done & TInstallSnapshotRequest::DoneFlag);
+    ASSERT_FALSE(staleJointChunk.Cast<TInstallSnapshotRequest>()->Done & TInstallSnapshotRequest::DoneFlag);
 
     processors[6].reset();
     applications[6].reset();
@@ -3959,8 +3955,8 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     applications[6]->SnapshotPaddingBytes = 2 * TInstallSnapshotRequest::MaxChunkBytes + 17;
     processors[6] = std::make_shared<TRequestProcessor>(rafts[6], applications[6], jointPeers);
     processors[6]->ProcessCommitted();
-    assert_int_equal(states[6]->SnapshotIndex, 0);
-    assert_int_equal(applications[6]->LastAppliedIndex, jointIndex);
+    ASSERT_EQ(states[6]->SnapshotIndex, 0);
+    ASSERT_EQ(applications[6]->LastAppliedIndex, jointIndex);
 
     for (unsigned i = 0; i < 8 &&
         (rafts[1]->GetVolatileState()->MatchIndex.at(4) < states[1]->LastLogIndex ||
@@ -3968,23 +3964,23 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         tick(1);
     if (!std::binary_search(newVoters.begin(), newVoters.end(), leaderId)) {
         rafts[leaderId]->TransferLeadership(4, now);
-        assert_true(rafts[leaderId]->CurrentStateName() == EState::FOLLOWER);
+        ASSERT_TRUE(rafts[leaderId]->CurrentStateName() == EState::FOLLOWER);
         leaderId = 4;
         for (unsigned i = 0; i < 4 && rafts[leaderId]->CurrentStateName() != EState::LEADER; ++i)
             tick(leaderId);
-        assert_true(rafts[leaderId]->CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(rafts[leaderId]->CurrentStateName() == EState::LEADER);
     }
     snapshotSenderId = leaderId;
     for (unsigned i = 0; i < 8 && rafts[leaderId]->GetVolatileState()->CommitIndex < states[leaderId]->LastLogIndex; ++i)
         tick(leaderId); // Commit the current-term entry under both majorities.
-    assert_true(rafts[leaderId]->GetVolatileState()->CommitIndex > jointIndex);
+    ASSERT_TRUE(rafts[leaderId]->GetVolatileState()->CommitIndex > jointIndex);
 
     snapshotSenderId = 1;
     expectSnapshotRestartRetry = true;
     holdSnapshotChunks = false;
     endpoints[1][6]->Route(std::move(staleJointChunk));
-    assert_true(sawOutOfOrderSnapshotRejection);
-    assert_int_equal(states[6]->SnapshotIndex, 0);
+    ASSERT_TRUE(sawOutOfOrderSnapshotRejection);
+    ASSERT_EQ(states[6]->SnapshotIndex, 0);
 
     snapshotSenderId = leaderId;
     expectSnapshotRestartRetry = false;
@@ -3992,23 +3988,23 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     heldSnapshotChunks.clear(); // Discard undelivered chunks from the new leader's first attempt.
     duplicateSnapshotChunkTo6 = scenario == 1;
     for (unsigned i = 0; i < 48 && states[6]->SnapshotIndex < jointSnapshotIndex; ++i) tick(leaderId);
-    assert_int_equal(states[6]->SnapshotIndex, jointSnapshotIndex);
-    assert_true(rafts[6]->GetVoterIds() == jointVoters);
-    assert_true(rafts[6]->IsVoter(6));
-    assert_true(states[6]->GetBoundVoters() == oldVoters);
-    assert_true(states[6]->GetSnapshot()->IsJoint());
-    assert_true(states[6]->GetSnapshot()->JointVoters == newVoters);
-    assert_int_equal(states[6]->GetSnapshot()->ConfigurationIndex, jointIndex);
-    assert_int_equal(applications[6]->LastAppliedIndex, jointSnapshotIndex);
+    ASSERT_EQ(states[6]->SnapshotIndex, jointSnapshotIndex);
+    ASSERT_TRUE(rafts[6]->GetVoterIds() == jointVoters);
+    ASSERT_TRUE(rafts[6]->IsVoter(6));
+    ASSERT_TRUE(states[6]->GetBoundVoters() == oldVoters);
+    ASSERT_TRUE(states[6]->GetSnapshot()->IsJoint());
+    ASSERT_TRUE(states[6]->GetSnapshot()->JointVoters == newVoters);
+    ASSERT_EQ(states[6]->GetSnapshot()->ConfigurationIndex, jointIndex);
+    ASSERT_EQ(applications[6]->LastAppliedIndex, jointSnapshotIndex);
     if (scenario == 1) {
-        assert_true(duplicatedSnapshotChunk);
-        assert_true(heldDuplicateSnapshotReplies.empty());
+        ASSERT_TRUE(duplicatedSnapshotChunk);
+        ASSERT_TRUE(heldDuplicateSnapshotReplies.empty());
     }
 
     reorderStableAppendTo6 = scenario == 1;
     const auto stableIndex = rafts[leaderId]->FinalizeConfiguration();
     for (unsigned i = 0; i < 8 && rafts[leaderId]->GetVolatileState()->CommitIndex < stableIndex; ++i) tick(leaderId);
-    assert_int_equal(rafts[leaderId]->GetVolatileState()->CommitIndex, stableIndex);
+    ASSERT_EQ(rafts[leaderId]->GetVolatileState()->CommitIndex, stableIndex);
     for (unsigned i = 0; i < 8; ++i) {
         bool propagated = true;
         for (uint32_t id = 1; id <= 6; ++id) propagated = propagated && states[id]->CommitIndex >= stableIndex;
@@ -4016,18 +4012,18 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         tick(leaderId);
     }
     for (uint32_t id = 1; id <= 6; ++id) {
-        assert_true(rafts[id]->GetVoterIds() == newVoters);
-        assert_true(rafts[id]->IsVoter(id) ==
+        ASSERT_TRUE(rafts[id]->GetVoterIds() == newVoters);
+        ASSERT_TRUE(rafts[id]->IsVoter(id) ==
             std::binary_search(newVoters.begin(), newVoters.end(), id));
-        assert_true(states[id]->GetBoundVoters() == oldVoters);
+        ASSERT_TRUE(states[id]->GetBoundVoters() == oldVoters);
     }
     if (scenario == 1) {
-        assert_true(bool(delayedStableAppend));
+        ASSERT_TRUE(bool(delayedStableAppend));
         const auto delayed = delayedStableAppend.Cast<TAppendEntriesRequest>();
         const auto delayedCommit = delayed->LeaderCommit &
             ~TAppendEntriesRequest::JointElectionFenceLeader;
-        assert_true(delayedCommit < stableIndex);
-        assert_true(states[6]->CommitIndex >= stableIndex);
+        ASSERT_TRUE(delayedCommit < stableIndex);
+        ASSERT_TRUE(states[6]->CommitIndex >= stableIndex);
 
         // Deliver an older stable-entry replication after a newer one reached
         // this follower, then replay the same RPC. Neither stale commit metadata
@@ -4037,9 +4033,9 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         auto duplicate = delayedStableAppend;
         endpoints[4][6]->Route(std::move(delayedStableAppend));
         endpoints[4][6]->Route(std::move(duplicate));
-        assert_int_equal(states[6]->CommitIndex, committedBeforeReplay);
-        assert_int_equal(states[6]->LastLogIndex, lastLogBeforeReplay);
-        assert_true(rafts[6]->GetVoterIds() == newVoters);
+        ASSERT_EQ(states[6]->CommitIndex, committedBeforeReplay);
+        ASSERT_EQ(states[6]->LastLogIndex, lastLogBeforeReplay);
+        ASSERT_TRUE(rafts[6]->GetVoterIds() == newVoters);
     }
 
     for (unsigned i = 0; i < 8; ++i) {
@@ -4050,7 +4046,7 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         tick(leaderId);
     }
     for (auto voter : newVoters)
-        assert_true(rafts[voter]->GetVolatileState()->CompactionSafeConfigurationIndex >= stableIndex);
+        ASSERT_TRUE(rafts[voter]->GetVolatileState()->CompactionSafeConfigurationIndex >= stableIndex);
 
     // Keep a newly promoted voter behind the log, then compact on the new
     // leader. Its application image spans multiple chunks so restart loses a
@@ -4059,56 +4055,56 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     const auto tailBeforeSnapshot = rafts[leaderId]->Append(Ordinary(states[leaderId]->CurrentTerm));
     for (unsigned i = 0; i < 8 && rafts[leaderId]->GetVolatileState()->CommitIndex < tailBeforeSnapshot; ++i)
         tick(leaderId);
-    assert_int_equal(rafts[leaderId]->GetVolatileState()->CommitIndex, tailBeforeSnapshot);
+    ASSERT_EQ(rafts[leaderId]->GetVolatileState()->CommitIndex, tailBeforeSnapshot);
     for (unsigned i = 0; i < 8 && states[5]->CommitIndex < tailBeforeSnapshot; ++i) tick(leaderId);
-    assert_int_equal(states[5]->CommitIndex, tailBeforeSnapshot);
-    assert_int_equal(states[6]->CommitIndex, stableIndex);
+    ASSERT_EQ(states[5]->CommitIndex, tailBeforeSnapshot);
+    ASSERT_EQ(states[6]->CommitIndex, stableIndex);
     const auto snapshot = rafts[leaderId]->Compact();
     const auto snapshotIndex = snapshot.Index;
-    assert_true(snapshot.StableConfiguration);
-    assert_true(snapshot.Voters == newVoters);
-    assert_int_equal(snapshot.ConfigurationIndex, stableIndex);
-    assert_true(snapshotIndex > stableIndex);
-    assert_true(states[4]->GetBoundVoters() == oldVoters);
+    ASSERT_TRUE(snapshot.StableConfiguration);
+    ASSERT_TRUE(snapshot.Voters == newVoters);
+    ASSERT_EQ(snapshot.ConfigurationIndex, stableIndex);
+    ASSERT_TRUE(snapshotIndex > stableIndex);
+    ASSERT_TRUE(states[4]->GetBoundVoters() == oldVoters);
     const auto followerSnapshot = rafts[5]->Compact();
-    assert_int_equal(followerSnapshot.Index, snapshotIndex);
-    assert_true(followerSnapshot.StableConfiguration);
+    ASSERT_EQ(followerSnapshot.Index, snapshotIndex);
+    ASSERT_TRUE(followerSnapshot.StableConfiguration);
 
     const auto replacementSnapshotLeaderId = newVoters.front() == 4
         ? newVoters[1] : newVoters.front();
     for (unsigned i = 0; i < 8 &&
         states[replacementSnapshotLeaderId]->CommitIndex < tailBeforeSnapshot; ++i) tick(leaderId);
-    assert_int_equal(states[replacementSnapshotLeaderId]->CommitIndex, tailBeforeSnapshot);
+    ASSERT_EQ(states[replacementSnapshotLeaderId]->CommitIndex, tailBeforeSnapshot);
     for (unsigned i = 0; i < 8 &&
         !rafts[replacementSnapshotLeaderId]->CheckCompactionMembershipReadiness().Ready(); ++i)
         tick(leaderId);
-    assert_true(rafts[replacementSnapshotLeaderId]->CheckCompactionMembershipReadiness().Ready());
+    ASSERT_TRUE(rafts[replacementSnapshotLeaderId]->CheckCompactionMembershipReadiness().Ready());
     const auto replacementSnapshot = rafts[replacementSnapshotLeaderId]->Compact();
-    assert_int_equal(replacementSnapshot.Index, snapshotIndex);
-    assert_true(replacementSnapshot.StableConfiguration);
-    assert_true(replacementSnapshot.Voters == newVoters);
+    ASSERT_EQ(replacementSnapshot.Index, snapshotIndex);
+    ASSERT_TRUE(replacementSnapshot.StableConfiguration);
+    ASSERT_TRUE(replacementSnapshot.Voters == newVoters);
 
     holdSnapshotChunks = true;
     isolateSnapshotReceiver = false;
     for (unsigned i = 0; i < 8 && heldSnapshotChunks.empty(); ++i) tick(leaderId);
-    assert_false(heldSnapshotChunks.empty());
+    ASSERT_FALSE(heldSnapshotChunks.empty());
     auto partialChunk = std::move(heldSnapshotChunks.front());
     heldSnapshotChunks.erase(heldSnapshotChunks.begin());
-    assert_false(partialChunk.Cast<TInstallSnapshotRequest>()->Done & TInstallSnapshotRequest::DoneFlag);
+    ASSERT_FALSE(partialChunk.Cast<TInstallSnapshotRequest>()->Done & TInstallSnapshotRequest::DoneFlag);
     rafts[6]->Process(now, std::move(partialChunk));
     processors[6]->ProcessCommitted();
-    assert_int_equal(states[6]->SnapshotIndex, jointSnapshotIndex);
-    assert_int_equal(applications[6]->LastAppliedIndex, stableIndex);
+    ASSERT_EQ(states[6]->SnapshotIndex, jointSnapshotIndex);
+    ASSERT_EQ(applications[6]->LastAppliedIndex, stableIndex);
 
     // Hold a later chunk so it can be replayed after the follower restarts;
     // if leadership changes during the restart, it must also be rejected stale.
     for (unsigned i = 0; i < 8 && heldSnapshotChunks.empty(); ++i) tick(leaderId);
-    assert_false(heldSnapshotChunks.empty());
+    ASSERT_FALSE(heldSnapshotChunks.empty());
     auto staleStableChunk = std::move(heldSnapshotChunks.front());
     heldSnapshotChunks.erase(heldSnapshotChunks.begin());
-    assert_int_equal(staleStableChunk.Cast<TInstallSnapshotRequest>()->Offset,
+    ASSERT_EQ(staleStableChunk.Cast<TInstallSnapshotRequest>()->Offset,
         TInstallSnapshotRequest::MaxChunkBytes);
-    assert_false(staleStableChunk.Cast<TInstallSnapshotRequest>()->Done & TInstallSnapshotRequest::DoneFlag);
+    ASSERT_FALSE(staleStableChunk.Cast<TInstallSnapshotRequest>()->Done & TInstallSnapshotRequest::DoneFlag);
 
     auto restartVoter = [&](uint32_t id) {
         processors[id].reset();
@@ -4127,8 +4123,8 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         processors[id]->ProcessCommitted();
     };
     restartVoter(6); // Partial transfer bytes are volatile and disappear here.
-    assert_int_equal(states[6]->SnapshotIndex, jointSnapshotIndex);
-    assert_int_equal(applications[6]->LastAppliedIndex, stableIndex);
+    ASSERT_EQ(states[6]->SnapshotIndex, jointSnapshotIndex);
+    ASSERT_EQ(applications[6]->LastAppliedIndex, stableIndex);
     sawOutOfOrderSnapshotRejection = false;
     duplicatedSnapshotChunk = false;
     const auto previousSnapshotLeaderTerm = states[leaderId]->CurrentTerm;
@@ -4136,23 +4132,23 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     for (unsigned i = 0; i < 16 &&
         rafts[replacementSnapshotLeaderId]->CurrentStateName() != EState::LEADER; ++i)
         tick(replacementSnapshotLeaderId);
-    assert_true(rafts[replacementSnapshotLeaderId]->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(rafts[replacementSnapshotLeaderId]->CurrentStateName() == EState::LEADER);
     if (replacementSnapshotLeaderId != leaderId) {
-        assert_true(rafts[leaderId]->CurrentStateName() == EState::FOLLOWER);
-        assert_true(states[replacementSnapshotLeaderId]->CurrentTerm > previousSnapshotLeaderTerm);
+        ASSERT_TRUE(rafts[leaderId]->CurrentStateName() == EState::FOLLOWER);
+        ASSERT_TRUE(states[replacementSnapshotLeaderId]->CurrentTerm > previousSnapshotLeaderTerm);
     }
     for (unsigned i = 0; i < 8 &&
         rafts[replacementSnapshotLeaderId]->GetVolatileState()->CommitIndex <
             states[replacementSnapshotLeaderId]->LastLogIndex; ++i)
         tick(replacementSnapshotLeaderId);
-    assert_true(rafts[replacementSnapshotLeaderId]->GetVolatileState()->CommitIndex > stableIndex);
+    ASSERT_TRUE(rafts[replacementSnapshotLeaderId]->GetVolatileState()->CommitIndex > stableIndex);
 
     snapshotSenderId = leaderId;
     expectSnapshotRestartRetry = true;
     holdSnapshotChunks = false;
     endpoints[leaderId][6]->Route(std::move(staleStableChunk));
-    assert_true(sawOutOfOrderSnapshotRejection);
-    assert_int_equal(states[6]->SnapshotIndex, jointSnapshotIndex);
+    ASSERT_TRUE(sawOutOfOrderSnapshotRejection);
+    ASSERT_EQ(states[6]->SnapshotIndex, jointSnapshotIndex);
 
     snapshotSenderId = replacementSnapshotLeaderId;
     expectSnapshotRestartRetry = false;
@@ -4161,19 +4157,19 @@ void run_live_membership_failure_scenario(uint32_t scenario,
     duplicateSnapshotChunkTo6 = scenario == 1;
     for (unsigned i = 0; i < 48 && states[6]->SnapshotIndex < snapshotIndex; ++i)
         tick(replacementSnapshotLeaderId);
-    assert_int_equal(states[6]->SnapshotIndex, snapshotIndex);
+    ASSERT_EQ(states[6]->SnapshotIndex, snapshotIndex);
     if (scenario == 1) {
-        assert_true(duplicatedSnapshotChunk);
-        assert_true(heldDuplicateSnapshotReplies.empty());
+        ASSERT_TRUE(duplicatedSnapshotChunk);
+        ASSERT_TRUE(heldDuplicateSnapshotReplies.empty());
     }
-    assert_true(rafts[6]->IsVoter(6));
-    assert_true(rafts[6]->GetVoterIds() == newVoters);
-    assert_true(states[6]->GetBoundVoters() == oldVoters);
-    assert_true(states[6]->GetSnapshot()->StableConfiguration);
-    assert_true(states[6]->GetSnapshot()->Voters == newVoters);
-    assert_int_equal(states[6]->GetSnapshot()->ConfigurationIndex, stableIndex);
-    assert_int_equal(applications[6]->LastAppliedIndex, snapshotIndex);
-    assert_true(rafts[replacementSnapshotLeaderId]->GetVolatileState()->MatchIndex.at(6) >= snapshotIndex);
+    ASSERT_TRUE(rafts[6]->IsVoter(6));
+    ASSERT_TRUE(rafts[6]->GetVoterIds() == newVoters);
+    ASSERT_TRUE(states[6]->GetBoundVoters() == oldVoters);
+    ASSERT_TRUE(states[6]->GetSnapshot()->StableConfiguration);
+    ASSERT_TRUE(states[6]->GetSnapshot()->Voters == newVoters);
+    ASSERT_EQ(states[6]->GetSnapshot()->ConfigurationIndex, stableIndex);
+    ASSERT_EQ(applications[6]->LastAppliedIndex, snapshotIndex);
+    ASSERT_TRUE(rafts[replacementSnapshotLeaderId]->GetVolatileState()->MatchIndex.at(6) >= snapshotIndex);
 
     // Replicate a tail after installation, then restart again to prove the
     // remote snapshot and final voter identity recover together.
@@ -4184,13 +4180,13 @@ void run_live_membership_failure_scenario(uint32_t scenario,
         tick(replacementSnapshotLeaderId);
     for (unsigned i = 0; i < 8 && states[6]->CommitIndex < tailAfterSnapshot; ++i)
         tick(replacementSnapshotLeaderId);
-    assert_int_equal(states[6]->CommitIndex, tailAfterSnapshot);
+    ASSERT_EQ(states[6]->CommitIndex, tailAfterSnapshot);
     restartVoter(6);
-    assert_true(rafts[6]->GetVoterIds() == newVoters);
-    assert_true(rafts[6]->IsVoter(6));
-    assert_true(states[6]->GetBoundVoters() == oldVoters);
-    assert_int_equal(states[6]->SnapshotIndex, snapshotIndex);
-    assert_int_equal(applications[6]->LastAppliedIndex, tailAfterSnapshot);
+    ASSERT_TRUE(rafts[6]->GetVoterIds() == newVoters);
+    ASSERT_TRUE(rafts[6]->IsVoter(6));
+    ASSERT_TRUE(states[6]->GetBoundVoters() == oldVoters);
+    ASSERT_EQ(states[6]->SnapshotIndex, snapshotIndex);
+    ASSERT_EQ(applications[6]->LastAppliedIndex, tailAfterSnapshot);
 
     // Restart every replica with endpoints only for the final voter set.
     processors = {};
@@ -4205,24 +4201,24 @@ void run_live_membership_failure_scenario(uint32_t scenario,
             if (voter != id) peers.emplace(voter, std::make_shared<TEndpoint>());
         rafts[id] = std::make_shared<TRaft>(states[id], id, peers, std::vector<uint32_t>{},
             WithoutCompactionCertificates());
-        assert_true(rafts[id]->GetVoterIds() == newVoters);
-        assert_true(rafts[id]->IsVoter(id) ==
+        ASSERT_TRUE(rafts[id]->GetVoterIds() == newVoters);
+        ASSERT_TRUE(rafts[id]->IsVoter(id) ==
             std::binary_search(newVoters.begin(), newVoters.end(), id));
-        assert_true(rafts[id]->GetVolatileState()->CommitIndex >= stableIndex);
+        ASSERT_TRUE(rafts[id]->GetVolatileState()->CommitIndex >= stableIndex);
         if (std::binary_search(newVoters.begin(), newVoters.end(), id))
-            assert_true(rafts[id]->GetVolatileState()->CommitIndex >= snapshotIndex);
+            ASSERT_TRUE(rafts[id]->GetVolatileState()->CommitIndex >= snapshotIndex);
         if (states[id]->SnapshotIndex >= snapshotIndex) {
             const auto snapshot = states[id]->GetSnapshot();
-            assert_true(snapshot && snapshot->StableConfiguration);
-            assert_true(snapshot->Voters == newVoters);
-            assert_int_equal(snapshot->ConfigurationIndex, stableIndex);
+            ASSERT_TRUE(snapshot && snapshot->StableConfiguration);
+            ASSERT_TRUE(snapshot->Voters == newVoters);
+            ASSERT_EQ(snapshot->ConfigurationIndex, stableIndex);
         }
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }
 #endif
-void test_live_membership_fault_scenarios_transfer_finalize_and_restart(void**) {
+TEST(Configuration, live_membership_fault_scenarios_transfer_finalize_and_restart) {
 #ifdef __linux__
     run_live_membership_failure_scenario(0, {4, 5, 6}, {5, 6});
     run_live_membership_failure_scenario(1, {2, 4, 6}, {4, 6});
@@ -4244,11 +4240,11 @@ void test_live_membership_fault_scenarios_transfer_finalize_and_restart(void**) 
             schedules[i].first, schedules[i].second);
 #endif
 }
-void test_live_disjoint_joint_entry_waits_for_old_majority_over_network(void**) {
+TEST(Configuration, live_disjoint_joint_entry_waits_for_old_majority_over_network) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-old-partition-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const std::vector<uint32_t> oldVoters{1, 2, 3};
     const std::vector<uint32_t> newVoters{4, 5, 6};
     std::array<std::shared_ptr<TDurableState>, 7> states{};
@@ -4288,32 +4284,32 @@ void test_live_disjoint_joint_entry_waits_for_old_majority_over_network(void**) 
     rafts[1]->ProcessTimeout(now);
     tick();
     tick();
-    assert_true(rafts[1]->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(rafts[1]->CurrentStateName() == EState::LEADER);
     for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < 1; ++i) tick();
-    assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, 1);
+    ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, 1);
     for (unsigned i = 0; i < 8; ++i) {
         bool ready = true;
         for (auto id : newVoters) ready = ready && rafts[1]->IsLearnerCommitAcknowledged(id);
         if (ready) break;
         tick();
     }
-    for (auto id : newVoters) assert_true(rafts[1]->IsLearnerCommitAcknowledged(id));
+    for (auto id : newVoters) ASSERT_TRUE(rafts[1]->IsLearnerCommitAcknowledged(id));
 
     isolateOldPeers = true;
     const auto jointIndex = rafts[1]->ProposeJointConfiguration(newVoters);
     for (unsigned i = 0; i < 4 && rafts[1]->GetVolatileState()->CommitIndex < jointIndex; ++i) tick();
-    assert_true(rafts[1]->GetVolatileState()->CommitIndex < jointIndex);
+    ASSERT_TRUE(rafts[1]->GetVolatileState()->CommitIndex < jointIndex);
     for (auto id : newVoters) {
-        assert_true(rafts[1]->GetVolatileState()->MatchIndex.at(id) >= jointIndex);
-        assert_true(rafts[id]->IsVoter(id));
-        assert_int_equal(states[id]->CommitIndex, jointIndex - 1);
+        ASSERT_TRUE(rafts[1]->GetVolatileState()->MatchIndex.at(id) >= jointIndex);
+        ASSERT_TRUE(rafts[id]->IsVoter(id));
+        ASSERT_EQ(states[id]->CommitIndex, jointIndex - 1);
     }
-    assert_true(rafts[1]->GetVolatileState()->MatchIndex.at(2) < jointIndex);
-    assert_true(rafts[1]->GetVolatileState()->MatchIndex.at(3) < jointIndex);
+    ASSERT_TRUE(rafts[1]->GetVolatileState()->MatchIndex.at(2) < jointIndex);
+    ASSERT_TRUE(rafts[1]->GetVolatileState()->MatchIndex.at(3) < jointIndex);
 
     isolateOldPeers = false;
     for (unsigned i = 0; i < 8 && rafts[1]->GetVolatileState()->CommitIndex < jointIndex; ++i) tick();
-    assert_int_equal(rafts[1]->GetVolatileState()->CommitIndex, jointIndex);
+    ASSERT_EQ(rafts[1]->GetVolatileState()->CommitIndex, jointIndex);
     for (unsigned i = 0; i < 8; ++i) {
         bool propagated = true;
         for (uint32_t id = 1; id <= 6; ++id) propagated = propagated && states[id]->CommitIndex >= jointIndex;
@@ -4321,8 +4317,8 @@ void test_live_disjoint_joint_entry_waits_for_old_majority_over_network(void**) 
         tick();
     }
     for (uint32_t id = 1; id <= 6; ++id) {
-        assert_int_equal(states[id]->CommitIndex, jointIndex);
-        assert_true(rafts[id]->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5, 6}));
+        ASSERT_EQ(states[id]->CommitIndex, jointIndex);
+        ASSERT_TRUE(rafts[id]->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5, 6}));
     }
 
     rafts = {};
@@ -4331,13 +4327,13 @@ void test_live_disjoint_joint_entry_waits_for_old_majority_over_network(void**) 
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_joint_strong_read_waits_for_both_disjoint_majorities(void**) {
+TEST(Configuration, joint_strong_read_waits_for_both_disjoint_majorities) {
 #ifdef __linux__
     auto run = [](bool newMajorityFirst) {
         auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-read-quorum-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
             (newMajorityFirst ? "-new" : "-old"));
-        assert_true(std::filesystem::create_directory(dir));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
         {
             auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
             state->BindVoters({1, 2, 3});
@@ -4363,7 +4359,7 @@ void test_joint_strong_read_waits_for_both_disjoint_majorities(void**) {
 
             const auto now = ITimeSource::Time{};
             raft->ProcessTimeout(now);
-            assert_true(raft->CurrentStateName() == EState::CANDIDATE);
+            ASSERT_TRUE(raft->CurrentStateName() == EState::CANDIDATE);
             const auto prospectiveTerm = state->CurrentTerm + 1;
             for (uint32_t voter : {1, 2, 5})
                 raft->Process(now + std::chrono::milliseconds(1),
@@ -4376,15 +4372,15 @@ void test_joint_strong_read_waits_for_both_disjoint_majorities(void**) {
                     NewHoldedMessage(TMessageEx{.Src = voter, .Dst = 4, .Term = state->CurrentTerm},
                         TRequestVoteResponse{.VoteGranted = 1}));
             raft->ProcessTimeout(now + std::chrono::milliseconds(4));
-            assert_true(raft->CurrentStateName() == EState::LEADER);
-            assert_int_equal(raft->GetLastIndex(), 2);
+            ASSERT_TRUE(raft->CurrentStateName() == EState::LEADER);
+            ASSERT_EQ(raft->GetLastIndex(), 2);
 
             auto acknowledgeLatestAppend = [&](uint32_t voter, int responseMillis) {
                 auto& messages = endpoints.at(voter)->Messages;
                 const auto request = std::find_if(messages.rbegin(), messages.rend(), [](const auto& item) {
                     return item->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
                 });
-                assert_true(request != messages.rend());
+                EXPECT_TRUE(request != messages.rend());
                 const auto append = request->Cast<TAppendEntriesRequest>();
                 const auto matchIndex = append->PrevLogIndex + append->Nentries;
                 raft->Process(now + std::chrono::milliseconds(responseMillis),
@@ -4399,17 +4395,17 @@ void test_joint_strong_read_waits_for_both_disjoint_majorities(void**) {
             raft->ProcessTimeout(now + std::chrono::milliseconds(3));
             // The new leader first probes the known joint prefix. ACK those
             // probes, then let it replicate its current-term no-op.
-            assert_int_equal(acknowledgeLatestAppend(1, 4), 1);
-            assert_int_equal(acknowledgeLatestAppend(2, 4), 1);
-            assert_int_equal(acknowledgeLatestAppend(5, 4), 1);
+            ASSERT_EQ(acknowledgeLatestAppend(1, 4), 1);
+            ASSERT_EQ(acknowledgeLatestAppend(2, 4), 1);
+            ASSERT_EQ(acknowledgeLatestAppend(5, 4), 1);
             raft->ProcessTimeout(now + std::chrono::milliseconds(5));
-            assert_int_equal(acknowledgeLatestAppend(1, 6), 2);
-            assert_int_equal(acknowledgeLatestAppend(2, 6), 2);
-            assert_int_equal(acknowledgeLatestAppend(5, 6), 2);
-            assert_int_equal(raft->GetVolatileState()->CommitIndex, 2);
+            ASSERT_EQ(acknowledgeLatestAppend(1, 6), 2);
+            ASSERT_EQ(acknowledgeLatestAppend(2, 6), 2);
+            ASSERT_EQ(acknowledgeLatestAppend(5, 6), 2);
+            ASSERT_EQ(raft->GetVolatileState()->CommitIndex, 2);
             processor.ProcessCommitted();
             processor.ProcessWaiting();
-            assert_int_equal(application->LastAppliedIndex, 2);
+            ASSERT_EQ(application->LastAppliedIndex, 2);
 
             auto replyTo = std::make_shared<TEndpoint>();
             auto read = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(int64_t));
@@ -4422,22 +4418,22 @@ void test_joint_strong_read_waits_for_both_disjoint_majorities(void**) {
             if (newMajorityFirst) {
                 acknowledgeLatestAppend(5, 5); // New majority alone cannot confirm the read.
                 processor.ProcessWaiting();
-                assert_true(replyTo->Messages.empty());
+                ASSERT_TRUE(replyTo->Messages.empty());
                 acknowledgeLatestAppend(1, 6); // One old vote is still short of its majority.
                 processor.ProcessWaiting();
-                assert_true(replyTo->Messages.empty());
+                ASSERT_TRUE(replyTo->Messages.empty());
                 acknowledgeLatestAppend(2, 7);
             } else {
                 acknowledgeLatestAppend(1, 5);
                 acknowledgeLatestAppend(2, 5); // Old majority alone cannot confirm the read.
                 processor.ProcessWaiting();
-                assert_true(replyTo->Messages.empty());
+                ASSERT_TRUE(replyTo->Messages.empty());
                 acknowledgeLatestAppend(5, 6);
             }
             processor.ProcessCommitted();
             processor.ProcessWaiting();
-            assert_int_equal(replyTo->Messages.size(), 1);
-            assert_int_equal(replyTo->Messages.front().Cast<TCommandResponse>()->Cookie, 41);
+            ASSERT_EQ(replyTo->Messages.size(), 1);
+            ASSERT_EQ(replyTo->Messages.front().Cast<TCommandResponse>()->Cookie, 41);
         }
         std::error_code ignored;
         std::filesystem::remove_all(dir, ignored);
@@ -4446,13 +4442,13 @@ void test_joint_strong_read_waits_for_both_disjoint_majorities(void**) {
     run(true);
 #endif
 }
-void test_timeout_now_retries_and_falls_back_under_joint_quorum(void**) {
+TEST(Configuration, timeout_now_retries_and_falls_back_under_joint_quorum) {
 #ifdef __linux__
     for (const bool deliverRetry : {false, true}) {
         auto dir = std::filesystem::temp_directory_path() / ("miniraft-transfer-failure-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
             (deliverRetry ? "-retry" : "-fallback"));
-        assert_true(std::filesystem::create_directory(dir));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
         const auto name = (dir / "raft").string();
         {
             auto toLearner = std::make_shared<TEndpoint>();
@@ -4489,48 +4485,48 @@ void test_timeout_now_retries_and_falls_back_under_joint_quorum(void**) {
 
             leader.ProcessTimeout(start);
             leaderTimeout(std::chrono::seconds(10)); // Commit the leader's current-term no-op.
-            assert_true(leader.IsLearnerCommitAcknowledged(2));
+            ASSERT_TRUE(leader.IsLearnerCommitAcknowledged(2));
             const auto jointIndex = leader.ProposeJointConfiguration({2});
             leaderTimeout(std::chrono::seconds(20));
             leaderTimeout(std::chrono::seconds(30));
             leaderTimeout(std::chrono::seconds(40)); // Propagate the committed joint watermark.
-            assert_int_equal(learnerState->CommitIndex, jointIndex);
+            ASSERT_EQ(learnerState->CommitIndex, jointIndex);
 
             rpcNow = start + std::chrono::seconds(41);
             leader.TransferLeadership(2, rpcNow);
-            assert_true(timeoutNowDropped);
-            assert_int_equal(timeoutNowRequests, 1);
-            assert_true(leader.CurrentStateName() == EState::FOLLOWER);
-            assert_true(learner.CurrentStateName() == EState::FOLLOWER);
+            ASSERT_TRUE(timeoutNowDropped);
+            ASSERT_EQ(timeoutNowRequests, 1);
+            ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
+            ASSERT_TRUE(learner.CurrentStateName() == EState::FOLLOWER);
 
             if (deliverRetry) {
                 leaderTimeout(std::chrono::seconds(41) + std::chrono::milliseconds(999));
-                assert_int_equal(timeoutNowRequests, 1);
+                ASSERT_EQ(timeoutNowRequests, 1);
                 leaderTimeout(std::chrono::seconds(42)); // Retry before the election timeout.
-                assert_int_equal(timeoutNowRequests, 2);
-                assert_true(learner.CurrentStateName() == EState::CANDIDATE);
-                assert_int_equal(leader.GetState()->CurrentTerm, learner.GetState()->CurrentTerm);
-                assert_true(leader.CurrentStateName() == EState::FOLLOWER);
+                ASSERT_EQ(timeoutNowRequests, 2);
+                ASSERT_TRUE(learner.CurrentStateName() == EState::CANDIDATE);
+                ASSERT_EQ(leader.GetState()->CurrentTerm, learner.GetState()->CurrentTerm);
+                ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
                 learnerTimeout(std::chrono::seconds(42) + std::chrono::milliseconds(1));
-                assert_true(learner.CurrentStateName() == EState::LEADER);
+                ASSERT_TRUE(learner.CurrentStateName() == EState::LEADER);
                 leaderTimeout(std::chrono::seconds(43));
-                assert_int_equal(timeoutNowRequests, 2); // The higher term cancels transfer retries.
+                ASSERT_EQ(timeoutNowRequests, 2); // The higher term cancels transfer retries.
             } else {
                 // If every request is lost, the old leader's ordinary election
                 // timer still lets it recover under the active joint quorum.
                 leaderTimeout(std::chrono::seconds(55));
                 leaderTimeout(std::chrono::seconds(55) + std::chrono::milliseconds(1));
                 leaderTimeout(std::chrono::seconds(55) + std::chrono::milliseconds(2));
-                assert_true(leader.CurrentStateName() == EState::LEADER);
-                assert_true(learner.CurrentStateName() == EState::FOLLOWER);
+                ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
+                ASSERT_TRUE(learner.CurrentStateName() == EState::FOLLOWER);
             }
-            assert_true(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+            ASSERT_TRUE(leader.GetVoterIds() == (std::vector<uint32_t>{1, 2}));
         }
         std::error_code ignored; std::filesystem::remove_all(dir, ignored);
     }
 #endif
 }
-void test_old_side_node_with_pending_stable_successor_does_not_campaign(void**) {
+TEST(Configuration, old_side_node_with_pending_stable_successor_does_not_campaign) {
 #ifdef __linux__
     // Elections use the latest configuration in the log (Raft paper,
     // section 6). Node 3 holds the stable successor {4, 5, 6}, which leaves it
@@ -4540,7 +4536,7 @@ void test_old_side_node_with_pending_stable_successor_does_not_campaign(void**) 
     // led and then transferred leadership.)
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-stable-no-campaign-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     const TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1, 2, 3}, {4, 5, 6}};
     TSnapshot jointSnapshot{1, 2, joint.OldVoters, "1"};
@@ -4558,24 +4554,24 @@ void test_old_side_node_with_pending_stable_successor_does_not_campaign(void**) 
     TNodeDict peers{{1, toOne}, {2, std::make_shared<TEndpoint>()}, {4, std::make_shared<TEndpoint>()},
         {5, std::make_shared<TEndpoint>()}, {6, std::make_shared<TEndpoint>()}};
     TRaft raft(state, 3, peers);
-    assert_true(raft.GetConfigurationState().HasUncommittedConfiguration());
-    assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{4, 5, 6}));
-    assert_false(raft.IsVoter(3));
+    ASSERT_TRUE(raft.GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{4, 5, 6}));
+    ASSERT_FALSE(raft.IsVoter(3));
     for (int i = 1; i <= 5; ++i) raft.ProcessTimeout(ITimeSource::Time{} + std::chrono::hours(i));
-    assert_true(raft.CurrentStateName() == EState::FOLLOWER);
-    assert_int_equal(state->CurrentTerm, 4);
-    assert_true(std::none_of(toOne->Messages.begin(), toOne->Messages.end(), [](const auto& message) {
+    ASSERT_TRUE(raft.CurrentStateName() == EState::FOLLOWER);
+    ASSERT_EQ(state->CurrentTerm, 4);
+    ASSERT_TRUE(std::none_of(toOne->Messages.begin(), toOne->Messages.end(), [](const auto& message) {
         return message->Type == uint32_t(EMessageType::PRE_VOTE_REQUEST) ||
             message->Type == uint32_t(EMessageType::REQUEST_VOTE_REQUEST);
     }));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_stable_membership_compaction_recovers_active_voters(void**) {
+TEST(Configuration, stable_membership_compaction_recovers_active_voters) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-membership-snapshot-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     TSnapshot snapshot;
     uint64_t stableIndex = 0;
@@ -4633,41 +4629,41 @@ void test_stable_membership_compaction_recovers_active_voters(void**) {
         };
 
         leader->ProcessTimeout(now);
-        assert_int_equal(leader->CurrentStateName(), EState::LEADER);
+        ASSERT_EQ(leader->CurrentStateName(), EState::LEADER);
         leaderProcessor.ProcessCommitted();
         pump(); // Learner acknowledges the leader's committed bootstrap boundary.
-        assert_true(leader->GetVolatileState()->MatchIndex.contains(2));
-        assert_int_equal(leader->GetVolatileState()->MatchIndex.at(2), leaderState->LastLogIndex);
-        assert_int_equal(leader->GetVolatileState()->CommitAckIndex.at(2),
+        ASSERT_TRUE(leader->GetVolatileState()->MatchIndex.contains(2));
+        ASSERT_EQ(leader->GetVolatileState()->MatchIndex.at(2), leaderState->LastLogIndex);
+        ASSERT_EQ(leader->GetVolatileState()->CommitAckIndex.at(2),
             leader->GetVolatileState()->CommitIndex);
-        assert_true(leader->IsLearnerCommitAcknowledged(2));
+        ASSERT_TRUE(leader->IsLearnerCommitAcknowledged(2));
 
         const auto jointIndex = leader->ProposeJointConfiguration({1, 2});
         pump(); // Commit locally; the peer has not received the commit watermark yet.
-        assert_int_equal(leader->GetVolatileState()->CommitIndex, jointIndex);
-        assert_true(addedState->CommitIndex < jointIndex);
+        ASSERT_EQ(leader->GetVolatileState()->CommitIndex, jointIndex);
+        ASSERT_TRUE(addedState->CommitIndex < jointIndex);
         const auto beforeUngossipedJointCompact = static_cast<TStateFields>(*leaderState);
         Reject([&] { leader->Compact(); });
-        assert_true(static_cast<TStateFields>(*leaderState) == beforeUngossipedJointCompact);
+        ASSERT_TRUE(static_cast<TStateFields>(*leaderState) == beforeUngossipedJointCompact);
         maskConfigurationBarrierCapability = true;
         pump(); // A legacy peer can acknowledge the commit without advertising the new RPC.
-        assert_int_equal(addedState->CommitIndex, jointIndex);
-        assert_int_equal(configurationBarrierRequests, 0);
-        assert_int_equal(added->GetVolatileState()->CompactionSafeConfigurationIndex, 0);
+        ASSERT_EQ(addedState->CommitIndex, jointIndex);
+        ASSERT_EQ(configurationBarrierRequests, 0);
+        ASSERT_EQ(added->GetVolatileState()->CompactionSafeConfigurationIndex, 0);
         Reject([&] { added->Compact(); });
 
         maskConfigurationBarrierCapability = false;
         dropConfigurationBarrier = true;
         pump(); // The fresh capability ACK permits the leader to send the barrier.
-        assert_int_equal(droppedConfigurationBarriers, 1);
-        assert_int_equal(added->GetVolatileState()->CompactionSafeConfigurationIndex, 0);
+        ASSERT_EQ(droppedConfigurationBarriers, 1);
+        ASSERT_EQ(added->GetVolatileState()->CompactionSafeConfigurationIndex, 0);
         Reject([&] { added->Compact(); }); // A local commit alone cannot prove peer ACKs.
         dropConfigurationBarrier = false;
         pump(); // Retry the dropped leader certificate and acknowledge it.
-        assert_int_equal(configurationBarrierRequests, 2);
-        assert_int_equal(configurationBarrierResponses, 1);
-        assert_int_equal(acceptedConfigurationBarriers, 1);
-        assert_int_equal(added->GetVolatileState()->CompactionSafeConfigurationIndex, jointIndex);
+        ASSERT_EQ(configurationBarrierRequests, 2);
+        ASSERT_EQ(configurationBarrierResponses, 1);
+        ASSERT_EQ(acceptedConfigurationBarriers, 1);
+        ASSERT_EQ(added->GetVolatileState()->CompactionSafeConfigurationIndex, jointIndex);
         // The receiver's certificate is volatile; periodic re-advertisement
         // reconstructs it after a process restart without a new election.
         const auto requestsBeforeRefresh = configurationBarrierRequests;
@@ -4675,96 +4671,96 @@ void test_stable_membership_compaction_recovers_active_voters(void**) {
         addedVolatileState->CompactionSafeConfigurationIndex = 0;
         addedVolatileState->CompactionSafeConfigurationTerm = 0;
         pump(); pump();
-        assert_int_equal(added->GetVolatileState()->CompactionSafeConfigurationIndex, 0);
+        ASSERT_EQ(added->GetVolatileState()->CompactionSafeConfigurationIndex, 0);
         pump();
-        assert_int_equal(configurationBarrierRequests, requestsBeforeRefresh + 1);
-        assert_int_equal(added->GetVolatileState()->CompactionSafeConfigurationIndex, jointIndex);
-        assert_true(leader->IsVoter(1)); assert_true(leader->IsVoter(2));
+        ASSERT_EQ(configurationBarrierRequests, requestsBeforeRefresh + 1);
+        ASSERT_EQ(added->GetVolatileState()->CompactionSafeConfigurationIndex, jointIndex);
+        ASSERT_TRUE(leader->IsVoter(1)); ASSERT_TRUE(leader->IsVoter(2));
         const auto jointImage = CaptureSnapshot(*leader, *leaderApp);
-        assert_true(jointImage.IsJoint());
-        assert_true(jointImage.Voters == (std::vector<uint32_t>{1}));
-        assert_true(jointImage.JointVoters == (std::vector<uint32_t>{1, 2}));
-        assert_int_equal(jointImage.ConfigurationIndex, jointIndex);
+        ASSERT_TRUE(jointImage.IsJoint());
+        ASSERT_TRUE(jointImage.Voters == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(jointImage.JointVoters == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(jointImage.ConfigurationIndex, jointIndex);
         snapshot = leader->Compact();
-        assert_true(snapshot == jointImage);
-        assert_int_equal(leaderState->SnapshotIndex, jointIndex);
+        ASSERT_TRUE(snapshot == jointImage);
+        ASSERT_EQ(leaderState->SnapshotIndex, jointIndex);
         const auto addedJointImage = added->Compact();
-        assert_true(addedJointImage.IsJoint());
-        assert_int_equal(addedState->SnapshotIndex, jointIndex);
+        ASSERT_TRUE(addedJointImage.IsJoint());
+        ASSERT_EQ(addedState->SnapshotIndex, jointIndex);
 
         stableIndex = leader->FinalizeConfiguration();
         dropConfigurationBarrier = true;
         pump(); pump();
-        assert_int_equal(leader->GetVolatileState()->CommitIndex, stableIndex);
-        assert_true(leader->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-        assert_int_equal(leaderApp->LastAppliedIndex, stableIndex);
-        assert_int_equal(addedApp->LastAppliedIndex, stableIndex);
+        ASSERT_EQ(leader->GetVolatileState()->CommitIndex, stableIndex);
+        ASSERT_TRUE(leader->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(leaderApp->LastAppliedIndex, stableIndex);
+        ASSERT_EQ(addedApp->LastAppliedIndex, stableIndex);
 
-        assert_true(added->GetVolatileState()->CompactionSafeConfigurationIndex < stableIndex);
+        ASSERT_TRUE(added->GetVolatileState()->CompactionSafeConfigurationIndex < stableIndex);
         dropConfigurationBarrier = false;
         dropConfigurationBarrierResponse = true;
         pump(); // Retry the stable barrier, then lose its acknowledgement.
-        assert_int_equal(added->GetVolatileState()->CompactionSafeConfigurationIndex, stableIndex);
-        assert_true(leader->GetVolatileState()->ConfigurationBarrierAckIndex.at(2) < stableIndex);
-        assert_int_equal(droppedConfigurationBarrierResponses, 1);
+        ASSERT_EQ(added->GetVolatileState()->CompactionSafeConfigurationIndex, stableIndex);
+        ASSERT_TRUE(leader->GetVolatileState()->ConfigurationBarrierAckIndex.at(2) < stableIndex);
+        ASSERT_EQ(droppedConfigurationBarrierResponses, 1);
         dropConfigurationBarrierResponse = false;
         pump(); // Retry after the lost response and record follower acceptance.
-        assert_int_equal(leader->GetVolatileState()->ConfigurationBarrierAckIndex.at(2), stableIndex);
+        ASSERT_EQ(leader->GetVolatileState()->ConfigurationBarrierAckIndex.at(2), stableIndex);
         const auto addedStableImage = added->Compact();
-        assert_true(addedStableImage.StableConfiguration);
-        assert_int_equal(addedStableImage.ConfigurationIndex, stableIndex);
+        ASSERT_TRUE(addedStableImage.StableConfiguration);
+        ASSERT_EQ(addedStableImage.ConfigurationIndex, stableIndex);
 
         snapshot = leader->Compact();
-        assert_true(snapshot.StableConfiguration);
-        assert_true(snapshot.Voters == (std::vector<uint32_t>{1, 2}));
-        assert_true(leaderState->GetBoundVoters() == (std::vector<uint32_t>{1}));
-        assert_int_equal(snapshot.ConfigurationIndex, stableIndex);
-        assert_int_equal(snapshot.ConfigurationTerm, leaderState->LogTerm(stableIndex));
+        ASSERT_TRUE(snapshot.StableConfiguration);
+        ASSERT_TRUE(snapshot.Voters == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(leaderState->GetBoundVoters() == (std::vector<uint32_t>{1}));
+        ASSERT_EQ(snapshot.ConfigurationIndex, stableIndex);
+        ASSERT_EQ(snapshot.ConfigurationTerm, leaderState->LogTerm(stableIndex));
 
         // A committed application prefix before a pending transition can be
         // compacted while retaining the uncommitted configuration entry.
         const auto appliedIndex = leader->Append(Ordinary(leaderState->CurrentTerm));
         pump(); pump(); // First commit locally, then propagate the new commit boundary.
-        assert_int_equal(leader->GetVolatileState()->CommitIndex, appliedIndex);
-        assert_int_equal(addedState->CommitIndex, appliedIndex);
-        assert_int_equal(leaderApp->LastAppliedIndex, appliedIndex);
+        ASSERT_EQ(leader->GetVolatileState()->CommitIndex, appliedIndex);
+        ASSERT_EQ(addedState->CommitIndex, appliedIndex);
+        ASSERT_EQ(leaderApp->LastAppliedIndex, appliedIndex);
         const auto pendingJointIndex = leader->ProposeJointConfiguration({1});
-        assert_int_equal(pendingJointIndex, appliedIndex + 1);
+        ASSERT_EQ(pendingJointIndex, appliedIndex + 1);
 
         snapshot = leader->Compact();
-        assert_int_equal(snapshot.Index, appliedIndex);
-        assert_true(snapshot.StableConfiguration);
-        assert_int_equal(leaderState->SnapshotIndex, appliedIndex);
-        assert_int_equal(leaderState->LastLogIndex, pendingJointIndex);
-        assert_int_equal(leaderState->RetainedLogFlags(pendingJointIndex), TLogEntry::EConfiguration);
-        assert_int_equal(leaderState->CommitIndex, appliedIndex);
-        assert_true(DecodeConfigurationEntry(leaderState->Get(pendingJointIndex)).Phase == EConfigurationPhase::Joint);
+        ASSERT_EQ(snapshot.Index, appliedIndex);
+        ASSERT_TRUE(snapshot.StableConfiguration);
+        ASSERT_EQ(leaderState->SnapshotIndex, appliedIndex);
+        ASSERT_EQ(leaderState->LastLogIndex, pendingJointIndex);
+        ASSERT_EQ(leaderState->RetainedLogFlags(pendingJointIndex), TLogEntry::EConfiguration);
+        ASSERT_EQ(leaderState->CommitIndex, appliedIndex);
+        ASSERT_TRUE(DecodeConfigurationEntry(leaderState->Get(pendingJointIndex)).Phase == EConfigurationPhase::Joint);
     }
 
     {
         auto recoveredState = std::make_shared<TDurableState>(name, 1);
-        assert_true(recoveredState->GetBoundVoters() == (std::vector<uint32_t>{1}));
-        assert_true(*recoveredState->GetSnapshot() == snapshot);
+        ASSERT_TRUE(recoveredState->GetBoundVoters() == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(*recoveredState->GetSnapshot() == snapshot);
         auto peer = std::make_shared<TEndpoint>();
         auto recovered = std::make_shared<TRaft>(recoveredState, 1, TNodeDict{{2, peer}},
             std::vector<uint32_t>{2}); // Bootstrap from original binding; snapshot restores active voters.
-        assert_true(recovered->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-        assert_true(recovered->IsVoter(2));
-        assert_int_equal(recoveredState->CommitIndex, snapshot.Index);
-        assert_int_equal(recoveredState->LastLogIndex, snapshot.Index + 1);
-        assert_true(DecodeConfigurationEntry(recoveredState->Get(snapshot.Index + 1)).Phase == EConfigurationPhase::Joint);
+        ASSERT_TRUE(recovered->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(recovered->IsVoter(2));
+        ASSERT_EQ(recoveredState->CommitIndex, snapshot.Index);
+        ASSERT_EQ(recoveredState->LastLogIndex, snapshot.Index + 1);
+        ASSERT_TRUE(DecodeConfigurationEntry(recoveredState->Get(snapshot.Index + 1)).Phase == EConfigurationPhase::Joint);
         auto recoveredApp = std::make_shared<TSnapshotRsm>();
         TRequestProcessor recoveredProcessor(recovered, recoveredApp, {{2, peer}});
-        assert_int_equal(recoveredApp->LastAppliedIndex, snapshot.Index);
+        ASSERT_EQ(recoveredApp->LastAppliedIndex, snapshot.Index);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_snapshot_install_validates_and_advances_committed_membership_history(void**) {
+TEST(Configuration, snapshot_install_validates_and_advances_committed_membership_history) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-snapshot-install-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     {
         auto state = std::make_shared<TDurableState>(name, 2);
@@ -4783,7 +4779,7 @@ void test_snapshot_install_validates_and_advances_committed_membership_history(v
         peer->Route = [&](auto message) { replies.push_back(std::move(message)); };
         auto raft = std::make_shared<TRaft>(state, 2, TNodeDict{{1, peer}}, std::vector<uint32_t>{2});
         auto app = std::make_shared<TSnapshotRsm>(); TRequestProcessor processor(raft, app, {{1, peer}});
-        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
 
         auto sendSnapshot = [&](const TSnapshot& snapshot, uint64_t rpcTerm) {
             const auto bytes = EncodeSnapshot(snapshot);
@@ -4805,12 +4801,12 @@ void test_snapshot_install_validates_and_advances_committed_membership_history(v
         wrongIdentity.ConfigurationIndex = 2; wrongIdentity.ConfigurationTerm = 2;
         const auto before = static_cast<TStateFields>(*state);
         sendSnapshot(wrongIdentity, 4);
-        assert_true(static_cast<TStateFields>(*state) == before);
-        assert_true(replies.empty());
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+        ASSERT_TRUE(replies.empty());
         sendSnapshot(wrongIdentity, 3);
-        assert_int_equal(replies.size(), 1);
-        assert_false(replies.back().Cast<TInstallSnapshotResponse>()->Success);
-        assert_int_equal(state->SnapshotIndex, 0); assert_int_equal(app->LastAppliedIndex, 0);
+        ASSERT_EQ(replies.size(), 1);
+        ASSERT_FALSE(replies.back().Cast<TInstallSnapshotResponse>()->Success);
+        ASSERT_EQ(state->SnapshotIndex, 0); ASSERT_EQ(app->LastAppliedIndex, 0);
 
         // A stable snapshot that matches the committed successor may cross the
         // membership boundary. The receiver advances its baseline to index 4.
@@ -4818,27 +4814,27 @@ void test_snapshot_install_validates_and_advances_committed_membership_history(v
         valid.StableConfiguration = true;
         valid.ConfigurationIndex = 3; valid.ConfigurationTerm = 2;
         sendSnapshot(valid, 3);
-        assert_int_equal(replies.size(), 2);
-        assert_true(replies.back().Cast<TInstallSnapshotResponse>()->Installed);
-        assert_int_equal(state->SnapshotIndex, 4); assert_int_equal(state->CommitIndex, 4);
+        ASSERT_EQ(replies.size(), 2);
+        ASSERT_TRUE(replies.back().Cast<TInstallSnapshotResponse>()->Installed);
+        ASSERT_EQ(state->SnapshotIndex, 4); ASSERT_EQ(state->CommitIndex, 4);
         auto validWithLineage = valid;
         validWithLineage.PreviousVoters = {1};
         validWithLineage.PreviousJointIndex = 2;
         validWithLineage.PreviousJointTerm = 2;
         validWithLineage.ConfigurationTransitions.push_back({{1}, {1, 2}, 0, 0, 2, 2, 3, 2});
-        assert_true(*state->GetSnapshot() == validWithLineage);
-        assert_int_equal(app->LastAppliedIndex, 4);
+        ASSERT_TRUE(*state->GetSnapshot() == validWithLineage);
+        ASSERT_EQ(app->LastAppliedIndex, 4);
 
         // A legacy image beyond this committed transition inherits its identity
         // from the receiver's proven stable history.
         TSnapshot legacy{5, 3, {1, 2}, "5"};
         sendSnapshot(legacy, 3);
-        assert_int_equal(replies.size(), 3);
-        assert_true(replies.back().Cast<TInstallSnapshotResponse>()->Installed);
-        assert_true(state->GetSnapshot()->StableConfiguration);
-        assert_int_equal(state->GetSnapshot()->ConfigurationIndex, 3);
-        assert_int_equal(state->GetSnapshot()->ConfigurationTerm, 2);
-        assert_int_equal(app->LastAppliedIndex, 5);
+        ASSERT_EQ(replies.size(), 3);
+        ASSERT_TRUE(replies.back().Cast<TInstallSnapshotResponse>()->Installed);
+        ASSERT_TRUE(state->GetSnapshot()->StableConfiguration);
+        ASSERT_EQ(state->GetSnapshot()->ConfigurationIndex, 3);
+        ASSERT_EQ(state->GetSnapshot()->ConfigurationTerm, 2);
+        ASSERT_EQ(app->LastAppliedIndex, 5);
 
         // A subsequent transition extends the committed identity. This append
         // is rejected if snapshot installation left the old baseline at index 0.
@@ -4849,10 +4845,10 @@ void test_snapshot_install_validates_and_advances_committed_membership_history(v
                 .LeaderId = 1, .Nentries = 1});
         append.InitPayload(1); append.Payload[0] = EncodeConfigurationEntry(next);
         raft->Process(ITimeSource::Time{}, append);
-        assert_int_equal(replies.size(), 4);
-        assert_true(replies.back().Cast<TAppendEntriesResponse>()->Success);
-        assert_int_equal(state->LastLogIndex, 6); assert_int_equal(state->CommitIndex, 6);
-        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(replies.size(), 4);
+        ASSERT_TRUE(replies.back().Cast<TAppendEntriesResponse>()->Success);
+        ASSERT_EQ(state->LastLogIndex, 6); ASSERT_EQ(state->CommitIndex, 6);
+        ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
     }
 
     // A stale voter can catch up from a joint snapshot after missing a stable
@@ -4913,34 +4909,34 @@ void test_snapshot_install_validates_and_advances_committed_membership_history(v
         };
 
         install(wrongAnchor, 40);
-        assert_int_equal(state->SnapshotIndex, 0);
-        assert_int_equal(state->LastLogIndex, 1);
-        assert_int_equal(application->LastAppliedIndex, 0);
+        ASSERT_EQ(state->SnapshotIndex, 0);
+        ASSERT_EQ(state->LastLogIndex, 1);
+        ASSERT_EQ(application->LastAppliedIndex, 0);
         auto rejected = toLeader->Messages.back().Cast<TInstallSnapshotResponse>();
-        assert_false(rejected->Success);
-        assert_false(rejected->Installed);
+        ASSERT_FALSE(rejected->Success);
+        ASSERT_FALSE(rejected->Installed);
 
         install(snapshot, 41);
-        assert_int_equal(state->SnapshotIndex, snapshot.Index);
-        assert_int_equal(state->CommitIndex, snapshot.Index);
-        assert_int_equal(application->LastAppliedIndex, snapshot.Index);
-        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 4, 5}));
-        assert_true(raft->IsVoter(1)); // The valid sender belongs to the old side only.
-        assert_false(raft->IsVoter(3));
-        assert_true(state->GetSnapshot()->IsJoint());
-        assert_true(state->GetSnapshot()->JointVoters == jointNewVoters);
+        ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+        ASSERT_EQ(state->CommitIndex, snapshot.Index);
+        ASSERT_EQ(application->LastAppliedIndex, snapshot.Index);
+        ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 4, 5}));
+        ASSERT_TRUE(raft->IsVoter(1)); // The valid sender belongs to the old side only.
+        ASSERT_FALSE(raft->IsVoter(3));
+        ASSERT_TRUE(state->GetSnapshot()->IsJoint());
+        ASSERT_TRUE(state->GetSnapshot()->JointVoters == jointNewVoters);
         auto installed = toLeader->Messages.back().Cast<TInstallSnapshotResponse>();
-        assert_true(installed->Success);
-        assert_true(installed->Installed);
+        ASSERT_TRUE(installed->Success);
+        ASSERT_TRUE(installed->Installed);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(void**) {
+TEST(Configuration, snapshot_transfer_before_uncommitted_configuration_preserves_suffix) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-config-snapshot-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     auto state = std::make_shared<TDurableState>(name, 2);
     state->BindVoters({1, 2, 3});
@@ -4972,9 +4968,9 @@ void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(vo
     auto raft = std::make_shared<TRaft>(state, 2, peers);
     auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 2;
     TRequestProcessor processor(raft, app, peers);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
-    assert_int_equal(state->CommitIndex, 2);
-    assert_true(DecodeConfigurationEntry(state->Get(4)) == pendingJoint);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    ASSERT_EQ(state->CommitIndex, 2);
+    ASSERT_TRUE(DecodeConfigurationEntry(state->Get(4)) == pendingJoint);
 
     auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm, uint32_t leaderId = 1) {
         const auto bytes = EncodeSnapshot(image);
@@ -4994,20 +4990,20 @@ void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(vo
     safe.StableConfiguration = true;
     safe.ConfigurationIndex = 2; safe.ConfigurationTerm = 2;
     sendSnapshot(safe, 4);
-    assert_int_equal(replies.size(), 1);
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
+    ASSERT_EQ(replies.size(), 1);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
     auto safeWithLineage = safe;
     safeWithLineage.PreviousVoters = {1, 2, 3};
     safeWithLineage.PreviousJointIndex = 1;
     safeWithLineage.PreviousJointTerm = 2;
     safeWithLineage.ConfigurationTransitions.push_back({{1, 2, 3}, {1, 2, 3, 4}, 0, 0, 1, 2, 2, 2});
-    assert_true(*state->GetSnapshot() == safeWithLineage);
-    assert_int_equal(state->SnapshotIndex, 3); assert_int_equal(state->CommitIndex, 3);
-    assert_int_equal(state->LastLogIndex, 4);
-    assert_int_equal(state->RetainedLogFlags(4), TLogEntry::EConfiguration);
-    assert_int_equal(app->LastAppliedIndex, 3);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
-    assert_true(DecodeConfigurationEntry(state->Get(4)) == pendingJoint);
+    ASSERT_TRUE(*state->GetSnapshot() == safeWithLineage);
+    ASSERT_EQ(state->SnapshotIndex, 3); ASSERT_EQ(state->CommitIndex, 3);
+    ASSERT_EQ(state->LastLogIndex, 4);
+    ASSERT_EQ(state->RetainedLogFlags(4), TLogEntry::EConfiguration);
+    ASSERT_EQ(app->LastAppliedIndex, 3);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    ASSERT_TRUE(DecodeConfigurationEntry(state->Get(4)) == pendingJoint);
 
     // A snapshot that reaches the pending entry must identify the exact
     // transition already validated in the receiver's log. Reject a different
@@ -5018,26 +5014,26 @@ void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(vo
     mismatchedJoint.ConfigurationIndex = 4; mismatchedJoint.ConfigurationTerm = 3;
     const auto beforeMismatchedJoint = static_cast<TStateFields>(*state);
     sendSnapshot(mismatchedJoint, 5);
-    assert_true(static_cast<TStateFields>(*state) == beforeMismatchedJoint);
-    assert_int_equal(replies.size(), 1);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeMismatchedJoint);
+    ASSERT_EQ(replies.size(), 1);
 
     TSnapshot mismatchedIdentity{5, 4, {1, 2, 3, 4}, "5"};
     mismatchedIdentity.JointVoters = {1, 2, 4, 5};
     mismatchedIdentity.ConfigurationIndex = 4; mismatchedIdentity.ConfigurationTerm = 2;
     const auto beforeMismatchedIdentity = static_cast<TStateFields>(*state);
     sendSnapshot(mismatchedIdentity, 5);
-    assert_true(static_cast<TStateFields>(*state) == beforeMismatchedIdentity);
-    assert_int_equal(replies.size(), 1);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeMismatchedIdentity);
+    ASSERT_EQ(replies.size(), 1);
 
     TSnapshot crosses{4, 3, {1, 2, 3, 4}, "4"};
     crosses.StableConfiguration = true;
     crosses.ConfigurationIndex = 2; crosses.ConfigurationTerm = 2;
     const auto beforeCrossing = static_cast<TStateFields>(*state);
     sendSnapshot(crosses, 5);
-    assert_true(static_cast<TStateFields>(*state) == beforeCrossing);
-    assert_int_equal(replies.size(), 1);
-    assert_int_equal(state->LastLogIndex, 4);
-    assert_int_equal(state->RetainedLogFlags(4), TLogEntry::EConfiguration);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeCrossing);
+    ASSERT_EQ(replies.size(), 1);
+    ASSERT_EQ(state->LastLogIndex, 4);
+    ASSERT_EQ(state->RetainedLogFlags(4), TLogEntry::EConfiguration);
 
     // The same leader term can now install the exact pending transition as a
     // committed snapshot boundary. This consumes the matching log entry and
@@ -5055,14 +5051,14 @@ void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(vo
     // A newly added voter can lead once the pending joint configuration is
     // active and both majorities authorize its term.
     sendSnapshot(matchingJoint, 5, 5);
-    assert_int_equal(replies.size(), 2);
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->CurrentTerm, 5);
-    assert_int_equal(state->SnapshotIndex, 4); assert_int_equal(state->CommitIndex, 4);
-    assert_int_equal(state->LastLogIndex, 4);
-    assert_true(*state->GetSnapshot() == matchingJoint);
-    assert_int_equal(app->LastAppliedIndex, 4);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    ASSERT_EQ(replies.size(), 2);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->CurrentTerm, 5);
+    ASSERT_EQ(state->SnapshotIndex, 4); ASSERT_EQ(state->CommitIndex, 4);
+    ASSERT_EQ(state->LastLogIndex, 4);
+    ASSERT_TRUE(*state->GetSnapshot() == matchingJoint);
+    ASSERT_EQ(app->LastAppliedIndex, 4);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
 
     // Stable finalization is also safe to install when it exactly matches the
     // pending successor. The committed joint quorum still authorizes an old-
@@ -5082,8 +5078,8 @@ void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(vo
     mismatchedStable.ConfigurationIndex = 5; mismatchedStable.ConfigurationTerm = 5;
     const auto beforeMismatchedStable = static_cast<TStateFields>(*state);
     sendSnapshot(mismatchedStable, 6, 3);
-    assert_true(static_cast<TStateFields>(*state) == beforeMismatchedStable);
-    assert_int_equal(replies.size(), 2);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeMismatchedStable);
+    ASSERT_EQ(replies.size(), 2);
 
     TSnapshot matchingStable{5, 5, {1, 2, 4, 5}, "5"};
     matchingStable.StableConfiguration = true;
@@ -5098,21 +5094,21 @@ void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(vo
     // The leader of a newer term is trusted outside the voters this node
     // knows: a quorum elected it (randomized simulation, seed 5465).
     sendSnapshot(matchingStable, 6, 6);
-    assert_int_equal(replies.size(), 3);
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->CurrentTerm, 6);
-    assert_int_equal(state->SnapshotIndex, 5); assert_int_equal(state->CommitIndex, 5);
-    assert_true(*state->GetSnapshot() == matchingStable);
-    assert_int_equal(app->LastAppliedIndex, 5);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 4, 5}));
-    assert_int_equal(raft->GetLeaderId(), 6);
+    ASSERT_EQ(replies.size(), 3);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->CurrentTerm, 6);
+    ASSERT_EQ(state->SnapshotIndex, 5); ASSERT_EQ(state->CommitIndex, 5);
+    ASSERT_TRUE(*state->GetSnapshot() == matchingStable);
+    ASSERT_EQ(app->LastAppliedIndex, 5);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 4, 5}));
+    ASSERT_EQ(raft->GetLeaderId(), 6);
 
     // In the same term, another sender is not that leader.
     TSnapshot later = matchingStable;
     later.Index = 6; later.Term = 6; later.Data = "6";
     const auto beforeOtherSender = static_cast<TStateFields>(*state);
     sendSnapshot(later, 6, 3);
-    assert_true(static_cast<TStateFields>(*state) == beforeOtherSender);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeOtherSender);
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
@@ -5120,11 +5116,11 @@ void test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix(vo
 // A snapshot that ends before that entry carries the joint still open in its
 // history, which continues the committed history, not the pending one; it must
 // be installed and keep the pending entry (randomized simulation, seed 544).
-void test_snapshot_before_pending_stable_successor_continues_committed_history(void**) {
+TEST(Configuration, snapshot_before_pending_stable_successor_continues_committed_history) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-before-pending-stable-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
         state->BindVoters({1, 2, 3});
@@ -5161,11 +5157,11 @@ void test_snapshot_before_pending_stable_successor_continues_committed_history(v
         memcpy(request->Data, bytes.data(), bytes.size());
         raft->Process(ITimeSource::Time{}, request);
 
-        assert_int_equal(replies.size(), 1);
-        assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-        assert_int_equal(state->SnapshotIndex, 2);
-        assert_int_equal(state->LastLogIndex, 3);
-        assert_true(DecodeConfigurationEntry(state->Get(3)) == stable);
+        ASSERT_EQ(replies.size(), 1);
+        ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+        ASSERT_EQ(state->SnapshotIndex, 2);
+        ASSERT_EQ(state->LastLogIndex, 3);
+        ASSERT_TRUE(DecodeConfigurationEntry(state->Get(3)) == stable);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
@@ -5175,11 +5171,11 @@ void test_snapshot_before_pending_stable_successor_continues_committed_history(v
 // The term's leader, outside every voter set the follower knows, sends an
 // image past that entry whose history finalizes the joint there; it must be
 // installed (randomized simulation, CI seed 824420).
-void test_outside_leader_snapshot_past_pending_stable_successor_is_installed(void**) {
+TEST(Configuration, outside_leader_snapshot_past_pending_stable_successor_is_installed) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-outside-past-pending-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         state->BindVoters({1, 2, 3});
@@ -5198,7 +5194,7 @@ void test_outside_leader_snapshot_past_pending_stable_successor_is_installed(voi
         auto raft = std::make_shared<TRaft>(state, 1, peers);
         auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 1;
         TRequestProcessor processor(raft, app, peers);
-        assert_false(raft->IsVoter(5));
+        ASSERT_FALSE(raft->IsVoter(5));
 
         TSnapshot image{4, 2, {2, 3}, "4"};
         image.StableConfiguration = true;
@@ -5216,10 +5212,10 @@ void test_outside_leader_snapshot_past_pending_stable_successor_is_installed(voi
         memcpy(request->Data, bytes.data(), bytes.size());
         raft->Process(ITimeSource::Time{}, request);
 
-        assert_int_equal(replies.size(), 1);
-        assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-        assert_int_equal(state->SnapshotIndex, 4);
-        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
+        ASSERT_EQ(replies.size(), 1);
+        ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+        ASSERT_EQ(state->SnapshotIndex, 4);
+        ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
@@ -5229,11 +5225,11 @@ void test_outside_leader_snapshot_past_pending_stable_successor_is_installed(voi
 // this node's voters, must be answered: dropping it left that leader resending
 // it forever without learning where this node is (randomized simulation,
 // seed 5021).
-void test_covered_snapshot_from_outside_leader_is_answered(void**) {
+TEST(Configuration, covered_snapshot_from_outside_leader_is_answered) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-covered-outside-leader-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     {
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
         state->BindVoters({1, 2, 3});
@@ -5252,7 +5248,7 @@ void test_covered_snapshot_from_outside_leader_is_answered(void**) {
         auto raft = std::make_shared<TRaft>(state, 2, peers);
         auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 3;
         TRequestProcessor processor(raft, app, peers);
-        assert_false(raft->IsVoter(5));
+        ASSERT_FALSE(raft->IsVoter(5));
 
         // Node 5 leads term 3 after later changes, with an older image.
         TSnapshot image{2, 2, {1, 2, 3}, "2"};
@@ -5270,16 +5266,16 @@ void test_covered_snapshot_from_outside_leader_is_answered(void**) {
         raft->Process(ITimeSource::Time{}, request);
 
         // Answered, success or not, and nothing installed from it.
-        assert_int_equal(replies.size(), 1);
-        assert_int_equal(replies.back()->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-        assert_true(static_cast<TStateFields>(*state) == before);
-        assert_int_equal(state->SnapshotIndex, 0);
+        ASSERT_EQ(replies.size(), 1);
+        ASSERT_EQ(replies.back()->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+        ASSERT_EQ(state->SnapshotIndex, 0);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_newer_snapshot_discards_divergent_pending_configuration(void**) {
+TEST(Configuration, newer_snapshot_discards_divergent_pending_configuration) {
 #ifdef __linux__
     // A deposed leader appended a joint entry that reached only this follower.
     // The next leader committed different entries at that index and compacted
@@ -5287,7 +5283,7 @@ void test_newer_snapshot_discards_divergent_pending_configuration(void**) {
     // configuration predates its pending entry.
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-divergent-pending-config-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     auto state = std::make_shared<TDurableState>(name, 2);
     state->BindVoters({1, 2, 3});
@@ -5313,7 +5309,7 @@ void test_newer_snapshot_discards_divergent_pending_configuration(void**) {
     auto raft = std::make_shared<TRaft>(state, 2, peers);
     auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 3;
     TRequestProcessor processor(raft, app, peers);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
 
     auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm) {
         const auto bytes = EncodeSnapshot(image);
@@ -5344,26 +5340,26 @@ void test_newer_snapshot_discards_divergent_pending_configuration(void**) {
     // only leader of term 3 appended it, so this metadata is inconsistent.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(committedImage(5, 3), 6);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(replies.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(replies.empty());
 
     // A newer-term snapshot covering index 4 with the older configuration
     // proves that the committed entry at index 4 is not this configuration
     // entry, so the pending joint entry is discarded with the conflicting log.
     const auto image = committedImage(7, 5);
     sendSnapshot(image, 6);
-    assert_int_equal(replies.size(), 1);
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->CurrentTerm, 6);
-    assert_int_equal(state->SnapshotIndex, 7); assert_int_equal(state->CommitIndex, 7);
-    assert_int_equal(state->LastLogIndex, 7);
-    assert_true(*state->GetSnapshot() == image);
-    assert_int_equal(app->LastAppliedIndex, 7);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
+    ASSERT_EQ(replies.size(), 1);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->CurrentTerm, 6);
+    ASSERT_EQ(state->SnapshotIndex, 7); ASSERT_EQ(state->CommitIndex, 7);
+    ASSERT_EQ(state->LastLogIndex, 7);
+    ASSERT_TRUE(*state->GetSnapshot() == image);
+    ASSERT_EQ(app->LastAppliedIndex, 7);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
 
     // Restart recovers the same configuration without the discarded entry.
     auto restarted = std::make_shared<TRaft>(state, 2, peers);
-    assert_true(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
+    ASSERT_TRUE(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4}));
 
     // A later joint entry commits after the stable snapshot. Capturing a
     // snapshot past it must describe the joint configuration, not mix in the
@@ -5374,23 +5370,23 @@ void test_newer_snapshot_discards_divergent_pending_configuration(void**) {
     state->Append(Ordinary(6));
     state->CommitIndex = 9; state->Commit();
     auto jointRaft = std::make_shared<TRaft>(state, 2, peers);
-    assert_true(jointRaft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    ASSERT_TRUE(jointRaft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3, 4, 5}));
     auto jointApp = std::make_shared<TSnapshotRsm>(); jointApp->LastAppliedIndex = 9;
     const auto jointImage = CaptureSnapshot(*jointRaft, *jointApp);
-    assert_true(jointImage.IsJoint());
-    assert_false(jointImage.StableConfiguration);
-    assert_int_equal(jointImage.Index, 9);
-    assert_int_equal(jointImage.ConfigurationIndex, 8); assert_int_equal(jointImage.ConfigurationTerm, 6);
-    assert_true(jointImage.Voters == (std::vector<uint32_t>{1, 2, 3, 4}));
-    assert_true(jointImage.JointVoters == (std::vector<uint32_t>{1, 2, 4, 5}));
-    assert_true(jointImage.PreviousVoters == (std::vector<uint32_t>{1, 2, 3, 4}));
-    assert_int_equal(jointImage.PreviousConfigurationIndex, 2);
-    assert_int_equal(jointImage.PreviousJointIndex, 8);
+    ASSERT_TRUE(jointImage.IsJoint());
+    ASSERT_FALSE(jointImage.StableConfiguration);
+    ASSERT_EQ(jointImage.Index, 9);
+    ASSERT_EQ(jointImage.ConfigurationIndex, 8); ASSERT_EQ(jointImage.ConfigurationTerm, 6);
+    ASSERT_TRUE(jointImage.Voters == (std::vector<uint32_t>{1, 2, 3, 4}));
+    ASSERT_TRUE(jointImage.JointVoters == (std::vector<uint32_t>{1, 2, 4, 5}));
+    ASSERT_TRUE(jointImage.PreviousVoters == (std::vector<uint32_t>{1, 2, 3, 4}));
+    ASSERT_EQ(jointImage.PreviousConfigurationIndex, 2);
+    ASSERT_EQ(jointImage.PreviousJointIndex, 8);
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_snapshot_of_stable_successor_completes_pending_joint_entry(void**) {
+TEST(Configuration, snapshot_of_stable_successor_completes_pending_joint_entry) {
 #ifdef __linux__
     // The leader committed and finalized a joint entry that this follower
     // still holds as pending, then compacted past both. Its snapshot's lineage
@@ -5398,7 +5394,7 @@ void test_snapshot_of_stable_successor_completes_pending_joint_entry(void**) {
     // entry committed (randomized simulation, seed 5).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-joint-successor-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     auto state = std::make_shared<TDurableState>(name, 3);
     state->BindVoters({1, 2, 3});
@@ -5416,8 +5412,8 @@ void test_snapshot_of_stable_successor_completes_pending_joint_entry(void**) {
     auto raft = std::make_shared<TRaft>(state, 3, peers);
     auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 1;
     TRequestProcessor processor(raft, app, peers);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm) {
         const auto bytes = EncodeSnapshot(image);
@@ -5446,28 +5442,28 @@ void test_snapshot_of_stable_successor_completes_pending_joint_entry(void**) {
     // about the local one.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(successor(2), 4);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(replies.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(replies.empty());
 
     const auto image = successor(3);
     sendSnapshot(image, 4);
-    assert_int_equal(replies.size(), 1);
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->CurrentTerm, 4);
-    assert_int_equal(state->SnapshotIndex, 6); assert_int_equal(state->CommitIndex, 6);
-    assert_int_equal(state->LastLogIndex, 6);
-    assert_true(*state->GetSnapshot() == image);
-    assert_int_equal(app->LastAppliedIndex, 6);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_EQ(replies.size(), 1);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->CurrentTerm, 4);
+    ASSERT_EQ(state->SnapshotIndex, 6); ASSERT_EQ(state->CommitIndex, 6);
+    ASSERT_EQ(state->LastLogIndex, 6);
+    ASSERT_TRUE(*state->GetSnapshot() == image);
+    ASSERT_EQ(app->LastAppliedIndex, 6);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_FALSE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto restarted = std::make_shared<TRaft>(state, 3, peers);
-    assert_true(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_TRUE(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_pending_joint_successor_replaces_longer_divergent_suffix(void**) {
+TEST(Configuration, pending_joint_successor_replaces_longer_divergent_suffix) {
 #ifdef __linux__
     // The leader committed and finalized a joint entry that this follower
     // still holds as pending, then compacted past both. Its snapshot's lineage
@@ -5475,7 +5471,7 @@ void test_pending_joint_successor_replaces_longer_divergent_suffix(void**) {
     // entry committed (randomized simulation, seed 5).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-joint-longer-suffix-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     auto state = std::make_shared<TDurableState>(name, 3);
     state->BindVoters({1, 2, 3});
@@ -5495,8 +5491,8 @@ void test_pending_joint_successor_replaces_longer_divergent_suffix(void**) {
     auto raft = std::make_shared<TRaft>(state, 3, peers);
     auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 1;
     TRequestProcessor processor(raft, app, peers);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm) {
         const auto bytes = EncodeSnapshot(image);
@@ -5527,28 +5523,28 @@ void test_pending_joint_successor_replaces_longer_divergent_suffix(void**) {
     auto sameTerm = successor(2);
     sameTerm.Term = 3;
     sendSnapshot(sameTerm, 4);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(replies.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(replies.empty());
 
     const auto image = successor(3);
     sendSnapshot(image, 4);
-    assert_int_equal(replies.size(), 1);
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->CurrentTerm, 4);
-    assert_int_equal(state->SnapshotIndex, 9); assert_int_equal(state->CommitIndex, 9);
-    assert_int_equal(state->LastLogIndex, 9);
-    assert_true(*state->GetSnapshot() == image);
-    assert_int_equal(app->LastAppliedIndex, 9);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_EQ(replies.size(), 1);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->CurrentTerm, 4);
+    ASSERT_EQ(state->SnapshotIndex, 9); ASSERT_EQ(state->CommitIndex, 9);
+    ASSERT_EQ(state->LastLogIndex, 9);
+    ASSERT_TRUE(*state->GetSnapshot() == image);
+    ASSERT_EQ(app->LastAppliedIndex, 9);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_FALSE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto restarted = std::make_shared<TRaft>(state, 3, peers);
-    assert_true(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_TRUE(restarted->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_snapshot_before_committed_joint_entry_accepts_its_stable_successor(void**) {
+TEST(Configuration, snapshot_before_committed_joint_entry_accepts_its_stable_successor) {
 #ifdef __linux__
     // This follower's own snapshot predates a committed joint entry, and the
     // leader has compacted past the joint's stable successor (randomized
@@ -5556,7 +5552,7 @@ void test_snapshot_before_committed_joint_entry_accepts_its_stable_successor(voi
     // entry, so the committed log is the proof of it.
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-old-snapshot-joint-successor-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
     auto source = std::make_shared<TEndpoint>();
@@ -5586,10 +5582,10 @@ void test_snapshot_before_committed_joint_entry_accepts_its_stable_successor(voi
         auto app = std::make_shared<TSnapshotRsm>();
         TRequestProcessor processor(raft, app, peers);
         sendSnapshot(*raft, TSnapshot{2, 2, {1, 2, 3}, "2"}, 2);
-        assert_int_equal(replies.size(), 1);
-        assert_true(replies.back()->Installed);
-        assert_int_equal(state->SnapshotIndex, 2);
-        assert_false(state->GetSnapshot()->HasConfigurationMetadata());
+        ASSERT_EQ(replies.size(), 1);
+        ASSERT_TRUE(replies.back()->Installed);
+        ASSERT_EQ(state->SnapshotIndex, 2);
+        ASSERT_FALSE(state->GetSnapshot()->HasConfigurationMetadata());
     }
     state->CurrentTerm = 3;
     state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 3, 0, 0, {1, 2, 3}, {1}}));
@@ -5600,8 +5596,8 @@ void test_snapshot_before_committed_joint_entry_accepts_its_stable_successor(voi
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().Committed.IsJoint());
-    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint());
+    ASSERT_FALSE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto successor = [](uint64_t jointTerm) {
         TSnapshot image{8, 4, {1}, "8"};
@@ -5615,25 +5611,25 @@ void test_snapshot_before_committed_joint_entry_accepts_its_stable_successor(voi
     // A successor of a different joint entry at the same index is rejected.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(*raft, successor(2), 4);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_int_equal(replies.size(), 1);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_EQ(replies.size(), 1);
 
     const auto image = successor(3);
     sendSnapshot(*raft, image, 4);
-    assert_int_equal(replies.size(), 2);
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->SnapshotIndex, 8); assert_int_equal(state->CommitIndex, 8);
-    assert_true(*state->GetSnapshot() == image);
-    assert_int_equal(app->LastAppliedIndex, 8);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1}));
+    ASSERT_EQ(replies.size(), 2);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->SnapshotIndex, 8); ASSERT_EQ(state->CommitIndex, 8);
+    ASSERT_TRUE(*state->GetSnapshot() == image);
+    ASSERT_EQ(app->LastAppliedIndex, 8);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1}));
 
     auto restarted = std::make_shared<TRaft>(state, 2, peers);
-    assert_true(restarted->GetVoterIds() == (std::vector<uint32_t>{1}));
+    ASSERT_TRUE(restarted->GetVoterIds() == (std::vector<uint32_t>{1}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_removed_voter_votes_for_new_voters_until_they_learn_the_removal(void**) {
+TEST(Configuration, removed_voter_votes_for_new_voters_until_they_learn_the_removal) {
 #ifdef __linux__
     // Node 3 has committed the stable entry that removed it; voters 1 and 2
     // may not have, and then elect under the committed joint configuration,
@@ -5641,7 +5637,7 @@ void test_removed_voter_votes_for_new_voters_until_they_learn_the_removal(void**
     // (randomized simulation, seed 81).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-removed-voter-votes-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 3);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -5653,7 +5649,7 @@ void test_removed_voter_votes_for_new_voters_until_they_learn_the_removal(void**
     auto stranger = std::make_shared<TEndpoint>();
     TNodeDict peers{{1, candidate}, {2, std::make_shared<TEndpoint>()}, {4, stranger}};
     TRaft raft(state, 3, peers);
-    assert_false(raft.IsVoter(3));
+    ASSERT_FALSE(raft.IsVoter(3));
     const auto now = ITimeSource::Time{} + std::chrono::hours(1);
 
     auto preVote = [&](uint32_t from, uint64_t lastIndex, uint64_t lastTerm) {
@@ -5663,31 +5659,31 @@ void test_removed_voter_votes_for_new_voters_until_they_learn_the_removal(void**
                 .LastLogTerm = lastTerm, .CandidateId = from}));
     };
     auto lastPreVote = [](TEndpoint& endpoint) {
-        assert_false(endpoint.Messages.empty());
+        EXPECT_FALSE(endpoint.Messages.empty());
         auto reply = endpoint.Messages.back().Cast<TPreVoteResponse>();
-        assert_int_equal(reply->Type, uint32_t(EMessageType::PRE_VOTE_RESPONSE));
+        EXPECT_EQ(reply->Type, uint32_t(EMessageType::PRE_VOTE_RESPONSE));
         return reply->VoteGranted;
     };
     preVote(1, 2, 2);
-    assert_int_equal(lastPreVote(*candidate), 1);
+    ASSERT_EQ(lastPreVote(*candidate), 1);
     preVote(1, 1, 2);  // Behind this node's log.
-    assert_int_equal(lastPreVote(*candidate), 0);
+    ASSERT_EQ(lastPreVote(*candidate), 0);
     preVote(4, 2, 2);  // Outside this node's configurations, but up to date.
-    assert_int_equal(lastPreVote(*stranger), 1);
+    ASSERT_EQ(lastPreVote(*stranger), 1);
 
     raft.Process(now, NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 3, .Term = 3},
         TRequestVoteRequest{.LastLogIndex = 2, .LastLogTerm = 2, .CandidateId = 1}));
     auto vote = candidate->Messages.back().Cast<TRequestVoteResponse>();
-    assert_int_equal(vote->Type, uint32_t(EMessageType::REQUEST_VOTE_RESPONSE));
-    assert_int_equal(vote->VoteGranted, 1);
-    assert_int_equal(state->CurrentTerm, 3);
-    assert_int_equal(state->VotedFor, 1);
-    assert_true(raft.CurrentStateName() == EState::FOLLOWER);
+    ASSERT_EQ(vote->Type, uint32_t(EMessageType::REQUEST_VOTE_RESPONSE));
+    ASSERT_EQ(vote->VoteGranted, 1);
+    ASSERT_EQ(state->CurrentTerm, 3);
+    ASSERT_EQ(state->VotedFor, 1);
+    ASSERT_TRUE(raft.CurrentStateName() == EState::FOLLOWER);
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_candidates_always_mark_vote_requests_joint_capable(void**) {
+TEST(Configuration, candidates_always_mark_vote_requests_joint_capable) {
     // A voter that still has a joint configuration committed drops unmarked
     // vote requests as coming from a binary that ignores configuration
     // entries. A candidate outside joint consensus, for example one that has
@@ -5698,27 +5694,27 @@ void test_candidates_always_mark_vote_requests_joint_capable(void**) {
     auto peer3 = std::make_shared<TEndpoint>();
     TNodeDict peers{{1, peer1}, {3, peer3}};
     TRaft raft(state, 2, peers);
-    assert_false(raft.GetConfigurationState().Committed.IsJoint());
+    ASSERT_FALSE(raft.GetConfigurationState().Committed.IsJoint());
     auto now = ITimeSource::Time{} + std::chrono::hours(1);
     raft.ProcessTimeout(now);
     auto lastOf = [](TEndpoint& endpoint, EMessageType type) {
         auto found = std::find_if(endpoint.Messages.rbegin(), endpoint.Messages.rend(),
             [&](const auto& message) { return message->Type == uint32_t(type); });
-        assert_true(found != endpoint.Messages.rend());
+        EXPECT_TRUE(found != endpoint.Messages.rend());
         return *found;
     };
     const auto preVote = lastOf(*peer1, EMessageType::PRE_VOTE_REQUEST).Cast<TPreVoteRequest>();
-    assert_true(preVote->Padding & TPreVoteRequest::JointConsensusCapable);
+    ASSERT_TRUE(preVote->Padding & TPreVoteRequest::JointConsensusCapable);
 
     raft.Process(now, NewHoldedMessage(
         TMessageEx{.Src = 1, .Dst = 2, .Term = state->CurrentTerm, .Seqno = preVote->Seqno},
         TPreVoteResponse{.ProspectiveTerm = preVote->ProspectiveTerm, .VoteGranted = 1}));
     raft.ProcessTimeout(now + std::chrono::milliseconds(1));
     const auto vote = lastOf(*peer1, EMessageType::REQUEST_VOTE_REQUEST).Cast<TRequestVoteRequest>();
-    assert_true(vote->Padding & TRequestVoteRequest::JointConsensusCapable);
+    ASSERT_TRUE(vote->Padding & TRequestVoteRequest::JointConsensusCapable);
 }
 
-void test_empty_bootstrap_learner_installs_snapshot_after_voter_changes(void**) {
+TEST(Configuration, empty_bootstrap_learner_installs_snapshot_after_voter_changes) {
 #ifdef __linux__
     // Learner 4 started with the bootstrap voters {1, 2, 3} and received
     // nothing before the cluster changed to voters {3} and compacted past the
@@ -5726,7 +5722,7 @@ void test_empty_bootstrap_learner_installs_snapshot_after_voter_changes(void**) 
     // so it is anchored (randomized simulation, seed 475).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-empty-learner-history-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
     auto leader = std::make_shared<TEndpoint>();
     leader->Route = [&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); };
@@ -5735,8 +5731,8 @@ void test_empty_bootstrap_learner_installs_snapshot_after_voter_changes(void**) 
     auto raft = std::make_shared<TRaft>(state, 4, peers, std::vector<uint32_t>{4});
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
-    assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_false(raft->IsVoter(4));
+    ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_FALSE(raft->IsVoter(4));
 
     auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm) {
         const auto bytes = EncodeSnapshot(image);
@@ -5764,22 +5760,22 @@ void test_empty_bootstrap_learner_installs_snapshot_after_voter_changes(void**) 
     // anchored.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(image({2, 3}), 3);
-    assert_true(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
 
     const auto anchored = image({1, 2, 3});
     sendSnapshot(anchored, 3);
-    assert_false(replies.empty());
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->SnapshotIndex, 140);
-    assert_true(*state->GetSnapshot() == anchored);
-    assert_int_equal(app->LastAppliedIndex, 140);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
-    assert_false(raft->IsVoter(4));
+    ASSERT_FALSE(replies.empty());
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->SnapshotIndex, 140);
+    ASSERT_TRUE(*state->GetSnapshot() == anchored);
+    ASSERT_EQ(app->LastAppliedIndex, 140);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
+    ASSERT_FALSE(raft->IsVoter(4));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_leader_outside_snapshot_voters_can_send_snapshot(void**) {
+TEST(Configuration, leader_outside_snapshot_voters_can_send_snapshot) {
 #ifdef __linux__
     // Node 5's configuration still names voters {1, 2, 3}. Node 4, promoted
     // later, leads a newer term and has compacted to an image from before its
@@ -5789,7 +5785,7 @@ void test_leader_outside_snapshot_voters_can_send_snapshot(void**) {
     // term (randomized simulation, seeds 271 and 525).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-leader-outside-snapshot-voters-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 5);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -5820,26 +5816,26 @@ void test_leader_outside_snapshot_voters_can_send_snapshot(void**) {
     // Node 2 already leads term 5 here, so node 4 cannot be its leader.
     raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 5, .Term = 5, .Seqno = 1},
         TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 2, .LeaderCommit = 2, .LeaderId = 2}));
-    assert_int_equal(raft->GetLeaderId(), 2);
+    ASSERT_EQ(raft->GetLeaderId(), 2);
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(5);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(toLeader.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(toLeader.empty());
 
     sendSnapshot(6);
-    assert_false(toLeader.empty());
+    ASSERT_FALSE(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->CurrentTerm, 6);
-    assert_int_equal(state->SnapshotIndex, 10);
-    assert_int_equal(app->LastAppliedIndex, 10);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->CurrentTerm, 6);
+    ASSERT_EQ(state->SnapshotIndex, 10);
+    ASSERT_EQ(app->LastAppliedIndex, 10);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_snapshot_older_than_committed_configuration_is_not_the_continuity_reference(void**) {
+TEST(Configuration, snapshot_older_than_committed_configuration_is_not_the_continuity_reference) {
 #ifdef __linux__
     // Node 2's own snapshot describes voters {1, 2}; its log then committed
     // the change to {1}. The leader's image matches that committed
@@ -5847,7 +5843,7 @@ void test_snapshot_older_than_committed_configuration_is_not_the_continuity_refe
     // the older local snapshot's voter set (randomized simulation, seed 525).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-older-local-snapshot-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
     auto leader = std::make_shared<TEndpoint>();
@@ -5886,10 +5882,10 @@ void test_snapshot_older_than_committed_configuration_is_not_the_continuity_refe
         local.PreviousJointIndex = 1; local.PreviousJointTerm = 2;
         local.ConfigurationTransitions = {first};
         sendSnapshot(*raft, local, 2);
-        assert_int_equal(replies.size(), 1);
-        assert_true(replies.back()->Success);
-        assert_int_equal(state->SnapshotIndex, 3);
-        assert_true(state->GetSnapshot()->Voters == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(replies.size(), 1);
+        ASSERT_TRUE(replies.back()->Success);
+        ASSERT_EQ(state->SnapshotIndex, 3);
+        ASSERT_TRUE(state->GetSnapshot()->Voters == (std::vector<uint32_t>{1, 2}));
     }
     state->CurrentTerm = 3;
     state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 3, 2, 2, {1, 2}, {1}}));
@@ -5901,7 +5897,7 @@ void test_snapshot_older_than_committed_configuration_is_not_the_continuity_refe
     auto app = std::make_shared<TSnapshotRsm>(); app->LastAppliedIndex = 3;
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1}));
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1}));
 
     TSnapshot image{8, 3, {1}, "8"};
     image.StableConfiguration = true;
@@ -5911,16 +5907,16 @@ void test_snapshot_older_than_committed_configuration_is_not_the_continuity_refe
     image.PreviousJointIndex = 4; image.PreviousJointTerm = 3;
     image.ConfigurationTransitions = {first, {{1, 2}, {1}, 2, 2, 4, 3, 5, 3}};
     sendSnapshot(*raft, image, 3);
-    assert_int_equal(replies.size(), 2);
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->SnapshotIndex, 8);
-    assert_true(*state->GetSnapshot() == image);
-    assert_int_equal(app->LastAppliedIndex, 8);
+    ASSERT_EQ(replies.size(), 2);
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->SnapshotIndex, 8);
+    ASSERT_TRUE(*state->GetSnapshot() == image);
+    ASSERT_EQ(app->LastAppliedIndex, 8);
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_leader_fence_marks_snapshots_after_membership_changed(void**) {
+TEST(Configuration, leader_fence_marks_snapshots_after_membership_changed) {
 #ifdef __linux__
     // Node 1's snapshot predates the change to voters {1, 2}, which its log
     // committed. A lagging peer may still hold the joint entry as pending and
@@ -5928,7 +5924,7 @@ void test_leader_fence_marks_snapshots_after_membership_changed(void**) {
     // older image too (randomized simulation, seed 880).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-fence-marked-snapshot-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     auto toTwo = std::make_shared<TEndpoint>();
     auto toThree = std::make_shared<TEndpoint>();
@@ -5949,8 +5945,8 @@ void test_leader_fence_marks_snapshots_after_membership_changed(void**) {
         request->LeaderId = 2;
         memcpy(request->Data, bytes.data(), bytes.size());
         raft->Process(ITimeSource::Time{}, request);
-        assert_int_equal(state->SnapshotIndex, 2);
-        assert_false(state->GetSnapshot()->HasConfigurationMetadata());
+        ASSERT_EQ(state->SnapshotIndex, 2);
+        ASSERT_FALSE(state->GetSnapshot()->HasConfigurationMetadata());
     }
     state->CurrentTerm = 3;
     state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 3, 0, 0, {1, 2, 3}, {1, 2}}));
@@ -5962,15 +5958,15 @@ void test_leader_fence_marks_snapshots_after_membership_changed(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-    assert_int_equal(raft->GetConfigurationState().Committed.ConfigurationIndex(), 4);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_EQ(raft->GetConfigurationState().Committed.ConfigurationIndex(), 4);
 
     // Win an election with node 2's pre-vote and vote.
     auto now = ITimeSource::Time{} + std::chrono::hours(1);
     auto last = [](TEndpoint& endpoint, EMessageType type) {
         auto found = std::find_if(endpoint.Messages.rbegin(), endpoint.Messages.rend(),
             [&](const auto& message) { return message->Type == uint32_t(type); });
-        assert_true(found != endpoint.Messages.rend());
+        EXPECT_TRUE(found != endpoint.Messages.rend());
         return *found;
     };
     raft->ProcessTimeout(now);
@@ -5982,7 +5978,7 @@ void test_leader_fence_marks_snapshots_after_membership_changed(void**) {
     raft->Process(now, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm},
         TRequestVoteResponse{.VoteGranted = 1}));
     raft->ProcessTimeout(now += std::chrono::milliseconds(1));
-    assert_true(raft->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(raft->CurrentStateName() == EState::LEADER);
 
     // Node 3 rejects the first probe; the leader backs off past its log to
     // the snapshot.
@@ -5992,8 +5988,8 @@ void test_leader_fence_marks_snapshots_after_membership_changed(void**) {
         });
         if (found != toThree->Messages.rend()) {
             const auto request = found->Cast<TInstallSnapshotRequest>();
-            assert_int_equal(request->SnapshotIndex, 2);
-            assert_true(request->Done & TInstallSnapshotRequest::JointElectionFenceLeader);
+            ASSERT_EQ(request->SnapshotIndex, 2);
+            ASSERT_TRUE(request->Done & TInstallSnapshotRequest::JointElectionFenceLeader);
             std::error_code ignored; std::filesystem::remove_all(dir, ignored);
             return;
         }
@@ -6007,11 +6003,11 @@ void test_leader_fence_marks_snapshots_after_membership_changed(void**) {
                     TAppendEntriesResponse::SupportsJointElectionFence}));
         raft->ProcessTimeout(now += std::chrono::seconds(1));
     }
-    fail_msg("the leader never sent node 3 a snapshot");
+    FAIL() << FormatFailure("the leader never sent node 3 a snapshot");
 #endif
 }
 
-void test_leader_fence_marks_snapshots_to_fence_capable_peers(void**) {
+TEST(Configuration, leader_fence_marks_snapshots_to_fence_capable_peers) {
 #ifdef __linux__
     // This cluster never committed a membership change, but a lagging peer may
     // hold a deposed leader's joint entry as pending and then accepts only
@@ -6020,7 +6016,7 @@ void test_leader_fence_marks_snapshots_to_fence_capable_peers(void**) {
     // simulation, seed 3354).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-fence-capable-peer-snapshot-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     auto toTwo = std::make_shared<TEndpoint>();
     auto toThree = std::make_shared<TEndpoint>();
@@ -6041,8 +6037,8 @@ void test_leader_fence_marks_snapshots_to_fence_capable_peers(void**) {
         request->LeaderId = 2;
         memcpy(request->Data, bytes.data(), bytes.size());
         raft->Process(ITimeSource::Time{}, request);
-        assert_int_equal(state->SnapshotIndex, 2);
-        assert_false(state->GetSnapshot()->HasConfigurationMetadata());
+        ASSERT_EQ(state->SnapshotIndex, 2);
+        ASSERT_FALSE(state->GetSnapshot()->HasConfigurationMetadata());
     }
     state->CurrentTerm = 3;
     state->Append(Ordinary(3)); state->Append(Ordinary(3));
@@ -6053,15 +6049,15 @@ void test_leader_fence_marks_snapshots_to_fence_capable_peers(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_int_equal(raft->GetConfigurationState().Committed.ConfigurationIndex(), 0);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_EQ(raft->GetConfigurationState().Committed.ConfigurationIndex(), 0);
 
     // Win an election with node 2's pre-vote and vote.
     auto now = ITimeSource::Time{} + std::chrono::hours(1);
     auto last = [](TEndpoint& endpoint, EMessageType type) {
         auto found = std::find_if(endpoint.Messages.rbegin(), endpoint.Messages.rend(),
             [&](const auto& message) { return message->Type == uint32_t(type); });
-        assert_true(found != endpoint.Messages.rend());
+        EXPECT_TRUE(found != endpoint.Messages.rend());
         return *found;
     };
     raft->ProcessTimeout(now);
@@ -6073,7 +6069,7 @@ void test_leader_fence_marks_snapshots_to_fence_capable_peers(void**) {
     raft->Process(now, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm},
         TRequestVoteResponse{.VoteGranted = 1}));
     raft->ProcessTimeout(now += std::chrono::milliseconds(1));
-    assert_true(raft->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(raft->CurrentStateName() == EState::LEADER);
 
     // Each peer rejects probes until the leader backs off to the snapshot;
     // node 3 advertises fence support, node 2 everything but that.
@@ -6089,21 +6085,21 @@ void test_leader_fence_marks_snapshots_to_fence_capable_peers(void**) {
                 TAppendEntriesResponse{.MatchIndex = 0, .Success = 0, .Padding = padding}));
             raft->ProcessTimeout(now += std::chrono::seconds(1));
         }
-        fail_msg("the leader never sent node %u a snapshot", id);
+        ADD_FAILURE() << FormatFailure("the leader never sent node %u a snapshot", id);
         return TMessageHolder<TInstallSnapshotRequest>{};
     };
     const uint32_t capable = TAppendEntriesResponse::SupportsInstallSnapshot |
         TAppendEntriesResponse::SupportsApplicationSnapshotInstall |
         TAppendEntriesResponse::SupportsJointConsensus;
     const auto toCapable = awaitSnapshot(3, *toThree, capable | TAppendEntriesResponse::SupportsJointElectionFence);
-    assert_int_equal(toCapable->SnapshotIndex, 2);
-    assert_true(toCapable->Done & TInstallSnapshotRequest::JointElectionFenceLeader);
+    ASSERT_EQ(toCapable->SnapshotIndex, 2);
+    ASSERT_TRUE(toCapable->Done & TInstallSnapshotRequest::JointElectionFenceLeader);
     const auto toOlder = awaitSnapshot(2, *toTwo, capable);
-    assert_false(toOlder->Done & TInstallSnapshotRequest::JointElectionFenceLeader);
+    ASSERT_FALSE(toOlder->Done & TInstallSnapshotRequest::JointElectionFenceLeader);
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_snapshot_without_configuration_discards_newer_term_pending_entry(void**) {
+TEST(Configuration, snapshot_without_configuration_discards_newer_term_pending_entry) {
 #ifdef __linux__
     // A deposed leader's joint entry reached this follower only. The next
     // leader never committed a configuration entry and compacted past that
@@ -6111,7 +6107,7 @@ void test_snapshot_without_configuration_discards_newer_term_pending_entry(void*
     // the pending entry is not committed (randomized simulation, seed 233).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-legacy-discards-pending-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -6126,7 +6122,7 @@ void test_snapshot_without_configuration_discards_newer_term_pending_entry(void*
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto sendSnapshot = [&](uint64_t index, uint64_t term, uint64_t rpcTerm) {
         const auto bytes = EncodeSnapshot(TSnapshot{index, term, {1, 2, 3}, std::to_string(index)});
@@ -6142,20 +6138,20 @@ void test_snapshot_without_configuration_discards_newer_term_pending_entry(void*
     // In the pending entry's own term the image cannot omit that entry.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(3, 2, 4);
-    assert_true(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
 
     sendSnapshot(6, 4, 4);
-    assert_false(replies.empty());
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->SnapshotIndex, 6); assert_int_equal(state->LastLogIndex, 6);
-    assert_int_equal(app->LastAppliedIndex, 6);
-    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_FALSE(replies.empty());
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->SnapshotIndex, 6); ASSERT_EQ(state->LastLogIndex, 6);
+    ASSERT_EQ(app->LastAppliedIndex, 6);
+    ASSERT_FALSE(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_snapshot_history_from_pending_stable_entry_installs(void**) {
+TEST(Configuration, snapshot_history_from_pending_stable_entry_installs) {
 #ifdef __linux__
     // Node 2 committed the joint entry {1, 2, 3} -> {1, 3} but not its stable
     // successor. The leader committed that successor, began the next change
@@ -6164,7 +6160,7 @@ void test_snapshot_history_from_pending_stable_entry_installs(void**) {
     // simulation, seed 2631).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-from-pending-stable-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 3;
@@ -6179,8 +6175,8 @@ void test_snapshot_history_from_pending_stable_entry_installs(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().Committed.IsJoint());
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint());
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto image = [](uint64_t stableTerm) {
         TSnapshot snapshot{6, 3, {1, 3}, "6"};
@@ -6209,20 +6205,20 @@ void test_snapshot_history_from_pending_stable_entry_installs(void**) {
     // A stable entry with another term at that index is not the local one.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(image(2));
-    assert_true(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
 
     sendSnapshot(image(3));
-    assert_false(replies.empty());
-    assert_true(replies.back()->Installed); assert_true(replies.back()->Success);
-    assert_int_equal(state->SnapshotIndex, 6);
-    assert_int_equal(app->LastAppliedIndex, 6);
-    assert_true(raft->GetConfigurationState().Committed.IsJoint());
-    assert_true(raft->GetConfigurationState().Committed.NewVoters() == (std::vector<uint32_t>{3}));
+    ASSERT_FALSE(replies.empty());
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    ASSERT_EQ(state->SnapshotIndex, 6);
+    ASSERT_EQ(app->LastAppliedIndex, 6);
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint());
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.NewVoters() == (std::vector<uint32_t>{3}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_candidate_adopts_term_of_refused_pre_vote(void**) {
+TEST(Configuration, candidate_adopts_term_of_refused_pre_vote) {
     // A candidate whose prospective term is not newer than its peers' gets
     // refused forever unless it adopts the newer term a refusal carries
     // (randomized simulation, seed 1870).
@@ -6236,24 +6232,24 @@ void test_candidate_adopts_term_of_refused_pre_vote(void**) {
     auto preVote = std::find_if(peer1->Messages.rbegin(), peer1->Messages.rend(), [](const auto& message) {
         return message->Type == uint32_t(EMessageType::PRE_VOTE_REQUEST);
     });
-    assert_true(preVote != peer1->Messages.rend());
+    ASSERT_TRUE(preVote != peer1->Messages.rend());
     const auto request = preVote->Cast<TPreVoteRequest>();
 
     // A granted pre-vote from a newer term changes nothing.
     raft.Process(now, NewHoldedMessage(
         TMessageEx{.Src = 3, .Dst = 2, .Term = term + 5, .Seqno = request->Seqno},
         TPreVoteResponse{.ProspectiveTerm = request->ProspectiveTerm, .VoteGranted = 1}));
-    assert_int_equal(state->CurrentTerm, term);
+    ASSERT_EQ(state->CurrentTerm, term);
 
     raft.Process(now, NewHoldedMessage(
         TMessageEx{.Src = 1, .Dst = 2, .Term = term + 5, .Seqno = request->Seqno},
         TPreVoteResponse{.ProspectiveTerm = request->ProspectiveTerm, .VoteGranted = 0}));
-    assert_int_equal(state->CurrentTerm, term + 5);
-    assert_int_equal(state->VotedFor, 0);
-    assert_true(raft.CurrentStateName() == EState::FOLLOWER);
+    ASSERT_EQ(state->CurrentTerm, term + 5);
+    ASSERT_EQ(state->VotedFor, 0);
+    ASSERT_TRUE(raft.CurrentStateName() == EState::FOLLOWER);
 }
 
-void test_leader_that_joined_in_reported_transition_can_send_history(void**) {
+TEST(Configuration, leader_that_joined_in_reported_transition_can_send_history) {
 #ifdef __linux__
     // Node 4 committed voters {2, 3} and then missed the change that added
     // node 5. Node 5 leads a newer term and sends an image whose history
@@ -6262,7 +6258,7 @@ void test_leader_that_joined_in_reported_transition_can_send_history(void**) {
     // simulation, seed 2967).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joined-leader-history-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 3;
@@ -6279,7 +6275,7 @@ void test_leader_that_joined_in_reported_transition_can_send_history(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
 
     TSnapshot image{10, 5, {2, 3, 5}, "10"};
     image.StableConfiguration = true;
@@ -6299,18 +6295,18 @@ void test_leader_that_joined_in_reported_transition_can_send_history(void**) {
     request->LeaderId = 5;
     memcpy(request->Data, bytes.data(), bytes.size());
     raft->Process(ITimeSource::Time{}, request);
-    assert_false(toLeader.empty());
+    ASSERT_FALSE(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 10);
-    assert_int_equal(app->LastAppliedIndex, 10);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3, 5}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 10);
+    ASSERT_EQ(app->LastAppliedIndex, 10);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3, 5}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_leader_absent_from_image_can_send_history(void**) {
+TEST(Configuration, leader_absent_from_image_can_send_history) {
 #ifdef __linux__
     // Node 5 joined after the image it sends was taken, so it appears in none
     // of the image's voter sets, and it then forwards the earlier-term stable
@@ -6318,7 +6314,7 @@ void test_leader_absent_from_image_can_send_history(void**) {
     // both (randomized simulation, seed 5188).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-absent-leader-history-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -6348,12 +6344,12 @@ void test_leader_absent_from_image_can_send_history(void**) {
     request->LeaderId = 5;
     memcpy(request->Data, bytes.data(), bytes.size());
     raft->Process(ITimeSource::Time{}, request);
-    assert_false(toLeader.empty());
+    ASSERT_FALSE(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 5);
-    assert_true(raft->GetConfigurationState().Committed.IsJoint());
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 5);
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint());
 
     // Node 5 forwards the stable successor that node 1 appended in term 3.
     auto append = NewHoldedMessage(TMessageEx{.Src = 5, .Dst = 4, .Term = 4, .Seqno = 2},
@@ -6364,16 +6360,16 @@ void test_leader_absent_from_image_can_send_history(void**) {
     append.Payload[0] = EncodeConfigurationEntry({EConfigurationPhase::Stable, 3, 2, 2, {1, 2, 3}, {1, 2}});
     raft->Process(ITimeSource::Time{}, append);
     const auto appended = toLeader.back().Cast<TAppendEntriesResponse>();
-    assert_int_equal(appended->Type, uint32_t(EMessageType::APPEND_ENTRIES_RESPONSE));
-    assert_true(appended->Success);
-    assert_int_equal(state->LastLogIndex, 6);
-    assert_int_equal(state->CommitIndex, 6);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_EQ(appended->Type, uint32_t(EMessageType::APPEND_ENTRIES_RESPONSE));
+    ASSERT_TRUE(appended->Success);
+    ASSERT_EQ(state->LastLogIndex, 6);
+    ASSERT_EQ(state->CommitIndex, 6);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_committed_joint_follows_history_past_its_stable_successor(void**) {
+TEST(Configuration, committed_joint_follows_history_past_its_stable_successor) {
 #ifdef __linux__
     // Node 2 committed the joint entry {1, 2, 3} -> {2, 3}. The leader
     // finalized it, made a further change to {3} and compacted past both. The
@@ -6381,7 +6377,7 @@ void test_committed_joint_follows_history_past_its_stable_successor(void**) {
     // (randomized simulation, seed 6517).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-history-past-successor-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -6396,7 +6392,7 @@ void test_committed_joint_follows_history_past_its_stable_successor(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().Committed.IsJoint());
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint());
 
     auto image = [](uint64_t jointTerm) {
         TSnapshot snapshot{10, 6, {3}, "10"};
@@ -6425,29 +6421,29 @@ void test_committed_joint_follows_history_past_its_stable_successor(void**) {
     // A history naming another joint entry at that index is not this one.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(image(1));
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(toLeader.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(toLeader.empty());
 
     const auto anchored = image(2);
     sendSnapshot(anchored);
-    assert_false(toLeader.empty());
+    ASSERT_FALSE(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 10);
-    assert_int_equal(app->LastAppliedIndex, 10);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 10);
+    ASSERT_EQ(app->LastAppliedIndex, 10);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_pending_joint_follows_history_past_its_stable_successor(void**) {
+TEST(Configuration, pending_joint_follows_history_past_its_stable_successor) {
 #ifdef __linux__
     // As above, but node 2 still holds the joint entry as pending; the
     // image's history proves it committed (randomized simulation, seed 7933).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-joint-history-past-successor-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -6462,7 +6458,7 @@ void test_pending_joint_follows_history_past_its_stable_successor(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto image = [](uint64_t jointTerm) {
         TSnapshot snapshot{10, 6, {3}, "10"};
@@ -6496,23 +6492,23 @@ void test_pending_joint_follows_history_past_its_stable_successor(void**) {
     otherVoters.ConfigurationTransitions[0].NewVoters = {1, 3};
     otherVoters.ConfigurationTransitions[1].OldVoters = {1, 3};
     sendSnapshot(otherVoters);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(toLeader.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(toLeader.empty());
 
     const auto anchored = image(2);
     sendSnapshot(anchored);
-    assert_false(toLeader.empty());
+    ASSERT_FALSE(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 10);
-    assert_int_equal(app->LastAppliedIndex, 10);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 10);
+    ASSERT_EQ(app->LastAppliedIndex, 10);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{3}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_history_without_pending_entry_discards_it(void**) {
+TEST(Configuration, history_without_pending_entry_discards_it) {
 #ifdef __linux__
     // Node 1 holds a deposed leader's joint entry at index 5 as pending. The
     // leader's newer image has a history that continues from the committed
@@ -6521,7 +6517,7 @@ void test_history_without_pending_entry_discards_it(void**) {
     // simulation, seed 18736).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-discards-pending-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -6536,7 +6532,7 @@ void test_history_without_pending_entry_discards_it(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto image = [](uint64_t jointIndex, uint64_t jointTerm, std::vector<uint32_t> next) {
         TSnapshot snapshot{50, 6, next, "50"};
@@ -6562,24 +6558,24 @@ void test_history_without_pending_entry_discards_it(void**) {
     // contradicts it.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(image(5, 2, {2}));
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(toLeader.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(toLeader.empty());
 
     const auto anchored = image(25, 4, {2});
     sendSnapshot(anchored);
-    assert_false(toLeader.empty());
+    ASSERT_FALSE(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 50); assert_int_equal(state->LastLogIndex, 50);
-    assert_int_equal(app->LastAppliedIndex, 50);
-    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 50); ASSERT_EQ(state->LastLogIndex, 50);
+    ASSERT_EQ(app->LastAppliedIndex, 50);
+    ASSERT_FALSE(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_history_ending_before_pending_entry_discards_it(void**) {
+TEST(Configuration, history_ending_before_pending_entry_discards_it) {
 #ifdef __linux__
     // As above, but the image's configuration ends before the pending entry at
     // index 5; the history still lists every configuration entry committed
@@ -6587,7 +6583,7 @@ void test_history_ending_before_pending_entry_discards_it(void**) {
     // 37778).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-before-pending-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -6602,7 +6598,7 @@ void test_history_ending_before_pending_entry_discards_it(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     auto image = [](uint64_t jointIndex, uint64_t jointTerm, std::vector<uint32_t> next) {
         TSnapshot snapshot{50, 6, next, "50"};
@@ -6631,24 +6627,24 @@ void test_history_ending_before_pending_entry_discards_it(void**) {
     unanchored.PreviousVoters = {1, 2};
     unanchored.ConfigurationTransitions[0].OldVoters = {1, 2};
     sendSnapshot(unanchored);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(toLeader.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(toLeader.empty());
 
     const auto anchored = image(3, 4, {2});
     sendSnapshot(anchored);
-    assert_false(toLeader.empty());
+    ASSERT_FALSE(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 50); assert_int_equal(state->LastLogIndex, 50);
-    assert_int_equal(app->LastAppliedIndex, 50);
-    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 50); ASSERT_EQ(state->LastLogIndex, 50);
+    ASSERT_EQ(app->LastAppliedIndex, 50);
+    ASSERT_FALSE(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_image_before_older_term_pending_entry_discards_it(void**) {
+TEST(Configuration, image_before_older_term_pending_entry_discards_it) {
 #ifdef __linux__
     // Node 1, outside the leader's configuration, holds a deposed leader's
     // joint entry at index 11, term 2, as pending. The leader's image ends at
@@ -6661,7 +6657,7 @@ void test_image_before_older_term_pending_entry_discards_it(void**) {
     auto run = [](uint64_t pendingTerm, bool installs) {
         auto dir = std::filesystem::temp_directory_path() / ("miniraft-image-before-pending-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        assert_true(std::filesystem::create_directory(dir));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
         auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         state->BindVoters({1, 2, 3});
         state->CurrentTerm = pendingTerm;
@@ -6676,7 +6672,7 @@ void test_image_before_older_term_pending_entry_discards_it(void**) {
         auto app = std::make_shared<TSnapshotRsm>();
         TRequestProcessor processor(raft, app, peers);
         processor.ProcessCommitted();
-        assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+        ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
         TSnapshot snapshot{7, 3, {2}, "7"};
         snapshot.StableConfiguration = true;
@@ -6695,21 +6691,21 @@ void test_image_before_older_term_pending_entry_discards_it(void**) {
         const auto before = static_cast<TStateFields>(*state);
         raft->Process(ITimeSource::Time{}, request);
         if (installs) {
-            assert_false(toLeader.empty());
+            ASSERT_FALSE(toLeader.empty());
             const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-            assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-            assert_true(reply->Installed); assert_true(reply->Success);
-            assert_int_equal(state->SnapshotIndex, 7); assert_int_equal(state->LastLogIndex, 7);
-            assert_int_equal(app->LastAppliedIndex, 7);
-            assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
-            assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
+            ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+            ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+            ASSERT_EQ(state->SnapshotIndex, 7); ASSERT_EQ(state->LastLogIndex, 7);
+            ASSERT_EQ(app->LastAppliedIndex, 7);
+            ASSERT_FALSE(raft->GetConfigurationState().HasUncommittedConfiguration());
+            ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
         } else {
-            assert_int_equal(state->SnapshotIndex, before.SnapshotIndex);
-            assert_int_equal(state->LastLogIndex, 11);
-            assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+            ASSERT_EQ(state->SnapshotIndex, before.SnapshotIndex);
+            ASSERT_EQ(state->LastLogIndex, 11);
+            ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
             for (auto message : toLeader)
                 if (message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE))
-                    assert_false(message.template Cast<TInstallSnapshotResponse>()->Installed);
+                    ASSERT_FALSE(message.template Cast<TInstallSnapshotResponse>()->Installed);
         }
         std::error_code ignored; std::filesystem::remove_all(dir, ignored);
     };
@@ -6718,7 +6714,7 @@ void test_image_before_older_term_pending_entry_discards_it(void**) {
 #endif
 }
 
-void test_history_completing_committed_joint_discards_pending_successor(void**) {
+TEST(Configuration, history_completing_committed_joint_discards_pending_successor) {
 #ifdef __linux__
     // Node 1 committed the joint entry {1, 2, 3} -> {1, 2, 5} at index 5 and
     // holds a deposed leader's stable successor of it at index 10, term 2, as
@@ -6729,7 +6725,7 @@ void test_history_completing_committed_joint_discards_pending_successor(void**) 
     // the node refused every snapshot as a metadata mismatch).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-completes-committed-joint-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -6749,7 +6745,7 @@ void test_history_completing_committed_joint_discards_pending_successor(void**) 
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetConfigurationState().HasUncommittedConfiguration());
 
     TSnapshot snapshot{50, 6, {1, 2, 5}, "50"};
     snapshot.StableConfiguration = true;
@@ -6766,19 +6762,19 @@ void test_history_completing_committed_joint_discards_pending_successor(void**) 
     request->LeaderId = 2;
     memcpy(request->Data, bytes.data(), bytes.size());
     raft->Process(ITimeSource::Time{}, request);
-    assert_false(toLeader.empty());
+    ASSERT_FALSE(toLeader.empty());
     const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 50); assert_int_equal(state->LastLogIndex, 50);
-    assert_int_equal(app->LastAppliedIndex, 50);
-    assert_false(raft->GetConfigurationState().HasUncommittedConfiguration());
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 5}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 50); ASSERT_EQ(state->LastLogIndex, 50);
+    ASSERT_EQ(app->LastAppliedIndex, 50);
+    ASSERT_FALSE(raft->GetConfigurationState().HasUncommittedConfiguration());
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 5}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_absent_term_leader_can_send_joint_stable_successor(void**) {
+TEST(Configuration, absent_term_leader_can_send_joint_stable_successor) {
 #ifdef __linux__
     // Node 4 committed the joint entry {1, 2, 3} -> {2}. Node 5 joined after
     // the joint was finalized and now leads a newer term; its image is that
@@ -6787,7 +6783,7 @@ void test_absent_term_leader_can_send_joint_stable_successor(void**) {
     // it is still rejected.
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-absent-leader-successor-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 2;
@@ -6805,7 +6801,7 @@ void test_absent_term_leader_can_send_joint_stable_successor(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
     processor.ProcessCommitted();
-    assert_true(raft->GetConfigurationState().Committed.IsJoint());
+    ASSERT_TRUE(raft->GetConfigurationState().Committed.IsJoint());
 
     TSnapshot image{10, 4, {2}, "10"};
     image.StableConfiguration = true;
@@ -6828,27 +6824,27 @@ void test_absent_term_leader_can_send_joint_stable_successor(void**) {
     // term's leader and cannot certify the successor.
     raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 4, .Term = 2, .Seqno = 1},
         TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 2, .LeaderCommit = 2, .LeaderId = 2}));
-    assert_int_equal(raft->GetLeaderId(), 2);
+    ASSERT_EQ(raft->GetLeaderId(), 2);
     const auto before = static_cast<TStateFields>(*state);
     replies.clear();
     sendSnapshot(1, 2);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(replies.empty() || !replies.back().Cast<TInstallSnapshotResponse>()->Success);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(replies.empty() || !replies.back().Cast<TInstallSnapshotResponse>()->Success);
     replies.clear();
 
     sendSnapshot(5, 6);
-    assert_false(replies.empty());
+    ASSERT_FALSE(replies.empty());
     const auto reply = replies.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 10);
-    assert_int_equal(app->LastAppliedIndex, 10);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 10);
+    ASSERT_EQ(app->LastAppliedIndex, 10);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_gapped_history_is_trusted_only_from_the_term_leader(void**) {
+TEST(Configuration, gapped_history_is_trusted_only_from_the_term_leader) {
 #ifdef __linux__
     // Node 1 was removed in the first reported change and re-added in the
     // second. The leader of the request's term is trusted for its committed
@@ -6857,7 +6853,7 @@ void test_gapped_history_is_trusted_only_from_the_term_leader(void**) {
     // a voter through every reported change.
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-gapped-history-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 5;
@@ -6877,7 +6873,7 @@ void test_gapped_history_is_trusted_only_from_the_term_leader(void**) {
     // Node 2 leads term 5.
     raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 4, .Term = 5, .Seqno = 1},
         TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 2, .LeaderCommit = 2, .LeaderId = 2}));
-    assert_int_equal(raft->GetLeaderId(), 2);
+    ASSERT_EQ(raft->GetLeaderId(), 2);
 
     TSnapshot image{8, 3, {1, 2, 3}, "8"};
     image.StableConfiguration = true;
@@ -6903,28 +6899,28 @@ void test_gapped_history_is_trusted_only_from_the_term_leader(void**) {
     // In term 5 node 1 is not the leader, so the gap is disqualifying.
     const auto before = static_cast<TStateFields>(*state);
     sendSnapshot(5);
-    assert_true(static_cast<TStateFields>(*state) == before);
-    assert_true(toOne.empty() || !toOne.back().Cast<TInstallSnapshotResponse>()->Success);
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == before);
+    ASSERT_TRUE(toOne.empty() || !toOne.back().Cast<TInstallSnapshotResponse>()->Success);
     toOne.clear();
 
     // As the leader of term 6 its history is trusted.
     sendSnapshot(6);
-    assert_false(toOne.empty());
+    ASSERT_FALSE(toOne.empty());
     const auto reply = toOne.back().Cast<TInstallSnapshotResponse>();
-    assert_int_equal(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
-    assert_true(reply->Installed); assert_true(reply->Success);
-    assert_int_equal(state->SnapshotIndex, 8);
-    assert_int_equal(app->LastAppliedIndex, 8);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_EQ(reply->Type, uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE));
+    ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+    ASSERT_EQ(state->SnapshotIndex, 8);
+    ASSERT_EQ(app->LastAppliedIndex, 8);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
 
-void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(void**) {
+TEST(Configuration, joint_snapshot_install_requires_matching_joint_history_and_recovers) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-snapshot-runtime-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     TSnapshot snapshot{4, 2, {1}, "4"};
     snapshot.JointVoters = {1, 2};
@@ -6940,7 +6936,7 @@ void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(vo
     olderFormatSnapshot.PreviousJointIndex = 0;
     olderFormatSnapshot.PreviousJointTerm = 0;
     olderFormatSnapshot.ConfigurationTransitions.clear();
-    assert_true(EncodeSnapshot(olderFormatSnapshot).substr(0, 8) == "MRFTS002");
+    ASSERT_TRUE(EncodeSnapshot(olderFormatSnapshot).substr(0, 8) == "MRFTS002");
     {
         auto state = std::make_shared<TDurableState>(name, 2);
         state->BindVoters({1}); // Original binding stays distinct from active joint membership.
@@ -6961,7 +6957,7 @@ void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(vo
         auto app = std::make_shared<TSnapshotRsm>();
         TRequestProcessor processor(raft, app, {{1, peer}});
         processor.ProcessCommitted();
-        assert_int_equal(app->LastAppliedIndex, 2);
+        ASSERT_EQ(app->LastAppliedIndex, 2);
 
         auto sendSnapshot = [&](const TSnapshot& image, uint64_t rpcTerm) {
             const auto bytes = EncodeSnapshot(image);
@@ -6980,17 +6976,17 @@ void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(vo
         auto forged = olderFormatSnapshot; forged.JointVoters = {1, 3};
         const auto beforeForgery = static_cast<TStateFields>(*state);
         sendSnapshot(forged, 3); // Must reject before persisting the higher RPC term.
-        assert_true(static_cast<TStateFields>(*state) == beforeForgery);
-        assert_true(replies.empty());
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeForgery);
+        ASSERT_TRUE(replies.empty());
 
         sendSnapshot(olderFormatSnapshot, 3);
-        assert_int_equal(state->CurrentTerm, 3);
-        assert_int_equal(state->SnapshotIndex, snapshot.Index);
-        assert_int_equal(state->CommitIndex, snapshot.Index);
-        assert_true(*state->GetSnapshot() == snapshot);
-        assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-        assert_int_equal(app->LastAppliedIndex, snapshot.Index);
-        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_EQ(state->CurrentTerm, 3);
+        ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+        ASSERT_EQ(state->CommitIndex, snapshot.Index);
+        ASSERT_TRUE(*state->GetSnapshot() == snapshot);
+        ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+        ASSERT_EQ(app->LastAppliedIndex, snapshot.Index);
+        ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
     }
 
     // Restart from the joint boundary, then prove that retained history can
@@ -6999,11 +6995,11 @@ void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(vo
         auto state = std::make_shared<TDurableState>(name, 2);
         auto peer = std::make_shared<TEndpoint>();
         auto raft = std::make_shared<TRaft>(state, 2, TNodeDict{{1, peer}}, std::vector<uint32_t>{2});
-        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-        assert_true(raft->IsVoter(2));
+        ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(raft->IsVoter(2));
         auto app = std::make_shared<TSnapshotRsm>();
         TRequestProcessor processor(raft, app, {{1, peer}});
-        assert_int_equal(app->LastAppliedIndex, snapshot.Index);
+        ASSERT_EQ(app->LastAppliedIndex, snapshot.Index);
     }
     {
         auto state = std::make_shared<TDurableState>(name, 2);
@@ -7016,27 +7012,27 @@ void test_joint_snapshot_install_requires_matching_joint_history_and_recovers(vo
         auto state = std::make_shared<TDurableState>(name, 2);
         auto peer = std::make_shared<TEndpoint>();
         auto raft = std::make_shared<TRaft>(state, 2, TNodeDict{{1, peer}}, std::vector<uint32_t>{2});
-        assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
         auto app = std::make_shared<TSnapshotRsm>();
         TRequestProcessor processor(raft, app, {{1, peer}});
         processor.ProcessCommitted();
-        assert_int_equal(app->LastAppliedIndex, state->CommitIndex);
+        ASSERT_EQ(app->LastAppliedIndex, state->CommitIndex);
         const auto recoveredStable = CaptureSnapshot(*raft, *app);
-        assert_true(recoveredStable.HasStablePredecessor());
-        assert_true(recoveredStable.PreviousVoters == snapshot.PreviousVoters);
-        assert_int_equal(recoveredStable.PreviousConfigurationIndex, snapshot.PreviousConfigurationIndex);
-        assert_int_equal(recoveredStable.PreviousConfigurationTerm, snapshot.PreviousConfigurationTerm);
-        assert_int_equal(recoveredStable.PreviousJointIndex, snapshot.PreviousJointIndex);
-        assert_int_equal(recoveredStable.PreviousJointTerm, snapshot.PreviousJointTerm);
+        ASSERT_TRUE(recoveredStable.HasStablePredecessor());
+        ASSERT_TRUE(recoveredStable.PreviousVoters == snapshot.PreviousVoters);
+        ASSERT_EQ(recoveredStable.PreviousConfigurationIndex, snapshot.PreviousConfigurationIndex);
+        ASSERT_EQ(recoveredStable.PreviousConfigurationTerm, snapshot.PreviousConfigurationTerm);
+        ASSERT_EQ(recoveredStable.PreviousJointIndex, snapshot.PreviousJointIndex);
+        ASSERT_EQ(recoveredStable.PreviousJointTerm, snapshot.PreviousJointTerm);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_committed_joint_snapshot_can_install_its_stable_successor(void**) {
+TEST(Configuration, committed_joint_snapshot_can_install_its_stable_successor) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-stable-successor-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
 
     auto state = std::make_shared<TDurableState>(name, 2);
@@ -7057,13 +7053,13 @@ void test_committed_joint_snapshot_can_install_its_stable_successor(void**) {
     auto app = std::make_shared<TSnapshotRsm>();
     app->SnapshotPaddingBytes = snapshotPaddingBytes;
     auto processor = std::make_unique<TRequestProcessor>(raft, app, peers);
-    assert_int_equal(app->LastAppliedIndex, joint.Index);
+    ASSERT_EQ(app->LastAppliedIndex, joint.Index);
 
     auto sendSnapshotChunk = [&](const TSnapshot& image, uint64_t offset,
             uint32_t count, uint32_t leaderId = 1) {
         const auto bytes = EncodeSnapshot(image);
-        assert_true(offset <= bytes.size());
-        assert_true(count <= bytes.size() - offset);
+        ASSERT_TRUE(offset <= bytes.size());
+        ASSERT_TRUE(count <= bytes.size() - offset);
         auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + count);
         request->Src = leaderId; request->Dst = 2; request->Term = 4;
         request->Seqno = replies.size() + 1;
@@ -7087,15 +7083,15 @@ void test_committed_joint_snapshot_can_install_its_stable_successor(void**) {
     wrongVoters.ConfigurationIndex = 5; wrongVoters.ConfigurationTerm = 3;
     const auto beforeWrongVoters = static_cast<TStateFields>(*state);
     sendSnapshot(wrongVoters);
-    assert_true(static_cast<TStateFields>(*state) == beforeWrongVoters);
-    assert_true(replies.empty()); // The invalid higher-term snapshot is rejected in preflight.
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeWrongVoters);
+    ASSERT_TRUE(replies.empty()); // The invalid higher-term snapshot is rejected in preflight.
 
     TSnapshot skippedBoundary{5, 3, {1, 2}, "5"};
     skippedBoundary.StableConfiguration = true;
     skippedBoundary.ConfigurationIndex = 2; skippedBoundary.ConfigurationTerm = 2;
     sendSnapshot(skippedBoundary);
-    assert_true(static_cast<TStateFields>(*state) == beforeWrongVoters);
-    assert_true(replies.empty());
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeWrongVoters);
+    ASSERT_TRUE(replies.empty());
 
     TSnapshot stable{5, 3, {1, 2}, "5" + std::string(snapshotPaddingBytes, 's')};
     stable.StableConfiguration = true;
@@ -7105,14 +7101,14 @@ void test_committed_joint_snapshot_can_install_its_stable_successor(void**) {
     // test_gapped_history_is_trusted_only_from_the_term_leader.
 
     const auto stableBytes = EncodeSnapshot(stable);
-    assert_true(stableBytes.size() > TInstallSnapshotRequest::MaxChunkBytes);
+    ASSERT_TRUE(stableBytes.size() > TInstallSnapshotRequest::MaxChunkBytes);
     sendSnapshotChunk(stable, 0, TInstallSnapshotRequest::MaxChunkBytes);
-    assert_int_equal(replies.size(), 1);
-    assert_true(replies.back()->Success); assert_false(replies.back()->Installed);
-    assert_int_equal(replies.back()->NextOffset, TInstallSnapshotRequest::MaxChunkBytes);
-    assert_int_equal(state->SnapshotIndex, joint.Index);
-    assert_true(*state->GetSnapshot() == joint);
-    assert_int_equal(app->LastAppliedIndex, joint.Index);
+    ASSERT_EQ(replies.size(), 1);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(replies.back()->NextOffset, TInstallSnapshotRequest::MaxChunkBytes);
+    ASSERT_EQ(state->SnapshotIndex, joint.Index);
+    ASSERT_TRUE(*state->GetSnapshot() == joint);
+    ASSERT_EQ(app->LastAppliedIndex, joint.Index);
 
     // Reconstruct the follower before completing the transfer. The partial
     // image is volatile, while the committed joint snapshot and original
@@ -7127,47 +7123,47 @@ void test_committed_joint_snapshot_can_install_its_stable_successor(void**) {
     app->SnapshotPaddingBytes = snapshotPaddingBytes;
     processor = std::make_unique<TRequestProcessor>(raft, app, peers);
     processor->ProcessCommitted();
-    assert_true(*state->GetSnapshot() == joint);
-    assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 3}));
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_int_equal(app->LastAppliedIndex, joint.Index);
+    ASSERT_TRUE(*state->GetSnapshot() == joint);
+    ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 3}));
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_EQ(app->LastAppliedIndex, joint.Index);
 
     // A continuation from the lost transfer cannot skip the new assembly's
     // required zero offset. A complete retry then installs the stable successor.
     sendSnapshotChunk(stable, TInstallSnapshotRequest::MaxChunkBytes,
         TInstallSnapshotRequest::MaxChunkBytes);
-    assert_int_equal(replies.size(), 2);
-    assert_false(replies.back()->Success);
-    assert_false(replies.back()->Installed);
-    assert_int_equal(replies.back()->NextOffset, 0);
-    assert_int_equal(state->SnapshotIndex, joint.Index);
-    assert_true(*state->GetSnapshot() == joint);
-    assert_int_equal(app->LastAppliedIndex, joint.Index);
+    ASSERT_EQ(replies.size(), 2);
+    ASSERT_FALSE(replies.back()->Success);
+    ASSERT_FALSE(replies.back()->Installed);
+    ASSERT_EQ(replies.back()->NextOffset, 0);
+    ASSERT_EQ(state->SnapshotIndex, joint.Index);
+    ASSERT_TRUE(*state->GetSnapshot() == joint);
+    ASSERT_EQ(app->LastAppliedIndex, joint.Index);
 
     for (uint64_t offset = 0; offset < stableBytes.size();) {
         const auto count = static_cast<uint32_t>(std::min<uint64_t>(
             TInstallSnapshotRequest::MaxChunkBytes, stableBytes.size() - offset));
         sendSnapshotChunk(stable, offset, count);
         const auto& response = replies.back();
-        assert_true(response->Success);
-        assert_int_equal(response->NextOffset, offset + count);
-        assert_int_equal(response->Installed, offset + count == stableBytes.size());
+        ASSERT_TRUE(response->Success);
+        ASSERT_EQ(response->NextOffset, offset + count);
+        ASSERT_EQ(response->Installed, offset + count == stableBytes.size());
         offset += count;
     }
-    assert_int_equal(state->CurrentTerm, 4);
-    assert_true(*state->GetSnapshot() == stable);
-    assert_int_equal(app->LastAppliedIndex, stable.Index);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-    assert_true(raft->IsVoter(2));
+    ASSERT_EQ(state->CurrentTerm, 4);
+    ASSERT_TRUE(*state->GetSnapshot() == stable);
+    ASSERT_EQ(app->LastAppliedIndex, stable.Index);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_TRUE(raft->IsVoter(2));
 
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_committed_joint_log_can_anchor_stable_snapshot_successor(void**) {
+TEST(Configuration, committed_joint_log_can_anchor_stable_snapshot_successor) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-log-stable-successor-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
 
     auto state = std::make_shared<TDurableState>(name, 2);
@@ -7187,8 +7183,8 @@ void test_committed_joint_log_can_anchor_stable_snapshot_successor(void**) {
     auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{2});
     auto app = std::make_shared<TSnapshotRsm>();
     TRequestProcessor processor(raft, app, peers);
-    assert_true(!state->GetSnapshot());
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_TRUE(!state->GetSnapshot());
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
 
     unsigned seqno = 0;
     auto sendSnapshot = [&](const TSnapshot& image, uint32_t leaderId = 1) {
@@ -7212,40 +7208,40 @@ void test_committed_joint_log_can_anchor_stable_snapshot_successor(void**) {
     mismatched.PreviousJointIndex = 1; mismatched.PreviousJointTerm = 2;
     const auto beforeMismatch = static_cast<TStateFields>(*state);
     sendSnapshot(mismatched);
-    assert_true(static_cast<TStateFields>(*state) == beforeMismatch);
-    assert_true(replies.empty()); // Reject before adopting the higher term.
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeMismatch);
+    ASSERT_TRUE(replies.empty()); // Reject before adopting the higher term.
 
     TSnapshot stable = mismatched;
     stable.PreviousVoters = {1, 3};
     TSnapshot staleSuccessor = stable;
     staleSuccessor.ConfigurationIndex = 2; staleSuccessor.ConfigurationTerm = 2;
     sendSnapshot(staleSuccessor);
-    assert_true(static_cast<TStateFields>(*state) == beforeMismatch);
-    assert_true(replies.empty()); // A stable config cannot predate the committed boundary.
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == beforeMismatch);
+    ASSERT_TRUE(replies.empty()); // A stable config cannot predate the committed boundary.
 
     // A removed old-only voter leading a newer term is trusted to certify the
     // successor (it may have been re-added later); see
     // test_gapped_history_is_trusted_only_from_the_term_leader.
 
     sendSnapshot(stable);
-    assert_int_equal(replies.size(), 1);
-    assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-    assert_int_equal(state->CurrentTerm, 4);
-    assert_int_equal(state->GetSnapshot()->Index, stable.Index);
-    assert_true(state->GetSnapshot()->StableConfiguration);
-    assert_true(state->GetSnapshot()->PreviousVoters == (std::vector<uint32_t>{1, 3}));
-    assert_int_equal(app->LastAppliedIndex, stable.Index);
-    assert_true(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
-    assert_true(raft->IsVoter(2));
+    ASSERT_EQ(replies.size(), 1);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+    ASSERT_EQ(state->CurrentTerm, 4);
+    ASSERT_EQ(state->GetSnapshot()->Index, stable.Index);
+    ASSERT_TRUE(state->GetSnapshot()->StableConfiguration);
+    ASSERT_TRUE(state->GetSnapshot()->PreviousVoters == (std::vector<uint32_t>{1, 3}));
+    ASSERT_EQ(app->LastAppliedIndex, stable.Index);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    ASSERT_TRUE(raft->IsVoter(2));
 
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_stable_snapshot_successor_rejects_conflicting_earlier_transition_history(void**) {
+TEST(Configuration, stable_snapshot_successor_rejects_conflicting_earlier_transition_history) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-history-successor-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
 
     const std::vector<TSnapshotConfigurationTransition> jointHistory{
@@ -7300,12 +7296,12 @@ void test_stable_snapshot_successor_rejects_conflicting_earlier_transition_histo
     ValidateSnapshot(conflicting); // Structurally valid, but contradicts known local lineage.
 
     sendSnapshot(conflicting);
-    assert_int_equal(state->SnapshotIndex, joint.Index);
-    assert_true(state->GetSnapshot() && *state->GetSnapshot() == joint);
-    assert_int_equal(app->LastAppliedIndex, joint.Index);
-    assert_false(replies.empty());
-    assert_false(replies.back()->Success);
-    assert_false(replies.back()->Installed);
+    ASSERT_EQ(state->SnapshotIndex, joint.Index);
+    ASSERT_TRUE(state->GetSnapshot() && *state->GetSnapshot() == joint);
+    ASSERT_EQ(app->LastAppliedIndex, joint.Index);
+    ASSERT_FALSE(replies.empty());
+    ASSERT_FALSE(replies.back()->Success);
+    ASSERT_FALSE(replies.back()->Installed);
 
     TSnapshot stable{5, 3, {1, 2}, "5"};
     stable.StableConfiguration = true;
@@ -7315,18 +7311,18 @@ void test_stable_snapshot_successor_rejects_conflicting_earlier_transition_histo
     stable.PreviousJointIndex = 3; stable.PreviousJointTerm = 2;
     stable.ConfigurationTransitions = stableHistory;
     sendSnapshot(stable);
-    assert_true(replies.back()->Success); assert_true(replies.back()->Installed);
-    assert_true(*state->GetSnapshot() == stable);
-    assert_int_equal(app->LastAppliedIndex, stable.Index);
+    ASSERT_TRUE(replies.back()->Success); ASSERT_TRUE(replies.back()->Installed);
+    ASSERT_TRUE(*state->GetSnapshot() == stable);
+    ASSERT_EQ(app->LastAppliedIndex, stable.Index);
 
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_uncommitted_joint_suffix_replacement_restores_old_voters(void**) {
+TEST(Configuration, uncommitted_joint_suffix_replacement_restores_old_voters) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-rollback-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     {
         auto peer = std::make_shared<TEndpoint>();
@@ -7337,28 +7333,29 @@ void test_uncommitted_joint_suffix_replacement_restores_old_voters(void**) {
         state->Append(EncodeConfigurationEntry(joint));
         state->Commit();
         TRaft follower(state, 2, {{1, peer}}, {2});
-        assert_true(follower.IsVoter(2));
+        ASSERT_TRUE(follower.IsVoter(2));
 
         auto ordinary = Ordinary(3);
         auto replacement = NewHoldedMessage(TMessageEx{.Src = 1, .Dst = 2, .Term = 3},
             TAppendEntriesRequest{.LeaderId = 1, .Nentries = 1});
         replacement.InitPayload(1); replacement.Payload[0] = ordinary;
         follower.Process(ITimeSource::Time{}, replacement);
-        assert_int_equal(state->CurrentTerm, 3);
-        assert_int_equal(state->LastLogIndex, 1);
-        assert_int_equal(state->RetainedLogFlags(1), 0);
-        assert_false(follower.IsVoter(2));
-        assert_true(follower.GetVoterIds() == (std::vector<uint32_t>{1}));
-        assert_int_equal(peer->Sent, 1);
+        ASSERT_EQ(state->CurrentTerm, 3);
+        ASSERT_EQ(state->LastLogIndex, 1);
+        ASSERT_EQ(state->RetainedLogFlags(1), 0);
+        ASSERT_FALSE(follower.IsVoter(2));
+        ASSERT_TRUE(follower.GetVoterIds() == (std::vector<uint32_t>{1}));
+        ASSERT_EQ(peer->Sent, 1);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_durable_restart_recovers_stable_membership_roles(void**) {
+#ifdef __linux__
+TEST(Configuration, durable_restart_recovers_stable_membership_roles) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-restart-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     {
         auto state = std::make_shared<TDurableState>(name, 2);
@@ -7383,20 +7380,22 @@ void test_durable_restart_recovers_stable_membership_roles(void**) {
         auto state = std::make_shared<TDurableState>(name, 2);
         auto peer = std::make_shared<TEndpoint>();
         TRaft raft(state, 2, {{1, peer}}, {2}); // Reconstruct from the original binding.
-        assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1}));
-        assert_false(raft.IsVoter(2));
-        assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{1}));
-        assert_true(raft.GetLearnerIds() == (std::vector<uint32_t>{2}));
-        assert_int_equal(raft.GetVolatileState()->CommitIndex, 4);
+        ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1}));
+        ASSERT_FALSE(raft.IsVoter(2));
+        ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(raft.GetLearnerIds() == (std::vector<uint32_t>{2}));
+        ASSERT_EQ(raft.GetVolatileState()->CommitIndex, 4);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_stable_snapshot_restart_accepts_persisted_vote_for_removed_voter(void**) {
+#endif
+#ifdef __linux__
+TEST(Configuration, stable_snapshot_restart_accepts_persisted_vote_for_removed_voter) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-removed-vote-snapshot-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const std::vector<uint32_t> originalVoters{1, 2, 3, 4, 5, 6, 7};
     const std::vector<uint32_t> activeVoters{1, 3, 4, 5, 6};
     TSnapshot snapshot{3, 3, activeVoters, "stable membership checkpoint"};
@@ -7420,10 +7419,10 @@ void test_stable_snapshot_restart_accepts_persisted_vote_for_removed_voter(void*
             for (auto voter : activeVoters)
                 if (voter != id) peers.emplace(voter, std::make_shared<TEndpoint>());
             auto raft = std::make_shared<TRaft>(state, id, peers);
-            assert_true(state->GetBoundVoters() == originalVoters);
-            assert_true(raft->GetVoterIds() == activeVoters);
-            assert_true(raft->IsVoter(id) == (id != 2));
-            assert_int_equal(state->VotedFor, 2);
+            ASSERT_TRUE(state->GetBoundVoters() == originalVoters);
+            ASSERT_TRUE(raft->GetVoterIds() == activeVoters);
+            ASSERT_TRUE(raft->IsVoter(id) == (id != 2));
+            ASSERT_EQ(state->VotedFor, 2);
         }
     }
 
@@ -7431,13 +7430,15 @@ void test_stable_snapshot_restart_accepts_persisted_vote_for_removed_voter(void*
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_restart_after_membership_removal_needs_only_active_endpoints(void**) {
+#endif
+#ifdef __linux__
+TEST(Configuration, restart_after_membership_removal_needs_only_active_endpoints) {
 #ifdef __linux__
     for (const bool compacted : {false, true}) {
         auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-removed-endpoint-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
             (compacted ? "-snapshot" : "-log"));
-        assert_true(std::filesystem::create_directory(dir));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
         const auto name = (dir / "raft").string();
         {
             auto state = std::make_shared<TDurableState>(name, 1);
@@ -7466,22 +7467,24 @@ void test_restart_after_membership_removal_needs_only_active_endpoints(void**) {
         {
             auto state = std::make_shared<TDurableState>(name, 1);
             TRaft raft(state, 1, {{3, std::make_shared<TEndpoint>()}});
-            assert_true(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
-            assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{1, 3}));
-            assert_true(raft.GetLearnerIds().empty());
-            assert_int_equal(raft.GetVolatileState()->CommitIndex, compacted ? 3 : 2);
+            ASSERT_TRUE(state->GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
+            ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{1, 3}));
+            ASSERT_TRUE(raft.GetLearnerIds().empty());
+            ASSERT_EQ(raft.GetVolatileState()->CommitIndex, compacted ? 3 : 2);
         }
         std::error_code ignored; std::filesystem::remove_all(dir, ignored);
     }
 #endif
 }
-void test_restart_with_pending_removal_reports_missing_endpoints(void**) {
+#endif
+#ifdef __linux__
+TEST(Configuration, restart_with_pending_removal_reports_missing_endpoints) {
 #ifdef __linux__
     // A replica that was down during a removal: its log ends at the
     // committed joint entry, so removed voter 2 is still active here.
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-pending-removal-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     {
         auto state = std::make_shared<TDurableState>(name, 1);
@@ -7499,35 +7502,36 @@ void test_restart_with_pending_removal_reports_missing_endpoints(void**) {
         TNodeDict nodes{{3, std::make_shared<TEndpoint>()}};
         try {
             TRaft raft(state, 1, nodes);
-            fail_msg("a voter without a replication target was accepted");
+            FAIL() << FormatFailure("a voter without a replication target was accepted");
         } catch (const TMissingReplicationTargets& missing) {
-            assert_true(missing.Ids == (std::vector<uint32_t>{2}));
+            ASSERT_TRUE(missing.Ids == (std::vector<uint32_t>{2}));
         }
-        assert_true(static_cast<TStateFields>(*state) == fields); // Nothing written.
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == fields); // Nothing written.
         nodes[2] = std::make_shared<TEndpoint>(); // A placeholder lets it start.
         TRaft raft(state, 1, nodes);
-        assert_true(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_TRUE(raft.GetVoterIds() == (std::vector<uint32_t>{1, 2, 3}));
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
-void test_configuration_application_advances_without_calling_state_machine(void**) {
+#endif
+TEST(Configuration, configuration_application_advances_without_calling_state_machine) {
     auto state = std::make_shared<TState>(); auto record = Joint(); record.Term = 1;
     record.PreviousIndex = record.PreviousTerm = 0;
     state->Append(EncodeConfigurationEntry(record));
     Reject([&] { TRaft invalid(state, 1, {}); });
-    assert_true(state->GetBoundVoters().empty());
+    ASSERT_TRUE(state->GetBoundVoters().empty());
     auto live = std::make_shared<TState>(); auto raft = std::make_shared<TRaft>(live, 1, TNodeDict{});
     auto app = std::make_shared<TCountingRsm>(); TRequestProcessor processor(raft, app, {});
     raft->ProcessTimeout({});
     processor.ProcessCommitted();
-    assert_int_equal(app->LastAppliedIndex, 1); // Leader's initial stub.
+    ASSERT_EQ(app->LastAppliedIndex, 1); // Leader's initial stub.
     record.Term = live->CurrentTerm;
     live->Append(EncodeConfigurationEntry(record));
     raft->ProcessTimeout(ITimeSource::Time{} + std::chrono::seconds(1));
     processor.ProcessCommitted();
-    assert_int_equal(app->LastAppliedIndex, 2);
-    assert_int_equal(app->Writes, 0);
+    ASSERT_EQ(app->LastAppliedIndex, 2);
+    ASSERT_EQ(app->Writes, 0);
     auto compacted = std::make_shared<TState>();
     { TRaft bootstrap(compacted, 1, {}); }
     compacted->Append(Ordinary(1));
@@ -7536,14 +7540,14 @@ void test_configuration_application_advances_without_calling_state_machine(void*
     compacted->Append(EncodeConfigurationEntry(record));
     const auto fields = static_cast<TStateFields>(*compacted);
     Reject([&] { TRaft invalid(compacted, 1, {}); });
-    assert_true(static_cast<TStateFields>(*compacted) == fields);
-    assert_true(compacted->GetSnapshot()->MaterializeData() == "fixed image");
+    ASSERT_TRUE(static_cast<TStateFields>(*compacted) == fields);
+    ASSERT_TRUE(compacted->GetSnapshot()->MaterializeData() == "fixed image");
 }
 #ifdef __linux__
-void test_durable_restart_rejects_reserved_entry_without_rewriting(void**) {
+TEST(Configuration, durable_restart_rejects_reserved_entry_without_rewriting) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string(); const auto path = name + ".durable.1";
     auto record = Joint(); record.Term = 1; record.PreviousIndex = record.PreviousTerm = 0;
     { auto state = std::make_shared<TDurableState>(name, 1);
@@ -7553,15 +7557,15 @@ void test_durable_restart_rejects_reserved_entry_without_rewriting(void**) {
     { auto state = std::make_shared<TDurableState>(name, 1);
       const auto fields = static_cast<TStateFields>(*state);
       Reject([&] { TRaft invalid(state, 1, {}); });
-      assert_true(static_cast<TStateFields>(*state) == fields); }
+      ASSERT_TRUE(static_cast<TStateFields>(*state) == fields); }
     std::ifstream after(path, std::ios::binary);
-    assert_true(std::string(std::istreambuf_iterator<char>(after), {}) == before);
+    ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(after), {}) == before);
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
-void test_legacy_restart_uses_safe_flag_lookup_and_preserves_files(void**) {
+TEST(Configuration, legacy_restart_uses_safe_flag_lookup_and_preserves_files) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-legacy-config-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     auto record = Joint(); record.Term = 1; record.PreviousIndex = record.PreviousTerm = 0;
     { TDiskState state(name, 2); state.Append(EncodeConfigurationEntry(record)); }
@@ -7573,18 +7577,18 @@ void test_legacy_restart_uses_safe_flag_lookup_and_preserves_files(void**) {
     { auto state = std::make_shared<TDiskState>(name, 2);
       const auto fields = static_cast<TStateFields>(*state);
       Reject([&] { TRaft invalid(state, 2, {}); });
-      assert_true(static_cast<TStateFields>(*state) == fields); }
+      ASSERT_TRUE(static_cast<TStateFields>(*state) == fields); }
     size_t i = 0;
     for (auto suffix : {".entries.2", ".index.2", ".state.2"}) {
         std::ifstream input(name + suffix, std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(input), {}) == before[i++]);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(input), {}) == before[i++]);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
-void test_offline_history_scan_after_durable_snapshot_and_restart(void**) {
+TEST(Configuration, offline_history_scan_after_durable_snapshot_and_restart) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-history-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string(); const auto path = name + ".durable.1";
     TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1}, {1, 2}};
     auto final = joint; final.Phase = EConfigurationPhase::Stable; final.Term = 3;
@@ -7603,28 +7607,28 @@ void test_offline_history_scan_after_durable_snapshot_and_restart(void**) {
         // This fixture explicitly knows that index 1 precedes any config entry.
         auto history = TConfigurationHistory::Stable({1}, 0, 0, state->SnapshotIndex, state->SnapshotTerm);
         const auto scan = ScanConfigurationHistory(*state, history, 2);
-        assert_true(scan.Committed.IsJoint()); assert_false(scan.Latest.IsJoint());
-        assert_true(scan.Latest.OldVoters() == final.NewVoters);
-        assert_true(scan.HasUncommittedConfiguration());
+        ASSERT_TRUE(scan.Committed.IsJoint()); ASSERT_FALSE(scan.Latest.IsJoint());
+        ASSERT_TRUE(scan.Latest.OldVoters() == final.NewVoters);
+        ASSERT_TRUE(scan.HasUncommittedConfiguration());
         history = history.Advance(2, state->Get(2));
-        assert_true(history.IsJoint());
+        ASSERT_TRUE(history.IsJoint());
         history = history.Observe(3, state->Get(3));
         history = history.Advance(4, state->Get(4));
-        assert_false(history.IsJoint()); assert_true(history.OldVoters() == final.NewVoters);
-        assert_int_equal(history.ConfigurationIndex(), 4);
+        ASSERT_FALSE(history.IsJoint()); ASSERT_TRUE(history.OldVoters() == final.NewVoters);
+        ASSERT_EQ(history.ConfigurationIndex(), 4);
         Reject([&] { TRaft disabled(state, 1, {}); });
-        assert_true(state->GetSnapshot()->MaterializeData() == "fixed image");
+        ASSERT_TRUE(state->GetSnapshot()->MaterializeData() == "fixed image");
     }
     std::ifstream after(path, std::ios::binary);
-    assert_true(std::string(std::istreambuf_iterator<char>(after), {}) == before);
+    ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(after), {}) == before);
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
-void test_raft_recovers_joint_quorum_for_candidate_election(void**) {
+TEST(Configuration, raft_recovers_joint_quorum_for_candidate_election) {
     auto run = [](bool disjoint) {
         auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-quorum-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
             (disjoint ? "-disjoint" : "-overlap"));
-        assert_true(std::filesystem::create_directory(dir));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
         const auto name = (dir / "raft").string();
         auto state = std::make_shared<TDurableState>(name, 4);
         state->BindVoters({1, 2, 3});
@@ -7646,13 +7650,13 @@ void test_raft_recovers_joint_quorum_for_candidate_election(void**) {
         }
         auto raft = std::make_shared<TRaft>(state, 4, peers, disjoint
             ? std::vector<uint32_t>{4, 5, 6} : std::vector<uint32_t>{4, 5});
-        assert_true(raft->IsVoter(4));
-        assert_true(raft->IsVoter(5));
-        assert_int_equal(raft->GetNservers(), disjoint ? 6 : 5);
+        ASSERT_TRUE(raft->IsVoter(4));
+        ASSERT_TRUE(raft->IsVoter(5));
+        ASSERT_EQ(raft->GetNservers(), disjoint ? 6 : 5);
 
         auto now = ITimeSource::Time{};
         raft->ProcessTimeout(now); // Start a joint pre-vote campaign.
-        assert_true(raft->CurrentStateName() == EState::CANDIDATE);
+        ASSERT_TRUE(raft->CurrentStateName() == EState::CANDIDATE);
         const auto prospectiveTerm = state->CurrentTerm + 1;
         auto preVote = [&](uint32_t source) {
             raft->Process(now, NewHoldedMessage(TMessageEx{.Src = source, .Dst = 4, .Term = state->CurrentTerm,
@@ -7665,7 +7669,7 @@ void test_raft_recovers_joint_quorum_for_candidate_election(void**) {
             for (uint32_t source : {1, 3}) preVote(source);
         }
         raft->ProcessTimeout(now + std::chrono::milliseconds(1)); // Pre-vote quorum starts the election term.
-        assert_int_equal(state->CurrentTerm, 3);
+        ASSERT_EQ(state->CurrentTerm, 3);
         auto vote = [&](uint32_t source) {
             raft->Process(now, NewHoldedMessage(TMessageEx{.Src = source, .Dst = 4, .Term = state->CurrentTerm},
                 TRequestVoteResponse{.VoteGranted = 1}));
@@ -7673,21 +7677,21 @@ void test_raft_recovers_joint_quorum_for_candidate_election(void**) {
         };
 
         vote(1); // This leaves both voter sets below their strict majority.
-        assert_true(raft->CurrentStateName() == EState::CANDIDATE);
+        ASSERT_TRUE(raft->CurrentStateName() == EState::CANDIDATE);
         if (disjoint) {
             vote(2); // The old majority alone cannot elect without the new majority.
-            assert_true(raft->CurrentStateName() == EState::CANDIDATE);
+            ASSERT_TRUE(raft->CurrentStateName() == EState::CANDIDATE);
             vote(5);
         } else {
             vote(3); // Shared voter 3 completes both majorities.
         }
-        assert_true(raft->CurrentStateName() == EState::LEADER);
+        ASSERT_TRUE(raft->CurrentStateName() == EState::LEADER);
 
         raft->ProcessTimeout(now + std::chrono::milliseconds(2));
         auto ack = [&](uint32_t source, uint64_t expectedIndex, int responseMillis) {
             auto request = endpoints.at(source)->Messages.back().Cast<TAppendEntriesRequest>();
             const auto matchIndex = request->PrevLogIndex + request->Nentries;
-            assert_int_equal(matchIndex, expectedIndex);
+            ASSERT_EQ(matchIndex, expectedIndex);
             raft->Process(now + std::chrono::milliseconds(responseMillis),
                 NewHoldedMessage(TMessageEx{.Src = source, .Dst = 4, .Term = 3, .Seqno = request->Seqno},
                     TAppendEntriesResponse{.MatchIndex = matchIndex, .Success = 1,
@@ -7699,17 +7703,17 @@ void test_raft_recovers_joint_quorum_for_candidate_election(void**) {
         ack(3, 1, 3);
         ack(5, 1, 3);
         ack(1, 1, 3);
-        assert_int_equal(raft->GetVolatileState()->CommitIndex, 0);
+        ASSERT_EQ(raft->GetVolatileState()->CommitIndex, 0);
 
         raft->ProcessTimeout(now + std::chrono::milliseconds(4));
         ack(3, 2, 5);
-        assert_int_equal(raft->GetVolatileState()->CommitIndex, 0);
+        ASSERT_EQ(raft->GetVolatileState()->CommitIndex, 0);
         ack(5, 2, 5);
-        assert_int_equal(raft->GetVolatileState()->CommitIndex, 0);
-        assert_int_equal(raft->CommitSeqno(), 0);
+        ASSERT_EQ(raft->GetVolatileState()->CommitIndex, 0);
+        ASSERT_EQ(raft->CommitSeqno(), 0);
         ack(1, 2, 5);
-        assert_int_equal(raft->GetVolatileState()->CommitIndex, 2);
-        assert_true(raft->CommitSeqno() > 0);
+        ASSERT_EQ(raft->GetVolatileState()->CommitIndex, 2);
+        ASSERT_TRUE(raft->CommitSeqno() > 0);
         raft.reset();
         state.reset();
         std::error_code ignored; std::filesystem::remove_all(dir, ignored);
@@ -7717,12 +7721,12 @@ void test_raft_recovers_joint_quorum_for_candidate_election(void**) {
     run(false);
     run(true);
 }
-void test_joint_election_generated_reply_orders(void**) {
+TEST(Configuration, joint_election_generated_reply_orders) {
 #ifdef __linux__
     auto run = [](std::vector<uint32_t> oldVoters, std::vector<uint32_t> newVoters) {
         const auto root = std::filesystem::temp_directory_path() / ("miniraft-joint-orders-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        assert_true(std::filesystem::create_directory(root));
+        ASSERT_TRUE(std::filesystem::create_directory(root));
         constexpr uint32_t candidateId = 4;
         std::vector<uint32_t> peerIds;
         peerIds.insert(peerIds.end(), oldVoters.begin(), oldVoters.end());
@@ -7764,8 +7768,8 @@ void test_joint_election_generated_reply_orders(void**) {
             TRaft raft(state, candidateId, peers, addedVoters);
             const auto start = ITimeSource::Time{};
             raft.ProcessTimeout(start);
-            assert_true(raft.CurrentStateName() == EState::CANDIDATE);
-            assert_true(raft.GetVolatileState()->PreVoting);
+            ASSERT_TRUE(raft.CurrentStateName() == EState::CANDIDATE);
+            ASSERT_TRUE(raft.GetVolatileState()->PreVoting);
             const auto preVoteSeqno = raft.GetVolatileState()->PreVoteSeqno;
             const auto prospectiveTerm = state->CurrentTerm + 1;
 
@@ -7779,15 +7783,15 @@ void test_joint_election_generated_reply_orders(void**) {
                     TPreVoteResponse{.ProspectiveTerm = prospectiveTerm, .VoteGranted = 1}));
                 raft.ProcessTimeout(start + std::chrono::milliseconds(1));
                 const bool expected = hasJointQuorum(preVoteReplies);
-                assert_int_equal(state->CurrentTerm, expected ? prospectiveTerm : prospectiveTerm - 1);
+                ASSERT_EQ(state->CurrentTerm, expected ? prospectiveTerm : prospectiveTerm - 1);
                 if (expected) {
                     startedElection = true;
-                    assert_false(raft.GetVolatileState()->PreVoting);
+                    ASSERT_FALSE(raft.GetVolatileState()->PreVoting);
                     break;
                 }
-                assert_true(raft.GetVolatileState()->PreVoting);
+                ASSERT_TRUE(raft.GetVolatileState()->PreVoting);
             }
-            assert_true(startedElection);
+            ASSERT_TRUE(startedElection);
 
             std::vector<uint32_t> voteReplies;
             bool elected = false;
@@ -7798,19 +7802,19 @@ void test_joint_election_generated_reply_orders(void**) {
                     TRequestVoteResponse{.VoteGranted = 1}));
                 raft.ProcessTimeout(start + std::chrono::milliseconds(2));
                 const bool expected = hasJointQuorum(voteReplies);
-                assert_true((raft.CurrentStateName() == EState::LEADER) == expected);
+                ASSERT_TRUE((raft.CurrentStateName() == EState::LEADER) == expected);
                 if (expected) {
                     elected = true;
                     break;
                 }
-                assert_true(raft.CurrentStateName() == EState::CANDIDATE);
+                ASSERT_TRUE(raft.CurrentStateName() == EState::CANDIDATE);
             }
-            assert_true(elected);
+            ASSERT_TRUE(elected);
         } while (std::next_permutation(order.begin(), order.end()));
 
         uint64_t expectedSchedules = 1;
         for (size_t i = 2; i <= peerIds.size(); ++i) expectedSchedules *= i;
-        assert_int_equal(schedule, expectedSchedules);
+        ASSERT_EQ(schedule, expectedSchedules);
         std::error_code ignored;
         std::filesystem::remove_all(root, ignored);
     };
@@ -7819,13 +7823,13 @@ void test_joint_election_generated_reply_orders(void**) {
     run({1, 2, 3}, {4, 5, 6});
 #endif
 }
-void test_raft_uses_stable_successor_once_appended(void**) {
+TEST(Configuration, raft_uses_stable_successor_once_appended) {
     // Elections and commits use the latest configuration in the log,
     // committed or not (Raft paper, section 6; randomized simulation, seed
     // 1164).
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-finalize-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 3;
@@ -7845,25 +7849,25 @@ void test_raft_uses_stable_successor_once_appended(void**) {
     for (uint32_t id : {1, 2, 3, 5}) peers.emplace(id, std::make_shared<TEndpoint>());
     {
         TRaft pendingStable(state, 4, peers, std::vector<uint32_t>{4, 5});
-        assert_false(pendingStable.IsVoter(1));
-        assert_true(pendingStable.IsVoter(5));
-        assert_int_equal(pendingStable.GetNservers(), 3);
+        ASSERT_FALSE(pendingStable.IsVoter(1));
+        ASSERT_TRUE(pendingStable.IsVoter(5));
+        ASSERT_EQ(pendingStable.GetNservers(), 3);
     }
 
     state->CommitIndex = 2;
     state->Commit();
     {
         TRaft afterStableCommit(state, 4, peers, std::vector<uint32_t>{4, 5});
-        assert_false(afterStableCommit.IsVoter(1));
-        assert_false(afterStableCommit.IsVoter(2));
-        assert_true(afterStableCommit.IsVoter(3));
-        assert_true(afterStableCommit.IsVoter(5));
-        assert_int_equal(afterStableCommit.GetNservers(), 3);
+        ASSERT_FALSE(afterStableCommit.IsVoter(1));
+        ASSERT_FALSE(afterStableCommit.IsVoter(2));
+        ASSERT_TRUE(afterStableCommit.IsVoter(3));
+        ASSERT_TRUE(afterStableCommit.IsVoter(5));
+        ASSERT_EQ(afterStableCommit.GetNservers(), 3);
     }
     state.reset();
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
-void test_raft_rejects_snapshot_when_configured_bootstrap_binding_mismatches(void**) {
+TEST(Configuration, raft_rejects_snapshot_when_configured_bootstrap_binding_mismatches) {
     auto state = std::make_shared<TState>();
     state->BindVoters({1, 2, 3});
     state->CurrentTerm = 5;
@@ -7879,14 +7883,14 @@ void test_raft_rejects_snapshot_when_configured_bootstrap_binding_mismatches(voi
     };
     const auto fields = static_cast<TStateFields>(*state);
     Reject([&] { TRaft raft(state, 2, peers); });
-    assert_true(static_cast<TStateFields>(*state) == fields);
-    assert_true(state->GetBoundVoters() == std::vector<uint32_t>({1, 2, 3}));
+    ASSERT_TRUE(static_cast<TStateFields>(*state) == fields);
+    ASSERT_TRUE(state->GetBoundVoters() == std::vector<uint32_t>({1, 2, 3}));
 }
 
-void test_persisted_commit_boundary_drives_committed_configuration_scan(void**) {
+TEST(Configuration, persisted_commit_boundary_drives_committed_configuration_scan) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-committed-history-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     TConfigurationRecord joint{EConfigurationPhase::Joint, 2, 0, 0, {1}, {1, 2}};
     auto final = joint; final.Phase = EConfigurationPhase::Stable; final.Term = 3;
@@ -7905,12 +7909,12 @@ void test_persisted_commit_boundary_drives_committed_configuration_scan(void**) 
         TDurableState state(name, 1);
         auto baseline = TConfigurationHistory::Stable({1}, 0, 0, 0, 0);
         const auto scan = ScanCommittedConfigurationHistory(state, baseline);
-        assert_int_equal(state.CommitIndex, 3);
-        assert_true(scan.Committed.IsJoint());
-        assert_int_equal(scan.Committed.ConfigurationIndex(), 2);
-        assert_false(scan.Latest.IsJoint());
-        assert_true(scan.Latest.OldVoters() == final.NewVoters);
-        assert_true(scan.HasUncommittedConfiguration());
+        ASSERT_EQ(state.CommitIndex, 3);
+        ASSERT_TRUE(scan.Committed.IsJoint());
+        ASSERT_EQ(scan.Committed.ConfigurationIndex(), 2);
+        ASSERT_FALSE(scan.Latest.IsJoint());
+        ASSERT_TRUE(scan.Latest.OldVoters() == final.NewVoters);
+        ASSERT_TRUE(scan.HasUncommittedConfiguration());
         Reject([&] {
             auto wrong = TConfigurationHistory::Stable({2}, 0, 0, 0, 0);
             ScanCommittedConfigurationHistory(state, wrong);
@@ -7924,10 +7928,10 @@ void test_persisted_commit_boundary_drives_committed_configuration_scan(void**) 
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
 
-void test_configuration_snapshots_preserve_original_binding_across_transitions(void**) {
+TEST(Configuration, configuration_snapshots_preserve_original_binding_across_transitions) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-config-snapshot-binding-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto name = (dir / "raft").string();
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> firstActive{2, 3, 4};
@@ -7944,8 +7948,8 @@ void test_configuration_snapshots_preserve_original_binding_across_transitions(v
         state.BindVoters(original);
         state.CurrentTerm = 4; state.Commit();
         state.InstallSnapshot(jointSnapshot);
-        assert_true(state.GetBoundVoters() == original);
-        assert_true(*state.GetSnapshot() == jointSnapshot);
+        ASSERT_TRUE(state.GetBoundVoters() == original);
+        ASSERT_TRUE(*state.GetSnapshot() == jointSnapshot);
     }
 
     TSnapshot stableSnapshot{6, 5, secondActive, "stable image"};
@@ -7954,15 +7958,15 @@ void test_configuration_snapshots_preserve_original_binding_across_transitions(v
     TConfigurationRecord nextJoint{EConfigurationPhase::Joint, 6, 6, 5, secondActive, thirdActive};
     {
         TDurableState state(name, 2);
-        assert_true(state.GetBoundVoters() == original);
-        assert_true(*state.GetSnapshot() == jointSnapshot);
+        ASSERT_TRUE(state.GetBoundVoters() == original);
+        ASSERT_TRUE(*state.GetSnapshot() == jointSnapshot);
         auto history = TConfigurationHistory::FromJointSnapshot(*state.GetSnapshot());
         state.CurrentTerm = 5; state.Commit();
         state.Append(EncodeConfigurationEntry(stable));
         state.CommitIndex = state.LastLogIndex; state.Commit();
         auto scan = ScanCommittedConfigurationHistory(state, history);
-        assert_false(scan.Committed.IsJoint());
-        assert_true(scan.Committed.OldVoters() == secondActive);
+        ASSERT_FALSE(scan.Committed.IsJoint());
+        ASSERT_TRUE(scan.Committed.OldVoters() == secondActive);
 
         state.InstallSnapshot(stableSnapshot);
         state.CurrentTerm = 6; state.Commit();
@@ -7972,27 +7976,27 @@ void test_configuration_snapshots_preserve_original_binding_across_transitions(v
 
     {
         auto state = std::make_shared<TDurableState>(name, 2);
-        assert_true(state->GetBoundVoters() == original);
-        assert_true(*state->GetSnapshot() == stableSnapshot);
+        ASSERT_TRUE(state->GetBoundVoters() == original);
+        ASSERT_TRUE(*state->GetSnapshot() == stableSnapshot);
         auto baseline = TConfigurationHistory::FromStableSnapshot(*state->GetSnapshot());
         const auto scan = ScanCommittedConfigurationHistory(*state, baseline);
-        assert_true(scan.Committed.IsJoint());
-        assert_true(scan.Committed.OldVoters() == secondActive);
-        assert_true(scan.Committed.NewVoters() == thirdActive);
-        assert_false(scan.HasUncommittedConfiguration());
+        ASSERT_TRUE(scan.Committed.IsJoint());
+        ASSERT_TRUE(scan.Committed.OldVoters() == secondActive);
+        ASSERT_TRUE(scan.Committed.NewVoters() == thirdActive);
+        ASSERT_FALSE(scan.HasUncommittedConfiguration());
 
         const auto fields = static_cast<TStateFields>(*state);
         Reject([&] { TRaft disabled(state, 2, {{4, std::make_shared<TEndpoint>()},
             {5, std::make_shared<TEndpoint>()}}); });
-        assert_true(static_cast<TStateFields>(*state) == fields);
-        assert_true(state->GetBoundVoters() == original);
+        ASSERT_TRUE(static_cast<TStateFields>(*state) == fields);
+        ASSERT_TRUE(state->GetBoundVoters() == original);
     }
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 }
-void test_verified_multihop_disjoint_snapshot_recovers_and_readds_stale_voter(void**) {
+TEST(Configuration, verified_multihop_disjoint_snapshot_recovers_and_readds_stale_voter) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-verified-disjoint-recovery-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto path = (dir / "raft").string();
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> intermediate{4, 5, 6};
@@ -8020,9 +8024,9 @@ void test_verified_multihop_disjoint_snapshot_recovers_and_readds_stale_voter(vo
     history = history.Advance(6, EncodeConfigurationEntry(secondStable));
     history = history.Observe(7, Ordinary(3));
     const auto verified = history.MakeSnapshot("7");
-    assert_true(verified.StableConfiguration);
-    assert_true(verified.Voters == active);
-    assert_true(verified.PreviousVoters == intermediate);
+    ASSERT_TRUE(verified.StableConfiguration);
+    ASSERT_TRUE(verified.Voters == active);
+    ASSERT_TRUE(verified.PreviousVoters == intermediate);
 
     auto staleState = std::make_shared<TDurableState>(path, 2);
     staleState->BindVoters(original);
@@ -8056,21 +8060,21 @@ void test_verified_multihop_disjoint_snapshot_recovers_and_readds_stale_voter(vo
         request->LeaderId = 7;
         memcpy(request->Data, encoded.data(), encoded.size());
         staleRaft->Process({}, request);
-        assert_true(static_cast<TStateFields>(*staleState) == beforeNetworkInstall);
-        assert_int_equal(staleApplication->LastAppliedIndex, beforeApplicationInstall);
+        ASSERT_TRUE(static_cast<TStateFields>(*staleState) == beforeNetworkInstall);
+        ASSERT_EQ(staleApplication->LastAppliedIndex, beforeApplicationInstall);
         for (auto& message : staleEndpoints[7]->Messages) {
             const auto response = message.Cast<TInstallSnapshotResponse>();
-            assert_false(response->Success);
-            assert_false(response->Installed);
+            ASSERT_FALSE(response->Success);
+            ASSERT_FALSE(response->Installed);
         }
     }
     // The live transfer above cannot authorize the new voter set. After Raft
     // stops, the caller may install a snapshot whose history it verified out
     // of band through the offline API.
     staleState->InstallSnapshot(verified);
-    assert_true(staleState->GetBoundVoters() == original);
-    assert_true(*staleState->GetSnapshot() == verified);
-    assert_int_equal(staleState->CommitIndex, verified.Index);
+    ASSERT_TRUE(staleState->GetBoundVoters() == original);
+    ASSERT_TRUE(*staleState->GetSnapshot() == verified);
+    ASSERT_EQ(staleState->CommitIndex, verified.Index);
     staleState.reset();
 
     std::array<std::shared_ptr<TDurableState>, 10> states{};
@@ -8110,12 +8114,12 @@ void test_verified_multihop_disjoint_snapshot_recovers_and_readds_stale_voter(vo
             };
         }
     }
-    assert_true(states[2]->GetBoundVoters() == original);
-    assert_true(rafts[2]->GetVoterIds() == active);
-    assert_true(rafts[2]->GetLearnerIds() == (std::vector<uint32_t>{2}));
-    assert_false(rafts[2]->IsVoter(2));
-    assert_int_equal(applications[2]->LastAppliedIndex, verified.Index);
-    for (auto id : active) assert_true(rafts[id]->GetVoterIds() == active);
+    ASSERT_TRUE(states[2]->GetBoundVoters() == original);
+    ASSERT_TRUE(rafts[2]->GetVoterIds() == active);
+    ASSERT_TRUE(rafts[2]->GetLearnerIds() == (std::vector<uint32_t>{2}));
+    ASSERT_FALSE(rafts[2]->IsVoter(2));
+    ASSERT_EQ(applications[2]->LastAppliedIndex, verified.Index);
+    for (auto id : active) ASSERT_TRUE(rafts[id]->GetVoterIds() == active);
 
     // Catch up the recovered learner under the imported disjoint baseline,
     // then use the normal joint protocol to add it back as a voter.
@@ -8123,18 +8127,18 @@ void test_verified_multihop_disjoint_snapshot_recovers_and_readds_stale_voter(vo
     rafts[7]->ProcessTimeout(now);
     rafts[7]->ProcessTimeout(now); // Turn the synchronous pre-vote quorum into a real election.
     rafts[7]->ProcessTimeout(now); // Consume the synchronous vote responses.
-    assert_true(rafts[7]->CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(rafts[7]->CurrentStateName() == EState::LEADER);
     auto tick = [&] {
         now += std::chrono::seconds(1);
         for (auto id : members) rafts[id]->ProcessTimeout(now);
         for (auto id : members) processors[id]->ProcessCommitted();
     };
     for (unsigned i = 0; i < 16 && !rafts[7]->IsLearnerCommitAcknowledged(2); ++i) tick();
-    assert_true(rafts[7]->IsLearnerCommitAcknowledged(2));
+    ASSERT_TRUE(rafts[7]->IsLearnerCommitAcknowledged(2));
     const auto jointIndex = rafts[7]->ProposeJointConfiguration({2, 7, 8, 9});
     for (unsigned i = 0; i < 16 && rafts[7]->GetVolatileState()->CommitIndex < jointIndex; ++i) tick();
-    assert_int_equal(rafts[7]->GetVolatileState()->CommitIndex, jointIndex);
-    assert_true(rafts[2]->IsVoter(2));
+    ASSERT_EQ(rafts[7]->GetVolatileState()->CommitIndex, jointIndex);
+    ASSERT_TRUE(rafts[2]->IsVoter(2));
     const auto stableIndex = rafts[7]->FinalizeConfiguration();
     for (unsigned i = 0; i < 16; ++i) {
         bool caughtUp = true;
@@ -8143,18 +8147,18 @@ void test_verified_multihop_disjoint_snapshot_recovers_and_readds_stale_voter(vo
         tick();
     }
     for (auto id : members) {
-        assert_true(rafts[id]->GetVoterIds() == (std::vector<uint32_t>{2, 7, 8, 9}));
-        assert_true(rafts[id]->IsVoter(id));
-        assert_true(states[id]->GetBoundVoters() == original);
-        assert_true(states[id]->CommitIndex >= stableIndex);
+        ASSERT_TRUE(rafts[id]->GetVoterIds() == (std::vector<uint32_t>{2, 7, 8, 9}));
+        ASSERT_TRUE(rafts[id]->IsVoter(id));
+        ASSERT_TRUE(states[id]->GetBoundVoters() == original);
+        ASSERT_TRUE(states[id]->CommitIndex >= stableIndex);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }
-void test_stale_snapshot_missing_new_voter_target_is_rejected_before_install(void**) {
+TEST(Configuration, stale_snapshot_missing_new_voter_target_is_rejected_before_install) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-snapshot-missing-voter-target-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const std::vector<uint32_t> oldVoters{1, 2, 3};
     const std::vector<uint32_t> newVoters{1, 2, 4};
 
@@ -8202,35 +8206,35 @@ void test_stale_snapshot_missing_new_voter_target_is_rejected_before_install(voi
     };
 
     install(3);
-    assert_int_equal(state->CurrentTerm, 3); // Recognized leader term is recorded.
-    assert_int_equal(state->SnapshotIndex, 0);
-    assert_int_equal(state->LastLogIndex, 1);
-    assert_true(!state->GetSnapshot());
-    assert_int_equal(application->LastAppliedIndex, 0);
-    assert_int_equal(toLeader->Messages.size(), 1);
+    ASSERT_EQ(state->CurrentTerm, 3); // Recognized leader term is recorded.
+    ASSERT_EQ(state->SnapshotIndex, 0);
+    ASSERT_EQ(state->LastLogIndex, 1);
+    ASSERT_TRUE(!state->GetSnapshot());
+    ASSERT_EQ(application->LastAppliedIndex, 0);
+    ASSERT_EQ(toLeader->Messages.size(), 1);
     auto rejected = toLeader->Messages.back().Cast<TInstallSnapshotResponse>();
-    assert_false(rejected->Success);
-    assert_false(rejected->Installed);
+    ASSERT_FALSE(rejected->Success);
+    ASSERT_FALSE(rejected->Installed);
 
     raft->RegisterPeerTarget(4, std::make_shared<TEndpoint>());
     install(3);
-    assert_int_equal(state->SnapshotIndex, snapshot.Index);
-    assert_true(*state->GetSnapshot() == snapshot);
-    assert_true(raft->GetVoterIds() == newVoters);
-    assert_int_equal(application->LastAppliedIndex, snapshot.Index);
-    assert_int_equal(toLeader->Messages.size(), 2);
+    ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+    ASSERT_TRUE(*state->GetSnapshot() == snapshot);
+    ASSERT_TRUE(raft->GetVoterIds() == newVoters);
+    ASSERT_EQ(application->LastAppliedIndex, snapshot.Index);
+    ASSERT_EQ(toLeader->Messages.size(), 2);
     auto installed = toLeader->Messages.back().Cast<TInstallSnapshotResponse>();
-    assert_true(installed->Success);
-    assert_true(installed->Installed);
+    ASSERT_TRUE(installed->Success);
+    ASSERT_TRUE(installed->Installed);
 
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }
 
-void test_high_term_snapshot_metadata_spanning_chunks_progresses(void**) {
+TEST(Configuration, high_term_snapshot_metadata_spanning_chunks_progresses) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-large-snapshot-metadata-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     std::vector<uint32_t> oldVoters, newVoters;
     for (uint32_t id = 1; id <= TSnapshot::MaxVoters; ++id) oldVoters.push_back(id);
     newVoters = oldVoters;
@@ -8247,7 +8251,7 @@ void test_high_term_snapshot_metadata_spanning_chunks_progresses(void**) {
     history = history.Advance(3, EncodeConfigurationEntry(stable)).Observe(4, Ordinary(2));
     const auto snapshot = history.MakeSnapshot("4");
     const auto encoded = EncodeSnapshot(snapshot);
-    assert_true(encoded.size() > TInstallSnapshotRequest::MaxChunkBytes);
+    ASSERT_TRUE(encoded.size() > TInstallSnapshotRequest::MaxChunkBytes);
 
     auto state = std::make_shared<TDurableState>((dir / "stale").string(), 1);
     state->BindVoters(oldVoters);
@@ -8286,35 +8290,35 @@ void test_high_term_snapshot_metadata_spanning_chunks_progresses(void**) {
 
     const auto firstChunk = size_t(TInstallSnapshotRequest::MaxChunkBytes);
     sendChunk(0, firstChunk);
-    assert_int_equal(state->CurrentTerm, 3);
-    assert_int_equal(toLeader->Messages.size(), 1);
+    ASSERT_EQ(state->CurrentTerm, 3);
+    ASSERT_EQ(toLeader->Messages.size(), 1);
     auto partial = toLeader->Messages.back().Cast<TInstallSnapshotResponse>();
-    assert_true(partial->Success);
-    assert_false(partial->Installed);
-    assert_int_equal(partial->NextOffset, firstChunk);
-    assert_int_equal(state->SnapshotIndex, 0);
-    assert_int_equal(application->LastAppliedIndex, 0);
-    assert_int_equal(raft->GetLeaderId(), 0); // Incomplete lineage is not leader contact.
+    ASSERT_TRUE(partial->Success);
+    ASSERT_FALSE(partial->Installed);
+    ASSERT_EQ(partial->NextOffset, firstChunk);
+    ASSERT_EQ(state->SnapshotIndex, 0);
+    ASSERT_EQ(application->LastAppliedIndex, 0);
+    ASSERT_EQ(raft->GetLeaderId(), 0); // Incomplete lineage is not leader contact.
 
     sendChunk(firstChunk, encoded.size() - firstChunk);
-    assert_int_equal(state->SnapshotIndex, snapshot.Index);
-    assert_true(*state->GetSnapshot() == snapshot);
-    assert_true(raft->GetVoterIds() == newVoters);
-    assert_int_equal(raft->GetLeaderId(), 2);
-    assert_int_equal(application->LastAppliedIndex, snapshot.Index);
-    assert_int_equal(toLeader->Messages.size(), 2);
+    ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+    ASSERT_TRUE(*state->GetSnapshot() == snapshot);
+    ASSERT_TRUE(raft->GetVoterIds() == newVoters);
+    ASSERT_EQ(raft->GetLeaderId(), 2);
+    ASSERT_EQ(application->LastAppliedIndex, snapshot.Index);
+    ASSERT_EQ(toLeader->Messages.size(), 2);
     auto installed = toLeader->Messages.back().Cast<TInstallSnapshotResponse>();
-    assert_true(installed->Success);
-    assert_true(installed->Installed);
+    ASSERT_TRUE(installed->Success);
+    ASSERT_TRUE(installed->Installed);
 
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }
 
-void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
+TEST(Configuration, overlapping_multihop_snapshot_recovers_stale_store_online) {
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-overlap-multihop-recovery-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    assert_true(std::filesystem::create_directory(dir));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
     const auto path = (dir / "stale").string();
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> intermediate{2, 3, 4};
@@ -8340,8 +8344,8 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     history = history.Advance(6, EncodeConfigurationEntry(secondStable));
     history = history.Observe(7, Ordinary(3));
     const auto image = history.MakeSnapshot("7");
-    assert_true(image.ConfigurationTransitions.size() == 2);
-    assert_true(EncodeSnapshot(image).substr(0, 8) == "MRFTS006");
+    ASSERT_TRUE(image.ConfigurationTransitions.size() == 2);
+    ASSERT_TRUE(EncodeSnapshot(image).substr(0, 8) == "MRFTS006");
 
     auto staleState = std::make_shared<TDurableState>(path, 3);
     staleState->BindVoters(original);
@@ -8374,22 +8378,22 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     auto badAnchor = image;
     badAnchor.ConfigurationTransitions.front().OldVoters = {1, 3};
     sendSnapshot(badAnchor, 2);
-    assert_int_equal(staleState->CurrentTerm, 3);
-    assert_true(!staleState->GetSnapshot());
-    assert_true(endpoints[2]->Messages.empty());
+    ASSERT_EQ(staleState->CurrentTerm, 3);
+    ASSERT_TRUE(!staleState->GetSnapshot());
+    ASSERT_TRUE(endpoints[2]->Messages.empty());
     // A sender absent from an intermediate voter set is trusted only as the
     // leader of the request's term; see
     // test_gapped_history_is_trusted_only_from_the_term_leader.
     sendSnapshot(image, 2);
 
-    assert_int_equal(staleState->CurrentTerm, 5);
-    assert_true(*staleState->GetSnapshot() == image);
-    assert_true(staleState->GetBoundVoters() == original);
-    assert_true(application->LastAppliedIndex == image.Index);
-    assert_false(stale->IsVoter(3));
-    assert_true(stale->GetVoterIds() == active);
-    assert_int_equal(endpoints[2]->Messages.size(), 1);
-    assert_true(endpoints[2]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+    ASSERT_EQ(staleState->CurrentTerm, 5);
+    ASSERT_TRUE(*staleState->GetSnapshot() == image);
+    ASSERT_TRUE(staleState->GetBoundVoters() == original);
+    ASSERT_TRUE(application->LastAppliedIndex == image.Index);
+    ASSERT_FALSE(stale->IsVoter(3));
+    ASSERT_TRUE(stale->GetVoterIds() == active);
+    ASSERT_EQ(endpoints[2]->Messages.size(), 1);
+    ASSERT_TRUE(endpoints[2]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
 
     // A receiver anchored at an intermediate stable configuration may match
     // the corresponding suffix of a longer retained chain.
@@ -8415,12 +8419,12 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     middleRequest->LeaderId = 2;
     memcpy(middleRequest->Data, middleBytes.data(), middleBytes.size());
     middleRaft->Process({}, middleRequest);
-    assert_int_equal(middleState->CurrentTerm, 5);
-    assert_true(*middleState->GetSnapshot() == image);
-    assert_true(middleState->GetBoundVoters() == original);
-    assert_false(middleRaft->IsVoter(3));
-    assert_true(middleRaft->GetVoterIds() == active);
-    assert_int_equal(middleApplication->LastAppliedIndex, image.Index);
+    ASSERT_EQ(middleState->CurrentTerm, 5);
+    ASSERT_TRUE(*middleState->GetSnapshot() == image);
+    ASSERT_TRUE(middleState->GetBoundVoters() == original);
+    ASSERT_FALSE(middleRaft->IsVoter(3));
+    ASSERT_TRUE(middleRaft->GetVoterIds() == active);
+    ASSERT_EQ(middleApplication->LastAppliedIndex, image.Index);
 
     // A matching snapshot with only the final retained transition must not
     // discard the receiver's longer, already trusted history suffix.
@@ -8441,17 +8445,17 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     shorterHistoryRequest->LeaderId = 2;
     memcpy(shorterHistoryRequest->Data, shorterHistoryBytes.data(), shorterHistoryBytes.size());
     middleRaft->Process({}, shorterHistoryRequest);
-    assert_true(middleState->GetSnapshot()->ConfigurationTransitions == image.ConfigurationTransitions);
-    assert_int_equal(middleApplication->LastAppliedIndex, shorterHistoryImage.Index);
+    ASSERT_TRUE(middleState->GetSnapshot()->ConfigurationTransitions == image.ConfigurationTransitions);
+    ASSERT_EQ(middleApplication->LastAppliedIndex, shorterHistoryImage.Index);
 
     // A same-configuration refresh may not import older lineage that the
     // receiver cannot verify. Model a store that retained only the immediate
     // predecessor in MRFTS004, then send a longer chain with a forged prefix.
     auto predecessorOnlyImage = image;
     predecessorOnlyImage.ConfigurationTransitions.clear();
-    assert_true(EncodeSnapshot(predecessorOnlyImage).substr(0, 8) == "MRFTS004");
+    ASSERT_TRUE(EncodeSnapshot(predecessorOnlyImage).substr(0, 8) == "MRFTS004");
     auto forgedHistoryImage = history.Observe(8, Ordinary(3)).MakeSnapshot("8");
-    assert_true(forgedHistoryImage.ConfigurationTransitions.size() == 2);
+    ASSERT_TRUE(forgedHistoryImage.ConfigurationTransitions.size() == 2);
     forgedHistoryImage.ConfigurationTransitions.front().OldVoters = {7, 8, 9};
     const auto forgedHistoryBytes = EncodeSnapshot(forgedHistoryImage);
     {
@@ -8477,12 +8481,12 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
         memcpy(request->Data, forgedHistoryBytes.data(), forgedHistoryBytes.size());
         lineageRaft->Process({}, request);
         const auto installed = lineageState->GetSnapshot();
-        assert_true(installed && installed->ConfigurationTransitions.size() == 1);
-        assert_true(installed->ConfigurationTransitions.front() == image.ConfigurationTransitions.back());
-        assert_true(lineageState->GetBoundVoters() == original);
-        assert_int_equal(lineageApplication->LastAppliedIndex, forgedHistoryImage.Index);
-        assert_true(lineageEndpoint->Messages.size() == 1);
-        assert_true(lineageEndpoint->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+        ASSERT_TRUE(installed && installed->ConfigurationTransitions.size() == 1);
+        ASSERT_TRUE(installed->ConfigurationTransitions.front() == image.ConfigurationTransitions.back());
+        ASSERT_TRUE(lineageState->GetBoundVoters() == original);
+        ASSERT_EQ(lineageApplication->LastAppliedIndex, forgedHistoryImage.Index);
+        ASSERT_TRUE(lineageEndpoint->Messages.size() == 1);
+        ASSERT_TRUE(lineageEndpoint->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
     }
 
     const TConfigurationRecord nextJoint{EConfigurationPhase::Joint, 4, 6, 3,
@@ -8490,20 +8494,20 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     auto jointHistory = history.Advance(8, EncodeConfigurationEntry(nextJoint))
         .Observe(9, Ordinary(4));
     const auto jointImage = jointHistory.MakeSnapshot("9");
-    assert_true(jointImage.IsJoint());
-    assert_true(jointImage.ConfigurationTransitions.size() == 3);
-    assert_true(EncodeSnapshot(jointImage).substr(0, 8) == "MRFTS007");
+    ASSERT_TRUE(jointImage.IsJoint());
+    ASSERT_TRUE(jointImage.ConfigurationTransitions.size() == 3);
+    ASSERT_TRUE(EncodeSnapshot(jointImage).substr(0, 8) == "MRFTS007");
     // The trusted baseline is the active stable configuration, so its
     // old-only leader may finish installing the joint-phase snapshot.
     sendSnapshot(jointImage, 1, 6);
-    assert_int_equal(staleState->CurrentTerm, 6);
-    assert_true(*staleState->GetSnapshot() == jointImage);
-    assert_true(staleState->GetBoundVoters() == original);
-    assert_false(stale->IsVoter(3));
-    assert_true(stale->GetVoterIds() == (std::vector<uint32_t>{1, 2, 4, 5}));
-    assert_int_equal(application->LastAppliedIndex, jointImage.Index);
-    assert_int_equal(endpoints[1]->Messages.size(), 1);
-    assert_true(endpoints[1]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+    ASSERT_EQ(staleState->CurrentTerm, 6);
+    ASSERT_TRUE(*staleState->GetSnapshot() == jointImage);
+    ASSERT_TRUE(staleState->GetBoundVoters() == original);
+    ASSERT_FALSE(stale->IsVoter(3));
+    ASSERT_TRUE(stale->GetVoterIds() == (std::vector<uint32_t>{1, 2, 4, 5}));
+    ASSERT_EQ(application->LastAppliedIndex, jointImage.Index);
+    ASSERT_EQ(endpoints[1]->Messages.size(), 1);
+    ASSERT_TRUE(endpoints[1]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
 
     // Exercise the same joint image from its older trusted baseline. The
     // sender must survive every completed transition before it can authorize
@@ -8541,14 +8545,14 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     };
     // As above, a gapped sender is trusted only as the term's leader.
     sendJointSnapshot(2);
-    assert_int_equal(jointStaleState->CurrentTerm, 6);
-    assert_true(*jointStaleState->GetSnapshot() == jointImage);
-    assert_true(jointStaleState->GetBoundVoters() == original);
-    assert_false(jointStale->IsVoter(3));
-    assert_true(jointStale->GetVoterIds() == (std::vector<uint32_t>{1, 2, 4, 5}));
-    assert_int_equal(jointApplication->LastAppliedIndex, jointImage.Index);
-    assert_int_equal(jointEndpoints[2]->Messages.size(), 1);
-    assert_true(jointEndpoints[2]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+    ASSERT_EQ(jointStaleState->CurrentTerm, 6);
+    ASSERT_TRUE(*jointStaleState->GetSnapshot() == jointImage);
+    ASSERT_TRUE(jointStaleState->GetBoundVoters() == original);
+    ASSERT_FALSE(jointStale->IsVoter(3));
+    ASSERT_TRUE(jointStale->GetVoterIds() == (std::vector<uint32_t>{1, 2, 4, 5}));
+    ASSERT_EQ(jointApplication->LastAppliedIndex, jointImage.Index);
+    ASSERT_EQ(jointEndpoints[2]->Messages.size(), 1);
+    ASSERT_TRUE(jointEndpoints[2]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
 
     // A stable successor may retain only the transition that completes the
     // receiver's committed joint configuration. Preserve and complete the
@@ -8561,7 +8565,7 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     auto stableHistory = jointHistory.Advance(10, EncodeConfigurationEntry(nextStable))
         .Observe(11, Ordinary(5));
     const auto stableSuccessorImage = stableHistory.MakeSnapshot("11");
-    assert_true(!stableSuccessorImage.IsJoint());
+    ASSERT_TRUE(!stableSuccessorImage.IsJoint());
     auto shorterSuccessorImage = stableSuccessorImage;
     shorterSuccessorImage.ConfigurationTransitions = {stableSuccessorImage.ConfigurationTransitions.back()};
     const auto shorterSuccessorBytes = EncodeSnapshot(shorterSuccessorImage);
@@ -8577,13 +8581,13 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
     stableSuccessorRequest->LeaderId = 4;
     memcpy(stableSuccessorRequest->Data, shorterSuccessorBytes.data(), shorterSuccessorBytes.size());
     jointStale->Process({}, stableSuccessorRequest);
-    assert_int_equal(jointStaleState->CurrentTerm, 7);
-    assert_true(*jointStaleState->GetSnapshot() == stableSuccessorImage);
-    assert_true(jointStaleState->GetBoundVoters() == original);
-    assert_true(jointStale->GetVoterIds() == (std::vector<uint32_t>{4, 5}));
-    assert_int_equal(jointApplication->LastAppliedIndex, stableSuccessorImage.Index);
-    assert_int_equal(jointEndpoints[4]->Messages.size(), 1);
-    assert_true(jointEndpoints[4]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+    ASSERT_EQ(jointStaleState->CurrentTerm, 7);
+    ASSERT_TRUE(*jointStaleState->GetSnapshot() == stableSuccessorImage);
+    ASSERT_TRUE(jointStaleState->GetBoundVoters() == original);
+    ASSERT_TRUE(jointStale->GetVoterIds() == (std::vector<uint32_t>{4, 5}));
+    ASSERT_EQ(jointApplication->LastAppliedIndex, stableSuccessorImage.Index);
+    ASSERT_EQ(jointEndpoints[4]->Messages.size(), 1);
+    ASSERT_TRUE(jointEndpoints[4]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
 
     // Middle-anchor stale recovery must retain its trusted local tail and append
     // only transitions after that anchor, not older unverified image history.
@@ -8615,13 +8619,13 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
         memcpy(request->Data, forgedStaleBytes.data(), forgedStaleBytes.size());
         staleLineageRaft->Process({}, request);
         const auto installed = staleLineageState->GetSnapshot();
-        assert_true(installed && installed->ConfigurationTransitions.size() == 2);
-        assert_true(installed->ConfigurationTransitions[0] == image.ConfigurationTransitions.back());
-        assert_true(installed->ConfigurationTransitions[1] == stableSuccessorImage.ConfigurationTransitions.back());
-        assert_true(staleLineageState->GetBoundVoters() == original);
-        assert_int_equal(staleLineageApplication->LastAppliedIndex, forgedStaleImage.Index);
-        assert_true(fromFour->Messages.size() == 1);
-        assert_true(fromFour->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+        ASSERT_TRUE(installed && installed->ConfigurationTransitions.size() == 2);
+        ASSERT_TRUE(installed->ConfigurationTransitions[0] == image.ConfigurationTransitions.back());
+        ASSERT_TRUE(installed->ConfigurationTransitions[1] == stableSuccessorImage.ConfigurationTransitions.back());
+        ASSERT_TRUE(staleLineageState->GetBoundVoters() == original);
+        ASSERT_EQ(staleLineageApplication->LastAppliedIndex, forgedStaleImage.Index);
+        ASSERT_TRUE(fromFour->Messages.size() == 1);
+        ASSERT_TRUE(fromFour->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
     }
 
     auto forgedJointStaleImage = jointImage;
@@ -8653,20 +8657,20 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
         memcpy(request->Data, forgedJointStaleBytes.data(), forgedJointStaleBytes.size());
         staleJointLineageRaft->Process({}, request);
         const auto installed = staleJointLineageState->GetSnapshot();
-        assert_true(installed && installed->ConfigurationTransitions.size() == 2);
-        assert_true(installed->ConfigurationTransitions[0] == image.ConfigurationTransitions.back());
-        assert_true(installed->ConfigurationTransitions[1] == jointImage.ConfigurationTransitions.back());
-        assert_true(staleJointLineageState->GetBoundVoters() == original);
-        assert_int_equal(staleJointLineageApplication->LastAppliedIndex, forgedJointStaleImage.Index);
-        assert_true(fromTwo->Messages.size() == 1);
-        assert_true(fromTwo->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+        ASSERT_TRUE(installed && installed->ConfigurationTransitions.size() == 2);
+        ASSERT_TRUE(installed->ConfigurationTransitions[0] == image.ConfigurationTransitions.back());
+        ASSERT_TRUE(installed->ConfigurationTransitions[1] == jointImage.ConfigurationTransitions.back());
+        ASSERT_TRUE(staleJointLineageState->GetBoundVoters() == original);
+        ASSERT_EQ(staleJointLineageApplication->LastAppliedIndex, forgedJointStaleImage.Index);
+        ASSERT_TRUE(fromTwo->Messages.size() == 1);
+        ASSERT_TRUE(fromTwo->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
     }
 
     // A joint receiver with only MRFTS005 lineage must not adopt unverified
     // earlier transitions from a longer stable successor chain either.
     auto sparseJointImage = jointImage;
     sparseJointImage.ConfigurationTransitions.clear();
-    assert_true(EncodeSnapshot(sparseJointImage).substr(0, 8) == "MRFTS005");
+    ASSERT_TRUE(EncodeSnapshot(sparseJointImage).substr(0, 8) == "MRFTS005");
     auto forgedSuccessorImage = stableSuccessorImage;
     forgedSuccessorImage.ConfigurationTransitions.front().OldVoters = {7, 8, 9};
     const auto forgedSuccessorBytes = EncodeSnapshot(forgedSuccessorImage);
@@ -8697,124 +8701,16 @@ void test_overlapping_multihop_snapshot_recovers_stale_store_online(void**) {
         memcpy(request->Data, forgedSuccessorBytes.data(), forgedSuccessorBytes.size());
         sparseJointRaft->Process({}, request);
         const auto installed = sparseJointState->GetSnapshot();
-        assert_true(installed && installed->ConfigurationTransitions.size() == 1);
-        assert_true(installed->ConfigurationTransitions.front() ==
+        ASSERT_TRUE(installed && installed->ConfigurationTransitions.size() == 1);
+        ASSERT_TRUE(installed->ConfigurationTransitions.front() ==
             stableSuccessorImage.ConfigurationTransitions.back());
-        assert_true(sparseJointState->GetBoundVoters() == original);
-        assert_int_equal(sparseJointApplication->LastAppliedIndex, forgedSuccessorImage.Index);
-        assert_true(sparseJointEndpoints[4]->Messages.size() == 1);
-        assert_true(sparseJointEndpoints[4]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
+        ASSERT_TRUE(sparseJointState->GetBoundVoters() == original);
+        ASSERT_EQ(sparseJointApplication->LastAppliedIndex, forgedSuccessorImage.Index);
+        ASSERT_TRUE(sparseJointEndpoints[4]->Messages.size() == 1);
+        ASSERT_TRUE(sparseJointEndpoints[4]->Messages.back().Cast<TInstallSnapshotResponse>()->Installed);
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }
 #endif
-}
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_raft_accepts_full_width_voter_ids),
-        cmocka_unit_test(test_configuration_snapshot_projection_and_history_resume),
-        cmocka_unit_test(test_generated_membership_sets_roundtrip_and_bootstrap_from_snapshots),
-        cmocka_unit_test(test_configuration_history_rolls_bounded_transition_suffix_and_resumes),
-        cmocka_unit_test(test_history_validates_joint_stable_chain_and_independent_rollback),
-        cmocka_unit_test(test_configuration_scan_compares_full_configuration_state),
-        cmocka_unit_test(test_history_from_joint_snapshot_requires_a_consistent_identity),
-        cmocka_unit_test(test_history_rejects_skips_wrong_predecessors_and_term_regression),
-        cmocka_unit_test(test_scan_requires_each_configuration_predecessor_to_be_committed),
-        cmocka_unit_test(test_scan_separates_commit_and_replaced_suffix),
-        cmocka_unit_test(test_scan_from_joint_snapshot_and_rejects_mismatched_baselines),
-        cmocka_unit_test(test_scan_from_stable_configuration_snapshot),
-        cmocka_unit_test(test_scan_fails_closed_on_invalid_suffix),
-        cmocka_unit_test(test_configuration_roundtrips_both_phases_and_bounded_maximum),
-        cmocka_unit_test(test_configuration_rejects_invalid_fields_and_valid_crc_corruption),
-        cmocka_unit_test(test_configuration_rpc_and_proposal_are_rejected_before_mutation),
-        cmocka_unit_test(test_follower_can_register_future_voter_endpoint_before_joint_entry),
-        cmocka_unit_test(test_joint_configuration_readiness_reports_log_and_index_capacity),
-        cmocka_unit_test(test_compaction_membership_readiness_reports_acknowledgement_blockers),
-        cmocka_unit_test(test_new_voter_requires_snapshot_install_capability),
-        cmocka_unit_test(test_joint_configuration_requires_every_member_capability),
-        cmocka_unit_test(test_joint_removal_can_progress_without_removed_voter_capability),
-        cmocka_unit_test(test_joint_configuration_rejects_legacy_election_requests),
-        cmocka_unit_test(test_versioned_disk_state_can_start_voter_removal),
-        cmocka_unit_test(test_new_voter_leader_can_forward_prior_term_joint_entry),
-        cmocka_unit_test(test_new_side_election_replays_joint_entry_to_old_peer),
-        cmocka_unit_test(test_new_stable_leader_replays_transition_to_lagging_joiner),
-        cmocka_unit_test(test_runtime_peer_provisioning_commits_joint_membership_across_replicas),
-        cmocka_unit_test(test_learner_promotion_ready_under_steady_writes),
-        cmocka_unit_test(test_transfer_drains_writes_until_target_catches_up),
-        cmocka_unit_test(test_durable_messages_wait_for_their_tickets),
-        cmocka_unit_test(test_sole_voter_leads_only_once_its_term_is_durable),
-        cmocka_unit_test(test_transfer_between_voters_of_stable_configuration),
-        cmocka_unit_test(test_leader_yields_to_higher_priority_voter),
-        cmocka_unit_test(test_membership_target_entry_encoding),
-        cmocka_unit_test(test_committed_membership_target_is_reconciled),
-        cmocka_unit_test(test_membership_requests_through_request_processor),
-        cmocka_unit_test(test_removed_member_rejoins_from_fresh_snapshot_after_compaction),
-        cmocka_unit_test(test_quorum_retires_offline_voter_before_compaction_and_snapshot_rejoin),
-        cmocka_unit_test(test_removed_member_rejoins_through_fresh_joint_snapshot_bootstrap),
-        cmocka_unit_test(test_fresh_joint_snapshot_rejoin_recovers_voter_role_after_restart),
-        cmocka_unit_test(test_joint_membership_addition_and_finalization_replicate_deterministically),
-        cmocka_unit_test(test_live_joint_transition_waits_for_both_nontrivial_majorities),
-        cmocka_unit_test(test_live_membership_fault_scenarios_transfer_finalize_and_restart),
-        cmocka_unit_test(test_live_disjoint_joint_entry_waits_for_old_majority_over_network),
-        cmocka_unit_test(test_joint_strong_read_waits_for_both_disjoint_majorities),
-        cmocka_unit_test(test_timeout_now_retries_and_falls_back_under_joint_quorum),
-        cmocka_unit_test(test_old_side_node_with_pending_stable_successor_does_not_campaign),
-        cmocka_unit_test(test_stable_membership_compaction_recovers_active_voters),
-        cmocka_unit_test(test_snapshot_install_validates_and_advances_committed_membership_history),
-        cmocka_unit_test(test_snapshot_transfer_before_uncommitted_configuration_preserves_suffix),
-        cmocka_unit_test(test_snapshot_before_pending_stable_successor_continues_committed_history),
-        cmocka_unit_test(test_covered_snapshot_from_outside_leader_is_answered),
-        cmocka_unit_test(test_outside_leader_snapshot_past_pending_stable_successor_is_installed),
-        cmocka_unit_test(test_newer_snapshot_discards_divergent_pending_configuration),
-        cmocka_unit_test(test_snapshot_of_stable_successor_completes_pending_joint_entry),
-        cmocka_unit_test(test_pending_joint_successor_replaces_longer_divergent_suffix),
-        cmocka_unit_test(test_snapshot_before_committed_joint_entry_accepts_its_stable_successor),
-        cmocka_unit_test(test_removed_voter_votes_for_new_voters_until_they_learn_the_removal),
-        cmocka_unit_test(test_candidates_always_mark_vote_requests_joint_capable),
-        cmocka_unit_test(test_empty_bootstrap_learner_installs_snapshot_after_voter_changes),
-        cmocka_unit_test(test_leader_outside_snapshot_voters_can_send_snapshot),
-        cmocka_unit_test(test_snapshot_older_than_committed_configuration_is_not_the_continuity_reference),
-        cmocka_unit_test(test_leader_fence_marks_snapshots_after_membership_changed),
-        cmocka_unit_test(test_leader_fence_marks_snapshots_to_fence_capable_peers),
-        cmocka_unit_test(test_snapshot_without_configuration_discards_newer_term_pending_entry),
-        cmocka_unit_test(test_snapshot_history_from_pending_stable_entry_installs),
-        cmocka_unit_test(test_candidate_adopts_term_of_refused_pre_vote),
-        cmocka_unit_test(test_leader_that_joined_in_reported_transition_can_send_history),
-        cmocka_unit_test(test_leader_absent_from_image_can_send_history),
-        cmocka_unit_test(test_committed_joint_follows_history_past_its_stable_successor),
-        cmocka_unit_test(test_pending_joint_follows_history_past_its_stable_successor),
-        cmocka_unit_test(test_history_without_pending_entry_discards_it),
-        cmocka_unit_test(test_history_ending_before_pending_entry_discards_it),
-        cmocka_unit_test(test_image_before_older_term_pending_entry_discards_it),
-        cmocka_unit_test(test_history_completing_committed_joint_discards_pending_successor),
-        cmocka_unit_test(test_absent_term_leader_can_send_joint_stable_successor),
-        cmocka_unit_test(test_gapped_history_is_trusted_only_from_the_term_leader),
-        cmocka_unit_test(test_joint_snapshot_install_requires_matching_joint_history_and_recovers),
-        cmocka_unit_test(test_committed_joint_snapshot_can_install_its_stable_successor),
-        cmocka_unit_test(test_committed_joint_log_can_anchor_stable_snapshot_successor),
-        cmocka_unit_test(test_stable_snapshot_successor_rejects_conflicting_earlier_transition_history),
-        cmocka_unit_test(test_uncommitted_joint_suffix_replacement_restores_old_voters),
-        cmocka_unit_test(test_configuration_application_advances_without_calling_state_machine),
-#ifdef __linux__
-        cmocka_unit_test(test_durable_restart_recovers_stable_membership_roles),
-        cmocka_unit_test(test_stable_snapshot_restart_accepts_persisted_vote_for_removed_voter),
-        cmocka_unit_test(test_restart_after_membership_removal_needs_only_active_endpoints),
-        cmocka_unit_test(test_restart_with_pending_removal_reports_missing_endpoints),
-        cmocka_unit_test(test_durable_restart_rejects_reserved_entry_without_rewriting),
-        cmocka_unit_test(test_legacy_restart_uses_safe_flag_lookup_and_preserves_files),
-        cmocka_unit_test(test_offline_history_scan_after_durable_snapshot_and_restart),
-        cmocka_unit_test(test_raft_recovers_joint_quorum_for_candidate_election),
-        cmocka_unit_test(test_joint_election_generated_reply_orders),
-        cmocka_unit_test(test_raft_uses_stable_successor_once_appended),
-        cmocka_unit_test(test_raft_rejects_snapshot_when_configured_bootstrap_binding_mismatches),
-        cmocka_unit_test(test_persisted_commit_boundary_drives_committed_configuration_scan),
-        cmocka_unit_test(test_configuration_snapshots_preserve_original_binding_across_transitions),
-        cmocka_unit_test(test_verified_multihop_disjoint_snapshot_recovers_and_readds_stale_voter),
-        cmocka_unit_test(test_stale_snapshot_missing_new_voter_target_is_rejected_before_install),
-        cmocka_unit_test(test_high_term_snapshot_metadata_spanning_chunks_progresses),
-        cmocka_unit_test(test_overlapping_multihop_snapshot_recovers_stale_store_online),
-#endif
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

@@ -52,7 +52,8 @@ as `563fcc1`, `419fe24`, `01c1ffd`, `e9cfb89`, `e9e2fd5`, `d2258b2`, `ec5f849`,
   interfaces, transfer and example support. This fork has its own design
   ([snapshots](snapshots.md), [compaction](compaction.md),
   [snapshot streaming](snapshot-streaming-design.md)).
-- `fe677e6`: tests moved to GoogleTest; this fork stays on cmocka.
+- `fe677e6`: tests moved to GoogleTest. The fork moved too (2026-12-08), by
+  its own conversion of its 816 cmocka tests, not by taking this commit.
 - `619d810`: a CI job that checks text and commit messages. Worth adding only
   before sending more pull requests upstream.
 

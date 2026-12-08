@@ -41,7 +41,8 @@ Torn-write simulation and broader generated schedules remain open.
 
 ## Reproduce
 
-Install a C++20 compiler, CMake, pkg-config and cmocka development files.
+Install a C++20 compiler, CMake, pkg-config and GoogleTest development files
+(`libgtest-dev`).
 For the full build, initialize submodules and install coroio dependencies
 (on Ubuntu: liburing-dev, libssl-dev and libsqlite3-dev).
 
