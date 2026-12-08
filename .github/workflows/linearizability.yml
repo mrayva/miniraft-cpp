@@ -357,15 +357,24 @@ jobs:
             echo "SECONDS_LIMIT=$SECONDS_LIMIT"
           } >> "$GITHUB_ENV"
           echo "fault schedule seed: $SEED (power loss, $STORAGE storage, repeat $REPEAT, copy ${{ matrix.copy }})"
-          # FLAGS holds several options, split on purpose.
+          # FLAGS holds several options, split on purpose. Status 3: only
+          # LazyFS failed (tools/faults/kv_linearizability.py); still a failure.
+          status=0
           # shellcheck disable=SC2086
           python3 tools/faults/kv_linearizability.py --binary build/examples/kv $FLAGS --power-loss \
             --lazyfs "$RUNNER_TEMP/lazyfs/lazyfs/build/lazyfs" \
-            --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-power-loss"
+            --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-power-loss" || status=$?
+          echo "STATUS=$status" >> "$GITHUB_ENV"
+          if [ "$status" = 3 ]; then
+            echo "::warning title=LazyFS failure::the history checked out; the run failed because LazyFS failed (see INFRASTRUCTURE above)"
+          fi
+          exit "$status"
       - name: Record the seed and result in the job summary
         if: always() && env.SEED != ''
         run: |
-          echo "kv-faults-power-loss ${{ matrix.storage }} repeat ${{ matrix.repeat }} copy ${{ matrix.copy }}: seed $SEED, ${{ steps.faults.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          outcome="${{ steps.faults.outcome }}"
+          [ "${STATUS:-}" = 3 ] && outcome="failure (LazyFS, not miniraft)"
+          echo "kv-faults-power-loss ${{ matrix.storage }} repeat ${{ matrix.repeat }} copy ${{ matrix.copy }}: seed $SEED, $outcome" >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.faults.outcome }}" = failure ]; then
             echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv $FLAGS --power-loss --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"
           fi

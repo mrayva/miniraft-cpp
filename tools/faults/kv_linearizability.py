@@ -100,6 +100,12 @@ power losses: the server is killed, LazyFS drops everything it had not synced
 server acknowledged before syncing it is then lost, which shows up as a
 non-linearizable history or a failed recovery.
 
+LazyFS runs single-threaded (FUSE's -s) unless --lazyfs-multithreaded is given.
+Multi-threaded LazyFS races on its page cache's tables
+(https://github.com/dsrhaslab/lazyfs/issues/19): it aborts with "Resource
+deadlock avoided", segfaults or hangs, and its mount then disconnects. Two of
+ten copies of one large-image seed failed that way on GitHub's runners.
+
 --torn-writes (with --power-loss) makes the first fault a torn write and turns
 half of the later single-server power losses into torn writes; a run in which
 no tear was applied fails: LazyFS splits the next write to the server's current durable log into
@@ -110,6 +116,11 @@ targeted log file is not replaced before the next write reaches it. It must reco
 acknowledged entries; refusing to start counts as a crash.
 
 Exit status 0 means every key was linearizable and no server crashed.
+Exit status 3 means the run failed because a server's LazyFS exited or its
+mount disconnected, and nothing else was wrong: the history checked
+linearizable and every crashed server had lost its mount, or the run stopped
+when a fault command found LazyFS gone. It prints a line starting
+"INFRASTRUCTURE:". A non-linearizable history is status 1 whatever LazyFS did.
 Writes whose outcome is unknown (timeout, connection loss, an error that may
 still commit) may or may not take effect; failed reads are discarded.
 """
@@ -142,6 +153,14 @@ DEFINITE_WRITE_ERRORS = {3, 5}  # Overloaded, Unsupported: refused before the lo
 # --value-bytes: plain writes pad their value tag to this many bytes, so that
 # snapshot images grow to megabytes. The history keeps only the tag.
 VALUE_BYTES = 0
+
+
+EXIT_INFRASTRUCTURE = 3
+
+
+class LazyFSFailure(RuntimeError):
+    """A server's LazyFS exited, its mount disconnected, or it did not mount:
+    a failure of the test's file system, not of miniraft."""
 
 
 def pad_value(tag):
@@ -306,6 +325,7 @@ class Link:
 class Cluster:
     def __init__(self, binary, workdir, idempotent=False, seed=0, membership=False, lazyfs=None):
         self.lazyfs = lazyfs
+        self.lazyfs_multithreaded = False  # --lazyfs-multithreaded; FUSE -s otherwise.
         self.torn_writes = False
         self.sync_storage = False  # Servers publish synchronously (--sync-storage).
         self.sync_compaction = False  # Checkpoints publish synchronously (--sync-compaction).
@@ -446,12 +466,14 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
                                  "libs", "libpcache", "build")
         env["LD_LIBRARY_PATH"] = ":".join(filter(None, [libpcache, env.get("LD_LIBRARY_PATH")]))
         output = open(os.path.join(directory, "lazyfs.out"), "ab")
+        threading = [] if self.lazyfs_multithreaded else ["-s"]
         process = subprocess.Popen([self.lazyfs, mount, "--config-path", config, "-o", "modules=subdir",
-                                    "-o", f"subdir={root}", "-f"], stdout=output, stderr=output, env=env)
+                                    "-o", f"subdir={root}", "-f", *threading],
+                                   stdout=output, stderr=output, env=env)
         deadline = time.monotonic() + 10
         while not os.path.ismount(mount):
             if process.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(f"LazyFS did not mount {mount}; see {directory}/lazyfs.out")
+                raise LazyFSFailure(f"LazyFS did not mount {mount}; see {directory}/lazyfs.out")
             time.sleep(0.05)
         self.mounts[i] = (process, mount, fifo)
         if not self.unmount_registered:
@@ -467,17 +489,32 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         process, mount, fifo = self.mounts[i]
         directory = os.path.join(self.workdir, f"n{i}")
         if process.poll() is not None:
-            raise RuntimeError(f"n{i}'s LazyFS exited with status {process.returncode}; "
+            raise LazyFSFailure(f"n{i}'s LazyFS exited with status {process.returncode}; "
                                f"see {directory}/lazyfs.out and lazyfs.log")
         try:
             fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
         except OSError as error:
-            raise RuntimeError(f"n{i}'s LazyFS does not read its fault FIFO ({error.strerror}); "
+            raise LazyFSFailure(f"n{i}'s LazyFS does not read its fault FIFO ({error.strerror}); "
                                f"see {directory}/lazyfs.out and lazyfs.log") from error
         try:
             os.write(fd, command.encode())
         finally:
             os.close(fd)
+
+    def lazyfs_failures(self):
+        """Servers whose current LazyFS has exited or whose mount no longer
+        answers ("Transport endpoint is not connected"), as {id: reason}.
+        Call it before unmount_all."""
+        failures = {}
+        for i, (process, mount, _) in self.mounts.items():
+            if process.poll() is not None:
+                failures[i] = f"LazyFS exited with status {process.returncode}"
+                continue
+            try:
+                os.stat(mount)
+            except OSError as error:
+                failures[i] = f"mount does not answer ({error.strerror})"
+        return failures
 
     def lose_power(self, i):
         """Kill server i, then drop everything its LazyFS mount had not synced."""
@@ -1437,6 +1474,7 @@ async def run(args):
     cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
     cluster.torn_writes = args.torn_writes
+    cluster.lazyfs_multithreaded = args.lazyfs_multithreaded
     cluster.sync_storage = args.sync_storage
     cluster.sync_compaction = args.sync_compaction
     cluster.snapshot_window = args.snapshot_transfer_window
@@ -1884,6 +1922,14 @@ async def run(args):
     ok = not bad and not cluster.crashes and not sanitizer and not checkpoint_failures and \
         membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
+    # A failed run is LazyFS's fault only if the history checked out, nothing
+    # but crashes went wrong, and every crashed server had lost its mount.
+    lazyfs_failures = cluster.lazyfs_failures() if cluster.lazyfs else {}
+    if lazyfs_failures:
+        log("LazyFS failures: " + ", ".join(f"n{i}: {reason}" for i, reason in sorted(lazyfs_failures.items())))
+    infrastructure = not ok and bool(lazyfs_failures) and not bad and not sanitizer and \
+        not checkpoint_failures and modes_ok and \
+        {crash[0] for crash in cluster.crashes} <= set(lazyfs_failures)
     # Checkpoint costs from every server log, so a passing run's own output
     # carries them (CI keeps server logs only when a job fails).
     worker, capture, install, background = [], [], [], []
@@ -1965,10 +2011,13 @@ async def run(args):
                 f"{sum(b >= 0.95 for b in busy)} of {len(busy)} seconds at 95% or more, "
                 f"I/O wait {100 * sum(iowait) / len(iowait):.0f}% on average and "
                 f"{100 * max(iowait):.0f}% at most, 1-minute load at most {memory['load']:.1f}")
+    if infrastructure:
+        log("INFRASTRUCTURE: the history checked linearizable, and the run failed only where LazyFS failed "
+            f"under {', '.join(f'n{i}' for i in sorted(lazyfs_failures))}")
     log("PASS: every key linearizable, no crashes" if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
         shutil.rmtree(workdir, ignore_errors=True)
-    return 0 if ok else 1
+    return 0 if ok else EXIT_INFRASTRUCTURE if infrastructure else 1
 
 
 def main():
@@ -2024,6 +2073,8 @@ def main():
     parser.add_argument("--netem", action="store_true")
     parser.add_argument("--faketime", default="/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1")
     parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")
+    parser.add_argument("--lazyfs-multithreaded", action="store_true",
+                        help="run LazyFS with FUSE's worker threads, which race (lazyfs issue #19)")
     args = parser.parse_args()
     if args.value_bytes:
         if args.idempotent or not 0 < args.value_bytes <= 60000:
@@ -2054,7 +2105,14 @@ def main():
             netem(None)
         except subprocess.CalledProcessError as error:
             raise SystemExit(f"--netem: tc netem is not usable here: {error.stderr.decode().strip()}")
-    sys.exit(asyncio.run(run(args)))
+    try:
+        status = asyncio.run(run(args))
+    except LazyFSFailure as error:
+        # Raised where the run cannot go on, such as a power loss whose fault
+        # command finds LazyFS gone; no history was checked.
+        print(f"INFRASTRUCTURE: {error}", flush=True)
+        status = EXIT_INFRASTRUCTURE
+    sys.exit(status)
 
 
 if __name__ == "__main__":

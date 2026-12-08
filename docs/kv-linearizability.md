@@ -279,6 +279,18 @@ it. Kills become power losses: the harness kills the server, sends
 the same mount (one or two servers at a time). Server logs stay outside the
 mounts. The harness unmounts everything when it ends, also after a failure.
 
+LazyFS runs single-threaded (FUSE's `-s`); `--lazyfs-multithreaded` restores
+FUSE's worker threads. Multi-threaded LazyFS races on its page cache's tables
+([lazyfs#19](https://github.com/dsrhaslab/lazyfs/issues/19)) and then aborts
+("Resource deadlock avoided"), segfaults or hangs, leaving its mount
+disconnected: two of ten copies of seed 45751 failed that way on GitHub's
+runners. A run that fails only because a server's LazyFS exited or its mount
+stopped answering exits with status 3 and prints a line starting
+`INFRASTRUCTURE:`. The history must still check linearizable and every crashed
+server must have lost its mount; a non-linearizable history is status 1
+whatever LazyFS did. CI marks such jobs "LazyFS, not miniraft" in the run
+summary, and still fails them.
+
 LazyFS builds from source with `libfuse3-dev`; it runs as the same user
 without `allow_other`, so `/etc/fuse.conf` needs no change:
 

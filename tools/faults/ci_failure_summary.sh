@@ -20,7 +20,9 @@ echo "|---|---|---|"
 printf '%s\n' "$jobs" | while IFS="$(printf '\t')" read -r id name conclusion; do
     # The run step prints "fault schedule seed: N (...)"; the echoed script
     # itself shows $SEED unexpanded, so only the printed line has digits.
-    seed=$(gh api "repos/$repo/actions/jobs/$id/logs" 2>/dev/null |
-        grep -o 'fault schedule seed: [0-9][0-9]*' | head -n 1 | sed 's/.*: //') || true
+    logs=$(gh api "repos/$repo/actions/jobs/$id/logs" 2>/dev/null) || true
+    seed=$(printf '%s\n' "$logs" | grep -o 'fault schedule seed: [0-9][0-9]*' | head -n 1 | sed 's/.*: //') || true
+    # The fault harness prints INFRASTRUCTURE: when only LazyFS failed.
+    if printf '%s\n' "$logs" | grep -q 'INFRASTRUCTURE: '; then conclusion="$conclusion (LazyFS, not miniraft)"; fi
     echo "| $name | $conclusion | ${seed:--} |"
 done
