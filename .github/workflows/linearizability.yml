@@ -16,10 +16,20 @@ on:
       fuzz_seconds:
         description: Seconds of fuzzing per libFuzzer target (fuzz-long job)
         default: "900"
+      power_loss_only:
+        description: Run only this kv-faults-power-loss storage variant (async, sync, large-snapshot, large-image, large-image-sync-compaction or large-image-staged) and skip every other job
+        default: ""
+      power_loss_seed:
+        description: Exact seed for every kv-faults-power-loss job, with no storage or repeat offset (default derived from seed as usual)
+        default: ""
+      power_loss_copies:
+        description: With power_loss_only, how many copies of that job to run in parallel, all on the same seed (1-10)
+        default: "1"
 permissions:
   contents: read
 jobs:
   lin-kv:
+    if: inputs.power_loss_only == ''
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -55,6 +65,7 @@ jobs:
             build/maelstrom/maelstrom.log
           if-no-files-found: ignore
   kv-faults:
+    if: inputs.power_loss_only == ''
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -176,6 +187,7 @@ jobs:
             build/examples/kv
           if-no-files-found: ignore
   kv-faults-tsan:
+    if: inputs.power_loss_only == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -210,12 +222,49 @@ jobs:
           name: kv-faults-tsan
           path: ${{ runner.temp }}/kv-faults-tsan/*/server.log
           if-no-files-found: ignore
+  # The power-loss matrix: every storage variant (the extra repeats of the
+  # once-a-night ones are excluded below), or with power_loss_only, one
+  # variant in power_loss_copies parallel copies.
+  power-loss-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      storage: ${{ steps.matrix.outputs.storage }}
+      repeat: ${{ steps.matrix.outputs.repeat }}
+      copy: ${{ steps.matrix.outputs.copy }}
+    steps:
+      - id: matrix
+        env:
+          ONLY: ${{ inputs.power_loss_only }}
+          COPIES: ${{ inputs.power_loss_copies || '1' }}
+          REPEATS: ${{ github.event_name == 'schedule' && '3' || inputs.repeats || '1' }}
+        run: |
+          all="async sync large-snapshot large-image large-image-sync-compaction large-image-staged"
+          json() { printf '['; sep=; for x in "$@"; do printf '%s%s' "$sep" "$x"; sep=,; done; printf ']'; }
+          # The lists below are split into json's arguments on purpose.
+          # shellcheck disable=SC2046
+          if [ -n "$ONLY" ]; then
+            case " $all " in *" $ONLY "*) ;; *) echo "::error::unknown power_loss_only variant: $ONLY"; exit 1 ;; esac
+            case "$COPIES" in [1-9]|10) ;; *) echo "::error::power_loss_copies must be 1-10: $COPIES"; exit 1 ;; esac
+            storage=$(json "\"$ONLY\""); repeat='[1]'; copy=$(json $(seq 1 "$COPIES"))
+          else
+            case "$REPEATS" in 1|2|3) ;; *) REPEATS=1 ;; esac
+            storage=$(json $(for s in $all; do printf '"%s" ' "$s"; done)); repeat=$(json $(seq 1 "$REPEATS")); copy='[1]'
+          fi
+          {
+            echo "storage=$storage"
+            echo "repeat=$repeat"
+            echo "copy=$copy"
+          } >> "$GITHUB_OUTPUT"
+          echo "storage $storage, repeat $repeat, copy $copy"
   kv-faults-power-loss:
+    needs: power-loss-matrix
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
+        repeat: ${{ fromJSON(needs.power-loss-matrix.outputs.repeat) }}
+        # Parallel copies of one variant on the same seed (power_loss_only).
+        copy: ${{ fromJSON(needs.power-loss-matrix.outputs.copy) }}
         # Asynchronous publication is the default; synchronous publication
         # (--sync-storage) runs once per night, with its own seed offset.
         # large-snapshot (once per night) skips torn writes, which compact
@@ -231,8 +280,9 @@ jobs:
         # lowers the servers' heap budget for checkpoint images held in
         # memory below the image size, so every full-size capture falls back
         # to a staging file. The large-image entries report write latency
-        # around checkpoints (--latency).
-        storage: [async, sync, large-snapshot, large-image, large-image-sync-compaction, large-image-staged]
+        # around checkpoints (--latency). Each variant's flags and seed offset
+        # are set in the run step below.
+        storage: ${{ fromJSON(needs.power-loss-matrix.outputs.storage) }}
         exclude:
           - storage: sync
             repeat: 2
@@ -254,25 +304,6 @@ jobs:
             repeat: 2
           - storage: large-image-staged
             repeat: 3
-        include:
-          - storage: async
-            flags: --torn-writes
-            offset: 0
-          - storage: sync
-            flags: --sync-storage --torn-writes
-            offset: 25000
-          - storage: large-snapshot
-            flags: --value-bytes 60000
-            offset: 35000
-          - storage: large-image
-            flags: --large-image 300 --latency
-            offset: 45000
-          - storage: large-image-sync-compaction
-            flags: --large-image 300 --sync-compaction --latency
-            offset: 55000
-          - storage: large-image-staged
-            flags: --large-image 300 --snapshot-heap-mib 256 --latency
-            offset: 65000
     env:
       LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
     steps:
@@ -294,28 +325,49 @@ jobs:
           cmake --build lazyfs/build --parallel 2
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - run: cmake --build build --target kv --parallel 2
-      - name: Power losses of five durable KV servers on LazyFS (${{ matrix.storage }} storage, repeat ${{ matrix.repeat }})
+      - name: Power losses of five durable KV servers on LazyFS (${{ matrix.storage }} storage, repeat ${{ matrix.repeat }}, copy ${{ matrix.copy }})
         # About 10 minutes at most when healthy. A hang fails this step
         # instead of reaching the 6-hour job limit, so the logs below upload.
         timeout-minutes: 30
         id: faults
         env:
           BASE_SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
+          FIXED_SEED: ${{ inputs.power_loss_seed }}
           SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
+          STORAGE: ${{ matrix.storage }}
+          REPEAT: ${{ matrix.repeat }}
         run: |
-          SEED=$((BASE_SEED + ${{ matrix.offset }} + (${{ matrix.repeat }} - 1) * 50000))
-          echo "SEED=$SEED" >> "$GITHUB_ENV"
-          echo "SECONDS_LIMIT=$SECONDS_LIMIT" >> "$GITHUB_ENV"
-          echo "fault schedule seed: $SEED (power loss, torn writes, ${{ matrix.storage }} storage, repeat ${{ matrix.repeat }})"
-          python3 tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss \
+          case "$STORAGE" in
+            async) FLAGS="--torn-writes"; OFFSET=0 ;;
+            sync) FLAGS="--sync-storage --torn-writes"; OFFSET=25000 ;;
+            large-snapshot) FLAGS="--value-bytes 60000"; OFFSET=35000 ;;
+            large-image) FLAGS="--large-image 300 --latency"; OFFSET=45000 ;;
+            large-image-sync-compaction) FLAGS="--large-image 300 --sync-compaction --latency"; OFFSET=55000 ;;
+            large-image-staged) FLAGS="--large-image 300 --snapshot-heap-mib 256 --latency"; OFFSET=65000 ;;
+            *) echo "unknown storage variant $STORAGE"; exit 1 ;;
+          esac
+          if [ -n "$FIXED_SEED" ]; then
+            SEED=$FIXED_SEED
+          else
+            SEED=$((BASE_SEED + OFFSET + (REPEAT - 1) * 50000))
+          fi
+          {
+            echo "SEED=$SEED"
+            echo "FLAGS=$FLAGS"
+            echo "SECONDS_LIMIT=$SECONDS_LIMIT"
+          } >> "$GITHUB_ENV"
+          echo "fault schedule seed: $SEED (power loss, $STORAGE storage, repeat $REPEAT, copy ${{ matrix.copy }})"
+          # FLAGS holds several options, split on purpose.
+          # shellcheck disable=SC2086
+          python3 tools/faults/kv_linearizability.py --binary build/examples/kv $FLAGS --power-loss \
             --lazyfs "$RUNNER_TEMP/lazyfs/lazyfs/build/lazyfs" \
             --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-power-loss"
       - name: Record the seed and result in the job summary
         if: always() && env.SEED != ''
         run: |
-          echo "kv-faults-power-loss ${{ matrix.storage }} repeat ${{ matrix.repeat }}: seed $SEED, ${{ steps.faults.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "kv-faults-power-loss ${{ matrix.storage }} repeat ${{ matrix.repeat }} copy ${{ matrix.copy }}: seed $SEED, ${{ steps.faults.outcome }}" >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.faults.outcome }}" = failure ]; then
-            echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv ${{ matrix.flags }} --power-loss --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv $FLAGS --power-loss --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"
           fi
       # What each server's storage held when the run ended: the manifest, log
       # generations and other durable files up to 64 MiB (snapshot payloads
@@ -337,7 +389,7 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: kv-faults-power-loss-${{ matrix.storage }}-${{ matrix.repeat }}
+          name: kv-faults-power-loss-${{ matrix.storage }}-${{ matrix.repeat }}-${{ matrix.copy }}
           path: |
             ${{ runner.temp }}/kv-faults-power-loss/*/server.log
             ${{ runner.temp }}/kv-faults-power-loss/*/lazyfs*.log
@@ -348,6 +400,7 @@ jobs:
   # enforced passes, and without the sole voter's win gate TLC must find the
   # LogMatching violation.
   tlc-durability:
+    if: inputs.power_loss_only == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -377,6 +430,7 @@ jobs:
   # target's corpus is cached between runs, so coverage accumulates. See
   # docs/fuzzing.md.
   fuzz-long:
+    if: inputs.power_loss_only == ''
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -418,7 +472,7 @@ jobs:
   # One table of the jobs that failed and their fault schedule seeds, so a
   # nightly failure shows up in one place on the run's summary page.
   report:
-    needs: [lin-kv, kv-faults, kv-faults-tsan, kv-faults-power-loss, tlc-durability, fuzz-long]
+    needs: [lin-kv, kv-faults, kv-faults-tsan, power-loss-matrix, kv-faults-power-loss, tlc-durability, fuzz-long]
     if: always()
     runs-on: ubuntu-latest
     permissions:

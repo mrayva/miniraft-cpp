@@ -333,6 +333,12 @@ LazyFS logs on failure. Its `large-snapshot` entry runs once a night without
 torn writes and with `--value-bytes 60000` (see "Large snapshots and the
 transfer window").
 
+To chase one seed on GitHub's runners, dispatch the workflow with
+`power_loss_only` set to a storage variant (such as `large-image`),
+`power_loss_seed` set to the seed and `power_loss_copies` up to 10: the run
+skips every other job and runs that many copies of the one variant in
+parallel, all on the seed as given, without the variant's seed offset.
+
 ## Clock skew
 
 Raft here reads time only from `steady_clock`, and nodes never compare clocks,
