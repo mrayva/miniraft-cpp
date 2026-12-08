@@ -1,6 +1,6 @@
 #include "../miniraft/idempotent_client.h"
 
-#include <cmocka.h>
+#include <gtest/gtest.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -23,7 +23,7 @@ struct TFiles {
     TFiles() {
         char pattern[] = "/tmp/miniraft-client-state-XXXXXX";
         char* directory = mkdtemp(pattern);
-        assert_non_null(directory);
+        EXPECT_TRUE(directory);
         Directory = directory;
         State = Directory / "client.state";
     }
@@ -52,43 +52,43 @@ TMessageHolder<TIdempotentCommandResponse> Success(
     return response;
 }
 
-void test_durable_client_session_survives_restart_and_completion(void**) {
+TEST(DurableIdempotentClient, durable_client_session_survives_restart_and_completion) {
     TFiles files;
     {
         auto store = std::make_shared<TDurableIdempotentClientStateStore>(files.State.string());
-        assert_false(store->Load().has_value());
+        ASSERT_FALSE(store->Load().has_value());
         TIdempotentClientSession client(store);
         client.StartSession(7, 0x1234, 0x5678);
         auto request = client.BeginWrite("persist-before-send");
-        assert_int_equal(request->Sequence, 1);
-        assert_true(client.State().HasPending);
+        ASSERT_EQ(request->Sequence, 1);
+        ASSERT_TRUE(client.State().HasPending);
     }
 
     {
         auto store = std::make_shared<TDurableIdempotentClientStateStore>(files.State.string());
         const auto recovered = store->Load();
-        assert_true(recovered.has_value());
-        assert_true(recovered->HasPending);
-        assert_string_equal(recovered->PendingPayload.c_str(), "persist-before-send");
+        ASSERT_TRUE(recovered.has_value());
+        ASSERT_TRUE(recovered->HasPending);
+        ASSERT_STREQ(recovered->PendingPayload.c_str(), "persist-before-send");
 
         TIdempotentClientSession client(store);
         auto retry = client.RetryPending(44);
-        assert_int_equal(retry->Epoch, 7);
-        assert_int_equal(retry->SessionIdHigh, 0x1234);
-        assert_int_equal(retry->SessionIdLow, 0x5678);
-        assert_int_equal(retry->Sequence, 1);
-        assert_int_equal(retry->Cookie, 44);
-        assert_true(client.Complete(Success(retry)));
+        ASSERT_EQ(retry->Epoch, 7);
+        ASSERT_EQ(retry->SessionIdHigh, 0x1234);
+        ASSERT_EQ(retry->SessionIdLow, 0x5678);
+        ASSERT_EQ(retry->Sequence, 1);
+        ASSERT_EQ(retry->Cookie, 44);
+        ASSERT_TRUE(client.Complete(Success(retry)));
     }
 
     TDurableIdempotentClientStateStore recovered(files.State.string());
     const auto completed = recovered.Load();
-    assert_true(completed.has_value());
-    assert_false(completed->HasPending);
-    assert_int_equal(completed->NextSequence, 2);
+    ASSERT_TRUE(completed.has_value());
+    ASSERT_FALSE(completed->HasPending);
+    ASSERT_EQ(completed->NextSequence, 2);
 }
 
-void test_durable_client_state_publication_is_old_or_new_on_failure(void**) {
+TEST(DurableIdempotentClient, durable_client_state_publication_is_old_or_new_on_failure) {
     const std::vector<TDurableIdempotentClientStateStore::EStage> stages = {
         TDurableIdempotentClientStateStore::EStage::TempCreated,
         TDurableIdempotentClientStateStore::EStage::Written,
@@ -112,20 +112,20 @@ void test_durable_client_state_publication_is_old_or_new_on_failure(void**) {
             });
             bool threw = false;
             try { store.Save(next); } catch (const std::runtime_error&) { threw = true; }
-            assert_true(threw);
+            ASSERT_TRUE(threw);
         }
 
         TDurableIdempotentClientStateStore recovered(files.State.string());
         const auto state = recovered.Load();
-        assert_true(state.has_value());
+        ASSERT_TRUE(state.has_value());
         const bool afterRename = failureStage == TDurableIdempotentClientStateStore::EStage::Renamed ||
             failureStage == TDurableIdempotentClientStateStore::EStage::DirectorySynced;
-        assert_true(*state == (afterRename ? next : previous));
+        ASSERT_TRUE(*state == (afterRename ? next : previous));
         recovered.Save(next); // A pre-rename failure leaves no stale temp blocking recovery.
     }
 }
 
-void test_durable_client_state_rejects_corruption_and_second_writer(void**) {
+TEST(DurableIdempotentClient, durable_client_state_rejects_corruption_and_second_writer) {
     TFiles files;
     auto store = std::make_unique<TDurableIdempotentClientStateStore>(files.State.string());
     store->Save(InitialState());
@@ -135,24 +135,24 @@ void test_durable_client_state_rejects_corruption_and_second_writer(void**) {
     } catch (const std::system_error&) {
         locked = true;
     }
-    assert_true(locked);
+    ASSERT_TRUE(locked);
     store.reset();
 
-    assert_int_equal(chmod(files.State.c_str(), 0644), 0);
+    ASSERT_EQ(chmod(files.State.c_str(), 0644), 0);
     {
         TDurableIdempotentClientStateStore permissions(files.State.string());
         bool rejected = false;
         try { (void)permissions.Load(); } catch (const std::runtime_error&) { rejected = true; }
-        assert_true(rejected);
+        ASSERT_TRUE(rejected);
     }
-    assert_int_equal(chmod(files.State.c_str(), 0600), 0);
+    ASSERT_EQ(chmod(files.State.c_str(), 0600), 0);
 
     std::fstream file(files.State, std::ios::in | std::ios::out | std::ios::binary);
-    assert_true(file.good());
+    ASSERT_TRUE(file.good());
     file.seekg(-1, std::ios::end);
     char byte = 0;
     file.read(&byte, 1);
-    assert_true(file.good());
+    ASSERT_TRUE(file.good());
     byte ^= 0x40;
     file.seekp(-1, std::ios::end);
     file.write(&byte, 1);
@@ -161,15 +161,6 @@ void test_durable_client_state_rejects_corruption_and_second_writer(void**) {
     TDurableIdempotentClientStateStore corrupted(files.State.string());
     bool rejected = false;
     try { (void)corrupted.Load(); } catch (const std::runtime_error&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
-}
-
-int main() {
-    const struct CMUnitTest tests[] = {
-        cmocka_unit_test(test_durable_client_session_survives_restart_and_completion),
-        cmocka_unit_test(test_durable_client_state_publication_is_old_or_new_on_failure),
-        cmocka_unit_test(test_durable_client_state_rejects_corruption_and_second_writer),
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

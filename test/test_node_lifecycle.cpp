@@ -14,12 +14,7 @@
 #include "../coroio/tests/server.crt"
 #include "../coroio/tests/server.key"
 #endif
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <gtest/gtest.h>
 
 namespace {
 unsigned UnhandledCoroutineExceptionCount = 0;
@@ -53,7 +48,7 @@ struct TPoller : NNet::TPollerBase {
         for (auto handle : ready) handle.resume();
     }
     void TickOne() {
-        assert_false(Timers_.empty());
+        ASSERT_FALSE(Timers_.empty());
         auto timer = Timers_.top(); Timers_.pop();
         LastFiredTimer_ = timer.Id;
         if (timer.Handle) timer.Handle.resume();
@@ -277,17 +272,17 @@ struct TCapabilitySocket {
     NNet::TValueTask<ssize_t> ReadSome(void*, size_t) { co_return 0; }
     void Shutdown() noexcept { ++State->Shutdowns; }
 };
-void test_disconnect_during_pending_connect_does_not_destroy_timer_target(void**) {
+TEST(NodeLifecycle, disconnect_during_pending_connect_does_not_destroy_timer_target) {
     TPoller poller;
     TNode<TSocket> node([&](const auto&) { return TSocket{&poller}; }, "peer",
         NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
-    node.Drain(); assert_false(node.IsConnected());
+    node.Drain(); ASSERT_FALSE(node.IsConnected());
     node.Disconnect(); // Must preserve the active reconnect until it completes.
     poller.Tick();
-    assert_true(node.IsConnected());
-    node.Disconnect(); assert_false(node.IsConnected());
+    ASSERT_TRUE(node.IsConnected());
+    node.Disconnect(); ASSERT_FALSE(node.IsConnected());
 }
-void test_peer_capability_probe_and_legacy_fallback(void**) {
+TEST(NodeLifecycle, peer_capability_probe_and_legacy_fallback) {
     TPoller poller;
     auto state = std::make_shared<TCapabilitySocketState>();
     state->Owner = &poller;
@@ -295,27 +290,27 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
         NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
 
     // Snapshot formats are unknown before the connection and during its probe.
-    assert_true(node.SnapshotTransferCapabilitiesPending());
+    ASSERT_TRUE(node.SnapshotTransferCapabilitiesPending());
     node.Drain(); poller.Tick();
-    assert_true(node.IsConnected());
-    assert_true(node.IsCapabilityNegotiating());
-    assert_true(node.SnapshotTransferCapabilitiesPending());
-    assert_int_equal(state->ProbeWrites, 1);
-    assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferManifest);
-    assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferResume);
-    assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferDurableResume);
-    assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferWindow);
-    assert_true(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferLarge);
+    ASSERT_TRUE(node.IsConnected());
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
+    ASSERT_TRUE(node.SnapshotTransferCapabilitiesPending());
+    ASSERT_EQ(state->ProbeWrites, 1);
+    ASSERT_TRUE(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferManifest);
+    ASSERT_TRUE(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferResume);
+    ASSERT_TRUE(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferDurableResume);
+    ASSERT_TRUE(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferWindow);
+    ASSERT_TRUE(state->ProbeFeatures & TPeerCapabilitiesRequest::SnapshotTransferLarge);
     auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
     response->Features = TPeerCapabilitiesRequest::ExtendedForwarding |
         TPeerCapabilitiesRequest::SessionizedForwarding;
     response->ConnectionId = node.GetConnectionGeneration() - 1;
-    assert_false(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
-    assert_true(node.IsCapabilityNegotiating());
+    ASSERT_FALSE(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
     response->ConnectionId = node.GetConnectionGeneration();
     response->Features = uint64_t(1) << 7; // not a known feature
-    assert_false(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
-    assert_true(node.IsCapabilityNegotiating());
+    ASSERT_FALSE(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
     response->Features = TPeerCapabilitiesRequest::ExtendedForwarding |
         TPeerCapabilitiesRequest::SessionizedForwarding |
         TPeerCapabilitiesRequest::SnapshotTransferManifest |
@@ -324,30 +319,30 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
         TPeerCapabilitiesRequest::SnapshotTransferWindow |
         TPeerCapabilitiesRequest::SnapshotTransferLarge;
     response->ConnectionId = node.GetConnectionGeneration();
-    assert_true(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
-    assert_true(node.SupportsSnapshotTransferLarge());
-    assert_true(node.SupportsExtendedForwarding());
-    assert_true(node.SupportsSessionizedForwarding());
-    assert_true(node.SupportsSnapshotTransferManifest());
-    assert_true(node.SupportsSnapshotTransferResume());
-    assert_true(node.SupportsDurableSnapshotTransferResume());
-    assert_true(node.SupportsSnapshotTransferWindow());
-    assert_false(node.SnapshotTransferCapabilitiesPending());
+    ASSERT_TRUE(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
+    ASSERT_TRUE(node.SupportsSnapshotTransferLarge());
+    ASSERT_TRUE(node.SupportsExtendedForwarding());
+    ASSERT_TRUE(node.SupportsSessionizedForwarding());
+    ASSERT_TRUE(node.SupportsSnapshotTransferManifest());
+    ASSERT_TRUE(node.SupportsSnapshotTransferResume());
+    ASSERT_TRUE(node.SupportsDurableSnapshotTransferResume());
+    ASSERT_TRUE(node.SupportsSnapshotTransferWindow());
+    ASSERT_FALSE(node.SnapshotTransferCapabilitiesPending());
 
     auto generation = node.GetConnectionGeneration();
     node.Disconnect(generation);
-    assert_true(node.SnapshotTransferCapabilitiesPending());
-    assert_false(node.SupportsExtendedForwarding());
-    assert_false(node.SupportsSessionizedForwarding());
-    assert_false(node.SupportsSnapshotTransferManifest());
-    assert_false(node.SupportsSnapshotTransferResume());
-    assert_false(node.SupportsDurableSnapshotTransferResume());
-    assert_false(node.SupportsSnapshotTransferWindow());
-    assert_false(node.SupportsSnapshotTransferLarge());
+    ASSERT_TRUE(node.SnapshotTransferCapabilitiesPending());
+    ASSERT_FALSE(node.SupportsExtendedForwarding());
+    ASSERT_FALSE(node.SupportsSessionizedForwarding());
+    ASSERT_FALSE(node.SupportsSnapshotTransferManifest());
+    ASSERT_FALSE(node.SupportsSnapshotTransferResume());
+    ASSERT_FALSE(node.SupportsDurableSnapshotTransferResume());
+    ASSERT_FALSE(node.SupportsSnapshotTransferWindow());
+    ASSERT_FALSE(node.SupportsSnapshotTransferLarge());
     node.Drain(); poller.Tick();
     generation = node.GetConnectionGeneration();
-    assert_true(node.IsCapabilityNegotiating());
-    assert_int_equal(state->ProbeWrites, 2);
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
+    ASSERT_EQ(state->ProbeWrites, 2);
 
     // A missing response causes one legacy reconnect. A later reconnect probes
     // again so peer upgrades and downgrades are observed.
@@ -355,19 +350,19 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
     node.Disconnect(generation);
     node.Drain(); poller.Tick();
     generation = node.GetConnectionGeneration();
-    assert_true(node.IsConnected());
-    assert_false(node.IsCapabilityNegotiating());
-    assert_false(node.SupportsExtendedForwarding());
-    assert_false(node.SupportsSessionizedForwarding());
+    ASSERT_TRUE(node.IsConnected());
+    ASSERT_FALSE(node.IsCapabilityNegotiating());
+    ASSERT_FALSE(node.SupportsExtendedForwarding());
+    ASSERT_FALSE(node.SupportsSessionizedForwarding());
     // This peer answered a probe before, so the fallback is reprobed shortly
     // and the leader waits for it rather than send legacy chunks.
-    assert_true(node.SnapshotTransferCapabilitiesPending());
-    assert_int_equal(state->ProbeWrites, 2);
+    ASSERT_TRUE(node.SnapshotTransferCapabilitiesPending());
+    ASSERT_EQ(state->ProbeWrites, 2);
 
     node.Disconnect(generation);
     node.Drain(); poller.Tick();
-    assert_true(node.IsCapabilityNegotiating());
-    assert_int_equal(state->ProbeWrites, 3);
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
+    ASSERT_EQ(state->ProbeWrites, 3);
     node.Disconnect();
 }
 // A negotiation that fails, usually because the peer was down, paused or
@@ -376,7 +371,7 @@ void test_peer_capability_probe_and_legacy_fallback(void**) {
 // it has run for the negotiation timeout it is shut down, and the reconnect
 // probes again (found by the KV fault harness as long runs of Unsupported
 // answers to idempotent writes forwarded by followers).
-void test_legacy_fallback_connection_is_reprobed_after_the_timeout(void**) {
+TEST(NodeLifecycle, legacy_fallback_connection_is_reprobed_after_the_timeout) {
     using namespace std::chrono_literals;
     TPoller poller;
     auto state = std::make_shared<TCapabilitySocketState>();
@@ -385,29 +380,29 @@ void test_legacy_fallback_connection_is_reprobed_after_the_timeout(void**) {
         NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
     node.Drain(); poller.Tick();
     auto generation = node.GetConnectionGeneration();
-    assert_true(node.IsCapabilityNegotiating());
-    assert_int_equal(state->ProbeWrites, 1);
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
+    ASSERT_EQ(state->ProbeWrites, 1);
     node.FailCapabilityNegotiation(generation);
     node.Disconnect(generation);
     node.Drain(); poller.Tick();
-    assert_true(node.IsConnected());
-    assert_false(node.IsCapabilityNegotiating());
-    assert_false(node.SupportsSessionizedForwarding());
-    assert_int_equal(state->ProbeWrites, 1);
+    ASSERT_TRUE(node.IsConnected());
+    ASSERT_FALSE(node.IsCapabilityNegotiating());
+    ASSERT_FALSE(node.SupportsSessionizedForwarding());
+    ASSERT_EQ(state->ProbeWrites, 1);
 
     const auto now = std::chrono::steady_clock::now();
-    assert_false(node.ExpireCapabilityNegotiation(now, 60s));
-    assert_int_equal(state->Shutdowns, 0);
-    assert_false(node.ExpireCapabilityNegotiation(now + 120s, 60s));
-    assert_int_equal(state->Shutdowns, 1);
-    assert_false(node.ExpireCapabilityNegotiation(now + 240s, 60s)); // Once per connection.
-    assert_int_equal(state->Shutdowns, 1);
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now, 60s));
+    ASSERT_EQ(state->Shutdowns, 0);
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 120s, 60s));
+    ASSERT_EQ(state->Shutdowns, 1);
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 240s, 60s)); // Once per connection.
+    ASSERT_EQ(state->Shutdowns, 1);
 
     // The shut down connection's reader fails; the reconnect probes again.
     node.Disconnect(node.GetConnectionGeneration());
     node.Drain(); poller.Tick();
-    assert_true(node.IsCapabilityNegotiating());
-    assert_int_equal(state->ProbeWrites, 2);
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
+    ASSERT_EQ(state->ProbeWrites, 2);
     node.Disconnect();
 }
 // A peer that answered a probe and then failed one with its connection was
@@ -415,7 +410,7 @@ void test_legacy_fallback_connection_is_reprobed_after_the_timeout(void**) {
 // legacy-fallback connection is reprobed after the short known-peer interval.
 // A probe that times out on a live connection (an old peer ignoring it)
 // restores the full interval.
-void test_known_peer_legacy_fallback_is_short(void**) {
+TEST(NodeLifecycle, known_peer_legacy_fallback_is_short) {
     using namespace std::chrono_literals;
     TPoller poller;
     auto state = std::make_shared<TCapabilitySocketState>();
@@ -430,39 +425,39 @@ void test_known_peer_legacy_fallback_is_short(void**) {
     auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
     response->Features = TPeerCapabilitiesRequest::SnapshotTransferManifest;
     response->ConnectionId = node.GetConnectionGeneration();
-    assert_true(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
+    ASSERT_TRUE(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
 
     reconnect();
-    assert_true(node.IsCapabilityNegotiating());
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
     node.FailCapabilityNegotiation(node.GetConnectionGeneration()); // Its connection broke.
     reconnect();
-    assert_false(node.IsCapabilityNegotiating()); // Legacy fallback.
+    ASSERT_FALSE(node.IsCapabilityNegotiating()); // Legacy fallback.
     // The leader waits for the reprobe instead of sending legacy chunks.
-    assert_true(node.SnapshotTransferCapabilitiesPending());
+    ASSERT_TRUE(node.SnapshotTransferCapabilitiesPending());
     auto now = std::chrono::steady_clock::now();
-    assert_true(node.KnownProbingPeer(now + 59s));
-    assert_false(node.KnownProbingPeer(now + 61s)); // Failing for too long.
-    assert_false(node.ExpireCapabilityNegotiation(now + 400ms, 5s, 500ms));
-    assert_int_equal(state->Shutdowns, 0);
-    assert_false(node.ExpireCapabilityNegotiation(now + 600ms, 5s, 500ms));
-    assert_int_equal(state->Shutdowns, 1);
+    ASSERT_TRUE(node.KnownProbingPeer(now + 59s));
+    ASSERT_FALSE(node.KnownProbingPeer(now + 61s)); // Failing for too long.
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 400ms, 5s, 500ms));
+    ASSERT_EQ(state->Shutdowns, 0);
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 600ms, 5s, 500ms));
+    ASSERT_EQ(state->Shutdowns, 1);
 
     // The reprobe times out on a live connection: the peer may be old.
     reconnect();
-    assert_true(node.IsCapabilityNegotiating());
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
     now = std::chrono::steady_clock::now();
-    assert_true(node.ExpireCapabilityNegotiation(now + 6s, 5s, 500ms));
+    ASSERT_TRUE(node.ExpireCapabilityNegotiation(now + 6s, 5s, 500ms));
     reconnect();
-    assert_false(node.IsCapabilityNegotiating()); // Legacy fallback.
-    assert_false(node.SnapshotTransferCapabilitiesPending()); // Legacy chunks.
+    ASSERT_FALSE(node.IsCapabilityNegotiating()); // Legacy fallback.
+    ASSERT_FALSE(node.SnapshotTransferCapabilitiesPending()); // Legacy chunks.
     now = std::chrono::steady_clock::now();
-    assert_false(node.ExpireCapabilityNegotiation(now + 1s, 5s, 500ms));
-    assert_int_equal(state->Shutdowns, 1);
-    assert_false(node.ExpireCapabilityNegotiation(now + 6s, 5s, 500ms));
-    assert_int_equal(state->Shutdowns, 2);
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 1s, 5s, 500ms));
+    ASSERT_EQ(state->Shutdowns, 1);
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 6s, 5s, 500ms));
+    ASSERT_EQ(state->Shutdowns, 2);
     node.Disconnect();
 }
-void test_capability_negotiation_timeout_unblocks_queue_and_accepts_late_response(void**) {
+TEST(NodeLifecycle, capability_negotiation_timeout_unblocks_queue_and_accepts_late_response) {
     TPoller poller;
     auto state = std::make_shared<TCapabilitySocketState>();
     state->Owner = &poller;
@@ -471,25 +466,25 @@ void test_capability_negotiation_timeout_unblocks_queue_and_accepts_late_respons
         NNet::TAddress("127.0.0.1", 1), clock);
 
     node.Drain(); poller.Tick();
-    assert_true(node.IsConnected());
-    assert_true(node.IsCapabilityNegotiating());
+    ASSERT_TRUE(node.IsConnected());
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
     const auto generation = node.GetConnectionGeneration();
 
     auto request = NewHoldedMessage<TCommandRequest>();
     request->Flags = TCommandRequest::EWrite;
-    assert_true(node.TrySend(request));
+    ASSERT_TRUE(node.TrySend(request));
     node.Drain();
-    assert_int_equal(state->CommandWrites, 0);
+    ASSERT_EQ(state->CommandWrites, 0);
 
     constexpr auto timeout = std::chrono::seconds(5);
-    assert_false(node.ExpireCapabilityNegotiation(clock->Now(), timeout));
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(clock->Now(), timeout));
     clock->Current += timeout;
-    assert_true(node.ExpireCapabilityNegotiation(clock->Now(), timeout));
-    assert_false(node.IsCapabilityNegotiating());
-    assert_false(node.SupportsExtendedForwarding());
+    ASSERT_TRUE(node.ExpireCapabilityNegotiation(clock->Now(), timeout));
+    ASSERT_FALSE(node.IsCapabilityNegotiating());
+    ASSERT_FALSE(node.SupportsExtendedForwarding());
 
     node.Drain();
-    assert_int_equal(state->CommandWrites, 1);
+    ASSERT_EQ(state->CommandWrites, 1);
 
     // A response that arrives after fallback is still bound to this connection
     // generation and may safely enable capabilities for future requests.
@@ -498,68 +493,68 @@ void test_capability_negotiation_timeout_unblocks_queue_and_accepts_late_respons
     lateResponse->Version = TPeerCapabilitiesRequest::CurrentVersion;
     lateResponse->Features = TPeerCapabilitiesRequest::ExtendedForwarding |
         TPeerCapabilitiesRequest::SessionizedForwarding;
-    assert_true(node.CompleteCapabilityNegotiation(lateResponse, generation));
-    assert_true(node.SupportsExtendedForwarding());
-    assert_true(node.SupportsSessionizedForwarding());
+    ASSERT_TRUE(node.CompleteCapabilityNegotiation(lateResponse, generation));
+    ASSERT_TRUE(node.SupportsExtendedForwarding());
+    ASSERT_TRUE(node.SupportsSessionizedForwarding());
     node.Disconnect();
 }
-void test_queued_sessionized_request_is_dropped_on_legacy_fallback(void**) {
+TEST(NodeLifecycle, queued_sessionized_request_is_dropped_on_legacy_fallback) {
     TPoller poller;
     auto state = std::make_shared<TCapabilitySocketState>();
     state->Owner = &poller;
     TNode<TCapabilitySocket> node([&](const auto&) { return TCapabilitySocket{state}; }, "peer",
         NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
     node.Drain(); poller.Tick();
-    assert_true(node.IsCapabilityNegotiating());
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
 
     auto request = NewHoldedMessage<TSessionForwardedCommandRequest>();
     request->SessionId = 1;
     request->ForwardCookie = 1;
     request->Flags = TCommandRequest::EWrite | TCommandRequest::EForwarded;
-    assert_true(node.TrySend(request));
+    ASSERT_TRUE(node.TrySend(request));
     node.Drain(); // Queue remains held while the peer capability is unknown.
-    assert_int_equal(state->SessionForwardWrites, 0);
+    ASSERT_EQ(state->SessionForwardWrites, 0);
 
     const auto generation = node.GetConnectionGeneration();
     node.FailCapabilityNegotiation(generation);
     node.Disconnect(generation);
     node.Drain(); poller.Tick(); // Legacy retry must not replay the v2 request.
     node.Drain();
-    assert_true(node.IsConnected());
-    assert_int_equal(state->SessionForwardWrites, 0);
+    ASSERT_TRUE(node.IsConnected());
+    ASSERT_EQ(state->SessionForwardWrites, 0);
     node.Disconnect();
 }
-void test_old_reader_failure_cannot_disconnect_writer_reconnect(void**) {
+TEST(NodeLifecycle, old_reader_failure_cannot_disconnect_writer_reconnect) {
     TPoller poller;
     TNode<TSocket> node([&](const auto&) { return TSocket{&poller}; }, "peer",
         NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
-    node.Drain(); poller.Tick(); assert_true(node.IsConnected());
+    node.Drain(); poller.Tick(); ASSERT_TRUE(node.IsConnected());
     const auto old = node.GetConnectionGeneration();
     node.Sock().FailWrite = true;
     node.Send(NewHoldedMessage<TCommandRequest>()); node.Drain();
-    assert_false(node.IsConnected()); assert_true(node.GetConnectionGeneration() != old);
+    ASSERT_FALSE(node.IsConnected()); ASSERT_TRUE(node.GetConnectionGeneration() != old);
     node.Disconnect(old); // Old reader unwinds while the new connect is pending.
-    poller.Tick(); assert_true(node.IsConnected());
+    poller.Tick(); ASSERT_TRUE(node.IsConnected());
     node.Disconnect(old); // It is stale even after the replacement connected.
-    assert_true(node.IsConnected());
+    ASSERT_TRUE(node.IsConnected());
     node.Send(NewHoldedMessage<TCommandRequest>()); node.Drain();
-    node.Disconnect(node.GetConnectionGeneration()); assert_false(node.IsConnected());
+    node.Disconnect(node.GetConnectionGeneration()); ASSERT_FALSE(node.IsConnected());
 }
-void test_connect_timeout_cancels_a_ready_event_before_retry(void**) {
+TEST(NodeLifecycle, connect_timeout_cancels_a_ready_event_before_retry) {
     TPoller poller;
     TNode<TDeadlineSocket> node([&](const auto&) { return TDeadlineSocket{&poller}; }, "peer",
         NNet::TAddress("127.0.0.1", 1), std::make_shared<TTimeSource>());
     node.Drain();
     poller.TickOne(); // Timeout wins after readiness has already been queued.
-    assert_false(node.IsConnected());
+    ASSERT_FALSE(node.IsConnected());
     poller.WakePollerReady(); // The ready queue must no longer contain the timed-out handle.
-    assert_false(node.IsConnected());
+    ASSERT_FALSE(node.IsConnected());
     node.Retire();
     poller.TickOne(); // Let the retry sleep observe retirement and unwind.
     node.Drain();
-    assert_true(node.RetirementComplete());
+    ASSERT_TRUE(node.RetirementComplete());
 }
-void test_peer_response_readers_start_once_for_replication_targets(void**) {
+TEST(NodeLifecycle, peer_response_readers_start_once_for_replication_targets) {
     std::unordered_map<uint32_t, std::string> peers{{1, "old voter"}, {2, "staged learner"}};
     std::unordered_set<uint32_t> started;
     std::unordered_set<uint32_t> calls;
@@ -570,20 +565,20 @@ void test_peer_response_readers_start_once_for_replication_targets(void**) {
     };
 
     reconcile();
-    assert_true(started == std::unordered_set<uint32_t>({1, 2}));
-    assert_true(calls == started); // The staged learner can return catch-up ACKs.
-    assert_int_equal(startCount, 2);
+    ASSERT_TRUE(started == std::unordered_set<uint32_t>({1, 2}));
+    ASSERT_TRUE(calls == started); // The staged learner can return catch-up ACKs.
+    ASSERT_EQ(startCount, 2);
 
     peers.emplace(3, "newly staged learner");
     reconcile();
-    assert_true(started == std::unordered_set<uint32_t>({1, 2, 3}));
-    assert_true(calls == started);
-    assert_int_equal(startCount, 3);
+    ASSERT_TRUE(started == std::unordered_set<uint32_t>({1, 2, 3}));
+    ASSERT_TRUE(calls == started);
+    ASSERT_EQ(startCount, 3);
 
     reconcile(); // Repeated processing must not launch a duplicate reader.
-    assert_int_equal(startCount, 3);
+    ASSERT_EQ(startCount, 3);
 }
-void test_peer_response_reader_start_failure_can_retry(void**) {
+TEST(NodeLifecycle, peer_response_reader_start_failure_can_retry) {
     std::unordered_map<uint32_t, std::string> peers{{1, "peer"}};
     std::unordered_set<uint32_t> started;
     unsigned startCount = 0;
@@ -596,18 +591,18 @@ void test_peer_response_reader_start_failure_can_retry(void**) {
             });
     };
 
-    assert_false(NNet::TDetail::TryPeerResponseReaderReconciliation(reconcile));
-    assert_true(started.empty());
-    assert_int_equal(startCount, 1);
+    ASSERT_FALSE(NNet::TDetail::TryPeerResponseReaderReconciliation(reconcile));
+    ASSERT_TRUE(started.empty());
+    ASSERT_EQ(startCount, 1);
 
     failStart = false;
-    assert_true(NNet::TDetail::TryPeerResponseReaderReconciliation(reconcile));
-    assert_true(started == std::unordered_set<uint32_t>({1}));
-    assert_int_equal(startCount, 2);
+    ASSERT_TRUE(NNet::TDetail::TryPeerResponseReaderReconciliation(reconcile));
+    ASSERT_TRUE(started == std::unordered_set<uint32_t>({1}));
+    ASSERT_EQ(startCount, 2);
     reconcile();
-    assert_int_equal(startCount, 2);
+    ASSERT_EQ(startCount, 2);
 }
-void test_unhandled_coroutine_exception_is_reported(void**) {
+TEST(NodeLifecycle, unhandled_coroutine_exception_is_reported) {
     const auto previousHandler = NNet::SetUnhandledCoroutineExceptionHandler(
         &CaptureUnhandledCoroutineException);
     UnhandledCoroutineExceptionCount = 0;
@@ -622,15 +617,15 @@ void test_unhandled_coroutine_exception_is_reported(void**) {
     const auto reportedException = LastUnhandledCoroutineException;
     NNet::SetUnhandledCoroutineExceptionHandler(previousHandler);
 
-    assert_true(suspendedTaskCompleted);
-    assert_int_equal(reportedCount, 2);
+    ASSERT_TRUE(suspendedTaskCompleted);
+    ASSERT_EQ(reportedCount, 2);
     bool reportedExpectedError = false;
     try {
         std::rethrow_exception(reportedException);
     } catch (const std::runtime_error& ex) {
         reportedExpectedError = std::string(ex.what()) == "suspended coroutine failure";
     }
-    assert_true(reportedExpectedError);
+    ASSERT_TRUE(reportedExpectedError);
 }
 NNet::TVoidTask WaitForRetiredResponseReader(
         std::shared_ptr<TNode<TAsyncSocket>> node, bool& stopped) {
@@ -642,7 +637,7 @@ NNet::TVoidTask WaitForRetiredResponseReader(
     node->MarkResponseReaderStopped();
     stopped = true;
 }
-void test_retirement_wakes_reader_and_writer_before_socket_cleanup(void**) {
+TEST(NodeLifecycle, retirement_wakes_reader_and_writer_before_socket_cleanup) {
     TPoller poller;
     auto state = std::make_shared<TAsyncSocketState>(); state->Poller = &poller;
     auto node = std::make_shared<TNode<TAsyncSocket>>(
@@ -654,13 +649,13 @@ void test_retirement_wakes_reader_and_writer_before_socket_cleanup(void**) {
     node->Drain(); // The writer is also blocked on this connection.
 
     node->Retire();
-    assert_false(readerStopped);
-    assert_false(node->RetirementComplete());
+    ASSERT_FALSE(readerStopped);
+    ASSERT_FALSE(node->RetirementComplete());
     poller.ResumeReady();
 
-    assert_true(readerStopped);
+    ASSERT_TRUE(readerStopped);
     node->Drain(); // Reap both completed coroutines, then close the socket.
-    assert_true(node->RetirementComplete());
+    ASSERT_TRUE(node->RetirementComplete());
 }
 #ifdef __linux__
 NNet::TVoidTask WaitForSocketShutdown(
@@ -674,9 +669,9 @@ NNet::TVoidTask WaitForSocketShutdown(
     }
     node->MarkResponseReaderStopped();
 }
-void test_socket_shutdown_wakes_a_real_pending_read(void**) {
+TEST(NodeLifecycle, socket_shutdown_wakes_a_real_pending_read) {
     int sockets[2]{};
-    assert_int_equal(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
     NNet::TPoll poller;
     NNet::TSocket socket(NNet::TAddress{}, sockets[0], poller);
     auto node = std::make_shared<TNode<NNet::TSocket>>(
@@ -684,19 +679,19 @@ void test_socket_shutdown_wakes_a_real_pending_read(void**) {
     node->MarkResponseReaderStarted();
     bool stopped = false;
     WaitForSocketShutdown(node, stopped);
-    assert_false(stopped);
+    ASSERT_FALSE(stopped);
 
     node->Retire();
     poller.Poll();
     poller.WakeupReadyHandles();
-    assert_true(stopped);
+    ASSERT_TRUE(stopped);
     node->Drain();
-    assert_true(node->RetirementComplete());
+    ASSERT_TRUE(node->RetirementComplete());
     ::close(sockets[1]);
 
     TNode<NNet::TSslSocket<NNet::TSocket>> tlsNode(
         "tls-peer", NNet::TSslSocket<NNet::TSocket>{}, std::make_shared<TTimeSource>());
-    assert_false(tlsNode.SupportsRetirement());
+    ASSERT_FALSE(tlsNode.SupportsRetirement());
 }
 // The response reader of an outbound node fails and calls Disconnect while the
 // drain coroutine is suspended in a write on the same descriptor. Both events
@@ -714,9 +709,9 @@ NNet::TVoidTask DisconnectWhenReadEnds(
     node->Disconnect(generation);
     disconnected = true;
 }
-void test_disconnect_while_the_drain_write_is_ready_in_the_same_batch(void**) {
+TEST(NodeLifecycle, disconnect_while_the_drain_write_is_ready_in_the_same_batch) {
     int sockets[2]{};
-    assert_int_equal(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
     NNet::TPoll poller;
     NNet::TSocket socket(NNet::TAddress{}, sockets[0], poller);
     auto node = std::make_shared<TNode<NNet::TSocket>>(
@@ -727,14 +722,14 @@ void test_disconnect_while_the_drain_write_is_ready_in_the_same_batch(void**) {
     const size_t size = 8 * 1024 * 1024;
     node->Send(NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + size));
     node->Drain();
-    assert_false(disconnected);
+    ASSERT_FALSE(disconnected);
 
     // The peer goes away: the read ends and the write becomes ready in one batch.
     ::close(sockets[1]);
     poller.Poll();
     poller.WakeupReadyHandles();
-    assert_true(disconnected);
-    assert_false(node->IsConnected());
+    ASSERT_TRUE(disconnected);
+    ASSERT_FALSE(node->IsConnected());
     poller.Poll();
     poller.WakeupReadyHandles();
     node->Drain();
@@ -754,7 +749,7 @@ std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> ReceivedFrames(int fd) {
     while (at + sizeof(TMessage) <= bytes.size()) {
         TMessage header;
         memcpy(&header, bytes.data() + at, sizeof(header));
-        assert_true(header.Len >= sizeof(TMessage) && at + header.Len <= bytes.size());
+        EXPECT_TRUE(header.Len >= sizeof(TMessage) && at + header.Len <= bytes.size());
         uint32_t entries = 0;
         uint64_t term = 0;
         if (header.Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST)) {
@@ -768,12 +763,12 @@ std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> ReceivedFrames(int fd) {
         for (uint32_t i = 0; i < entries; ++i) {
             TMessage child;
             memcpy(&child, bytes.data() + at, sizeof(child));
-            assert_int_equal(child.Type, uint32_t(EMessageType::LOG_ENTRY));
+            EXPECT_EQ(child.Type, uint32_t(EMessageType::LOG_ENTRY));
             at += child.Len;
         }
         frames.emplace_back(type, entries, term);
     }
-    assert_int_equal(at, bytes.size());
+    EXPECT_EQ(at, bytes.size());
     return frames;
 }
 TMessageHolder<TMessage> AppendBatch(uint64_t term, uint32_t entries) {
@@ -788,24 +783,24 @@ TMessageHolder<TMessage> AppendBatch(uint64_t term, uint32_t entries) {
 // Pipelined replication queues several batches for one peer. Coalescing them
 // like retries would drop the earlier ones and leave the follower a gap; only
 // empty AppendEntries (heartbeats, probes) may replace one another.
-void test_queued_append_batches_all_reach_the_socket(void**) {
+TEST(NodeLifecycle, queued_append_batches_all_reach_the_socket) {
     int sockets[2]{};
-    assert_int_equal(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
     NNet::TPoll poller;
     TNode<NNet::TSocket> node("peer", NNet::TSocket(NNet::TAddress{}, sockets[0], poller),
         std::make_shared<TTimeSource>());
-    assert_true(node.TrySend(AppendBatch(1, 2)));
-    assert_true(node.TrySend(AppendBatch(2, 0)));
-    assert_true(node.TrySend(AppendBatch(3, 1)));
-    assert_true(node.TrySend(AppendBatch(4, 0))); // Replaces the heartbeat of term 2.
+    ASSERT_TRUE(node.TrySend(AppendBatch(1, 2)));
+    ASSERT_TRUE(node.TrySend(AppendBatch(2, 0)));
+    ASSERT_TRUE(node.TrySend(AppendBatch(3, 1)));
+    ASSERT_TRUE(node.TrySend(AppendBatch(4, 0))); // Replaces the heartbeat of term 2.
     node.Drain();
     for (int i = 0; i < 4; ++i) { poller.Poll(); poller.WakeupReadyHandles(); node.Drain(); }
     const auto frames = ReceivedFrames(sockets[1]);
     const auto append = uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
-    assert_int_equal(frames.size(), 3);
-    assert_true(frames[0] == std::make_tuple(append, 2u, uint64_t(1)));
-    assert_true(frames[1] == std::make_tuple(append, 1u, uint64_t(3)));
-    assert_true(frames[2] == std::make_tuple(append, 0u, uint64_t(4)));
+    ASSERT_EQ(frames.size(), 3);
+    ASSERT_TRUE(frames[0] == std::make_tuple(append, 2u, uint64_t(1)));
+    ASSERT_TRUE(frames[1] == std::make_tuple(append, 1u, uint64_t(3)));
+    ASSERT_TRUE(frames[2] == std::make_tuple(append, 0u, uint64_t(4)));
     ::close(sockets[1]);
 }
 struct TConnectFailureResult {
@@ -824,16 +819,16 @@ NNet::TVoidTask ConnectToRejectedPeer(NNet::TPoll& poller, const NNet::TAddress&
     }
     result.Completed = true;
 }
-void test_connect_readiness_reports_socket_error(void**) {
+TEST(NodeLifecycle, connect_readiness_reports_socket_error) {
     int reserved = ::socket(AF_INET, SOCK_STREAM, 0);
-    assert_true(reserved >= 0);
+    ASSERT_TRUE(reserved >= 0);
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = 0;
-    assert_int_equal(::bind(reserved, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    ASSERT_EQ(::bind(reserved, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
     socklen_t addressSize = sizeof(address);
-    assert_int_equal(::getsockname(reserved, reinterpret_cast<sockaddr*>(&address), &addressSize), 0);
+    ASSERT_EQ(::getsockname(reserved, reinterpret_cast<sockaddr*>(&address), &addressSize), 0);
 
     NNet::TPoll poller;
     TConnectFailureResult result;
@@ -843,26 +838,26 @@ void test_connect_readiness_reports_socket_error(void**) {
         poller.Poll();
         poller.WakeupReadyHandles();
     }
-    assert_true(result.Completed);
-    assert_false(result.Succeeded);
-    assert_int_equal(result.Error, std::make_error_code(std::errc::connection_refused).value());
+    ASSERT_TRUE(result.Completed);
+    ASSERT_FALSE(result.Succeeded);
+    ASSERT_EQ(result.Error, std::make_error_code(std::errc::connection_refused).value());
     ::close(reserved);
 }
 // A write that fails on a reset connection, before the poller has woken the
 // response reader blocked on the same socket, must not replace the socket
 // under that reader: closing a descriptor does not resume its waiters, so the
 // reader would never run again and the peer's replies would go unread.
-void test_write_failure_does_not_strand_the_response_reader(void**) {
+TEST(NodeLifecycle, write_failure_does_not_strand_the_response_reader) {
     const auto previousPipe = ::signal(SIGPIPE, SIG_IGN);
     int listener = ::socket(AF_INET, SOCK_STREAM, 0);
-    assert_true(listener >= 0);
+    ASSERT_TRUE(listener >= 0);
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    assert_int_equal(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
-    assert_int_equal(::listen(listener, 4), 0);
+    ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    ASSERT_EQ(::listen(listener, 4), 0);
     socklen_t addressSize = sizeof(address);
-    assert_int_equal(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &addressSize), 0);
+    ASSERT_EQ(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &addressSize), 0);
 
     NNet::TPoll poller;
     const auto pump = [&] {
@@ -875,28 +870,28 @@ void test_write_failure_does_not_strand_the_response_reader(void**) {
         "peer", peer, std::make_shared<TTimeSource>());
     node->Drain();  // Connects and sends a capability probe.
     for (size_t step = 0; step < 100 && !node->IsConnected(); ++step) pump();
-    assert_true(node->IsConnected());
+    ASSERT_TRUE(node->IsConnected());
     const int accepted = ::accept(listener, nullptr, nullptr);
-    assert_true(accepted >= 0);
+    ASSERT_TRUE(accepted >= 0);
     auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
     response->Version = TPeerCapabilitiesRequest::CurrentVersion;
     response->ConnectionId = node->GetConnectionGeneration();
-    assert_true(node->CompleteCapabilityNegotiation(response, node->GetConnectionGeneration()));
+    ASSERT_TRUE(node->CompleteCapabilityNegotiation(response, node->GetConnectionGeneration()));
 
     node->MarkResponseReaderStarted();
     bool readerStopped = false;
     WaitForSocketShutdown(node, readerStopped);
-    assert_false(readerStopped);
+    ASSERT_FALSE(readerStopped);
 
     // Reset the connection, then fail a write before the poller runs.
     linger reset{1, 0};
-    assert_int_equal(::setsockopt(accepted, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+    ASSERT_EQ(::setsockopt(accepted, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
     ::close(accepted);
     node->Send(NewHoldedMessage<TCommandRequest>());
     node->Drain();
 
     for (size_t step = 0; step < 100 && !readerStopped; ++step) pump();
-    assert_true(readerStopped);
+    ASSERT_TRUE(readerStopped);
     node->Retire();
     for (size_t step = 0; step < 10 && !node->RetirementComplete(); ++step) {
         pump();
@@ -905,7 +900,7 @@ void test_write_failure_does_not_strand_the_response_reader(void**) {
     ::close(listener);
     ::signal(SIGPIPE, previousPipe);
 }
-void test_tls_handshake_obeys_connect_deadline(void**) {
+TEST(NodeLifecycle, tls_handshake_obeys_connect_deadline) {
     TPoller poller;
     auto clientContext = NNet::TSslContext::Client();
     auto state = std::make_shared<TTlsHandshakeDeadlineState>();
@@ -915,15 +910,15 @@ void test_tls_handshake_obeys_connect_deadline(void**) {
     TTlsHandshakeDeadlineResult result;
 
     auto connection = ConnectTlsWithDeadline(socket, deadline, result);
-    assert_false(result.Completed);
-    assert_int_equal(state->TimedReadCalls, 1);
-    assert_true(state->ReadDeadline == deadline);
+    ASSERT_FALSE(result.Completed);
+    ASSERT_EQ(state->TimedReadCalls, 1);
+    ASSERT_TRUE(state->ReadDeadline == deadline);
 
     poller.TickOne();
-    assert_true(result.Completed);
-    assert_true(result.TimedOut);
+    ASSERT_TRUE(result.Completed);
+    ASSERT_TRUE(result.TimedOut);
 }
-void test_tls_handshake_write_obeys_connect_deadline(void**) {
+TEST(NodeLifecycle, tls_handshake_write_obeys_connect_deadline) {
     TPoller poller;
     auto clientContext = NNet::TSslContext::Client();
     auto state = std::make_shared<TTlsHandshakeDeadlineState>();
@@ -933,15 +928,15 @@ void test_tls_handshake_write_obeys_connect_deadline(void**) {
     TTlsHandshakeDeadlineResult result;
 
     auto connection = ConnectTlsWithDeadline(socket, NNet::TTime{}, result);
-    assert_false(result.Completed);
-    assert_int_equal(state->TimedWriteCalls, 1);
-    assert_int_equal(state->TimedReadCalls, 0);
+    ASSERT_FALSE(result.Completed);
+    ASSERT_EQ(state->TimedWriteCalls, 1);
+    ASSERT_EQ(state->TimedReadCalls, 0);
 
     poller.TickOne();
-    assert_true(result.Completed);
-    assert_true(result.TimedOut);
+    ASSERT_TRUE(result.Completed);
+    ASSERT_TRUE(result.TimedOut);
 }
-void test_tls_move_assignment_releases_replaced_ssl_session(void**) {
+TEST(NodeLifecycle, tls_move_assignment_releases_replaced_ssl_session) {
     size_t contextFreeCalls = 0;
     {
         auto clientContext = NNet::TSslContext::Client();
@@ -949,8 +944,8 @@ void test_tls_move_assignment_releases_replaced_ssl_session(void**) {
             [](void*, void* value, CRYPTO_EX_DATA*, int, long, void*) {
                 if (value) ++*static_cast<size_t*>(value);
             });
-        assert_true(freeIndex >= 0);
-        assert_int_equal(SSL_CTX_set_ex_data(clientContext.Ctx, freeIndex, &contextFreeCalls), 1);
+        ASSERT_TRUE(freeIndex >= 0);
+        ASSERT_EQ(SSL_CTX_set_ex_data(clientContext.Ctx, freeIndex, &contextFreeCalls), 1);
 
         TPoller poller;
         auto oldState = std::make_shared<TTlsHandshakeDeadlineState>();
@@ -961,40 +956,40 @@ void test_tls_move_assignment_releases_replaced_ssl_session(void**) {
             TTlsHandshakeDeadlineSocket{&poller, newState}, clientContext);
         socket = std::move(replacement);
     }
-    assert_true(contextFreeCalls == 1);
+    ASSERT_TRUE(contextFreeCalls == 1);
 }
-void test_failed_background_tls_handshake_wakes_all_readers(void**) {
+TEST(NodeLifecycle, failed_background_tls_handshake_wakes_all_readers) {
     TPoller poller;
     auto serverContext = NNet::TSslContext::ServerFromMem(testMemCert, testMemKey);
     auto state = std::make_shared<TTlsHandshakeDeadlineState>();
     TTestTlsSocket listener(TTlsHandshakeDeadlineSocket{&poller, state}, serverContext);
     std::optional<TTestTlsSocket> accepted;
     auto accept = AcceptFakeTlsSocket(listener, accepted);
-    assert_true(accepted.has_value());
+    ASSERT_TRUE(accepted.has_value());
 
     TTlsReadResult firstResult;
     TTlsReadResult secondResult;
     auto first = ReadFromTlsSocket(*accepted, firstResult);
     auto second = ReadFromTlsSocket(*accepted, secondResult);
-    assert_false(firstResult.Completed);
-    assert_false(secondResult.Completed);
-    assert_int_equal(state->TimedReadCalls, 1);
+    ASSERT_FALSE(firstResult.Completed);
+    ASSERT_FALSE(secondResult.Completed);
+    ASSERT_EQ(state->TimedReadCalls, 1);
 
     poller.TickOne();
-    assert_true(firstResult.Completed);
-    assert_true(firstResult.TimedOut);
-    assert_true(secondResult.Completed);
-    assert_true(secondResult.TimedOut);
+    ASSERT_TRUE(firstResult.Completed);
+    ASSERT_TRUE(firstResult.TimedOut);
+    ASSERT_TRUE(secondResult.Completed);
+    ASSERT_TRUE(secondResult.TimedOut);
 
     TTlsReadResult lateResult;
     auto late = ReadFromTlsSocket(*accepted, lateResult);
-    assert_true(lateResult.Completed);
-    assert_true(lateResult.TimedOut);
+    ASSERT_TRUE(lateResult.Completed);
+    ASSERT_TRUE(lateResult.TimedOut);
 }
-void test_socket_read_and_write_deadlines_cancel_waits(void**) {
+TEST(NodeLifecycle, socket_read_and_write_deadlines_cancel_waits) {
     for (const bool write : {false, true}) {
         int sockets[2]{};
-        assert_int_equal(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
         TPoller poller;
         NNet::TSocket socket(NNet::TAddress{}, sockets[0], poller);
 
@@ -1004,16 +999,16 @@ void test_socket_read_and_write_deadlines_cancel_waits(void**) {
             do {
                 sent = ::send(sockets[0], fill, sizeof(fill), MSG_DONTWAIT);
             } while (sent > 0 || (sent < 0 && errno == EINTR));
-            assert_true(sent < 0);
-            assert_true(errno == EAGAIN || errno == EWOULDBLOCK);
+            ASSERT_TRUE(sent < 0);
+            ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
         }
 
         TSocketDeadlineResult result;
         auto operation = ExerciseSocketIODeadline(socket, write, result);
-        assert_false(result.Completed);
+        ASSERT_FALSE(result.Completed);
         poller.TickOne();
-        assert_true(result.Completed);
-        assert_true(result.TimedOut);
+        ASSERT_TRUE(result.Completed);
+        ASSERT_TRUE(result.TimedOut);
         ::close(sockets[1]);
     }
 }
@@ -1075,14 +1070,14 @@ NNet::TVoidTask ReadTlsUntilShutdown(std::shared_ptr<TNode<TSocket>> node, bool&
     node->MarkResponseReaderStopped();
     stopped = true;
 }
-void test_tls_shutdown_wakes_retired_peer_reader(void**) {
+TEST(NodeLifecycle, tls_shutdown_wakes_retired_peer_reader) {
     using TTlsSocket = NNet::TSslSocket<NNet::TSocket>;
     NNet::TLoop<NNet::TPoll> loop;
     NNet::TSocket rawListener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
     rawListener.Bind(); rawListener.Listen();
     sockaddr_in bound{};
     socklen_t boundSize = sizeof(bound);
-    assert_int_equal(::getsockname(rawListener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    ASSERT_EQ(::getsockname(rawListener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
     const NNet::TAddress peerAddress(reinterpret_cast<sockaddr*>(&bound), boundSize);
 
     auto clientContext = NNet::TSslContext::Client();
@@ -1096,28 +1091,28 @@ void test_tls_shutdown_wakes_retired_peer_reader(void**) {
     node->Drain();
     for (size_t step = 0; step < 10000 && (!node->IsConnected() || !accepted.HandshakeComplete); ++step)
         loop.Step();
-    assert_true(node->IsConnected());
-    assert_true(accepted.HandshakeComplete);
-    assert_true(node->Sock().Fd() >= 0);
-    assert_true(node->SupportsRetirement());
+    ASSERT_TRUE(node->IsConnected());
+    ASSERT_TRUE(accepted.HandshakeComplete);
+    ASSERT_TRUE(node->Sock().Fd() >= 0);
+    ASSERT_TRUE(node->SupportsRetirement());
 
     node->MarkResponseReaderStarted();
     bool readerStopped = false;
     ReadTlsUntilShutdown(node, readerStopped);
-    assert_false(readerStopped);
+    ASSERT_FALSE(readerStopped);
     node->Retire();
     for (size_t step = 0; step < 100 && !readerStopped; ++step) loop.Step();
-    assert_true(readerStopped);
+    ASSERT_TRUE(readerStopped);
     node->Drain();
-    assert_true(node->RetirementComplete());
+    ASSERT_TRUE(node->RetirementComplete());
 }
-void test_tls_read_throws_on_malformed_record(void**) {
+TEST(NodeLifecycle, tls_read_throws_on_malformed_record) {
     NNet::TLoop<NNet::TPoll> loop;
     NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
     listener.Bind(); listener.Listen();
     sockaddr_in bound{};
     socklen_t boundSize = sizeof(bound);
-    assert_int_equal(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    ASSERT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
     const NNet::TAddress peerAddress(reinterpret_cast<sockaddr*>(&bound), boundSize);
 
     auto clientContext = NNet::TSslContext::Client();
@@ -1130,50 +1125,19 @@ void test_tls_read_throws_on_malformed_record(void**) {
     ConnectTlsRecordPeer(client, connected);
     for (size_t step = 0; step < 10000 && (!connected || !peer.HandshakeComplete); ++step)
         loop.Step();
-    assert_true(connected);
-    assert_true(peer.HandshakeComplete);
+    ASSERT_TRUE(connected);
+    ASSERT_TRUE(peer.HandshakeComplete);
 
     TTlsRecordReadResult result;
     ReadTlsRecord(client, result);
-    assert_false(result.Completed);
+    ASSERT_FALSE(result.Completed);
     const unsigned char malformedRecord[] = {0xff, 0x03, 0x03, 0x00, 0x00};
-    assert_int_equal(::send(peer.NativeFd, malformedRecord, sizeof(malformedRecord), MSG_NOSIGNAL),
+    ASSERT_EQ(::send(peer.NativeFd, malformedRecord, sizeof(malformedRecord), MSG_NOSIGNAL),
         sizeof(malformedRecord));
     for (size_t step = 0; step < 100 && !result.Completed; ++step)
         loop.Step();
-    assert_true(result.Completed);
-    assert_true(result.Threw);
+    ASSERT_TRUE(result.Completed);
+    ASSERT_TRUE(result.Threw);
 }
 #endif
-}
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_disconnect_during_pending_connect_does_not_destroy_timer_target),
-        cmocka_unit_test(test_peer_capability_probe_and_legacy_fallback),
-        cmocka_unit_test(test_legacy_fallback_connection_is_reprobed_after_the_timeout),
-        cmocka_unit_test(test_known_peer_legacy_fallback_is_short),
-        cmocka_unit_test(test_capability_negotiation_timeout_unblocks_queue_and_accepts_late_response),
-        cmocka_unit_test(test_queued_sessionized_request_is_dropped_on_legacy_fallback),
-        cmocka_unit_test(test_old_reader_failure_cannot_disconnect_writer_reconnect),
-        cmocka_unit_test(test_connect_timeout_cancels_a_ready_event_before_retry),
-        cmocka_unit_test(test_peer_response_readers_start_once_for_replication_targets),
-        cmocka_unit_test(test_peer_response_reader_start_failure_can_retry),
-        cmocka_unit_test(test_unhandled_coroutine_exception_is_reported),
-        cmocka_unit_test(test_retirement_wakes_reader_and_writer_before_socket_cleanup),
-#ifdef __linux__
-        cmocka_unit_test(test_socket_shutdown_wakes_a_real_pending_read),
-        cmocka_unit_test(test_disconnect_while_the_drain_write_is_ready_in_the_same_batch),
-        cmocka_unit_test(test_queued_append_batches_all_reach_the_socket),
-        cmocka_unit_test(test_connect_readiness_reports_socket_error),
-        cmocka_unit_test(test_write_failure_does_not_strand_the_response_reader),
-        cmocka_unit_test(test_tls_handshake_obeys_connect_deadline),
-        cmocka_unit_test(test_tls_handshake_write_obeys_connect_deadline),
-        cmocka_unit_test(test_tls_move_assignment_releases_replaced_ssl_session),
-        cmocka_unit_test(test_failed_background_tls_handshake_wakes_all_readers),
-        cmocka_unit_test(test_socket_read_and_write_deadlines_cancel_waits),
-        cmocka_unit_test(test_tls_shutdown_wakes_retired_peer_reader),
-        cmocka_unit_test(test_tls_read_throws_on_malformed_record),
-#endif
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

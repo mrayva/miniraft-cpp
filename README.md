@@ -46,15 +46,15 @@ services.
 | `miniraft/` | Core library: the Raft state machine (`raft.h`/`raft.cpp`), storage backends and snapshot format |
 | `miniraft/net/` | Network server on coroio: peer connections, client handling, snapshot transfer |
 | `examples/` | `kv` (key-value store), `sql` (SQLite), `maelstrom`, and the `debug_server`/`debug_client` log demo |
-| `test/` | Unit, simulation and recovery tests (cmocka) |
+| `test/` | Unit, simulation and recovery tests (GoogleTest) |
 | `tools/faults/` | Fault-injection harnesses (kill, pause, partition, netem, power loss) |
 | `formal/` | TLA+ models |
 | `docs/` | Design notes and follow-up records (see [Documentation](#documentation)) |
 
 ## Building
 
-Requirements: a C++20 compiler, CMake 3.20+, pkg-config and cmocka (for
-tests). The network layer and examples also need the coroio submodule and,
+Requirements: a C++20 compiler, CMake 3.20+, pkg-config and GoogleTest
+(`libgtest-dev`, for tests). The network layer and examples also need the coroio submodule and,
 on Ubuntu, `liburing-dev`, `libssl-dev` and `libsqlite3-dev`.
 
 ```sh
@@ -68,6 +68,11 @@ ctest --test-dir build --output-on-failure
 
 Pass `-DMINIRAFT_BUILD_NETWORK=OFF` to build only the core library and its
 tests, without coroio.
+
+Each GoogleTest test is its own CTest entry, named `Suite.test`, with the
+label `unit`: `ctest --test-dir build -L unit -j8` runs them in parallel,
+`ctest --test-dir build -R '^Raft\.'` one suite. A test binary also runs on
+its own, as in `build/test/test_raft --gtest_filter='Raft.commit_advance*'`.
 
 ## Quick start
 

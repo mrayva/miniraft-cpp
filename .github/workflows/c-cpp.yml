@@ -21,7 +21,7 @@ jobs:
     - name: apt-get update
       run: sudo apt-get update
     - name: Install packages
-      run: sudo apt-get install libcmocka-dev liburing-dev cmake ninja-build
+      run: sudo apt-get install libgtest-dev liburing-dev cmake ninja-build
     - name: configure
       # Pass ASan through the cache flags, not local.cmake: test_install_package
       # builds a consumer against the installed libraries with these flags.
@@ -33,7 +33,11 @@ jobs:
     - name: make
       run: cmake --build build
     - name: test
-      run: cmake --build build --target test
+      # Unit tests are one GoogleTest process each and independent: run them
+      # in parallel. The smoke tests start clusters on fixed ports: serially.
+      run: |
+        ctest --test-dir build -L unit -j4 --output-on-failure
+        ctest --test-dir build -LE unit --output-on-failure
     - name: test-log
       if: failure()
       run: cat build/Testing/Temporary/LastTest.log
@@ -41,4 +45,4 @@ jobs:
       uses: EnricoMi/publish-unit-test-result-action@v1.28
       if: always()
       with:
-         files: build/test/*.xml
+         files: build/test/xml/*.xml

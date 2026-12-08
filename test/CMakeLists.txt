@@ -1,17 +1,20 @@
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(CMOCKA REQUIRED cmocka)
+find_package(GTest REQUIRED)
+include(GoogleTest)
 
+# One ctest entry per GoogleTest test, named Suite.test, each in its own
+# process; the binaries also run whole (--gtest_filter selects tests).
+# Discovery runs a binary with --gtest_list_tests when ctest starts.
 macro(ut name source lib)
   add_executable(${name} ${source})
-  target_include_directories(${name} PRIVATE ${CMOCKA_INCLUDE_DIRS})
-  target_link_directories(${name} PRIVATE ${CMOCKA_LIBRARY_DIRS})
-  target_link_libraries(${name} PRIVATE ${lib} ${CMOCKA_LIBRARIES})
-
-  add_test(NAME ${name} COMMAND ${CMAKE_CURRENT_BINARY_DIR}/${name})
-  set_tests_properties(${name} PROPERTIES ENVIRONMENT "CMOCKA_MESSAGE_OUTPUT=xml;CMOCKA_XML_FILE=${name}.xml")
+  target_link_libraries(${name} PRIVATE ${lib} GTest::gtest_main)
+  gtest_discover_tests(${name}
+    DISCOVERY_MODE PRE_TEST
+    DISCOVERY_TIMEOUT 60
+    XML_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/xml
+    PROPERTIES LABELS unit)
 endmacro()
 
-if (CMOCKA_FOUND)
+if (GTest_FOUND)
 ut(test_raft test_raft.cpp miniraft)
 ut(test_quorum test_quorum.cpp miniraft)
 ut(test_configuration test_configuration.cpp miniraft)

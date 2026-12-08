@@ -1,12 +1,8 @@
 #include <miniraft/raft.h>
 #include <functional>
 #include <string>
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <cstring>
+#include <gtest/gtest.h>
 
 struct TRequestProcessorTestAccess {
     static void StartForwardIdAt(TRequestProcessor& processor, uint64_t next) {
@@ -118,7 +114,7 @@ struct TOversizedReadRsm : TDummyRsm {
         return response;
     }
 };
-void test_oversized_read_reply_becomes_error_reply(void**) {
+TEST(Forwarding, oversized_read_reply_becomes_error_reply) {
     TNodeDict peers{{2, std::make_shared<TEndpoint>([](auto) {})}};
     auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, peers);
     auto rsm = std::make_shared<TOversizedReadRsm>();
@@ -139,15 +135,15 @@ void test_oversized_read_reply_becomes_error_reply(void**) {
     }
     processor.ProcessCommitted();
     processor.ProcessWaiting();
-    assert_int_equal(replies.size(), 2);
+    ASSERT_EQ(replies.size(), 2);
     for (size_t i = 0; i < replies.size(); ++i) {
-        assert_int_equal(replies[i]->Cookie, 7 + i);
-        assert_int_equal(replies[i]->ErrorCode, TCommandResponse::Failed);
-        assert_int_equal(replies[i]->Len, sizeof(TCommandResponse));
+        ASSERT_EQ(replies[i]->Cookie, 7 + i);
+        ASSERT_EQ(replies[i]->ErrorCode, TCommandResponse::Failed);
+        ASSERT_EQ(replies[i]->Len, sizeof(TCommandResponse));
     }
 }
 
-void test_malformed_forwarded_reply_does_not_consume_route(void**) {
+TEST(Forwarding, malformed_forwarded_reply_does_not_consume_route) {
     TFollower follower; TClient client;
     follower.Request(client, 42);
     auto response = follower.Response(0);
@@ -155,37 +151,37 @@ void test_malformed_forwarded_reply_does_not_consume_route(void**) {
     bool rejected = false;
     try { follower.Processor.OnCommandResponse(response, follower.Leader); }
     catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected); assert_true(client.Replies.empty());
+    ASSERT_TRUE(rejected); ASSERT_TRUE(client.Replies.empty());
     auto wrong = follower.Response(0);
     wrong->Type = uint32_t(EMessageType::LOG_ENTRY);
     rejected = false;
     try { follower.Processor.OnCommandResponse(wrong, follower.Leader); }
     catch (const TMessageError&) { rejected = true; }
-    assert_true(rejected); assert_true(client.Replies.empty());
+    ASSERT_TRUE(rejected); ASSERT_TRUE(client.Replies.empty());
     follower.Reply(0);
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 42);
-    assert_string_equal(client.Replies[0].Data.c_str(), "answer");
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 42);
+    ASSERT_STREQ(client.Replies[0].Data.c_str(), "answer");
 }
 
-void test_forwarded_send_rejection_fails_client_and_discards_route(void**) {
+TEST(Forwarding, forwarded_send_rejection_fails_client_and_discards_route) {
     TFollower follower;
     TClient client;
     follower.Leader->Accept = false;
     follower.Request(client, 42);
 
-    assert_int_equal(follower.Leader->Rejected.size(), 1);
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 42);
-    assert_int_equal(client.Replies[0].Error, TCommandResponse::Overloaded);
+    ASSERT_EQ(follower.Leader->Rejected.size(), 1);
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 42);
+    ASSERT_EQ(client.Replies[0].Error, TCommandResponse::Overloaded);
 
     const auto forwarded = follower.Leader->Rejected[0].Cast<TCommandRequest>();
     auto lateReply = NewHoldedMessage(TCommandResponse{.Cookie = forwarded->Cookie});
     follower.Processor.OnCommandResponse(lateReply, follower.Leader);
-    assert_int_equal(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies.size(), 1);
 }
 
-void test_idempotent_requests_are_explicitly_rejected_before_forwarding_or_append(void**) {
+TEST(Forwarding, idempotent_requests_are_explicitly_rejected_before_forwarding_or_append) {
     TFollower follower;
     TIdempotentClient client;
     auto request = NewHoldedMessage<TIdempotentCommandRequest>(
@@ -200,20 +196,20 @@ void test_idempotent_requests_are_explicitly_rejected_before_forwarding_or_appen
 
     follower.Processor.OnIdempotentCommandRequest(request, client.Endpoint);
 
-    assert_int_equal(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies.size(), 1);
     const auto& response = client.Replies.front();
-    assert_int_equal(response->Epoch, 4);
-    assert_int_equal(response->SessionIdHigh, 12);
-    assert_int_equal(response->SessionIdLow, 34);
-    assert_int_equal(response->Sequence, 9);
-    assert_int_equal(response->Cookie, 77);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Unsupported);
-    assert_int_equal(follower.Raft->GetState()->LastLogIndex, 0);
-    assert_true(follower.Sent.empty());
-    assert_true(follower.Leader->Rejected.empty());
+    ASSERT_EQ(response->Epoch, 4);
+    ASSERT_EQ(response->SessionIdHigh, 12);
+    ASSERT_EQ(response->SessionIdLow, 34);
+    ASSERT_EQ(response->Sequence, 9);
+    ASSERT_EQ(response->Cookie, 77);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Unsupported);
+    ASSERT_EQ(follower.Raft->GetState()->LastLogIndex, 0);
+    ASSERT_TRUE(follower.Sent.empty());
+    ASSERT_TRUE(follower.Leader->Rejected.empty());
 }
 
-void test_forwarded_requests_share_admission_budget_and_release_it(void**) {
+TEST(Forwarding, forwarded_requests_share_admission_budget_and_release_it) {
     TFollower follower(true, TRequestProcessor::TAdmissionLimits{
         .MaxPendingRequests = 1,
         .MaxPendingRequestBytes = 1024,
@@ -221,23 +217,23 @@ void test_forwarded_requests_share_admission_budget_and_release_it(void**) {
     });
     TClient first, second;
     follower.Request(first, 11);
-    assert_int_equal(follower.Sent.size(), 1);
+    ASSERT_EQ(follower.Sent.size(), 1);
     follower.Request(second, 22);
-    assert_int_equal(follower.Sent.size(), 1);
-    assert_int_equal(second.Replies.size(), 1);
-    assert_int_equal(second.Replies[0].Cookie, 22);
-    assert_int_equal(second.Replies[0].Error, TCommandResponse::Overloaded);
+    ASSERT_EQ(follower.Sent.size(), 1);
+    ASSERT_EQ(second.Replies.size(), 1);
+    ASSERT_EQ(second.Replies[0].Cookie, 22);
+    ASSERT_EQ(second.Replies[0].Error, TCommandResponse::Overloaded);
 
     follower.Reply(0);
-    assert_int_equal(first.Replies.size(), 1);
+    ASSERT_EQ(first.Replies.size(), 1);
     follower.Request(second, 23); // Completing the route releases its reservation.
-    assert_int_equal(follower.Sent.size(), 2);
+    ASSERT_EQ(follower.Sent.size(), 2);
     follower.Processor.CleanUp(second.Endpoint);
     follower.Request(second, 24); // Disconnect cleanup releases the replacement route.
-    assert_int_equal(follower.Sent.size(), 3);
+    ASSERT_EQ(follower.Sent.size(), 3);
 }
 
-void test_forwarded_request_deadline_removes_route_and_ignores_late_reply(void**) {
+TEST(Forwarding, forwarded_request_deadline_removes_route_and_ignores_late_reply) {
     auto clock = std::make_shared<TManualTimeSource>();
     TFollower follower(true, TRequestProcessor::TAdmissionLimits{
         .MaxPendingRequests = 2,
@@ -247,68 +243,68 @@ void test_forwarded_request_deadline_removes_route_and_ignores_late_reply(void**
     }, clock);
     TClient client;
     follower.Request(client, 71);
-    assert_int_equal(follower.Sent.size(), 1);
+    ASSERT_EQ(follower.Sent.size(), 1);
     const auto forwardedCookie = follower.Sent[0]->Cookie;
 
     clock->Current += std::chrono::milliseconds(10);
     follower.Processor.ProcessWaiting();
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 71);
-    assert_int_equal(client.Replies[0].Error, TCommandResponse::TimedOut);
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 71);
+    ASSERT_EQ(client.Replies[0].Error, TCommandResponse::TimedOut);
 
     auto late = NewHoldedMessage(TCommandResponse{.Cookie = forwardedCookie});
     follower.Processor.OnCommandResponse(late, follower.Leader);
-    assert_int_equal(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies.size(), 1);
     follower.Request(client, 72); // Expiration released the shared admission slot.
-    assert_int_equal(follower.Sent.size(), 2);
+    ASSERT_EQ(follower.Sent.size(), 2);
 }
 
-void test_nonzero_client_cookies_are_forwarded(void**) {
+TEST(Forwarding, nonzero_client_cookies_are_forwarded) {
     for (uint32_t cookie : {42u, UINT32_MAX}) {
         TFollower follower;
         TClient client;
         follower.Request(client, cookie);
-        assert_int_equal(follower.Sent.size(), 1);
+        ASSERT_EQ(follower.Sent.size(), 1);
         follower.Reply(0);
-        assert_int_equal(client.Replies.size(), 1);
-        assert_int_equal(client.Replies[0].Cookie, cookie);
-        assert_int_equal(client.Replies[0].Error, 0);
+        ASSERT_EQ(client.Replies.size(), 1);
+        ASSERT_EQ(client.Replies[0].Cookie, cookie);
+        ASSERT_EQ(client.Replies[0].Error, 0);
     }
 }
-void test_zero_client_cookie_is_restored(void**) {
+TEST(Forwarding, zero_client_cookie_is_restored) {
     TFollower follower;
     TClient client;
     follower.Request(client, 0);
-    assert_int_equal(follower.Sent.size(), 1);
+    ASSERT_EQ(follower.Sent.size(), 1);
     follower.Reply(0);
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 0);
-    assert_string_equal(client.Replies[0].Data.c_str(), "answer");
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 0);
+    ASSERT_STREQ(client.Replies[0].Data.c_str(), "answer");
 }
-void test_forwarding_copies_request_and_marks_one_hop(void**) {
+TEST(Forwarding, forwarding_copies_request_and_marks_one_hop) {
     TFollower follower;
     TClient client;
     auto original = follower.Request(client, 0);
-    assert_int_equal(original->Cookie, 0);
-    assert_int_equal(original->Flags, TCommandRequest::EWrite);
-    assert_true(follower.Sent[0]->Flags & TCommandRequest::EForwarded);
-    assert_true(follower.Sent[0].RawData != original.RawData);
+    ASSERT_EQ(original->Cookie, 0);
+    ASSERT_EQ(original->Flags, TCommandRequest::EWrite);
+    ASSERT_TRUE(follower.Sent[0]->Flags & TCommandRequest::EForwarded);
+    ASSERT_TRUE(follower.Sent[0].RawData != original.RawData);
 }
-void test_forwarding_extends_correlation_past_32_bit_cookie_range(void**) {
+TEST(Forwarding, forwarding_extends_correlation_past_32_bit_cookie_range) {
     TFollower follower;
     TRequestProcessorTestAccess::StartForwardIdAt(follower.Processor, UINT32_MAX);
     TClient client;
     follower.Request(client, 51);
     follower.Request(client, 52);
 
-    assert_int_equal(follower.Sent.size(), 1);
-    assert_int_equal(follower.Sent[0]->Cookie, UINT32_MAX);
-    assert_int_equal(follower.ExtendedSent.size(), 1);
+    ASSERT_EQ(follower.Sent.size(), 1);
+    ASSERT_EQ(follower.Sent[0]->Cookie, UINT32_MAX);
+    ASSERT_EQ(follower.ExtendedSent.size(), 1);
     const auto extendedCookie = uint64_t(UINT32_MAX) + 1;
-    assert_true(follower.ExtendedSent[0]->ForwardCookie == extendedCookie);
-    assert_int_equal(follower.ExtendedSent[0]->ClientCookie, 52);
-    assert_true(follower.ExtendedSent[0]->Flags & TCommandRequest::EForwarded);
-    assert_memory_equal(follower.ExtendedSent[0]->Data, "value", 5);
+    ASSERT_TRUE(follower.ExtendedSent[0]->ForwardCookie == extendedCookie);
+    ASSERT_EQ(follower.ExtendedSent[0]->ClientCookie, 52);
+    ASSERT_TRUE(follower.ExtendedSent[0]->Flags & TCommandRequest::EForwarded);
+    ASSERT_EQ(0, std::memcmp(follower.ExtendedSent[0]->Data, "value", 5));
 
     auto nested = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + 6);
     nested->Cookie = 52;
@@ -322,36 +318,36 @@ void test_forwarding_extends_correlation_past_32_bit_cookie_range(void**) {
     extendedReply->ErrorCode = nested->ErrorCode;
     memcpy(extendedReply->Data, nested->Data, 6);
     follower.Processor.OnForwardedCommandResponse(extendedReply, follower.Leader);
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 52);
-    assert_string_equal(client.Replies[0].Data.c_str(), "answer");
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 52);
+    ASSERT_STREQ(client.Replies[0].Data.c_str(), "answer");
 
     follower.Reply(0);
-    assert_int_equal(client.Replies.size(), 2);
-    assert_int_equal(client.Replies[1].Cookie, 51);
+    ASSERT_EQ(client.Replies.size(), 2);
+    ASSERT_EQ(client.Replies[1].Cookie, 51);
 }
-void test_forwarding_cookie_exhaustion_never_wraps_or_reuses(void**) {
+TEST(Forwarding, forwarding_cookie_exhaustion_never_wraps_or_reuses) {
     TFollower follower;
     TRequestProcessorTestAccess::StartForwardIdAt(follower.Processor, UINT64_MAX);
     TClient client;
     follower.Request(client, 61);
     follower.Request(client, 62);
 
-    assert_int_equal(follower.ExtendedSent.size(), 1);
-    assert_true(follower.ExtendedSent[0]->ForwardCookie == UINT64_MAX);
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 62);
-    assert_int_equal(client.Replies[0].Error, TCommandResponse::Failed);
+    ASSERT_EQ(follower.ExtendedSent.size(), 1);
+    ASSERT_TRUE(follower.ExtendedSent[0]->ForwardCookie == UINT64_MAX);
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 62);
+    ASSERT_EQ(client.Replies[0].Error, TCommandResponse::Failed);
 
     auto response = NewHoldedMessage<TForwardedCommandResponse>(sizeof(TForwardedCommandResponse) + 6);
     response->ForwardCookie = UINT64_MAX;
     memcpy(response->Data, "answer", 6);
     follower.Processor.OnForwardedCommandResponse(response, follower.Leader);
-    assert_int_equal(client.Replies.size(), 2);
-    assert_int_equal(client.Replies[1].Cookie, 61);
-    assert_string_equal(client.Replies[1].Data.c_str(), "answer");
+    ASSERT_EQ(client.Replies.size(), 2);
+    ASSERT_EQ(client.Replies[1].Cookie, 61);
+    ASSERT_STREQ(client.Replies[1].Data.c_str(), "answer");
 }
-void test_extended_forwarding_is_disabled_without_peer_capability(void**) {
+TEST(Forwarding, extended_forwarding_is_disabled_without_peer_capability) {
     TFollower follower;
     follower.Leader->ExtendedForwarding = false;
     TRequestProcessorTestAccess::StartForwardIdAt(
@@ -359,38 +355,38 @@ void test_extended_forwarding_is_disabled_without_peer_capability(void**) {
     TClient client;
     follower.Request(client, 64);
 
-    assert_true(follower.ExtendedSent.empty());
-    assert_true(follower.Sent.empty());
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 64);
-    assert_int_equal(client.Replies[0].Error, TCommandResponse::Failed);
+    ASSERT_TRUE(follower.ExtendedSent.empty());
+    ASSERT_TRUE(follower.Sent.empty());
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 64);
+    ASSERT_EQ(client.Replies[0].Error, TCommandResponse::Failed);
 }
-void test_sessionized_forwarding_rejects_stale_processor_reply(void**) {
+TEST(Forwarding, sessionized_forwarding_rejects_stale_processor_reply) {
     TFollower follower;
     follower.Leader->SessionizedForwarding = true;
     TClient oldClient, currentClient;
     auto oldProcessor = std::make_unique<TRequestProcessor>(
         follower.Raft, follower.Rsm, follower.Peers);
     follower.Request(*oldProcessor, oldClient, 71);
-    assert_int_equal(follower.SessionSent.size(), 1);
+    ASSERT_EQ(follower.SessionSent.size(), 1);
     const auto oldSession = follower.SessionSent[0]->SessionId;
     const auto oldId = follower.SessionSent[0]->ForwardCookie;
-    assert_true(oldSession != 0);
+    ASSERT_TRUE(oldSession != 0);
     oldProcessor.reset();
 
     TRequestProcessor currentProcessor{follower.Raft, follower.Rsm, follower.Peers};
     follower.Request(currentProcessor, currentClient, 72);
-    assert_int_equal(follower.SessionSent.size(), 2);
+    ASSERT_EQ(follower.SessionSent.size(), 2);
     const auto currentSession = follower.SessionSent[1]->SessionId;
     const auto currentId = follower.SessionSent[1]->ForwardCookie;
-    assert_true(currentSession != oldSession);
-    assert_true(currentId == oldId);
+    ASSERT_TRUE(currentSession != oldSession);
+    ASSERT_TRUE(currentId == oldId);
 
     // A response from a pre-sessionized processor can still arrive in the
     // legacy COMMAND_RESPONSE shape on this retained peer connection.
     auto staleLegacy = NewHoldedMessage(TCommandResponse{.Cookie = uint32_t(oldId)});
     currentProcessor.OnCommandResponse(staleLegacy, follower.Leader);
-    assert_true(currentClient.Replies.empty());
+    ASSERT_TRUE(currentClient.Replies.empty());
 
     auto stale = NewHoldedMessage<TSessionForwardedCommandResponse>(
         sizeof(TSessionForwardedCommandResponse) + 3);
@@ -398,7 +394,7 @@ void test_sessionized_forwarding_rejects_stale_processor_reply(void**) {
     stale->ForwardCookie = oldId;
     memcpy(stale->Data, "old", 3);
     currentProcessor.OnSessionForwardedCommandResponse(stale, follower.Leader);
-    assert_true(currentClient.Replies.empty());
+    ASSERT_TRUE(currentClient.Replies.empty());
 
     auto current = NewHoldedMessage<TSessionForwardedCommandResponse>(
         sizeof(TSessionForwardedCommandResponse) + 3);
@@ -406,11 +402,11 @@ void test_sessionized_forwarding_rejects_stale_processor_reply(void**) {
     current->ForwardCookie = currentId;
     memcpy(current->Data, "new", 3);
     currentProcessor.OnSessionForwardedCommandResponse(current, follower.Leader);
-    assert_int_equal(currentClient.Replies.size(), 1);
-    assert_int_equal(currentClient.Replies[0].Cookie, 72);
-    assert_string_equal(currentClient.Replies[0].Data.c_str(), "new");
+    ASSERT_EQ(currentClient.Replies.size(), 1);
+    ASSERT_EQ(currentClient.Replies[0].Cookie, 72);
+    ASSERT_STREQ(currentClient.Replies[0].Data.c_str(), "new");
 }
-void test_oversized_extended_forwarding_fails_without_sending(void**) {
+TEST(Forwarding, oversized_extended_forwarding_fails_without_sending) {
     TFollower follower;
     TRequestProcessorTestAccess::StartForwardIdAt(
         follower.Processor, uint64_t(UINT32_MAX) + 1);
@@ -420,13 +416,13 @@ void test_oversized_extended_forwarding_fails_without_sending(void**) {
     request->Flags = TCommandRequest::EWrite;
     follower.Processor.OnCommandRequest(request, client.Endpoint);
 
-    assert_true(follower.Sent.empty());
-    assert_true(follower.ExtendedSent.empty());
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 63);
-    assert_int_equal(client.Replies[0].Error, TCommandResponse::Overloaded);
+    ASSERT_TRUE(follower.Sent.empty());
+    ASSERT_TRUE(follower.ExtendedSent.empty());
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 63);
+    ASSERT_EQ(client.Replies[0].Error, TCommandResponse::Overloaded);
 }
-void test_extended_forwarded_request_returns_extended_response(void**) {
+TEST(Forwarding, extended_forwarded_request_returns_extended_response) {
     TFollower follower;
     std::vector<TMessageHolder<TMessage>> replies;
     auto peer = std::make_shared<TEndpoint>([&](auto message) { replies.push_back(std::move(message)); });
@@ -437,13 +433,13 @@ void test_extended_forwarded_request_returns_extended_response(void**) {
     memcpy(request->Data, "value", 5);
     follower.Processor.OnForwardedCommandRequest(request, peer);
 
-    assert_int_equal(replies.size(), 1);
+    ASSERT_EQ(replies.size(), 1);
     auto response = replies.back().Cast<TForwardedCommandResponse>();
-    assert_true(response->ForwardCookie == request->ForwardCookie);
-    assert_int_equal(response->ClientCookie, 91);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Failed);
+    ASSERT_TRUE(response->ForwardCookie == request->ForwardCookie);
+    ASSERT_EQ(response->ClientCookie, 91);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Failed);
 }
-void test_sessionized_forwarded_request_returns_sessionized_response(void**) {
+TEST(Forwarding, sessionized_forwarded_request_returns_sessionized_response) {
     TFollower follower;
     std::vector<TMessageHolder<TMessage>> replies;
     auto peer = std::make_shared<TEndpoint>([&](auto message) { replies.push_back(std::move(message)); });
@@ -456,61 +452,61 @@ void test_sessionized_forwarded_request_returns_sessionized_response(void**) {
     memcpy(request->Data, "value", 5);
     follower.Processor.OnSessionForwardedCommandRequest(request, peer);
 
-    assert_int_equal(replies.size(), 1);
+    ASSERT_EQ(replies.size(), 1);
     auto response = replies.back().Cast<TSessionForwardedCommandResponse>();
-    assert_true(response->SessionId == request->SessionId);
-    assert_true(response->ForwardCookie == request->ForwardCookie);
-    assert_int_equal(response->ClientCookie, 91);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Failed);
+    ASSERT_TRUE(response->SessionId == request->SessionId);
+    ASSERT_TRUE(response->ForwardCookie == request->ForwardCookie);
+    ASSERT_EQ(response->ClientCookie, 91);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Failed);
 }
-void test_out_of_order_and_duplicate_replies_preserve_client_routes(void**) {
+TEST(Forwarding, out_of_order_and_duplicate_replies_preserve_client_routes) {
     TFollower follower;
     TClient first, second;
     follower.Request(first, 0);
     follower.Request(second, 0);
-    assert_int_not_equal(follower.Sent[0]->Cookie, follower.Sent[1]->Cookie);
+    ASSERT_NE(follower.Sent[0]->Cookie, follower.Sent[1]->Cookie);
     follower.Reply(1);
     follower.Reply(1);
-    assert_true(first.Replies.empty());
-    assert_int_equal(second.Replies.size(), 1);
-    assert_int_equal(second.Replies[0].Cookie, 0);
+    ASSERT_TRUE(first.Replies.empty());
+    ASSERT_EQ(second.Replies.size(), 1);
+    ASSERT_EQ(second.Replies[0].Cookie, 0);
     follower.Reply(0);
-    assert_int_equal(first.Replies.size(), 1);
-    assert_int_equal(first.Replies[0].Cookie, 0);
+    ASSERT_EQ(first.Replies.size(), 1);
+    ASSERT_EQ(first.Replies[0].Cookie, 0);
 }
-void test_forwarded_request_is_rejected_on_term_change(void**) {
+TEST(Forwarding, forwarded_request_is_rejected_on_term_change) {
     TFollower follower;
     TClient client;
     follower.Request(client, 0);
     follower.LearnLeader(3, 4);
     follower.Processor.CheckStateChange();
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 0);
-    assert_int_equal(client.Replies[0].Error, 1);
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 0);
+    ASSERT_EQ(client.Replies[0].Error, 1);
     follower.Reply(0);
-    assert_int_equal(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies.size(), 1);
 }
-void test_candidate_transition_rejects_forwarded_requests(void**) {
+TEST(Forwarding, candidate_transition_rejects_forwarded_requests) {
     TFollower follower;
     TClient client;
     follower.Request(client, 0);
     follower.Raft->ProcessTimeout(ITimeSource::Time{} + std::chrono::seconds(20));
-    assert_int_equal(follower.Raft->CurrentStateName(), EState::CANDIDATE);
+    ASSERT_EQ(follower.Raft->CurrentStateName(), EState::CANDIDATE);
     follower.Processor.CheckStateChange();
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Error, 1);
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Error, 1);
 }
-void test_late_reply_prunes_stale_route_before_application_poll(void**) {
+TEST(Forwarding, late_reply_prunes_stale_route_before_application_poll) {
     TFollower follower;
     TClient client;
     follower.Request(client, 0);
     follower.LearnLeader(3, 4);
     follower.Reply(0); // No CheckStateChange/ProcessWaiting in between.
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Error, 1);
-    assert_int_equal(client.Replies[0].Cookie, 0);
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Error, 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 0);
 }
-void test_client_disconnect_releases_only_its_forwarded_route(void**) {
+TEST(Forwarding, client_disconnect_releases_only_its_forwarded_route) {
     TFollower follower;
     TClient first, second;
     follower.Request(first, 0);
@@ -518,34 +514,34 @@ void test_client_disconnect_releases_only_its_forwarded_route(void**) {
     std::weak_ptr<INode> endpoint = first.Endpoint;
     follower.Processor.CleanUp(first.Endpoint);
     first.Endpoint.reset();
-    assert_true(endpoint.expired());
+    ASSERT_TRUE(endpoint.expired());
     follower.Reply(0);
-    assert_true(first.Replies.empty());
+    ASSERT_TRUE(first.Replies.empty());
     follower.Reply(1);
-    assert_int_equal(second.Replies.size(), 1);
-    assert_int_equal(second.Replies[0].Error, 0);
+    ASSERT_EQ(second.Replies.size(), 1);
+    ASSERT_EQ(second.Replies[0].Error, 0);
 }
-void test_already_forwarded_request_is_not_relayed_again(void**) {
+TEST(Forwarding, already_forwarded_request_is_not_relayed_again) {
     TFollower follower;
     TClient client;
     follower.Request(client, 0, TCommandRequest::EForwarded);
-    assert_true(follower.Sent.empty());
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Error, 1);
+    ASSERT_TRUE(follower.Sent.empty());
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Error, 1);
 }
-void test_nonzero_cookie_waits_for_leader_discovery(void**) {
+TEST(Forwarding, nonzero_cookie_waits_for_leader_discovery) {
     TFollower follower(false);
     TClient client;
     follower.Request(client, 77);
-    assert_true(client.Replies.empty());
-    assert_true(follower.Sent.empty());
+    ASSERT_TRUE(client.Replies.empty());
+    ASSERT_TRUE(follower.Sent.empty());
     follower.LearnLeader(1, 3);
     follower.Processor.CheckStateChange();
-    assert_int_equal(follower.Sent.size(), 1);
+    ASSERT_EQ(follower.Sent.size(), 1);
     follower.Reply(0);
-    assert_int_equal(client.Replies[0].Cookie, 77);
+    ASSERT_EQ(client.Replies[0].Cookie, 77);
 }
-void test_response_requires_original_peer_and_preserves_wire_message(void**) {
+TEST(Forwarding, response_requires_original_peer_and_preserves_wire_message) {
     TFollower follower;
     TClient client;
     follower.Request(client, 0);
@@ -553,43 +549,43 @@ void test_response_requires_original_peer_and_preserves_wire_message(void**) {
     const auto cookie = response->Cookie;
     follower.Processor.OnCommandResponse(response);
     follower.Processor.OnCommandResponse(response, follower.Other);
-    assert_true(client.Replies.empty());
+    ASSERT_TRUE(client.Replies.empty());
     follower.Processor.OnCommandResponse(response, follower.Leader);
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 0);
-    assert_int_equal(client.Replies[0].Error, 77);
-    assert_int_equal(response->Cookie, cookie);
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 0);
+    ASSERT_EQ(client.Replies[0].Error, 77);
+    ASSERT_EQ(response->Cookie, cookie);
 }
-void test_peer_disconnect_cancels_once_and_does_not_reuse_cookies(void**) {
+TEST(Forwarding, peer_disconnect_cancels_once_and_does_not_reuse_cookies) {
     TFollower follower;
     TClient first, second;
     follower.Request(first, 42);
     follower.Request(second, 43);
     follower.Processor.OnPeerDisconnected(follower.Other);
-    assert_true(first.Replies.empty());
-    assert_true(second.Replies.empty());
+    ASSERT_TRUE(first.Replies.empty());
+    ASSERT_TRUE(second.Replies.empty());
     follower.Processor.OnPeerDisconnected(follower.Leader);
     follower.Processor.OnPeerDisconnected(follower.Leader);
-    assert_int_equal(first.Replies.size(), 1);
-    assert_int_equal(second.Replies.size(), 1);
-    assert_int_equal(first.Replies[0].Cookie, 42);
-    assert_int_equal(second.Replies[0].Cookie, 43);
-    assert_int_equal(first.Replies[0].Error, 1);
-    assert_int_equal(second.Replies[0].Error, 1);
+    ASSERT_EQ(first.Replies.size(), 1);
+    ASSERT_EQ(second.Replies.size(), 1);
+    ASSERT_EQ(first.Replies[0].Cookie, 42);
+    ASSERT_EQ(second.Replies[0].Cookie, 43);
+    ASSERT_EQ(first.Replies[0].Error, 1);
+    ASSERT_EQ(second.Replies[0].Error, 1);
     std::weak_ptr<INode> endpoint = first.Endpoint;
     first.Endpoint.reset();
-    assert_true(endpoint.expired());
+    ASSERT_TRUE(endpoint.expired());
     TClient afterReconnect;
     follower.Request(afterReconnect, 44);
-    assert_true(follower.Sent[2]->Cookie > follower.Sent[1]->Cookie);
+    ASSERT_TRUE(follower.Sent[2]->Cookie > follower.Sent[1]->Cookie);
     follower.Reply(0); // Late old-connection reply cannot redeem the new route.
-    assert_true(afterReconnect.Replies.empty());
+    ASSERT_TRUE(afterReconnect.Replies.empty());
     follower.Reply(2);
-    assert_int_equal(afterReconnect.Replies.size(), 1);
-    assert_int_equal(afterReconnect.Replies[0].Cookie, 44);
-    assert_int_equal(afterReconnect.Replies[0].Error, 0);
+    ASSERT_EQ(afterReconnect.Replies.size(), 1);
+    ASSERT_EQ(afterReconnect.Replies[0].Cookie, 44);
+    ASSERT_EQ(afterReconnect.Replies[0].Error, 0);
 }
-void test_runtime_peer_endpoint_updates_forwarding_routes(void**) {
+TEST(Forwarding, runtime_peer_endpoint_updates_forwarding_routes) {
     auto originalPeer = std::make_shared<TEndpoint>([](auto) {});
     std::vector<TMessageHolder<TCommandRequest>> sent;
     auto addedPeer = std::make_shared<TEndpoint>([&](auto message) {
@@ -603,7 +599,7 @@ void test_runtime_peer_endpoint_updates_forwarding_routes(void**) {
     auto contact = NewHoldedMessage(TMessageEx{.Src = 3, .Dst = 2, .Term = 2},
         TAppendEntriesRequest{.LeaderId = 3});
     raft->Process(ITimeSource::Time{}, contact);
-    assert_int_equal(raft->GetLeaderId(), 3);
+    ASSERT_EQ(raft->GetLeaderId(), 3);
 
     TClient client;
     auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + 5);
@@ -611,53 +607,21 @@ void test_runtime_peer_endpoint_updates_forwarding_routes(void**) {
     request->Flags = TCommandRequest::EWrite;
     memcpy(request->Data, "value", 5);
     processor.OnCommandRequest(request, client.Endpoint);
-    assert_true(sent.empty()); // The new leader is not in the startup route map yet.
+    ASSERT_TRUE(sent.empty()); // The new leader is not in the startup route map yet.
 
     processor.AddPeerEndpoint(3, addedPeer);
     processor.CheckStateChange();
-    assert_int_equal(sent.size(), 1);
-    assert_true(sent[0]->Flags & TCommandRequest::EForwarded);
+    ASSERT_EQ(sent.size(), 1);
+    ASSERT_TRUE(sent[0]->Flags & TCommandRequest::EForwarded);
     processor.OnCommandResponse(NewHoldedMessage(TCommandResponse{.Cookie = sent[0]->Cookie}), addedPeer);
-    assert_int_equal(client.Replies.size(), 1);
-    assert_int_equal(client.Replies[0].Cookie, 17);
-    assert_int_equal(client.Replies[0].Error, 0);
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 17);
+    ASSERT_EQ(client.Replies[0].Error, 0);
 
     processor.RemovePeerEndpoint(3, addedPeer);
     TClient afterRemoval;
     request->Cookie = 18;
     processor.OnCommandRequest(request, afterRemoval.Endpoint);
-    assert_int_equal(sent.size(), 1); // A removed endpoint is no longer a forwarding route.
+    ASSERT_EQ(sent.size(), 1); // A removed endpoint is no longer a forwarding route.
 }
-}
-
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_malformed_forwarded_reply_does_not_consume_route),
-        cmocka_unit_test(test_oversized_read_reply_becomes_error_reply),
-        cmocka_unit_test(test_forwarded_send_rejection_fails_client_and_discards_route),
-        cmocka_unit_test(test_idempotent_requests_are_explicitly_rejected_before_forwarding_or_append),
-        cmocka_unit_test(test_forwarded_requests_share_admission_budget_and_release_it),
-        cmocka_unit_test(test_forwarded_request_deadline_removes_route_and_ignores_late_reply),
-        cmocka_unit_test(test_nonzero_client_cookies_are_forwarded),
-        cmocka_unit_test(test_zero_client_cookie_is_restored),
-        cmocka_unit_test(test_forwarding_copies_request_and_marks_one_hop),
-        cmocka_unit_test(test_forwarding_extends_correlation_past_32_bit_cookie_range),
-        cmocka_unit_test(test_forwarding_cookie_exhaustion_never_wraps_or_reuses),
-        cmocka_unit_test(test_extended_forwarding_is_disabled_without_peer_capability),
-        cmocka_unit_test(test_sessionized_forwarding_rejects_stale_processor_reply),
-        cmocka_unit_test(test_oversized_extended_forwarding_fails_without_sending),
-        cmocka_unit_test(test_extended_forwarded_request_returns_extended_response),
-        cmocka_unit_test(test_sessionized_forwarded_request_returns_sessionized_response),
-        cmocka_unit_test(test_out_of_order_and_duplicate_replies_preserve_client_routes),
-        cmocka_unit_test(test_forwarded_request_is_rejected_on_term_change),
-        cmocka_unit_test(test_candidate_transition_rejects_forwarded_requests),
-        cmocka_unit_test(test_late_reply_prunes_stale_route_before_application_poll),
-        cmocka_unit_test(test_client_disconnect_releases_only_its_forwarded_route),
-        cmocka_unit_test(test_already_forwarded_request_is_not_relayed_again),
-        cmocka_unit_test(test_nonzero_cookie_waits_for_leader_discovery),
-        cmocka_unit_test(test_response_requires_original_peer_and_preserves_wire_message),
-        cmocka_unit_test(test_peer_disconnect_cancels_once_and_does_not_reuse_cookies),
-        cmocka_unit_test(test_runtime_peer_endpoint_updates_forwarding_routes),
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

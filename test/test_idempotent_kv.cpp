@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include <cstring>
-#include <cmocka.h>
+#include <gtest/gtest.h>
 #include <cstdlib>
 #include <new>
 #include <filesystem>
@@ -28,7 +28,7 @@ namespace {
 template<class F> void Reject(F&& f) {
     bool rejected = false;
     try { f(); } catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
 
 TMessageHolder<TIdempotentCommandRequest> Put(uint64_t epoch, uint64_t session,
@@ -96,35 +96,35 @@ struct TEndpoint final : INode {
 };
 }
 
-void test_idempotent_kv_application_snapshot_and_session_controls(void**) {
+TEST(IdempotentKv, idempotent_kv_application_snapshot_and_session_controls) {
     TIdempotencySnapshotLimits limits;
     limits.MaxActiveSessions = 2;
     limits.MaxClosedSessions = 1;
     TIdempotentKvRsm source(limits);
     auto first = Put(1, 7, 1, "key", "one");
     source.ValidateIdempotent(first);
-    assert_int_equal(source.CachedResponseDataUpperBound(first), 3);
+    ASSERT_EQ(source.CachedResponseDataUpperBound(first), 3);
     auto firstResult = source.ApplyIdempotentLogRecord(EncodeWrite(source, first), 1);
-    assert_int_equal(firstResult.ErrorCode, TCommandResponse::Success);
-    assert_int_equal(firstResult.Index, 1);
-    assert_true(firstResult.Data == "one");
-    assert_true(Read(source, "key", 1) == "one");
+    ASSERT_EQ(firstResult.ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(firstResult.Index, 1);
+    ASSERT_TRUE(firstResult.Data == "one");
+    ASSERT_TRUE(Read(source, "key", 1) == "one");
 
     const auto snapshot = source.SaveSnapshot();
     TIdempotentKvRsm restored(limits);
     restored.LoadSnapshot(snapshot, 1);
     auto retry = restored.ApplyIdempotentLogRecord(EncodeWrite(restored, first), 2);
-    assert_int_equal(retry.ErrorCode, TCommandResponse::Success);
-    assert_int_equal(retry.Index, 1);
-    assert_true(retry.Data == "one");
-    assert_int_equal(restored.LastAppliedIndex, 2);
-    assert_true(Read(restored, "key", 2) == "one");
+    ASSERT_EQ(retry.ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(retry.Index, 1);
+    ASSERT_TRUE(retry.Data == "one");
+    ASSERT_EQ(restored.LastAppliedIndex, 2);
+    ASSERT_TRUE(Read(restored, "key", 2) == "one");
 
     auto second = Put(1, 7, 2, "key", "two");
     auto secondResult = restored.ApplyIdempotentLogRecord(EncodeWrite(restored, second), 3);
-    assert_int_equal(secondResult.ErrorCode, TCommandResponse::Success);
-    assert_int_equal(secondResult.Index, 3);
-    assert_true(Read(restored, "key", 3) == "two");
+    ASSERT_EQ(secondResult.ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(secondResult.Index, 3);
+    ASSERT_TRUE(Read(restored, "key", 3) == "two");
 
     TIdempotencyControlOperation close{
         .Kind = EIdempotencyControlKind::CloseSession,
@@ -145,7 +145,7 @@ void test_idempotent_kv_application_snapshot_and_session_controls(void**) {
     restored.ValidateIdempotent(otherSession);
     auto otherResult = restored.ApplyIdempotentLogRecord(
         EncodeWrite(restored, otherSession), 5);
-    assert_int_equal(otherResult.ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(otherResult.ErrorCode, TCommandResponse::Success);
 
     const auto closedSnapshot = restored.SaveSnapshot();
     TIdempotentKvRsm recovered(limits);
@@ -153,10 +153,10 @@ void test_idempotent_kv_application_snapshot_and_session_controls(void**) {
     {
         TIdempotentKvRsm replay(limits);
         replay.LoadSnapshot(closedSnapshot, 5);
-        assert_int_equal(replay.ApplyIdempotentLogRecord(
+        ASSERT_EQ(replay.ApplyIdempotentLogRecord(
             EncodeWrite(replay, Put(1, 7, 3, "key", "three")), 6).ErrorCode,
             TCommandResponse::SessionClosed);
-        assert_true(Read(replay, "key", 6) == "two");
+        ASSERT_TRUE(Read(replay, "key", 6) == "two");
     }
 
     auto before = recovered.SaveSnapshot();
@@ -164,8 +164,8 @@ void test_idempotent_kv_application_snapshot_and_session_controls(void**) {
     invalid.ApplicationData = "not a KV snapshot";
     const auto invalidBytes = EncodeIdempotencySnapshot(invalid);
     Reject([&] { recovered.LoadSnapshot(invalidBytes, 5); });
-    assert_true(recovered.SaveSnapshot() == before);
-    assert_true(Read(recovered, "key", 5) == "two");
+    ASSERT_TRUE(recovered.SaveSnapshot() == before);
+    ASSERT_TRUE(Read(recovered, "key", 5) == "two");
 
     TIdempotencyControlOperation advance{
         .Kind = EIdempotencyControlKind::AdvanceEpoch,
@@ -181,16 +181,16 @@ void test_idempotent_kv_application_snapshot_and_session_controls(void**) {
     auto newEpochWrite = Put(2, 8, 1, "next", "epoch");
     auto epochResult = recovered.ApplyIdempotentLogRecord(
         EncodeWrite(recovered, newEpochWrite), 7);
-    assert_int_equal(epochResult.ErrorCode, TCommandResponse::Success);
-    assert_true(Read(recovered, "next", 7) == "epoch");
+    ASSERT_EQ(epochResult.ErrorCode, TCommandResponse::Success);
+    ASSERT_TRUE(Read(recovered, "next", 7) == "epoch");
     auto lowerSessionId = Put(2, 3, 1, "sorted", "record");
     auto lowerResult = recovered.ApplyIdempotentLogRecord(
         EncodeWrite(recovered, lowerSessionId), 8);
-    assert_int_equal(lowerResult.ErrorCode, TCommandResponse::Success);
-    assert_true(!recovered.SaveSnapshot().empty());
+    ASSERT_EQ(lowerResult.ErrorCode, TCommandResponse::Success);
+    ASSERT_TRUE(!recovered.SaveSnapshot().empty());
 }
 
-void test_idempotent_snapshot_source_install_avoids_wrapper_materialization(void**) {
+TEST(IdempotentKv, idempotent_snapshot_source_install_avoids_wrapper_materialization) {
     TIdempotentKvRsm source;
     auto first = Put(1, 7, 1, "key", "one");
     source.ApplyIdempotentLogRecord(EncodeWrite(source, first), 1);
@@ -207,11 +207,11 @@ void test_idempotent_snapshot_source_install_avoids_wrapper_materialization(void
     snapshot.DataSource = sourceBytes;
 
     auto installation = PrepareApplicationSnapshotInstallation(target, snapshot);
-    assert_true(bool(installation));
-    assert_int_equal(sourceBytes->BytesRead, encoded.size());
-    assert_int_equal(target.LastAppliedIndex, 1);
-    assert_true(Read(target, "stale", 1) == "old");
-    assert_true(Read(target, "key", 1).empty());
+    ASSERT_TRUE(bool(installation));
+    ASSERT_EQ(sourceBytes->BytesRead, encoded.size());
+    ASSERT_EQ(target.LastAppliedIndex, 1);
+    ASSERT_TRUE(Read(target, "stale", 1) == "old");
+    ASSERT_TRUE(Read(target, "key", 1).empty());
 
     auto corruptBytes = encoded;
     corruptBytes.back() ^= 1;
@@ -219,26 +219,26 @@ void test_idempotent_snapshot_source_install_avoids_wrapper_materialization(void
     corruptSnapshot.Index = 2;
     corruptSnapshot.DataSource = std::make_shared<TStringSnapshotDataSource>(std::move(corruptBytes));
     Reject([&] { PrepareApplicationSnapshotInstallation(target, corruptSnapshot); });
-    assert_int_equal(target.LastAppliedIndex, 1);
-    assert_true(Read(target, "stale", 1) == "old");
+    ASSERT_EQ(target.LastAppliedIndex, 1);
+    ASSERT_TRUE(Read(target, "stale", 1) == "old");
 
     InstallApplicationSnapshot(target, snapshot, std::move(installation));
-    assert_int_equal(target.LastAppliedIndex, 2);
-    assert_true(Read(target, "key", 2) == "two");
-    assert_true(Read(target, "stale", 2).empty());
+    ASSERT_EQ(target.LastAppliedIndex, 2);
+    ASSERT_TRUE(Read(target, "key", 2) == "two");
+    ASSERT_TRUE(Read(target, "stale", 2).empty());
     const auto retry = target.ApplyIdempotentLogRecord(EncodeWrite(target, second), 3);
-    assert_int_equal(retry.ErrorCode, TCommandResponse::Success);
-    assert_int_equal(retry.Index, 2);
-    assert_true(retry.Data == "two");
-    assert_int_equal(target.LastAppliedIndex, 3);
-    assert_true(Read(target, "key", 3) == "two");
+    ASSERT_EQ(retry.ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(retry.Index, 2);
+    ASSERT_TRUE(retry.Data == "two");
+    ASSERT_EQ(target.LastAppliedIndex, 3);
+    ASSERT_TRUE(Read(target, "key", 3) == "two");
 }
 
-void test_disk_staged_idempotent_install_uses_source_decoder(void**) {
+TEST(IdempotentKv, disk_staged_idempotent_install_uses_source_decoder) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-idempotent-install-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -251,7 +251,7 @@ void test_disk_staged_idempotent_install_uses_source_decoder(void**) {
     TIdempotentKvRsm source;
     source.ApplyIdempotentLogRecord(EncodeWrite(source, operation), 1);
     const auto image = EncodeSnapshot(TSnapshot{1, 1, {1, 3}, source.SaveSnapshot()});
-    assert_true(image.size() <= TInstallSnapshotRequest::MaxChunkBytes);
+    ASSERT_TRUE(image.size() <= TInstallSnapshotRequest::MaxChunkBytes);
 
     auto heapBudget = std::make_shared<TSnapshotInstallBudget>(1);
     auto stagingBudget = std::make_shared<TSnapshotInstallBudget>(image.size());
@@ -280,26 +280,26 @@ void test_disk_staged_idempotent_install_uses_source_decoder(void**) {
         std::memcpy(request->Data, image.data(), image.size());
         raft->Process(ITimeSource::Time{}, request);
 
-        assert_int_equal(peer->Messages.size(), 1);
+        ASSERT_EQ(peer->Messages.size(), 1);
         const auto response = peer->Messages.back().Cast<TInstallSnapshotResponse>();
-        assert_true(response->Success);
-        assert_true(response->Installed);
-        assert_int_equal(application->LastAppliedIndex, 1);
-        assert_true(Read(*application, "installed", 1) == "value");
+        ASSERT_TRUE(response->Success);
+        ASSERT_TRUE(response->Installed);
+        ASSERT_EQ(application->LastAppliedIndex, 1);
+        ASSERT_TRUE(Read(*application, "installed", 1) == "value");
         const auto installedSnapshot = state->GetSnapshot();
-        assert_non_null(installedSnapshot.get());
-        assert_true(bool(installedSnapshot->DataSource));
-        assert_true(installedSnapshot->Data.empty());
-        assert_int_equal(heapBudget->UsedBytes(), 0);
-        assert_int_equal(stagingBudget->UsedBytes(), image.size());
+        ASSERT_TRUE(installedSnapshot.get());
+        ASSERT_TRUE(bool(installedSnapshot->DataSource));
+        ASSERT_TRUE(installedSnapshot->Data.empty());
+        ASSERT_EQ(heapBudget->UsedBytes(), 0);
+        ASSERT_EQ(stagingBudget->UsedBytes(), image.size());
     }
     state.reset();
-    assert_int_equal(heapBudget->UsedBytes(), 0);
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(heapBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 #endif
 }
 
-void test_idempotent_kv_rejects_aggregate_response_cache_overflow(void**) {
+TEST(IdempotentKv, idempotent_kv_rejects_aggregate_response_cache_overflow) {
     TIdempotencySnapshotLimits limits;
     limits.MaxActiveSessions = 2;
     limits.MaxCachedResponseBytes = 3;
@@ -307,20 +307,20 @@ void test_idempotent_kv_rejects_aggregate_response_cache_overflow(void**) {
     auto first = Put(1, 1, 1, "one", "abc");
     rsm.ValidateIdempotent(first);
     auto applied = rsm.ApplyIdempotentLogRecord(EncodeWrite(rsm, first), 1);
-    assert_int_equal(applied.ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(applied.ErrorCode, TCommandResponse::Success);
     const auto before = rsm.SaveSnapshot();
 
     auto overLimit = Put(1, 2, 1, "two", "d");
-    assert_int_equal(rsm.ApplyIdempotentLogRecord(EncodeWrite(rsm, overLimit), 2).ErrorCode,
+    ASSERT_EQ(rsm.ApplyIdempotentLogRecord(EncodeWrite(rsm, overLimit), 2).ErrorCode,
         TCommandResponse::Overloaded);
     auto sessions = rsm.CaptureIdempotencySnapshot().Sessions;
-    assert_int_equal(sessions.size(), 1);
-    assert_true(Read(rsm, "one", 1) == "abc");
+    ASSERT_EQ(sessions.size(), 1);
+    ASSERT_TRUE(Read(rsm, "one", 1) == "abc");
 }
 
 // A request which cannot apply is answered, not refused by closing its
 // connection, and a replica behind the client must not refuse a valid one.
-void test_idempotent_kv_answers_requests_which_cannot_apply(void**) {
+TEST(IdempotentKv, idempotent_kv_answers_requests_which_cannot_apply) {
     TIdempotentKvRsm behind;
     behind.ValidateIdempotent(Put(1, 7, 2, "key", "two"));
 
@@ -341,22 +341,22 @@ void test_idempotent_kv_answers_requests_which_cannot_apply(void**) {
         processor.ProcessCommitted();
         processor.ProcessWaiting();
         const auto response = client->Messages.back().Cast<TIdempotentCommandResponse>();
-        assert_true(response->Index > 0);
+        EXPECT_TRUE(response->Index > 0);
         return response->ErrorCode;
     };
-    assert_int_equal(send(1, 2), TCommandResponse::SequenceGap);
-    assert_int_equal(send(1, 1), TCommandResponse::Success);
-    assert_int_equal(send(1, 2), TCommandResponse::Success);
-    assert_int_equal(send(1, 1), TCommandResponse::AlreadyCompleted);
+    ASSERT_EQ(send(1, 2), TCommandResponse::SequenceGap);
+    ASSERT_EQ(send(1, 1), TCommandResponse::Success);
+    ASSERT_EQ(send(1, 2), TCommandResponse::Success);
+    ASSERT_EQ(send(1, 1), TCommandResponse::AlreadyCompleted);
     processor.ProposeIdempotencyControl(
         {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 1, .NewEpoch = 2});
     processor.ProcessCommitted();
-    assert_int_equal(send(1, 3), TCommandResponse::StaleEpoch);
-    assert_int_equal(client->Messages.size(), 5);
+    ASSERT_EQ(send(1, 3), TCommandResponse::StaleEpoch);
+    ASSERT_EQ(client->Messages.size(), 5);
 }
 
 // Raft's own entries advance applied progress without touching the KV data.
-void test_idempotent_kv_compacts_after_raft_only_entries(void**) {
+TEST(IdempotentKv, idempotent_kv_compacts_after_raft_only_entries) {
     auto state = std::make_shared<TState>();
     auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
     auto application = std::make_shared<TIdempotentKvRsm>();
@@ -370,28 +370,28 @@ void test_idempotent_kv_compacts_after_raft_only_entries(void**) {
     const auto compact = [&] {
         processor.ProcessCommitted();
         const auto snapshot = raft->CompactShared();
-        assert_int_equal(snapshot->Index, application->LastAppliedIndex);
+        EXPECT_EQ(snapshot->Index, application->LastAppliedIndex);
         TIdempotentKvRsm restored;
         restored.LoadSnapshot(snapshot->MaterializeData(), snapshot->Index);
-        assert_true(restored.CaptureIdempotencySnapshot() == application->CaptureIdempotencySnapshot());
+        EXPECT_TRUE(restored.CaptureIdempotencySnapshot() == application->CaptureIdempotencySnapshot());
         return snapshot->Index;
     };
     const auto noop = compact(); // Only the leader's no-op has applied.
 
     auto client = std::make_shared<TEndpoint>();
     processor.OnIdempotentCommandRequest(Put(1, 7, 1, "key", "one"), client);
-    assert_true(compact() > noop);
+    ASSERT_TRUE(compact() > noop);
     processor.ProposeIdempotencyControl(
         {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 1, .NewEpoch = 2});
     processor.ProposeIdempotencyControl(
         {.Kind = EIdempotencyControlKind::AdvanceEpoch, .Epoch = 1, .NewEpoch = 2});
     compact(); // The last entry was skipped.
-    assert_true(Read(*application, "key", application->LastAppliedIndex) == "one");
+    ASSERT_TRUE(Read(*application, "key", application->LastAppliedIndex) == "one");
 }
 
 // A write which runs out of memory must publish neither the data nor the
 // session record, wherever the allocation fails.
-void test_idempotent_kv_write_is_atomic_when_allocation_fails(void**) {
+TEST(IdempotentKv, idempotent_kv_write_is_atomic_when_allocation_fails) {
     TIdempotentKvRsm rsm;
     uint64_t index = 0;
     size_t failures = 0;
@@ -413,13 +413,13 @@ void test_idempotent_kv_write_is_atomic_when_allocation_fails(void**) {
             } catch (const std::bad_alloc&) { failed = true; }
             AllocationsUntilFailure = -1;
             if (!failed) {
-                assert_int_equal(error, TCommandResponse::Success);
+                ASSERT_EQ(error, TCommandResponse::Success);
                 break;
             }
             ++failures;
-            assert_true(rsm.CaptureIdempotencySnapshot() == before);
+            ASSERT_TRUE(rsm.CaptureIdempotencySnapshot() == before);
         }
-        assert_int_equal(rsm.LastAppliedIndex, index);
+        ASSERT_EQ(rsm.LastAppliedIndex, index);
     };
     const std::string longText(64, 'x'); // Beyond the small string buffer.
     for (uint64_t session = 40; session > 0; --session)
@@ -427,20 +427,20 @@ void test_idempotent_kv_write_is_atomic_when_allocation_fails(void**) {
     write(7, 2, longText + "7", longText + "again", true);
     write(8, 2, longText + "8", "", true);
     write(41, 1, longText + "plain", longText, false);
-    assert_true(failures > 100);
-    assert_true(Read(rsm, longText + "7", index) == longText + "again");
-    assert_true(Read(rsm, longText + "8", index).empty());
-    assert_true(Read(rsm, longText + "plain", index) == longText);
+    ASSERT_TRUE(failures > 100);
+    ASSERT_TRUE(Read(rsm, longText + "7", index) == longText + "again");
+    ASSERT_TRUE(Read(rsm, longText + "8", index).empty());
+    ASSERT_TRUE(Read(rsm, longText + "plain", index) == longText);
     const auto sessions = rsm.CaptureIdempotencySnapshot().Sessions;
-    assert_int_equal(sessions.size(), 40);
-    for (size_t i = 0; i < sessions.size(); ++i) assert_int_equal(sessions[i].SessionIdLow, i + 1);
+    ASSERT_EQ(sessions.size(), 40);
+    for (size_t i = 0; i < sessions.size(); ++i) ASSERT_EQ(sessions[i].SessionIdLow, i + 1);
 }
 
-void test_idempotent_snapshot_capture_uses_staging_budget(void**) {
+TEST(IdempotentKv, idempotent_snapshot_capture_uses_staging_budget) {
 #ifdef __linux__
     char directoryTemplate[] = "/tmp/miniraft-idempotent-capture-XXXXXX";
     auto* createdDirectory = mkdtemp(directoryTemplate);
-    assert_non_null(createdDirectory);
+    ASSERT_TRUE(createdDirectory);
     struct TDirectoryCleanup {
         std::filesystem::path Path;
         ~TDirectoryCleanup() {
@@ -475,18 +475,18 @@ void test_idempotent_snapshot_capture_uses_staging_budget(void**) {
             std::vector<uint32_t>{}, limits);
         TRequestProcessor processor(raft, application, {});
         snapshot = raft->CompactShared();
-        assert_true(snapshot->Data.empty());
-        assert_true(bool(snapshot->DataSource));
-        assert_true(snapshot->MaterializeData() == expectedImage);
-        assert_true(DecodeIdempotencySnapshot(snapshot->MaterializeData()) ==
+        ASSERT_TRUE(snapshot->Data.empty());
+        ASSERT_TRUE(bool(snapshot->DataSource));
+        ASSERT_TRUE(snapshot->MaterializeData() == expectedImage);
+        ASSERT_TRUE(DecodeIdempotencySnapshot(snapshot->MaterializeData()) ==
             application->CaptureIdempotencySnapshot());
-        assert_int_equal(heapBudget->UsedBytes(), 0);
-        assert_int_equal(stagingBudget->UsedBytes(), expectedImage.size());
+        ASSERT_EQ(heapBudget->UsedBytes(), 0);
+        ASSERT_EQ(stagingBudget->UsedBytes(), expectedImage.size());
     }
     state.reset();
-    assert_int_equal(stagingBudget->UsedBytes(), expectedImage.size());
+    ASSERT_EQ(stagingBudget->UsedBytes(), expectedImage.size());
     snapshot.reset();
-    assert_int_equal(stagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(stagingBudget->UsedBytes(), 0);
 
     auto rejectedState = std::make_shared<TState>();
     rejectedState->CurrentTerm = 1;
@@ -504,22 +504,8 @@ void test_idempotent_snapshot_capture_uses_staging_budget(void**) {
         TRequestProcessor processor(raft, application, {});
         Reject([&] { raft->Compact(); });
     }
-    assert_int_equal(rejectedState->SnapshotIndex, 0);
-    assert_int_equal(rejectedHeapBudget->UsedBytes(), 0);
-    assert_int_equal(rejectedStagingBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedState->SnapshotIndex, 0);
+    ASSERT_EQ(rejectedHeapBudget->UsedBytes(), 0);
+    ASSERT_EQ(rejectedStagingBudget->UsedBytes(), 0);
 #endif
-}
-
-int main() {
-    const struct CMUnitTest tests[] = {
-        cmocka_unit_test(test_idempotent_kv_application_snapshot_and_session_controls),
-        cmocka_unit_test(test_idempotent_snapshot_source_install_avoids_wrapper_materialization),
-        cmocka_unit_test(test_disk_staged_idempotent_install_uses_source_decoder),
-        cmocka_unit_test(test_idempotent_kv_rejects_aggregate_response_cache_overflow),
-        cmocka_unit_test(test_idempotent_kv_answers_requests_which_cannot_apply),
-        cmocka_unit_test(test_idempotent_kv_compacts_after_raft_only_entries),
-        cmocka_unit_test(test_idempotent_kv_write_is_atomic_when_allocation_fails),
-        cmocka_unit_test(test_idempotent_snapshot_capture_uses_staging_budget),
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

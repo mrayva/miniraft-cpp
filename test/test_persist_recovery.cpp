@@ -16,12 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
-extern "C" {
-#include <cmocka.h>
-}
+#include <gtest/gtest.h>
 
 namespace {
 namespace fs = std::filesystem;
@@ -33,7 +28,7 @@ struct TFiles {
         Directory = fs::temp_directory_path() /
             ("miniraft-recovery-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
              "-" + std::to_string(counter++));
-        assert_true(fs::create_directory(Directory));
+        EXPECT_TRUE(fs::create_directory(Directory));
         Name = (Directory / "raft").string();
     }
     ~TFiles() { std::error_code ignored; fs::remove_all(Directory, ignored); }
@@ -44,10 +39,10 @@ struct TFiles {
         std::string legacyEntries;
         size_t entryOffset = 0;
         for (uint64_t i = 0; i < lastIndex; ++i) {
-            assert_true(entryOffset + sizeof(TLogEntry) <= encodedEntries.size());
+            ASSERT_TRUE(entryOffset + sizeof(TLogEntry) <= encodedEntries.size());
             uint32_t len = 0;
             memcpy(&len, encodedEntries.data() + entryOffset + sizeof(uint32_t), sizeof(len));
-            assert_true(entryOffset + len + sizeof(uint32_t) <= encodedEntries.size());
+            ASSERT_TRUE(entryOffset + len + sizeof(uint32_t) <= encodedEntries.size());
             legacyEntries.append(encodedEntries, entryOffset, len);
             entryOffset += size_t(len) + sizeof(uint32_t);
         }
@@ -58,7 +53,7 @@ struct TFiles {
         std::string encodedIndex{std::istreambuf_iterator<char>(indexInput), std::istreambuf_iterator<char>()};
         std::string legacyIndex;
         for (uint64_t i = 0; i < lastIndex; ++i) {
-            assert_true((i + 1) * 12 <= encodedIndex.size());
+            ASSERT_TRUE((i + 1) * 12 <= encodedIndex.size());
             uint64_t offset = 0;
             memcpy(&offset, encodedIndex.data() + size_t(i) * 12, sizeof(offset));
             offset -= i * sizeof(uint32_t); // Remove each prior entry's CRC trailer.
@@ -75,7 +70,7 @@ struct TFiles {
         file.write(reinterpret_cast<const char*>(&term), sizeof(term));
         file.write(reinterpret_cast<const char*>(&vote), sizeof(vote));
         file.flush();
-        assert_true(bool(file));
+        ASSERT_TRUE(bool(file));
     }
     void WritePriorVersionedMetadata(uint64_t lastIndex, uint64_t term, uint32_t vote,
             uint64_t commitIndex, const std::vector<uint32_t>& voters) {
@@ -106,18 +101,18 @@ struct TFiles {
         std::ofstream output(Path("state"), std::ios::binary | std::ios::trunc);
         output.write(bytes.data(), bytes.size());
         output.flush();
-        assert_true(bool(output));
+        ASSERT_TRUE(bool(output));
     }
     void ClearCurrentMetadataVoterBinding() {
         std::ifstream input(Path("state"), std::ios::binary);
         std::string bytes{std::istreambuf_iterator<char>(input), {}};
-        assert_true(bytes.size() >= 92);
-        assert_true(bytes.substr(0, 8) == "MRFTL007");
+        ASSERT_TRUE(bytes.size() >= 92);
+        ASSERT_TRUE(bytes.substr(0, 8) == "MRFTL007");
         uint32_t voterCount = 0;
         for (unsigned i = 0; i < 4; ++i)
             voterCount |= uint32_t(uint8_t(bytes[40 + i])) << (8 * i);
         // No generation reference and no compaction certificate.
-        assert_int_equal(bytes.size(), 100 + 4 * voterCount);
+        ASSERT_EQ(bytes.size(), 100 + 4 * voterCount);
         bytes.erase(88, 4 * voterCount);
         std::fill(bytes.begin() + 40, bytes.begin() + 44, '\0');
         Rewrite("state", bytes);
@@ -127,7 +122,7 @@ struct TFiles {
         std::ofstream output(Path(kind), std::ios::binary | std::ios::trunc);
         output.write(bytes.data(), bytes.size());
         output.flush();
-        assert_true(bool(output));
+        ASSERT_TRUE(bool(output));
     }
     void OverwriteEntry(uint64_t entryIndex, size_t fieldOffset, const void* value, size_t valueSize) {
         std::ifstream input(Path("entries"), std::ios::binary);
@@ -135,17 +130,17 @@ struct TFiles {
         size_t recordOffset = 0;
         for (uint64_t i = 0; i < entryIndex; ++i) {
             uint32_t len = 0;
-            assert_true(recordOffset + sizeof(uint32_t) * 2 <= bytes.size());
+            ASSERT_TRUE(recordOffset + sizeof(uint32_t) * 2 <= bytes.size());
             memcpy(&len, bytes.data() + recordOffset + sizeof(uint32_t), sizeof(len));
-            assert_true(len >= sizeof(TLogEntry));
+            ASSERT_TRUE(len >= sizeof(TLogEntry));
             recordOffset += size_t(len) + sizeof(uint32_t);
-            assert_true(recordOffset <= bytes.size());
+            ASSERT_TRUE(recordOffset <= bytes.size());
         }
         uint32_t len = 0;
-        assert_true(recordOffset + sizeof(uint32_t) * 2 <= bytes.size());
+        ASSERT_TRUE(recordOffset + sizeof(uint32_t) * 2 <= bytes.size());
         memcpy(&len, bytes.data() + recordOffset + sizeof(uint32_t), sizeof(len));
-        assert_true(len >= sizeof(TLogEntry) && recordOffset + len + sizeof(uint32_t) <= bytes.size());
-        assert_true(fieldOffset <= len && valueSize <= len - fieldOffset);
+        ASSERT_TRUE(len >= sizeof(TLogEntry) && recordOffset + len + sizeof(uint32_t) <= bytes.size());
+        ASSERT_TRUE(fieldOffset <= len && valueSize <= len - fieldOffset);
         memcpy(bytes.data() + recordOffset + fieldOffset, value, valueSize);
         const auto checksum = NSnapshotCodec::Checksum(std::string_view(bytes).substr(recordOffset, len));
         for (unsigned i = 0; i < 4; ++i) bytes[recordOffset + len + i] = char(checksum >> (8 * i));
@@ -159,7 +154,7 @@ struct TFiles {
         std::ifstream input(Path("index"), std::ios::binary);
         std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
         const auto start = size_t(recordIndex) * 12;
-        assert_true(start + 12 <= bytes.size());
+        ASSERT_TRUE(start + 12 <= bytes.size());
         memcpy(bytes.data() + start, &offset, sizeof(offset));
         const auto checksum = NSnapshotCodec::Checksum(std::string_view(bytes).substr(start, sizeof(offset)));
         for (unsigned i = 0; i < 4; ++i) bytes[start + sizeof(offset) + i] = char(checksum >> (8 * i));
@@ -178,7 +173,7 @@ struct TFiles {
         uint32_t len = 0;
         memcpy(&len, bytes.data() + recordOffset + sizeof(uint32_t), sizeof(len));
         const auto checksumByte = recordOffset + len;
-        assert_true(checksumByte < bytes.size());
+        ASSERT_TRUE(checksumByte < bytes.size());
         bytes[checksumByte] ^= 0x40;
         input.close();
         Rewrite("entries", bytes);
@@ -187,7 +182,7 @@ struct TFiles {
         std::ifstream input(Path("index"), std::ios::binary);
         std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
         const auto checksumByte = size_t(recordIndex) * 12 + sizeof(uint64_t);
-        assert_true(checksumByte < bytes.size());
+        ASSERT_TRUE(checksumByte < bytes.size());
         bytes[checksumByte] ^= 0x40;
         input.close();
         Rewrite("index", bytes);
@@ -196,15 +191,15 @@ struct TFiles {
         std::fstream file(Path("state"), std::ios::in | std::ios::out | std::ios::binary);
         file.seekg(0, std::ios::end);
         auto size = file.tellg();
-        assert_true(size >= std::streamoff(4));
+        ASSERT_TRUE(size >= std::streamoff(4));
         file.seekg(size - std::streamoff(1));
         char byte = 0;
-        assert_true(bool(file.read(&byte, 1)));
+        ASSERT_TRUE(bool(file.read(&byte, 1)));
         byte ^= 0x40;
         file.seekp(size - std::streamoff(1));
         file.write(&byte, 1);
         file.flush();
-        assert_true(bool(file));
+        ASSERT_TRUE(bool(file));
     }
     void Seed() {
         TDiskState state(Name, 1);
@@ -221,7 +216,7 @@ struct TFiles {
         file.seekp(offset);
         file.write(reinterpret_cast<const char*>(&value), sizeof(value));
         file.flush();
-        assert_true(bool(file));
+        ASSERT_TRUE(bool(file));
         file.close();
         if (kind == "state") RepairMetadataChecksum();
     }
@@ -239,45 +234,45 @@ struct TFiles {
         bool rejected = false;
         try { TDiskState state(Name, 1); }
         catch (const std::runtime_error&) { rejected = true; }
-        assert_true(rejected);
-        assert_true(before == contents());
+        ASSERT_TRUE(rejected);
+        ASSERT_TRUE(before == contents());
     }
 };
 
-void test_truncated_metadata_is_not_reset(void**) {
+TEST(PersistRecovery, truncated_metadata_is_not_reset) {
     for (uint64_t size : {0, 1, 8, 16, 19}) {
         TFiles files;
         files.Seed();
         fs::resize_file(files.Path("state"), size);
         files.RejectRecovery();
-        assert_int_equal(fs::file_size(files.Path("state")), size);
+        ASSERT_EQ(fs::file_size(files.Path("state")), size);
     }
 }
-void test_oversized_metadata_is_rejected(void**) {
+TEST(PersistRecovery, oversized_metadata_is_rejected) {
     TFiles files;
     files.Seed();
     fs::resize_file(files.Path("state"), 21);
     files.RejectRecovery();
-    assert_int_equal(fs::file_size(files.Path("state")), 21);
+    ASSERT_EQ(fs::file_size(files.Path("state")), 21);
 }
-void test_versioned_metadata_checksum_is_verified(void**) {
+TEST(PersistRecovery, versioned_metadata_checksum_is_verified) {
     TFiles files;
     files.Seed();
     files.CorruptMetadataChecksum();
     files.RejectRecovery();
 }
-void test_checksums_detect_log_and_index_record_corruption(void**) {
+TEST(PersistRecovery, checksums_detect_log_and_index_record_corruption) {
     {
         TFiles files;
         files.Seed();
         std::ifstream metadata(files.Path("state"), std::ios::binary);
         std::string magic(8, '\0');
-        assert_true(bool(metadata.read(magic.data(), magic.size())));
-        assert_true(magic == "MRFTL007");
+        ASSERT_TRUE(bool(metadata.read(magic.data(), magic.size())));
+        ASSERT_TRUE(magic == "MRFTL007");
         uint32_t flags = 0;
         metadata.seekg(44);
-        assert_true(bool(metadata.read(reinterpret_cast<char*>(&flags), sizeof(flags))));
-        assert_true(flags & (1u << 1));
+        ASSERT_TRUE(bool(metadata.read(reinterpret_cast<char*>(&flags), sizeof(flags))));
+        ASSERT_TRUE(flags & (1u << 1));
         files.CorruptEntryChecksum(0);
         files.RejectRecovery();
     }
@@ -288,12 +283,12 @@ void test_checksums_detect_log_and_index_record_corruption(void**) {
         files.RejectRecovery();
     }
 }
-void test_versioned_metadata_persists_commit_and_voter_baseline(void**) {
+TEST(PersistRecovery, versioned_metadata_persists_commit_and_voter_baseline) {
     TFiles fresh;
     auto freshState = std::make_shared<TDiskState>(fresh.Name, 1);
     {
         TRaft raft(freshState, 1, TNodeDict{});
-        assert_true(freshState->GetBoundVoters() == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(freshState->GetBoundVoters() == (std::vector<uint32_t>{1}));
     }
 
     TFiles oldEmpty;
@@ -302,8 +297,8 @@ void test_versioned_metadata_persists_commit_and_voter_baseline(void**) {
     auto oldEmptyState = std::make_shared<TDiskState>(oldEmpty.Name, 1);
     {
         TRaft raft(oldEmptyState, 1, TNodeDict{});
-        assert_true(oldEmptyState->GetBoundVoters() == (std::vector<uint32_t>{1}));
-        assert_true(oldEmptyState->HasTrustedCommitIndex());
+        ASSERT_TRUE(oldEmptyState->GetBoundVoters() == (std::vector<uint32_t>{1}));
+        ASSERT_TRUE(oldEmptyState->HasTrustedCommitIndex());
     }
 
     TFiles files;
@@ -311,44 +306,44 @@ void test_versioned_metadata_persists_commit_and_voter_baseline(void**) {
     files.WriteLegacyMetadata(2, 7, 2);
     {
         TDiskState state(files.Name, 1);
-        assert_true(state.SupportsCommitIndexPersistence());
-        assert_true(state.SupportsVoterBinding());
-        assert_true(state.HasUnboundRecoveredState());
-        assert_int_equal(state.CommitIndex, 0); // Old metadata had no commit boundary.
-        assert_int_equal(state.Get(1)->Term, 2); // Old entries and offsets remain readable.
+        ASSERT_TRUE(state.SupportsCommitIndexPersistence());
+        ASSERT_TRUE(state.SupportsVoterBinding());
+        ASSERT_TRUE(state.HasUnboundRecoveredState());
+        ASSERT_EQ(state.CommitIndex, 0); // Old metadata had no commit boundary.
+        ASSERT_EQ(state.Get(1)->Term, 2); // Old entries and offsets remain readable.
         bool directBindRejected = false;
         try { state.BindVoters({1, 2, 3}); }
         catch (const std::exception&) { directBindRejected = true; }
-        assert_true(directBindRejected);
+        ASSERT_TRUE(directBindRejected);
         const auto beforePreflight = static_cast<TStateFields>(state);
         std::ifstream metadataBeforeInput(files.Path("state"), std::ios::binary);
         const std::string metadataBefore(std::istreambuf_iterator<char>(metadataBeforeInput), {});
         std::string reason = "stale diagnostic";
-        assert_false(state.CanBindVotersFromTrustedBaseline({1, 3}, 1, &reason));
-        assert_true(!reason.empty());
-        assert_true(static_cast<TStateFields>(state) == beforePreflight);
-        assert_true(state.GetBoundVoters().empty());
+        ASSERT_FALSE(state.CanBindVotersFromTrustedBaseline({1, 3}, 1, &reason));
+        ASSERT_TRUE(!reason.empty());
+        ASSERT_TRUE(static_cast<TStateFields>(state) == beforePreflight);
+        ASSERT_TRUE(state.GetBoundVoters().empty());
         std::ifstream metadataAfterRejectedInput(files.Path("state"), std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(metadataAfterRejectedInput), {}) == metadataBefore);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(metadataAfterRejectedInput), {}) == metadataBefore);
 
         reason = "stale diagnostic";
-        assert_true(state.CanBindVotersFromTrustedBaseline({1, 2, 3}, 1, &reason));
-        assert_true(reason.empty());
-        assert_true(static_cast<TStateFields>(state) == beforePreflight);
-        assert_true(state.GetBoundVoters().empty());
+        ASSERT_TRUE(state.CanBindVotersFromTrustedBaseline({1, 2, 3}, 1, &reason));
+        ASSERT_TRUE(reason.empty());
+        ASSERT_TRUE(static_cast<TStateFields>(state) == beforePreflight);
+        ASSERT_TRUE(state.GetBoundVoters().empty());
         std::ifstream metadataAfterPreflightInput(files.Path("state"), std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(metadataAfterPreflightInput), {}) == metadataBefore);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(metadataAfterPreflightInput), {}) == metadataBefore);
 
         state.BindVotersFromTrustedBaseline({1, 2, 3}, 1);
-        assert_int_equal(state.CommitIndex, 1);
-        assert_true(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-        assert_false(state.HasUnboundRecoveredState());
+        ASSERT_EQ(state.CommitIndex, 1);
+        ASSERT_TRUE(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_FALSE(state.HasUnboundRecoveredState());
     }
     {
         TDiskState state(files.Name, 1);
-        assert_int_equal(state.CommitIndex, 1);
-        assert_true(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-        assert_false(state.HasUnboundRecoveredState());
+        ASSERT_EQ(state.CommitIndex, 1);
+        ASSERT_TRUE(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_FALSE(state.HasUnboundRecoveredState());
     }
 
     TFiles priorVersioned;
@@ -356,10 +351,10 @@ void test_versioned_metadata_persists_commit_and_voter_baseline(void**) {
     priorVersioned.WritePriorVersionedMetadata(2, 7, 2, 1, {1, 2, 3});
     {
         TDiskState state(priorVersioned.Name, 1);
-        assert_int_equal(state.CommitIndex, 1);
-        assert_true(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-        assert_int_equal(state.Get(1)->Term, 2);
-        assert_int_equal(state.Get(2)->Term, 5);
+        ASSERT_EQ(state.CommitIndex, 1);
+        ASSERT_TRUE(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_EQ(state.Get(1)->Term, 2);
+        ASSERT_EQ(state.Get(2)->Term, 5);
     }
 
     TFiles configured;
@@ -371,9 +366,9 @@ void test_versioned_metadata_persists_commit_and_voter_baseline(void**) {
     {
         TDiskState state(configured.Name, 1);
         std::string reason;
-        assert_false(state.CanBindVotersFromTrustedBaseline({1, 2}, 0, &reason));
-        assert_true(reason.find("configuration entries") != std::string::npos);
-        assert_true(state.GetBoundVoters().empty());
+        ASSERT_FALSE(state.CanBindVotersFromTrustedBaseline({1, 2}, 0, &reason));
+        ASSERT_TRUE(reason.find("configuration entries") != std::string::npos);
+        ASSERT_TRUE(state.GetBoundVoters().empty());
     }
 
     TFiles unsupportedFlags;
@@ -385,18 +380,18 @@ void test_versioned_metadata_persists_commit_and_voter_baseline(void**) {
         std::ifstream metadataInput(unsupportedFlags.Path("state"), std::ios::binary);
         const std::string metadataBefore(std::istreambuf_iterator<char>(metadataInput), {});
         std::string reason;
-        assert_false(state.CanBindVotersFromTrustedBaseline({1, 2, 3}, 1, &reason));
-        assert_true(reason.find("unsupported entry flags") != std::string::npos);
-        assert_true(state.GetBoundVoters().empty());
+        ASSERT_FALSE(state.CanBindVotersFromTrustedBaseline({1, 2, 3}, 1, &reason));
+        ASSERT_TRUE(reason.find("unsupported entry flags") != std::string::npos);
+        ASSERT_TRUE(state.GetBoundVoters().empty());
         bool bindingRejected = false;
         try { state.BindVotersFromTrustedBaseline({1, 2, 3}, 1); }
         catch (const std::invalid_argument&) { bindingRejected = true; }
-        assert_true(bindingRejected);
+        ASSERT_TRUE(bindingRejected);
         std::ifstream metadataAfterInput(unsupportedFlags.Path("state"), std::ios::binary);
-        assert_true(std::string(std::istreambuf_iterator<char>(metadataAfterInput), {}) == metadataBefore);
+        ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(metadataAfterInput), {}) == metadataBefore);
     }
 }
-void test_disk_legacy_membership_history_can_be_bound_and_recovered(void**) {
+TEST(PersistRecovery, disk_legacy_membership_history_can_be_bound_and_recovered) {
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> active{2, 3, 4};
     {
@@ -418,27 +413,27 @@ void test_disk_legacy_membership_history_can_be_bound_and_recovered(void**) {
         {
             TDiskState state(files.Name, 1);
             std::string reason;
-            assert_false(state.CanBindVotersFromTrustedHistory({1, 2, 5}, 2, &reason));
-            assert_true(!reason.empty());
-            assert_true(static_cast<TStateFields>(state) == before);
-            assert_true(state.GetBoundVoters().empty());
-            assert_true(state.CanBindVotersFromTrustedHistory(original, 2, &reason));
-            assert_true(reason.empty());
-            assert_true(static_cast<TStateFields>(state) == before);
-            assert_true(state.GetBoundVoters().empty());
+            ASSERT_FALSE(state.CanBindVotersFromTrustedHistory({1, 2, 5}, 2, &reason));
+            ASSERT_TRUE(!reason.empty());
+            ASSERT_TRUE(static_cast<TStateFields>(state) == before);
+            ASSERT_TRUE(state.GetBoundVoters().empty());
+            ASSERT_TRUE(state.CanBindVotersFromTrustedHistory(original, 2, &reason));
+            ASSERT_TRUE(reason.empty());
+            ASSERT_TRUE(static_cast<TStateFields>(state) == before);
+            ASSERT_TRUE(state.GetBoundVoters().empty());
 
             state.BindVotersFromTrustedHistory(original, 2);
-            assert_true(state.GetBoundVoters() == original);
-            assert_int_equal(state.CommitIndex, 2);
-            assert_true(state.HasTrustedCommitIndex());
+            ASSERT_TRUE(state.GetBoundVoters() == original);
+            ASSERT_EQ(state.CommitIndex, 2);
+            ASSERT_TRUE(state.HasTrustedCommitIndex());
         }
 
         TDiskState recovered(files.Name, 1);
-        assert_true(recovered.GetBoundVoters() == original);
+        ASSERT_TRUE(recovered.GetBoundVoters() == original);
         const auto scan = ScanConfigurationHistory(recovered,
             TConfigurationHistory::Stable(original, 0, 0, 0, 0), 2);
-        assert_true(scan.Committed.OldVoters() == active);
-        assert_false(scan.Committed.IsJoint());
+        ASSERT_TRUE(scan.Committed.OldVoters() == active);
+        ASSERT_FALSE(scan.Committed.IsJoint());
     }
 
     {
@@ -468,17 +463,17 @@ void test_disk_legacy_membership_history_can_be_bound_and_recovered(void**) {
         }
 
         TDiskState state(files.Name, 1);
-        assert_true(state.GetBoundVoters() == original);
-        assert_int_equal(state.VotedFor, 4);
-        assert_true(state.GetSnapshot() && state.GetSnapshot()->StableConfiguration);
-        assert_true(state.GetSnapshot()->Voters == active);
+        ASSERT_TRUE(state.GetBoundVoters() == original);
+        ASSERT_EQ(state.VotedFor, 4);
+        ASSERT_TRUE(state.GetSnapshot() && state.GetSnapshot()->StableConfiguration);
+        ASSERT_TRUE(state.GetSnapshot()->Voters == active);
         const auto scan = ScanConfigurationHistory(state,
             TConfigurationHistory::FromStableSnapshot(*state.GetSnapshot()), 2);
-        assert_true(scan.Committed.OldVoters() == active);
-        assert_false(scan.Committed.IsJoint());
+        ASSERT_TRUE(scan.Committed.OldVoters() == active);
+        ASSERT_FALSE(scan.Committed.IsJoint());
     }
 }
-void test_disk_truncated_snapshot_history_can_use_trusted_external_anchor(void**) {
+TEST(PersistRecovery, disk_truncated_snapshot_history_can_use_trusted_external_anchor) {
     const std::vector<uint32_t> original{1, 2, 3};
     const std::vector<uint32_t> active{2, 3, 4};
     auto trustedHistory = TConfigurationHistory::Stable(original, 0, 0, 0, 0);
@@ -514,29 +509,29 @@ void test_disk_truncated_snapshot_history_can_use_trusted_external_anchor(void**
 
     {
         TDiskState state(files.Name, 1);
-        assert_true(state.GetBoundVoters().empty());
+        ASSERT_TRUE(state.GetBoundVoters().empty());
         std::string reason;
-        assert_false(state.CanBindVotersFromTrustedHistory(original, 3, &reason));
-        assert_true(!reason.empty());
-        assert_true(state.CanBindVotersFromTrustedHistory(original, 3, trustedHistory, &reason));
-        assert_true(reason.empty());
-        assert_true(state.GetBoundVoters().empty());
+        ASSERT_FALSE(state.CanBindVotersFromTrustedHistory(original, 3, &reason));
+        ASSERT_TRUE(!reason.empty());
+        ASSERT_TRUE(state.CanBindVotersFromTrustedHistory(original, 3, trustedHistory, &reason));
+        ASSERT_TRUE(reason.empty());
+        ASSERT_TRUE(state.GetBoundVoters().empty());
 
         state.BindVotersFromTrustedHistory(original, 3, trustedHistory);
-        assert_true(state.GetBoundVoters() == original);
-        assert_true(state.GetSnapshot()->ConfigurationTransitions ==
+        ASSERT_TRUE(state.GetBoundVoters() == original);
+        ASSERT_TRUE(state.GetSnapshot()->ConfigurationTransitions ==
             trustedHistory.ConfigurationTransitions());
     }
 
     TDiskState recovered(files.Name, 1);
-    assert_true(recovered.GetBoundVoters() == original);
+    ASSERT_TRUE(recovered.GetBoundVoters() == original);
     const auto baseline = TConfigurationHistory::FromStableSnapshot(*recovered.GetSnapshot());
     const auto scan = ScanCommittedConfigurationHistory(recovered, baseline);
-    assert_true(scan.Committed.OldVoters() == active);
-    assert_false(scan.Committed.IsJoint());
-    assert_false(scan.HasUncommittedConfiguration());
+    ASSERT_TRUE(scan.Committed.OldVoters() == active);
+    ASSERT_FALSE(scan.Committed.IsJoint());
+    ASSERT_FALSE(scan.HasUncommittedConfiguration());
 }
-void test_disk_vote_outside_original_binding_requires_a_known_peer(void**) {
+TEST(PersistRecovery, disk_vote_outside_original_binding_requires_a_known_peer) {
     // A node may vote for any up-to-date candidate, including a peer that
     // only a configuration it has not received makes a voter. Raft accepts
     // the stored vote when it names a configured peer and rejects any other.
@@ -558,20 +553,20 @@ void test_disk_vote_outside_original_binding_requires_a_known_peer(void**) {
         bool rejected = false;
         try { TRaft raft(recovered, 1, voters); }
         catch (const std::exception&) { rejected = true; }
-        assert_true(rejected);
+        ASSERT_TRUE(rejected);
     }
     auto withPeer = voters;
     withPeer.emplace(4, std::make_shared<TNull>());
     auto recovered = std::make_shared<TDiskState>(files.Name, 1);
     TRaft raft(recovered, 1, withPeer, std::vector<uint32_t>{4});
-    assert_int_equal(recovered->VotedFor, 4);
+    ASSERT_EQ(recovered->VotedFor, 4);
 }
-void test_disk_snapshot_generation_recovers_suffix_and_replaces_conflict(void**) {
+TEST(PersistRecovery, disk_snapshot_generation_recovers_suffix_and_replaces_conflict) {
     TFiles files;
     {
         TDiskState state(files.Name, 1);
-        assert_true(state.SupportsSnapshots());
-        assert_true(state.SupportsInstallSnapshot());
+        ASSERT_TRUE(state.SupportsSnapshots());
+        ASSERT_TRUE(state.SupportsInstallSnapshot());
         state.BindVoters({1, 2, 3});
         state.CurrentTerm = 7;
         state.VotedFor = 2;
@@ -587,18 +582,18 @@ void test_disk_snapshot_generation_recovers_suffix_and_replaces_conflict(void**)
         first.ConfigurationIndex = 1;
         first.ConfigurationTerm = 2;
         state.InstallSnapshot(first);
-        assert_int_equal(state.SnapshotIndex, 1);
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_int_equal(state.LogTerm(1), 2);
-        assert_false(state.Get(1));
-        assert_int_equal(state.Get(2)->Term, 5);
-        assert_int_equal(fs::file_size(files.Path("entries")), 0);
-        assert_int_equal(fs::file_size(files.Path("index")), 0);
-        assert_int_equal(fs::file_size(files.Name + ".entries.1.g1"), sizeof(TLogEntry) + sizeof(uint32_t));
+        ASSERT_EQ(state.SnapshotIndex, 1);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.LogTerm(1), 2);
+        ASSERT_FALSE(state.Get(1));
+        ASSERT_EQ(state.Get(2)->Term, 5);
+        ASSERT_EQ(fs::file_size(files.Path("entries")), 0);
+        ASSERT_EQ(fs::file_size(files.Path("index")), 0);
+        ASSERT_EQ(fs::file_size(files.Name + ".entries.1.g1"), sizeof(TLogEntry) + sizeof(uint32_t));
         std::ifstream storedSnapshot(files.Name + ".state.1.snapshot.g1", std::ios::binary);
         const std::string storedBytes{std::istreambuf_iterator<char>(storedSnapshot),
             std::istreambuf_iterator<char>()};
-        assert_true(storedBytes == EncodeSnapshot(first));
+        ASSERT_TRUE(storedBytes == EncodeSnapshot(first));
     }
     {
         TDiskState state(files.Name, 1);
@@ -607,53 +602,53 @@ void test_disk_snapshot_generation_recovers_suffix_and_replaces_conflict(void**)
         expectedFirst.ConfigurationIndex = 1;
         expectedFirst.ConfigurationTerm = 2;
         const auto recoveredSnapshot = state.GetSnapshot();
-        assert_true(recoveredSnapshot && *recoveredSnapshot == expectedFirst);
+        ASSERT_TRUE(recoveredSnapshot && *recoveredSnapshot == expectedFirst);
 #ifdef __linux__
-        assert_true(recoveredSnapshot->Data.empty());
-        assert_true(bool(recoveredSnapshot->DataSource));
+        ASSERT_TRUE(recoveredSnapshot->Data.empty());
+        ASSERT_TRUE(bool(recoveredSnapshot->DataSource));
 #endif
-        assert_true(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-        assert_int_equal(state.LastLogTerm, 5);
+        ASSERT_TRUE(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+        ASSERT_EQ(state.LastLogTerm, 5);
         state.RemoveLast();
-        assert_int_equal(state.LastLogIndex, 1);
-        assert_int_equal(state.LastLogTerm, 2);
+        ASSERT_EQ(state.LastLogIndex, 1);
+        ASSERT_EQ(state.LastLogTerm, 2);
         auto entry = NewHoldedMessage<TLogEntry>();
         entry->Term = 7;
         state.Append(entry);
-        assert_int_equal(state.Get(2)->Term, 7);
+        ASSERT_EQ(state.Get(2)->Term, 7);
         TSnapshot replacement{2, 5, {2, 3}, "replacement image"};
         replacement.StableConfiguration = true;
         replacement.ConfigurationIndex = 1;
         replacement.ConfigurationTerm = 2;
         state.InstallSnapshot(replacement);
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_int_equal(state.LastLogTerm, 5);
-        assert_false(state.Get(2));
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.LastLogTerm, 5);
+        ASSERT_FALSE(state.Get(2));
     }
     TDiskState recovered(files.Name, 1);
     TSnapshot expectedReplacement{2, 5, {2, 3}, "replacement image"};
     expectedReplacement.StableConfiguration = true;
     expectedReplacement.ConfigurationIndex = 1;
     expectedReplacement.ConfigurationTerm = 2;
-    assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == expectedReplacement);
-    assert_true(recovered.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
-    assert_int_equal(recovered.SnapshotIndex, 2);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.CommitIndex, 2);
-    assert_int_equal(recovered.LogTerm(2), 5);
-    assert_false(recovered.Get(2));
+    ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == expectedReplacement);
+    ASSERT_TRUE(recovered.GetBoundVoters() == (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_EQ(recovered.SnapshotIndex, 2);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.CommitIndex, 2);
+    ASSERT_EQ(recovered.LogTerm(2), 5);
+    ASSERT_FALSE(recovered.Get(2));
     auto afterSnapshot = NewHoldedMessage<TLogEntry>();
     afterSnapshot->Term = 7;
     recovered.Append(afterSnapshot);
-    assert_int_equal(recovered.LastLogIndex, 3);
-    assert_int_equal(recovered.Get(3)->Term, 7);
+    ASSERT_EQ(recovered.LastLogIndex, 3);
+    ASSERT_EQ(recovered.Get(3)->Term, 7);
     TDiskState afterAppend(files.Name, 1);
-    assert_int_equal(afterAppend.SnapshotIndex, 2);
-    assert_int_equal(afterAppend.LastLogIndex, 3);
-    assert_int_equal(afterAppend.LastLogTerm, 7);
-    assert_int_equal(afterAppend.Get(3)->Term, 7);
+    ASSERT_EQ(afterAppend.SnapshotIndex, 2);
+    ASSERT_EQ(afterAppend.LastLogIndex, 3);
+    ASSERT_EQ(afterAppend.LastLogTerm, 7);
+    ASSERT_EQ(afterAppend.Get(3)->Term, 7);
 }
-void test_disk_suffix_replacement_publishes_one_generation(void**) {
+TEST(PersistRecovery, disk_suffix_replacement_publishes_one_generation) {
     TFiles files;
     {
         TDiskState state(files.Name, 1);
@@ -680,33 +675,33 @@ void test_disk_suffix_replacement_publishes_one_generation(void**) {
             replacement.push_back(std::move(entry));
         }
         state.ReplaceSuffixAndAppendBatch(2, replacement, 3);
-        assert_int_equal(state.LastLogIndex, 3);
-        assert_int_equal(state.LastLogTerm, 7);
-        assert_int_equal(state.CommitIndex, 3);
-        assert_int_equal(state.Get(1)->Term, 2);
-        assert_int_equal(state.Get(2)->Term, 6);
-        assert_int_equal(state.Get(3)->Term, 7);
+        ASSERT_EQ(state.LastLogIndex, 3);
+        ASSERT_EQ(state.LastLogTerm, 7);
+        ASSERT_EQ(state.CommitIndex, 3);
+        ASSERT_EQ(state.Get(1)->Term, 2);
+        ASSERT_EQ(state.Get(2)->Term, 6);
+        ASSERT_EQ(state.Get(3)->Term, 7);
     }
-    assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::EntriesPublished)], 1);
-    assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::SnapshotIndexPublished)], 1);
-    assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::SnapshotImagePublished)], 0);
-    assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::LogFilesSynced)], 1);
-    assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::MetadataFileSynced)], 1);
-    assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::MetadataRenamed)], 1);
-    assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::DirectorySynced)], 1);
+    ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::EntriesPublished)], 1);
+    ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::SnapshotIndexPublished)], 1);
+    ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::SnapshotImagePublished)], 0);
+    ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::LogFilesSynced)], 1);
+    ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::MetadataFileSynced)], 1);
+    ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::MetadataRenamed)], 1);
+    ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::DirectorySynced)], 1);
 
     TDiskState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 3);
-    assert_int_equal(recovered.LastLogTerm, 7);
-    assert_int_equal(recovered.CommitIndex, 3);
-    assert_int_equal(recovered.Get(1)->Term, 2);
-    assert_int_equal(recovered.Get(2)->Term, 6);
-    assert_int_equal(recovered.Get(3)->Term, 7);
-    assert_false(bool(recovered.GetSnapshot()));
+    ASSERT_EQ(recovered.LastLogIndex, 3);
+    ASSERT_EQ(recovered.LastLogTerm, 7);
+    ASSERT_EQ(recovered.CommitIndex, 3);
+    ASSERT_EQ(recovered.Get(1)->Term, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 6);
+    ASSERT_EQ(recovered.Get(3)->Term, 7);
+    ASSERT_FALSE(bool(recovered.GetSnapshot()));
 }
 // A follower's ordinary append arrives as a replacement starting at the log end.
 // It removes nothing, so it must not rewrite the retained log or snapshot.
-void test_disk_append_at_log_end_does_not_rewrite_generation(void**) {
+TEST(PersistRecovery, disk_append_at_log_end_does_not_rewrite_generation) {
     for (const bool compacted : {false, true}) {
         TFiles files;
         std::array<size_t, 7> stageCounts{};
@@ -730,23 +725,23 @@ void test_disk_append_at_log_end_does_not_rewrite_generation(void**) {
             auto entry = NewHoldedMessage<TLogEntry>();
             entry->Term = 7;
             state.ReplaceSuffixAndAppendBatch(3, {entry}, 2);
-            assert_int_equal(state.LastLogIndex, 3);
-            assert_int_equal(state.CommitIndex, 2);
+            ASSERT_EQ(state.LastLogIndex, 3);
+            ASSERT_EQ(state.CommitIndex, 2);
         }
-        assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::EntriesPublished)], 0);
-        assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::SnapshotImagePublished)], 0);
-        assert_int_equal(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::DirectorySynced)], 1);
+        ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::EntriesPublished)], 0);
+        ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::SnapshotImagePublished)], 0);
+        ASSERT_EQ(stageCounts[static_cast<size_t>(TDiskState::ECommitStage::DirectorySynced)], 1);
 
         TDiskState recovered(files.Name, 1);
-        assert_int_equal(recovered.LastLogIndex, 3);
-        assert_int_equal(recovered.LastLogTerm, 7);
-        assert_int_equal(recovered.CommitIndex, 2);
-        assert_int_equal(recovered.Get(2)->Term, 5);
-        assert_int_equal(recovered.Get(3)->Term, 7);
-        assert_int_equal(bool(recovered.GetSnapshot()), compacted);
+        ASSERT_EQ(recovered.LastLogIndex, 3);
+        ASSERT_EQ(recovered.LastLogTerm, 7);
+        ASSERT_EQ(recovered.CommitIndex, 2);
+        ASSERT_EQ(recovered.Get(2)->Term, 5);
+        ASSERT_EQ(recovered.Get(3)->Term, 7);
+        ASSERT_EQ(bool(recovered.GetSnapshot()), compacted);
     }
 }
-void test_disk_suffix_replacement_preserves_installed_snapshot(void**) {
+TEST(PersistRecovery, disk_suffix_replacement_preserves_installed_snapshot) {
     TFiles files;
     {
         TDiskState state(files.Name, 1);
@@ -765,21 +760,21 @@ void test_disk_suffix_replacement_preserves_installed_snapshot(void**) {
         entry->Term = 7;
         replacement.push_back(std::move(entry));
         state.ReplaceSuffixAndAppendBatch(2, replacement, 2);
-        assert_int_equal(state.SnapshotIndex, 1);
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_int_equal(state.CommitIndex, 2);
-        assert_int_equal(state.Get(2)->Term, 7);
+        ASSERT_EQ(state.SnapshotIndex, 1);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.CommitIndex, 2);
+        ASSERT_EQ(state.Get(2)->Term, 7);
     }
     TDiskState recovered(files.Name, 1);
-    assert_true(bool(recovered.GetSnapshot()));
-    assert_int_equal(recovered.GetSnapshot()->Index, 1);
-    assert_true(recovered.GetSnapshot()->MaterializeData() == "retained checkpoint");
-    assert_int_equal(recovered.SnapshotIndex, 1);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.CommitIndex, 2);
-    assert_int_equal(recovered.Get(2)->Term, 7);
+    ASSERT_TRUE(bool(recovered.GetSnapshot()));
+    ASSERT_EQ(recovered.GetSnapshot()->Index, 1);
+    ASSERT_TRUE(recovered.GetSnapshot()->MaterializeData() == "retained checkpoint");
+    ASSERT_EQ(recovered.SnapshotIndex, 1);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.CommitIndex, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 7);
 }
-void test_disk_snapshot_generation_rejects_corrupt_image_without_rewriting(void**) {
+TEST(PersistRecovery, disk_snapshot_generation_rejects_corrupt_image_without_rewriting) {
     TFiles files;
     files.Seed();
     {
@@ -790,7 +785,7 @@ void test_disk_snapshot_generation_rejects_corrupt_image_without_rewriting(void*
     files.RejectRecovery();
 }
 #ifndef _WIN32
-void test_snapshot_generation_temp_symlinks_do_not_modify_targets(void**) {
+TEST(PersistRecovery, snapshot_generation_temp_symlinks_do_not_modify_targets) {
     for (const std::string kind : {"entries", "index", "snapshot"}) {
         TFiles files;
         files.Seed();
@@ -799,7 +794,7 @@ void test_snapshot_generation_temp_symlinks_do_not_modify_targets(void**) {
         {
             std::ofstream victim(victimPath, std::ios::binary);
             victim.write(originalContents.data(), originalContents.size());
-            assert_true(bool(victim));
+            ASSERT_TRUE(bool(victim));
         }
         const auto tempPath = kind == "entries" ? files.Name + ".entries.1.g1.tmp" :
             kind == "index" ? files.Name + ".index.1.g1.tmp" : files.Name + ".state.1.snapshot.g1.tmp";
@@ -813,20 +808,20 @@ void test_snapshot_generation_temp_symlinks_do_not_modify_targets(void**) {
 
         std::ifstream victim(victimPath, std::ios::binary);
         const std::string actualContents{std::istreambuf_iterator<char>(victim), {}};
-        assert_true(actualContents == originalContents);
-        assert_false(fs::is_symlink(files.Name + ".entries.1.g1"));
-        assert_false(fs::is_symlink(files.Name + ".index.1.g1"));
-        assert_false(fs::is_symlink(files.Name + ".state.1.snapshot.g1"));
+        ASSERT_TRUE(actualContents == originalContents);
+        ASSERT_FALSE(fs::is_symlink(files.Name + ".entries.1.g1"));
+        ASSERT_FALSE(fs::is_symlink(files.Name + ".index.1.g1"));
+        ASSERT_FALSE(fs::is_symlink(files.Name + ".state.1.snapshot.g1"));
 
         TDiskState recovered(files.Name, 1);
-        assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == expected);
-        assert_int_equal(recovered.SnapshotIndex, 1);
-        assert_int_equal(recovered.LastLogIndex, 2);
-        assert_int_equal(recovered.Get(2)->Term, 5);
+        ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == expected);
+        ASSERT_EQ(recovered.SnapshotIndex, 1);
+        ASSERT_EQ(recovered.LastLogIndex, 2);
+        ASSERT_EQ(recovered.Get(2)->Term, 5);
     }
 }
 
-void test_snapshot_reclaim_does_not_truncate_symlinked_base_log(void**) {
+TEST(PersistRecovery, snapshot_reclaim_does_not_truncate_symlinked_base_log) {
     TFiles files;
     files.Seed();
     const auto entriesPath = files.Path("entries");
@@ -847,19 +842,19 @@ void test_snapshot_reclaim_does_not_truncate_symlinked_base_log(void**) {
 
     std::ifstream victim(victimPath, std::ios::binary);
     const std::string actualContents{std::istreambuf_iterator<char>(victim), {}};
-    assert_true(actualContents == originalContents);
-    assert_true(fs::is_symlink(entriesPath));
+    ASSERT_TRUE(actualContents == originalContents);
+    ASSERT_TRUE(fs::is_symlink(entriesPath));
     fs::remove(entriesPath);
     std::ofstream replacement(entriesPath, std::ios::binary);
-    assert_true(bool(replacement));
+    ASSERT_TRUE(bool(replacement));
     replacement.close();
     TDiskState recovered(files.Name, 1);
-    assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
-    assert_int_equal(recovered.SnapshotIndex, 3);
-    assert_int_equal(recovered.LastLogIndex, 3);
+    ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
+    ASSERT_EQ(recovered.SnapshotIndex, 3);
+    ASSERT_EQ(recovered.LastLogIndex, 3);
 }
 
-void test_disk_storage_rejects_symlinked_paths(void**) {
+TEST(PersistRecovery, disk_storage_rejects_symlinked_paths) {
     for (const std::string kind : {"entries", "index", "state"}) {
         TFiles files;
         files.Seed();
@@ -874,11 +869,11 @@ void test_disk_storage_rejects_symlinked_paths(void**) {
         bool rejected = false;
         try { TDiskState state(files.Name, 1); }
         catch (const std::runtime_error&) { rejected = true; }
-        assert_true(rejected);
-        assert_true(fs::is_symlink(storagePath));
+        ASSERT_TRUE(rejected);
+        ASSERT_TRUE(fs::is_symlink(storagePath));
         std::ifstream victim(victimPath, std::ios::binary);
         const std::string actualContents{std::istreambuf_iterator<char>(victim), {}};
-        assert_true(actualContents == originalContents);
+        ASSERT_TRUE(actualContents == originalContents);
     }
 
     TFiles fresh;
@@ -888,9 +883,9 @@ void test_disk_storage_rejects_symlinked_paths(void**) {
     bool rejected = false;
     try { TDiskState state(fresh.Name, 1); }
     catch (const std::runtime_error&) { rejected = true; }
-    assert_true(rejected);
-    assert_true(fs::is_symlink(danglingPath));
-    assert_false(fs::exists(absentTarget));
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(fs::is_symlink(danglingPath));
+    ASSERT_FALSE(fs::exists(absentTarget));
 
     TFiles snapshotFiles;
     snapshotFiles.Seed();
@@ -909,15 +904,15 @@ void test_disk_storage_rejects_symlinked_paths(void**) {
     rejected = false;
     try { TDiskState recovered(snapshotFiles.Name, 1); }
     catch (const std::runtime_error&) { rejected = true; }
-    assert_true(rejected);
-    assert_true(fs::is_symlink(snapshotPath));
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(fs::is_symlink(snapshotPath));
     std::ifstream snapshotTarget(snapshotVictim, std::ios::binary);
     const std::string actualSnapshotContents{
         std::istreambuf_iterator<char>(snapshotTarget), {}};
-    assert_true(actualSnapshotContents == originalSnapshotContents);
+    ASSERT_TRUE(actualSnapshotContents == originalSnapshotContents);
 }
 #endif
-void test_disk_compacted_entries_keep_record_checksums(void**) {
+TEST(PersistRecovery, disk_compacted_entries_keep_record_checksums) {
     TFiles files;
     files.Seed();
     {
@@ -928,16 +923,16 @@ void test_disk_compacted_entries_keep_record_checksums(void**) {
     std::fstream entries(entriesPath, std::ios::in | std::ios::out | std::ios::binary);
     entries.seekg(sizeof(TLogEntry));
     char checksumByte = 0;
-    assert_true(bool(entries.read(&checksumByte, 1)));
+    ASSERT_TRUE(bool(entries.read(&checksumByte, 1)));
     checksumByte ^= 0x20;
     entries.seekp(sizeof(TLogEntry));
-    assert_true(bool(entries.write(&checksumByte, 1)));
+    ASSERT_TRUE(bool(entries.write(&checksumByte, 1)));
     entries.flush();
-    assert_true(bool(entries));
+    ASSERT_TRUE(bool(entries));
     entries.close();
     files.RejectRecovery();
 }
-void test_previous_snapshot_metadata_version_remains_readable(void**) {
+TEST(PersistRecovery, previous_snapshot_metadata_version_remains_readable) {
     TFiles files;
     files.Seed();
     std::ifstream originalInput(files.Path("entries"), std::ios::binary);
@@ -956,7 +951,7 @@ void test_previous_snapshot_metadata_version_remains_readable(void**) {
     {
         std::ofstream index(files.Name + ".index.1.g1", std::ios::binary | std::ios::trunc);
         index.write(previousIndex.data(), previousIndex.size());
-        assert_true(bool(index));
+        ASSERT_TRUE(bool(index));
     }
     std::string metadata;
     NSnapshotCodec::Append(metadata, "MRFTL003");
@@ -976,11 +971,11 @@ void test_previous_snapshot_metadata_version_remains_readable(void**) {
 
     TDiskState recovered(files.Name, 1);
     const TSnapshot expected{1, 2, {1, 2}, "MRFTL003 snapshot"};
-    assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == expected);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.Get(2)->Term, 5);
+    ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == expected);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 5);
 }
-void test_mrtfl004_metadata_remains_readable(void**) {
+TEST(PersistRecovery, mrtfl004_metadata_remains_readable) {
     TFiles files;
     files.Seed();
     std::ifstream originalInput(files.Path("entries"), std::ios::binary);
@@ -999,7 +994,7 @@ void test_mrtfl004_metadata_remains_readable(void**) {
     {
         std::ofstream index(files.Name + ".index.1.g1", std::ios::binary | std::ios::trunc);
         index.write(previousIndex.data(), previousIndex.size());
-        assert_true(bool(index));
+        ASSERT_TRUE(bool(index));
     }
     std::string metadata;
     NSnapshotCodec::Append(metadata, "MRFTL004");
@@ -1020,12 +1015,12 @@ void test_mrtfl004_metadata_remains_readable(void**) {
 
     TDiskState recovered(files.Name, 1);
     const TSnapshot expected{1, 2, {1, 2}, "MRFTL004 snapshot"};
-    assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == expected);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.Get(2)->Term, 5);
+    ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == expected);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 5);
 }
 // MRFTL006 is MRFTL007 without the trailing compaction-certificate field.
-void test_mrftl006_metadata_recovers_without_certificate_and_upgrades(void**) {
+TEST(PersistRecovery, mrftl006_metadata_recovers_without_certificate_and_upgrades) {
     TFiles files;
     files.Seed();
     const TSnapshot snapshot{1, 2, {1, 2}, "MRFTL006 snapshot"};
@@ -1035,8 +1030,8 @@ void test_mrftl006_metadata_recovers_without_certificate_and_upgrades(void**) {
     }
     std::string current;
     { std::ifstream input(files.Path("state"), std::ios::binary); current.assign(std::istreambuf_iterator<char>(input), {}); }
-    assert_true(current.substr(0, 8) == "MRFTL007");
-    assert_true(current.substr(current.size() - 8, 4) == std::string(4, '\0')); // No certificate.
+    ASSERT_TRUE(current.substr(0, 8) == "MRFTL007");
+    ASSERT_TRUE(current.substr(current.size() - 8, 4) == std::string(4, '\0')); // No certificate.
     const auto downgrade = [&](bool keepMarker) {
         std::string bytes = current.substr(0, current.size() - (keepMarker ? 4 : 8));
         bytes.replace(0, 8, "MRFTL006");
@@ -1047,20 +1042,20 @@ void test_mrftl006_metadata_recovers_without_certificate_and_upgrades(void**) {
     files.Rewrite("state", downgrade(false));
     {
         TDiskState state(files.Name, 1);
-        assert_true(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
-        assert_false(state.GetSnapshotCompactionCertificate().has_value());
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_int_equal(state.Get(2)->Term, 5);
+        ASSERT_TRUE(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
+        ASSERT_FALSE(state.GetSnapshotCompactionCertificate().has_value());
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.Get(2)->Term, 5);
         state.Commit();
     }
     std::string upgraded;
     { std::ifstream input(files.Path("state"), std::ios::binary); upgraded.assign(std::istreambuf_iterator<char>(input), {}); }
-    assert_true(upgraded == current);
+    ASSERT_TRUE(upgraded == current);
     // The previous version with the new field appended is not valid.
     files.Rewrite("state", downgrade(true));
     files.RejectRecovery();
 }
-void test_disk_append_rejects_invalid_or_nonmonotonic_terms_before_mutation(void**) {
+TEST(PersistRecovery, disk_append_rejects_invalid_or_nonmonotonic_terms_before_mutation) {
     TFiles files;
     files.Seed();
     TDiskState state(files.Name, 1);
@@ -1070,15 +1065,15 @@ void test_disk_append_rejects_invalid_or_nonmonotonic_terms_before_mutation(void
         bool rejected = false;
         try { state.Append(entry); }
         catch (const std::invalid_argument&) { rejected = true; }
-        assert_true(rejected);
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_int_equal(state.LastLogTerm, 5);
+        ASSERT_TRUE(rejected);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.LastLogTerm, 5);
     }
     TDiskState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.LastLogTerm, 5);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.LastLogTerm, 5);
 }
-void test_disk_append_batch_publishes_once_and_recovers_commit_boundary(void**) {
+TEST(PersistRecovery, disk_append_batch_publishes_once_and_recovers_commit_boundary) {
     TFiles files;
     files.Seed();
     std::vector<TDiskState::ECommitStage> stages;
@@ -1092,22 +1087,22 @@ void test_disk_append_batch_publishes_once_and_recovers_commit_boundary(void**) 
             entries.push_back(entry);
         }
         state.AppendBatchAndCommit(entries, 3);
-        assert_int_equal(state.LastLogIndex, 5);
-        assert_int_equal(state.CommitIndex, 3);
-        assert_true((stages == std::vector<TDiskState::ECommitStage>{
+        ASSERT_EQ(state.LastLogIndex, 5);
+        ASSERT_EQ(state.CommitIndex, 3);
+        ASSERT_TRUE((stages == std::vector<TDiskState::ECommitStage>{
             TDiskState::ECommitStage::LogFilesSynced,
             TDiskState::ECommitStage::MetadataFileSynced,
             TDiskState::ECommitStage::MetadataRenamed,
             TDiskState::ECommitStage::DirectorySynced}));
     }
     TDiskState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 5);
-    assert_int_equal(recovered.CommitIndex, 3);
+    ASSERT_EQ(recovered.LastLogIndex, 5);
+    ASSERT_EQ(recovered.CommitIndex, 3);
     for (uint64_t index = 3; index <= 5; ++index)
-        assert_int_equal(recovered.Get(index)->Term, 7);
+        ASSERT_EQ(recovered.Get(index)->Term, 7);
 }
 #ifndef _WIN32
-void test_disk_append_batch_crash_publishes_old_or_new_prefix(void**) {
+TEST(PersistRecovery, disk_append_batch_crash_publishes_old_or_new_prefix) {
     const TDiskState::ECommitStage stages[] = {
         TDiskState::ECommitStage::LogFilesSynced,
         TDiskState::ECommitStage::MetadataFileSynced,
@@ -1118,7 +1113,7 @@ void test_disk_append_batch_crash_publishes_old_or_new_prefix(void**) {
         TFiles files;
         files.Seed();
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 TDiskState state(files.Name, 1, [stage](auto reached) {
@@ -1135,24 +1130,24 @@ void test_disk_append_batch_crash_publishes_old_or_new_prefix(void**) {
             _exit(91);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 80 + static_cast<int>(stage));
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 80 + static_cast<int>(stage));
 
         TDiskState recovered(files.Name, 1);
         const bool published = stage == TDiskState::ECommitStage::MetadataRenamed ||
             stage == TDiskState::ECommitStage::DirectorySynced;
-        assert_int_equal(recovered.LastLogIndex, published ? 4 : 2);
-        assert_int_equal(recovered.CommitIndex, published ? 3 : 0);
-        assert_int_equal(recovered.LastLogTerm, published ? 7 : 5);
+        ASSERT_EQ(recovered.LastLogIndex, published ? 4 : 2);
+        ASSERT_EQ(recovered.CommitIndex, published ? 3 : 0);
+        ASSERT_EQ(recovered.LastLogTerm, published ? 7 : 5);
         if (published) {
-            assert_int_equal(recovered.Get(3)->Term, 7);
-            assert_int_equal(recovered.Get(4)->Term, 7);
+            ASSERT_EQ(recovered.Get(3)->Term, 7);
+            ASSERT_EQ(recovered.Get(4)->Term, 7);
         }
     }
 }
 
-void test_snapshot_generation_crashes_publish_old_or_new_complete_image(void**) {
+TEST(PersistRecovery, snapshot_generation_crashes_publish_old_or_new_complete_image) {
     const TDiskState::ECommitStage stages[] = {
         TDiskState::ECommitStage::EntriesPublished,
         TDiskState::ECommitStage::SnapshotIndexPublished,
@@ -1179,7 +1174,7 @@ void test_snapshot_generation_crashes_publish_old_or_new_complete_image(void**) 
             if (replacing) state.InstallSnapshot(previous);
         }
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 TDiskState state(files.Name, 1, [stage](TDiskState::ECommitStage reached) {
@@ -1190,9 +1185,9 @@ void test_snapshot_generation_crashes_publish_old_or_new_complete_image(void**) 
             _exit(131);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 120 + static_cast<int>(stage));
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 120 + static_cast<int>(stage));
         const bool published = stage == TDiskState::ECommitStage::MetadataRenamed ||
             stage == TDiskState::ECommitStage::DirectorySynced;
         const auto generation = replacing ? 2 : 1;
@@ -1204,39 +1199,39 @@ void test_snapshot_generation_crashes_publish_old_or_new_complete_image(void**) 
             // Offline inspection validates the selected image but must leave
             // interrupted publication artifacts untouched.
             TDiskState inspection(files.Name, 1, {}, false);
-            assert_true(fs::exists(uncommittedEntries));
+            ASSERT_TRUE(fs::exists(uncommittedEntries));
         }
         TDiskState recovered(files.Name, 1);
-        assert_false(fs::exists(metadataTemp));
-        assert_false(fs::exists(uncommittedEntries + ".tmp"));
-        assert_false(fs::exists(uncommittedIndex + ".tmp"));
-        assert_false(fs::exists(uncommittedSnapshot + ".tmp"));
+        ASSERT_FALSE(fs::exists(metadataTemp));
+        ASSERT_FALSE(fs::exists(uncommittedEntries + ".tmp"));
+        ASSERT_FALSE(fs::exists(uncommittedIndex + ".tmp"));
+        ASSERT_FALSE(fs::exists(uncommittedSnapshot + ".tmp"));
         if (published) {
-            assert_true(fs::exists(uncommittedEntries));
-            assert_true(fs::exists(uncommittedIndex));
-            assert_true(fs::exists(uncommittedSnapshot));
+            ASSERT_TRUE(fs::exists(uncommittedEntries));
+            ASSERT_TRUE(fs::exists(uncommittedIndex));
+            ASSERT_TRUE(fs::exists(uncommittedSnapshot));
         } else {
-            assert_false(fs::exists(uncommittedEntries));
-            assert_false(fs::exists(uncommittedIndex));
-            assert_false(fs::exists(uncommittedSnapshot));
+            ASSERT_FALSE(fs::exists(uncommittedEntries));
+            ASSERT_FALSE(fs::exists(uncommittedIndex));
+            ASSERT_FALSE(fs::exists(uncommittedSnapshot));
         }
         const auto expectedSnapshot = published ? &replacement : replacing ? &previous : nullptr;
-        assert_int_equal(recovered.SnapshotIndex,
+        ASSERT_EQ(recovered.SnapshotIndex,
             expectedSnapshot ? expectedSnapshot->Index : 0);
-        assert_int_equal(recovered.LastLogIndex, 3);
-        assert_int_equal(recovered.LastLogTerm, 7);
-        assert_int_equal(recovered.CommitIndex, 2);
-        if (expectedSnapshot) assert_true(*recovered.GetSnapshot() == *expectedSnapshot);
-        else assert_false(bool(recovered.GetSnapshot()));
-        if (!replacing && !published) assert_int_equal(recovered.Get(1)->Term, 2);
-        else assert_false(bool(recovered.Get(1)));
-        if (replacing && published) assert_false(bool(recovered.Get(2)));
-        else assert_int_equal(recovered.Get(2)->Term, 5);
-        assert_int_equal(recovered.Get(3)->Term, 7);
+        ASSERT_EQ(recovered.LastLogIndex, 3);
+        ASSERT_EQ(recovered.LastLogTerm, 7);
+        ASSERT_EQ(recovered.CommitIndex, 2);
+        if (expectedSnapshot) ASSERT_TRUE(*recovered.GetSnapshot() == *expectedSnapshot);
+        else ASSERT_FALSE(bool(recovered.GetSnapshot()));
+        if (!replacing && !published) ASSERT_EQ(recovered.Get(1)->Term, 2);
+        else ASSERT_FALSE(bool(recovered.Get(1)));
+        if (replacing && published) ASSERT_FALSE(bool(recovered.Get(2)));
+        else ASSERT_EQ(recovered.Get(2)->Term, 5);
+        ASSERT_EQ(recovered.Get(3)->Term, 7);
     }
 }
 
-void test_disk_suffix_generation_crashes_recover_old_or_new_complete_log(void**) {
+TEST(PersistRecovery, disk_suffix_generation_crashes_recover_old_or_new_complete_log) {
     const TDiskState::ECommitStage stages[] = {
         TDiskState::ECommitStage::EntriesPublished,
         TDiskState::ECommitStage::SnapshotIndexPublished,
@@ -1254,7 +1249,7 @@ void test_disk_suffix_generation_crashes_recover_old_or_new_complete_log(void**)
             state.Commit();
         }
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 TDiskState state(files.Name, 1, [stage](TDiskState::ECommitStage reached) {
@@ -1271,24 +1266,24 @@ void test_disk_suffix_generation_crashes_recover_old_or_new_complete_log(void**)
             _exit(131);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 120 + static_cast<int>(stage));
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 120 + static_cast<int>(stage));
 
         TDiskState recovered(files.Name, 1);
         const bool replacementPublished = stage == TDiskState::ECommitStage::MetadataRenamed ||
             stage == TDiskState::ECommitStage::DirectorySynced;
-        assert_int_equal(recovered.LastLogIndex, replacementPublished ? 3 : 2);
-        assert_int_equal(recovered.CommitIndex, replacementPublished ? 3 : 1);
-        assert_int_equal(recovered.Get(1)->Term, 2);
-        assert_int_equal(recovered.Get(2)->Term, replacementPublished ? 6 : 5);
-        if (replacementPublished) assert_int_equal(recovered.Get(3)->Term, 7);
-        assert_false(bool(recovered.GetSnapshot()));
+        ASSERT_EQ(recovered.LastLogIndex, replacementPublished ? 3 : 2);
+        ASSERT_EQ(recovered.CommitIndex, replacementPublished ? 3 : 1);
+        ASSERT_EQ(recovered.Get(1)->Term, 2);
+        ASSERT_EQ(recovered.Get(2)->Term, replacementPublished ? 6 : 5);
+        if (replacementPublished) ASSERT_EQ(recovered.Get(3)->Term, 7);
+        ASSERT_FALSE(bool(recovered.GetSnapshot()));
     }
 }
 #endif
 // Staged entries share one publication and are absent after recovery until then.
-void test_tdiskstate_staged_entries_publish_together(void**) {
+TEST(PersistRecovery, tdiskstate_staged_entries_publish_together) {
     TFiles files;
     int publications = 0;
     const auto entry = [](uint64_t term) {
@@ -1302,35 +1297,35 @@ void test_tdiskstate_staged_entries_publish_together(void**) {
         state.CurrentTerm = 3;
         state.Append(entry(1));
         publications = 0;
-        assert_true(state.SupportsDeferredSync());
+        ASSERT_TRUE(state.SupportsDeferredSync());
         for (uint64_t term : {2, 2, 3}) state.AppendDeferred(entry(term));
-        assert_int_equal(publications, 0);
-        assert_int_equal(state.LastLogIndex, 4);
-        assert_int_equal(state.DurableIndex(), 1);
-        assert_int_equal(state.Get(4)->Term, 3);
+        ASSERT_EQ(publications, 0);
+        ASSERT_EQ(state.LastLogIndex, 4);
+        ASSERT_EQ(state.DurableIndex(), 1);
+        ASSERT_EQ(state.Get(4)->Term, 3);
     }
     {
         TDiskState state(files.Name, 1, hook);
-        assert_int_equal(state.LastLogIndex, 1);
-        assert_int_equal(state.DurableIndex(), 1);
+        ASSERT_EQ(state.LastLogIndex, 1);
+        ASSERT_EQ(state.DurableIndex(), 1);
         for (uint64_t term : {2, 2, 3}) state.AppendDeferred(entry(term));
         publications = 0;
         state.Flush();
         state.Flush();
-        assert_int_equal(publications, 1);
-        assert_int_equal(state.DurableIndex(), 4);
+        ASSERT_EQ(publications, 1);
+        ASSERT_EQ(state.DurableIndex(), 4);
         state.AppendDeferred(entry(3));
         state.CommitIndex = 2;
         state.Commit(); // A commit publication also makes staged entries durable.
-        assert_int_equal(state.DurableIndex(), 5);
+        ASSERT_EQ(state.DurableIndex(), 5);
     }
     TDiskState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 5);
-    assert_int_equal(recovered.CommitIndex, 2);
-    assert_int_equal(recovered.Get(4)->Term, 3);
+    ASSERT_EQ(recovered.LastLogIndex, 5);
+    ASSERT_EQ(recovered.CommitIndex, 2);
+    ASSERT_EQ(recovered.Get(4)->Term, 3);
 }
 
-void test_tdiskstate_crash_during_flush_keeps_complete_log(void**) {
+TEST(PersistRecovery, tdiskstate_crash_during_flush_keeps_complete_log) {
     for (const auto crashAt : {TDiskState::ECommitStage::MetadataFileSynced, TDiskState::ECommitStage::MetadataRenamed}) {
         TFiles files;
         {
@@ -1339,7 +1334,7 @@ void test_tdiskstate_crash_during_flush_keeps_complete_log(void**) {
             state.Commit();
         }
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             bool flushing = false;
             TDiskState state(files.Name, 1, [&](auto stage) { if (flushing && stage == crashAt) _exit(77); });
@@ -1353,35 +1348,35 @@ void test_tdiskstate_crash_during_flush_keeps_complete_log(void**) {
             _exit(1);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 77);
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 77);
         TDiskState recovered(files.Name, 1);
-        assert_int_equal(recovered.LastLogIndex, crashAt == TDiskState::ECommitStage::MetadataRenamed ? 3 : 0);
+        ASSERT_EQ(recovered.LastLogIndex, crashAt == TDiskState::ECommitStage::MetadataRenamed ? 3 : 0);
     }
 }
 
-void test_missing_storage_is_not_recreated(void**) {
+TEST(PersistRecovery, missing_storage_is_not_recreated) {
     for (const std::string kind : {"state", "index", "entries"}) {
         TFiles files;
         files.Seed();
         fs::remove(files.Path(kind));
         files.RejectRecovery();
-        assert_false(fs::exists(files.Path(kind)));
+        ASSERT_FALSE(fs::exists(files.Path(kind)));
     }
 }
-void test_short_index_is_rejected(void**) {
+TEST(PersistRecovery, short_index_is_rejected) {
     TFiles files;
     files.Seed();
     fs::resize_file(files.Path("index"), sizeof(uint64_t));
     files.RejectRecovery();
 }
-void test_short_entry_is_rejected(void**) {
+TEST(PersistRecovery, short_entry_is_rejected) {
     TFiles files;
     files.Seed();
     fs::resize_file(files.Path("entries"), sizeof(TLogEntry) + 4);
     files.RejectRecovery();
 }
-void test_invalid_entry_header_is_rejected(void**) {
+TEST(PersistRecovery, invalid_entry_header_is_rejected) {
     for (uint32_t len : {0u, 7u, 8u, uint32_t(sizeof(TLogEntry) - 1), UINT32_MAX}) {
         TFiles files;
         files.Seed();
@@ -1393,7 +1388,7 @@ void test_invalid_entry_header_is_rejected(void**) {
     files.OverwriteEntry(0, 0, uint32_t(EMessageType::COMMAND_REQUEST));
     files.RejectRecovery();
 }
-void test_invalid_offsets_are_rejected(void**) {
+TEST(PersistRecovery, invalid_offsets_are_rejected) {
     for (uint64_t offset : {uint64_t(0), uint64_t(1), UINT64_MAX}) {
         TFiles files;
         files.Seed();
@@ -1401,62 +1396,62 @@ void test_invalid_offsets_are_rejected(void**) {
         files.RejectRecovery();
     }
 }
-void test_invalid_term_is_rejected(void**) {
+TEST(PersistRecovery, invalid_term_is_rejected) {
     TFiles files;
     files.Seed();
     files.Overwrite("state", 20, uint64_t(0));
     files.RejectRecovery();
 }
-void test_invalid_log_count_is_rejected(void**) {
+TEST(PersistRecovery, invalid_log_count_is_rejected) {
     TFiles files;
     files.Seed();
     files.Overwrite("state", 12, UINT64_MAX);
     files.RejectRecovery();
 }
-void test_truncate_updates_last_term_and_restarts(void**) {
+TEST(PersistRecovery, truncate_updates_last_term_and_restarts) {
     TFiles files;
     files.Seed();
     {
         TDiskState state(files.Name, 1);
         state.RemoveLast();
-        assert_int_equal(state.LastLogIndex, 1);
-        assert_int_equal(state.LastLogTerm, 2);
+        ASSERT_EQ(state.LastLogIndex, 1);
+        ASSERT_EQ(state.LastLogTerm, 2);
     }
     {
         TDiskState state(files.Name, 1);
-        assert_int_equal(state.CurrentTerm, 7);
-        assert_int_equal(state.VotedFor, 2);
-        assert_int_equal(state.LastLogTerm, 2);
+        ASSERT_EQ(state.CurrentTerm, 7);
+        ASSERT_EQ(state.VotedFor, 2);
+        ASSERT_EQ(state.LastLogTerm, 2);
         state.RemoveLast();
-        assert_int_equal(state.LastLogIndex, 0);
-        assert_int_equal(state.LastLogTerm, 0);
+        ASSERT_EQ(state.LastLogIndex, 0);
+        ASSERT_EQ(state.LastLogTerm, 0);
     }
     {
         // Logical truncation leaves a suffix on disk. Reopen it as an empty
         // log, then ensure the replacement really starts at byte zero.
         TDiskState state(files.Name, 1);
-        assert_int_equal(state.LastLogIndex, 0);
-        assert_int_equal(state.LastLogTerm, 0);
+        ASSERT_EQ(state.LastLogIndex, 0);
+        ASSERT_EQ(state.LastLogTerm, 0);
         auto entry = NewHoldedMessage<TLogEntry>();
         entry->Term = 7;
         state.Append(entry);
-        assert_int_equal(state.Get(1)->Term, 7);
+        ASSERT_EQ(state.Get(1)->Term, 7);
     }
     TDiskState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 1);
-    assert_int_equal(recovered.LastLogTerm, 7);
-    assert_int_equal(recovered.Get(1)->Term, 7);
-    assert_int_equal(recovered.VotedFor, 2);
+    ASSERT_EQ(recovered.LastLogIndex, 1);
+    ASSERT_EQ(recovered.LastLogTerm, 7);
+    ASSERT_EQ(recovered.Get(1)->Term, 7);
+    ASSERT_EQ(recovered.VotedFor, 2);
     // Also replace an empty log without reopening: the shared stream position
     // is still at the end of the removed entry, rather than at byte zero.
     recovered.RemoveLast();
     auto replacement = NewHoldedMessage<TLogEntry>();
     replacement->Term = 6;
     recovered.Append(replacement);
-    assert_int_equal(recovered.Get(1)->Term, 6);
-    assert_int_equal(recovered.LastLogTerm, 6);
+    ASSERT_EQ(recovered.Get(1)->Term, 6);
+    ASSERT_EQ(recovered.LastLogTerm, 6);
 }
-void test_zero_log_entry_terms_are_rejected_without_mutation(void**) {
+TEST(PersistRecovery, zero_log_entry_terms_are_rejected_without_mutation) {
     for (uint64_t index : {0, 1}) {
         TFiles files;
         files.Seed();
@@ -1464,7 +1459,7 @@ void test_zero_log_entry_terms_are_rejected_without_mutation(void**) {
         files.RejectRecovery();
     }
 }
-void test_log_terms_newer_than_current_term_are_rejected(void**) {
+TEST(PersistRecovery, log_terms_newer_than_current_term_are_rejected) {
     for (uint64_t term : {uint64_t(8), UINT64_MAX}) {
         TFiles files;
         files.Seed();
@@ -1476,7 +1471,7 @@ void test_log_terms_newer_than_current_term_are_rejected(void**) {
     files.Overwrite("state", 20, uint64_t(4));
     files.RejectRecovery();
 }
-void test_decreasing_log_terms_are_rejected(void**) {
+TEST(PersistRecovery, decreasing_log_terms_are_rejected) {
     for (uint64_t index : {0, 1}) {
         TFiles files;
         files.Seed();
@@ -1484,7 +1479,7 @@ void test_decreasing_log_terms_are_rejected(void**) {
         files.RejectRecovery();
     }
 }
-void test_equal_and_skipped_terms_and_full_width_current_term_recover(void**) {
+TEST(PersistRecovery, equal_and_skipped_terms_and_full_width_current_term_recover) {
     TFiles files;
     {
         TDiskState state(files.Name, 1);
@@ -1497,15 +1492,15 @@ void test_equal_and_skipped_terms_and_full_width_current_term_recover(void**) {
         }
     }
     TDiskState recovered(files.Name, 1);
-    assert_true(recovered.CurrentTerm == UINT64_MAX);
-    assert_true(recovered.LastLogTerm == UINT64_MAX);
-    assert_int_equal(recovered.LastLogIndex, 5);
-    assert_int_equal(recovered.VotedFor, 2);
-    assert_int_equal(recovered.Get(1)->Term, 1);
-    assert_int_equal(recovered.Get(2)->Term, 1);
-    assert_int_equal(recovered.Get(3)->Term, 5);
+    ASSERT_TRUE(recovered.CurrentTerm == UINT64_MAX);
+    ASSERT_TRUE(recovered.LastLogTerm == UINT64_MAX);
+    ASSERT_EQ(recovered.LastLogIndex, 5);
+    ASSERT_EQ(recovered.VotedFor, 2);
+    ASSERT_EQ(recovered.Get(1)->Term, 1);
+    ASSERT_EQ(recovered.Get(2)->Term, 1);
+    ASSERT_EQ(recovered.Get(3)->Term, 5);
 }
-void test_invalid_terms_in_logically_removed_suffix_are_ignored(void**) {
+TEST(PersistRecovery, invalid_terms_in_logically_removed_suffix_are_ignored) {
     TFiles files;
     files.Seed();
     {
@@ -1514,17 +1509,17 @@ void test_invalid_terms_in_logically_removed_suffix_are_ignored(void**) {
     }
     files.OverwriteEntry(1, sizeof(TMessage), uint64_t(0));
     TDiskState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 1);
-    assert_int_equal(recovered.LastLogTerm, 2);
+    ASSERT_EQ(recovered.LastLogIndex, 1);
+    ASSERT_EQ(recovered.LastLogTerm, 2);
     auto entry = NewHoldedMessage<TLogEntry>();
     entry->Term = 7;
     recovered.Append(entry);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.Get(2)->Term, 7);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 7);
 }
 
 #ifndef _WIN32
-void test_crash_during_metadata_publication_recovers_complete_log_prefix(void**) {
+TEST(PersistRecovery, crash_during_metadata_publication_recovers_complete_log_prefix) {
     const TDiskState::ECommitStage stages[] = {
         TDiskState::ECommitStage::LogFilesSynced,
         TDiskState::ECommitStage::MetadataFileSynced,
@@ -1535,7 +1530,7 @@ void test_crash_during_metadata_publication_recovers_complete_log_prefix(void**)
         TFiles files;
         files.Seed();
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 TDiskState state(files.Name, 1, [stage](TDiskState::ECommitStage reached) {
@@ -1548,24 +1543,24 @@ void test_crash_during_metadata_publication_recovers_complete_log_prefix(void**)
             _exit(91);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 80 + static_cast<int>(stage));
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 80 + static_cast<int>(stage));
 
         TDiskState recovered(files.Name, 1);
         const bool metadataWasPublished = stage == TDiskState::ECommitStage::MetadataRenamed ||
             stage == TDiskState::ECommitStage::DirectorySynced;
-        assert_int_equal(recovered.LastLogIndex, metadataWasPublished ? 3 : 2);
-        assert_int_equal(recovered.LastLogTerm, metadataWasPublished ? 7 : 5);
-        assert_int_equal(recovered.Get(1)->Term, 2);
-        assert_int_equal(recovered.Get(2)->Term, 5);
-        if (metadataWasPublished) assert_int_equal(recovered.Get(3)->Term, 7);
-        assert_int_equal(recovered.CurrentTerm, 7);
-        assert_int_equal(recovered.VotedFor, 2);
+        ASSERT_EQ(recovered.LastLogIndex, metadataWasPublished ? 3 : 2);
+        ASSERT_EQ(recovered.LastLogTerm, metadataWasPublished ? 7 : 5);
+        ASSERT_EQ(recovered.Get(1)->Term, 2);
+        ASSERT_EQ(recovered.Get(2)->Term, 5);
+        if (metadataWasPublished) ASSERT_EQ(recovered.Get(3)->Term, 7);
+        ASSERT_EQ(recovered.CurrentTerm, 7);
+        ASSERT_EQ(recovered.VotedFor, 2);
     }
 }
 
-void test_trusted_voter_binding_is_atomic_at_each_metadata_stage(void**) {
+TEST(PersistRecovery, trusted_voter_binding_is_atomic_at_each_metadata_stage) {
     const TDiskState::ECommitStage stages[] = {
         TDiskState::ECommitStage::LogFilesSynced,
         TDiskState::ECommitStage::MetadataFileSynced,
@@ -1577,7 +1572,7 @@ void test_trusted_voter_binding_is_atomic_at_each_metadata_stage(void**) {
         files.Seed();
         files.WriteLegacyMetadata(2, 7, 2);
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 TDiskState state(files.Name, 1, [stage](TDiskState::ECommitStage reached) {
@@ -1588,25 +1583,25 @@ void test_trusted_voter_binding_is_atomic_at_each_metadata_stage(void**) {
             _exit(111);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 100 + static_cast<int>(stage));
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 100 + static_cast<int>(stage));
 
         TDiskState recovered(files.Name, 1);
         const bool metadataWasPublished = stage == TDiskState::ECommitStage::MetadataRenamed ||
             stage == TDiskState::ECommitStage::DirectorySynced;
-        assert_int_equal(recovered.CommitIndex, metadataWasPublished ? 1 : 0);
-        assert_true(recovered.GetBoundVoters() == (metadataWasPublished
+        ASSERT_EQ(recovered.CommitIndex, metadataWasPublished ? 1 : 0);
+        ASSERT_TRUE(recovered.GetBoundVoters() == (metadataWasPublished
             ? std::vector<uint32_t>{1, 2, 3} : std::vector<uint32_t>{}));
-        assert_true(recovered.HasUnboundRecoveredState() == !metadataWasPublished);
+        ASSERT_TRUE(recovered.HasUnboundRecoveredState() == !metadataWasPublished);
     }
 }
 
-void test_disk_snapshot_write_failure_preserves_previous_generation(void**) {
+TEST(PersistRecovery, disk_snapshot_write_failure_preserves_previous_generation) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -1624,38 +1619,38 @@ void test_disk_snapshot_write_failure_preserves_previous_generation(void**) {
     }
 
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 73);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 73);
 
-    assert_true(fs::exists(files.Name + ".entries.1.g1"));
-    assert_true(fs::exists(files.Name + ".index.1.g1"));
-    assert_false(fs::exists(files.Name + ".state.1.snapshot.g1"));
+    ASSERT_TRUE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_TRUE(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".state.1.snapshot.g1"));
     const auto partialSnapshotPath = files.Name + ".state.1.snapshot.g1.tmp";
-    assert_true(fs::exists(partialSnapshotPath));
-    assert_int_equal(fs::file_size(partialSnapshotPath), 1);
+    ASSERT_TRUE(fs::exists(partialSnapshotPath));
+    ASSERT_EQ(fs::file_size(partialSnapshotPath), 1);
 
     // The new log/index generations exist, but metadata still selects the
     // original log because the snapshot image could not be written.
     TDiskState recovered(files.Name, 1);
-    assert_true(!recovered.GetSnapshot());
-    assert_int_equal(recovered.SnapshotIndex, 0);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.LastLogTerm, 5);
-    assert_int_equal(recovered.Get(1)->Term, 2);
-    assert_int_equal(recovered.Get(2)->Term, 5);
-    assert_int_equal(recovered.CurrentTerm, 7);
-    assert_int_equal(recovered.VotedFor, 2);
-    assert_false(fs::exists(files.Name + ".entries.1.g1"));
-    assert_false(fs::exists(files.Name + ".index.1.g1"));
-    assert_false(fs::exists(partialSnapshotPath));
+    ASSERT_TRUE(!recovered.GetSnapshot());
+    ASSERT_EQ(recovered.SnapshotIndex, 0);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.LastLogTerm, 5);
+    ASSERT_EQ(recovered.Get(1)->Term, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 5);
+    ASSERT_EQ(recovered.CurrentTerm, 7);
+    ASSERT_EQ(recovered.VotedFor, 2);
+    ASSERT_FALSE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_FALSE(fs::exists(partialSnapshotPath));
 }
 
-void test_disk_compacted_log_write_failure_preserves_previous_generation(void**) {
+TEST(PersistRecovery, disk_compacted_log_write_failure_preserves_previous_generation) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -1671,35 +1666,35 @@ void test_disk_compacted_log_write_failure_preserves_previous_generation(void**)
     }
 
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 73);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 73);
 
     const auto partialEntriesPath = files.Name + ".entries.1.g1.tmp";
-    assert_true(fs::exists(partialEntriesPath));
-    assert_int_equal(fs::file_size(partialEntriesPath), 1);
-    assert_false(fs::exists(files.Name + ".entries.1.g1"));
-    assert_false(fs::exists(files.Name + ".index.1.g1"));
-    assert_false(fs::exists(files.Name + ".state.1.snapshot.g1"));
+    ASSERT_TRUE(fs::exists(partialEntriesPath));
+    ASSERT_EQ(fs::file_size(partialEntriesPath), 1);
+    ASSERT_FALSE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".state.1.snapshot.g1"));
 
     TDiskState recovered(files.Name, 1);
-    assert_true(!recovered.GetSnapshot());
-    assert_int_equal(recovered.SnapshotIndex, 0);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.LastLogTerm, 5);
-    assert_int_equal(recovered.Get(1)->Term, 2);
-    assert_int_equal(recovered.Get(2)->Term, 5);
-    assert_int_equal(recovered.CurrentTerm, 7);
-    assert_int_equal(recovered.VotedFor, 2);
-    assert_false(fs::exists(partialEntriesPath));
-    assert_false(fs::exists(files.Name + ".index.1.g1.tmp"));
+    ASSERT_TRUE(!recovered.GetSnapshot());
+    ASSERT_EQ(recovered.SnapshotIndex, 0);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.LastLogTerm, 5);
+    ASSERT_EQ(recovered.Get(1)->Term, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 5);
+    ASSERT_EQ(recovered.CurrentTerm, 7);
+    ASSERT_EQ(recovered.VotedFor, 2);
+    ASSERT_FALSE(fs::exists(partialEntriesPath));
+    ASSERT_FALSE(fs::exists(files.Name + ".index.1.g1.tmp"));
 }
 
-void test_disk_snapshot_metadata_write_failure_preserves_previous_generation(void**) {
+TEST(PersistRecovery, disk_snapshot_metadata_write_failure_preserves_previous_generation) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -1717,38 +1712,38 @@ void test_disk_snapshot_metadata_write_failure_preserves_previous_generation(voi
     }
 
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 73);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 73);
 
-    assert_true(fs::exists(files.Name + ".entries.1.g1"));
-    assert_true(fs::exists(files.Name + ".index.1.g1"));
-    assert_true(fs::exists(files.Name + ".state.1.snapshot.g1"));
+    ASSERT_TRUE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_TRUE(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_TRUE(fs::exists(files.Name + ".state.1.snapshot.g1"));
     const auto partialMetadataPath = files.Name + ".state.1.tmp";
-    assert_true(fs::exists(partialMetadataPath));
-    assert_int_equal(fs::file_size(partialMetadataPath), 1);
+    ASSERT_TRUE(fs::exists(partialMetadataPath));
+    ASSERT_EQ(fs::file_size(partialMetadataPath), 1);
 
     TDiskState recovered(files.Name, 1);
-    assert_true(!recovered.GetSnapshot());
-    assert_int_equal(recovered.SnapshotIndex, 0);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.LastLogTerm, 5);
-    assert_int_equal(recovered.CommitIndex, 0);
-    assert_int_equal(recovered.Get(1)->Term, 2);
-    assert_int_equal(recovered.Get(2)->Term, 5);
-    assert_int_equal(recovered.CurrentTerm, 7);
-    assert_int_equal(recovered.VotedFor, 2);
-    assert_false(fs::exists(files.Name + ".entries.1.g1"));
-    assert_false(fs::exists(files.Name + ".index.1.g1"));
-    assert_false(fs::exists(files.Name + ".state.1.snapshot.g1"));
-    assert_false(fs::exists(partialMetadataPath));
+    ASSERT_TRUE(!recovered.GetSnapshot());
+    ASSERT_EQ(recovered.SnapshotIndex, 0);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.LastLogTerm, 5);
+    ASSERT_EQ(recovered.CommitIndex, 0);
+    ASSERT_EQ(recovered.Get(1)->Term, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 5);
+    ASSERT_EQ(recovered.CurrentTerm, 7);
+    ASSERT_EQ(recovered.VotedFor, 2);
+    ASSERT_FALSE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".state.1.snapshot.g1"));
+    ASSERT_FALSE(fs::exists(partialMetadataPath));
 }
 
-void test_disk_snapshot_metadata_rename_failure_preserves_previous_generation(void**) {
+TEST(PersistRecovery, disk_snapshot_metadata_rename_failure_preserves_previous_generation) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -1763,36 +1758,36 @@ void test_disk_snapshot_metadata_rename_failure_preserves_previous_generation(vo
     }
 
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 73);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 73);
 
-    assert_false(fs::exists(files.Name + ".state.1.tmp"));
-    assert_true(fs::exists(files.Name + ".entries.1.g1"));
-    assert_true(fs::exists(files.Name + ".index.1.g1"));
-    assert_true(fs::exists(files.Name + ".state.1.snapshot.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".state.1.tmp"));
+    ASSERT_TRUE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_TRUE(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_TRUE(fs::exists(files.Name + ".state.1.snapshot.g1"));
 
     TDiskState recovered(files.Name, 1);
-    assert_true(!recovered.GetSnapshot());
-    assert_int_equal(recovered.SnapshotIndex, 0);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.LastLogTerm, 5);
-    assert_int_equal(recovered.CommitIndex, 0);
-    assert_int_equal(recovered.Get(1)->Term, 2);
-    assert_int_equal(recovered.Get(2)->Term, 5);
-    assert_int_equal(recovered.CurrentTerm, 7);
-    assert_int_equal(recovered.VotedFor, 2);
-    assert_false(fs::exists(files.Name + ".entries.1.g1"));
-    assert_false(fs::exists(files.Name + ".index.1.g1"));
-    assert_false(fs::exists(files.Name + ".state.1.snapshot.g1"));
+    ASSERT_TRUE(!recovered.GetSnapshot());
+    ASSERT_EQ(recovered.SnapshotIndex, 0);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.LastLogTerm, 5);
+    ASSERT_EQ(recovered.CommitIndex, 0);
+    ASSERT_EQ(recovered.Get(1)->Term, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 5);
+    ASSERT_EQ(recovered.CurrentTerm, 7);
+    ASSERT_EQ(recovered.VotedFor, 2);
+    ASSERT_FALSE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".state.1.snapshot.g1"));
 }
 
-void test_disk_snapshot_directory_sync_failure_recovers_published_generation(void**) {
+TEST(PersistRecovery, disk_snapshot_directory_sync_failure_recovers_published_generation) {
     TFiles files;
     files.Seed();
     const auto displacedDirectory = fs::path(files.Directory.string() + ".sync-failure");
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -1809,33 +1804,33 @@ void test_disk_snapshot_directory_sync_failure_recovers_published_generation(voi
     }
 
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 73);
-    assert_false(fs::exists(files.Directory));
-    assert_true(fs::exists(displacedDirectory));
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 73);
+    ASSERT_FALSE(fs::exists(files.Directory));
+    ASSERT_TRUE(fs::exists(displacedDirectory));
 
     std::error_code error;
     fs::rename(displacedDirectory, files.Directory, error);
-    assert_false(bool(error));
+    ASSERT_FALSE(bool(error));
 
     TDiskState recovered(files.Name, 1);
-    assert_true(bool(recovered.GetSnapshot()));
-    assert_int_equal(recovered.SnapshotIndex, 1);
-    assert_int_equal(recovered.CommitIndex, 1);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.LastLogTerm, 5);
-    assert_true(recovered.GetSnapshot()->MaterializeData() == "durable image");
-    assert_int_equal(recovered.Get(2)->Term, 5);
-    assert_false(fs::exists(files.Name + ".state.1.tmp"));
+    ASSERT_TRUE(bool(recovered.GetSnapshot()));
+    ASSERT_EQ(recovered.SnapshotIndex, 1);
+    ASSERT_EQ(recovered.CommitIndex, 1);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.LastLogTerm, 5);
+    ASSERT_TRUE(recovered.GetSnapshot()->MaterializeData() == "durable image");
+    ASSERT_EQ(recovered.Get(2)->Term, 5);
+    ASSERT_FALSE(fs::exists(files.Name + ".state.1.tmp"));
 }
 
-void test_disk_snapshot_image_rename_failure_preserves_previous_generation(void**) {
+TEST(PersistRecovery, disk_snapshot_image_rename_failure_preserves_previous_generation) {
     TFiles files;
     files.Seed();
     const auto snapshotPath = files.Name + ".state.1.snapshot.g1";
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -1850,41 +1845,41 @@ void test_disk_snapshot_image_rename_failure_preserves_previous_generation(void*
     }
 
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 73);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 73);
 
-    assert_true(fs::is_directory(snapshotPath));
+    ASSERT_TRUE(fs::is_directory(snapshotPath));
     const auto partialSnapshotPath = snapshotPath + ".tmp";
-    assert_true(fs::is_regular_file(partialSnapshotPath));
-    assert_true(fs::file_size(partialSnapshotPath) > 1);
-    assert_true(fs::exists(files.Name + ".entries.1.g1"));
-    assert_true(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_TRUE(fs::is_regular_file(partialSnapshotPath));
+    ASSERT_TRUE(fs::file_size(partialSnapshotPath) > 1);
+    ASSERT_TRUE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_TRUE(fs::exists(files.Name + ".index.1.g1"));
 
     std::error_code error;
-    assert_true(fs::remove(snapshotPath, error));
-    assert_false(bool(error));
+    ASSERT_TRUE(fs::remove(snapshotPath, error));
+    ASSERT_FALSE(bool(error));
 
     TDiskState recovered(files.Name, 1);
-    assert_true(!recovered.GetSnapshot());
-    assert_int_equal(recovered.SnapshotIndex, 0);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.LastLogTerm, 5);
-    assert_int_equal(recovered.CommitIndex, 0);
-    assert_int_equal(recovered.Get(1)->Term, 2);
-    assert_int_equal(recovered.Get(2)->Term, 5);
-    assert_int_equal(recovered.CurrentTerm, 7);
-    assert_int_equal(recovered.VotedFor, 2);
-    assert_false(fs::exists(files.Name + ".entries.1.g1"));
-    assert_false(fs::exists(files.Name + ".index.1.g1"));
-    assert_false(fs::exists(partialSnapshotPath));
+    ASSERT_TRUE(!recovered.GetSnapshot());
+    ASSERT_EQ(recovered.SnapshotIndex, 0);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.LastLogTerm, 5);
+    ASSERT_EQ(recovered.CommitIndex, 0);
+    ASSERT_EQ(recovered.Get(1)->Term, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 5);
+    ASSERT_EQ(recovered.CurrentTerm, 7);
+    ASSERT_EQ(recovered.VotedFor, 2);
+    ASSERT_FALSE(fs::exists(files.Name + ".entries.1.g1"));
+    ASSERT_FALSE(fs::exists(files.Name + ".index.1.g1"));
+    ASSERT_FALSE(fs::exists(partialSnapshotPath));
 }
 
-void test_live_storage_failure_is_fatal(void**) {
+TEST(PersistRecovery, live_storage_failure_is_fatal) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -1895,12 +1890,12 @@ void test_live_storage_failure_is_fatal(void**) {
         _exit(75);
     }
     int status = 0;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), 73);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 73);
 }
 // Term lookups are answered from memory, so every log change must update them.
-void test_disk_term_lookups_follow_log_changes(void**) {
+TEST(PersistRecovery, disk_term_lookups_follow_log_changes) {
     TFiles files;
     const auto entry = [](uint64_t term) {
         auto value = NewHoldedMessage<TLogEntry>();
@@ -1908,13 +1903,13 @@ void test_disk_term_lookups_follow_log_changes(void**) {
         return value;
     };
     const auto check = [](const TDiskState& state, const std::vector<uint64_t>& terms) {
-        assert_int_equal(state.LastLogIndex, state.SnapshotIndex + terms.size());
+        ASSERT_EQ(state.LastLogIndex, state.SnapshotIndex + terms.size());
         for (size_t i = 0; i < terms.size(); ++i) {
             const auto index = state.SnapshotIndex + 1 + i;
-            assert_int_equal(state.LogTerm(index), terms[i]);
-            assert_int_equal(state.Get(index)->Term, terms[i]);
+            ASSERT_EQ(state.LogTerm(index), terms[i]);
+            ASSERT_EQ(state.Get(index)->Term, terms[i]);
         }
-        assert_int_equal(state.LogTerm(state.LastLogIndex + 1), 0);
+        ASSERT_EQ(state.LogTerm(state.LastLogIndex + 1), 0);
     };
     {
         TDiskState state(files.Name, 1);
@@ -1938,7 +1933,7 @@ void test_disk_term_lookups_follow_log_changes(void**) {
         check(state, {1, 7, 7, 8});
         state.InstallSnapshot(TSnapshot{2, 7, {1}, "retains the suffix"});
         check(state, {7, 8});
-        assert_int_equal(state.LogTerm(2), 7);
+        ASSERT_EQ(state.LogTerm(2), 7);
         state.InstallSnapshot(TSnapshot{3, 9, {1}, "discards the suffix"});
         check(state, {});
         state.Append(entry(9));
@@ -1954,15 +1949,15 @@ void test_disk_term_lookups_follow_log_changes(void**) {
     state.CurrentTerm = 2;
     state.Append(entry(2));
     fresh.OverwriteEntry(0, sizeof(TMessage), uint64_t(0));
-    assert_int_equal(state.LogTerm(1), 2);
+    ASSERT_EQ(state.LogTerm(1), 2);
 }
 
-void test_live_invalid_log_term_is_fatal(void**) {
+TEST(PersistRecovery, live_invalid_log_term_is_fatal) {
     for (uint64_t term : {uint64_t(0), uint64_t(8)}) {
         TFiles files;
         files.Seed();
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             std::set_terminate([] { _exit(73); });
             try {
@@ -1973,74 +1968,11 @@ void test_live_invalid_log_term_is_fatal(void**) {
             _exit(75);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 73);
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 73);
     }
 }
 
 #endif
-}
-
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_tdiskstate_staged_entries_publish_together),
-        cmocka_unit_test(test_tdiskstate_crash_during_flush_keeps_complete_log),
-        cmocka_unit_test(test_disk_append_at_log_end_does_not_rewrite_generation),
-        cmocka_unit_test(test_truncated_metadata_is_not_reset),
-        cmocka_unit_test(test_oversized_metadata_is_rejected),
-        cmocka_unit_test(test_versioned_metadata_checksum_is_verified),
-        cmocka_unit_test(test_checksums_detect_log_and_index_record_corruption),
-        cmocka_unit_test(test_versioned_metadata_persists_commit_and_voter_baseline),
-        cmocka_unit_test(test_disk_legacy_membership_history_can_be_bound_and_recovered),
-        cmocka_unit_test(test_disk_truncated_snapshot_history_can_use_trusted_external_anchor),
-        cmocka_unit_test(test_disk_vote_outside_original_binding_requires_a_known_peer),
-        cmocka_unit_test(test_disk_snapshot_generation_recovers_suffix_and_replaces_conflict),
-        cmocka_unit_test(test_disk_suffix_replacement_publishes_one_generation),
-        cmocka_unit_test(test_disk_suffix_replacement_preserves_installed_snapshot),
-        cmocka_unit_test(test_disk_snapshot_generation_rejects_corrupt_image_without_rewriting),
-#ifndef _WIN32
-        cmocka_unit_test(test_snapshot_generation_temp_symlinks_do_not_modify_targets),
-        cmocka_unit_test(test_snapshot_reclaim_does_not_truncate_symlinked_base_log),
-        cmocka_unit_test(test_disk_storage_rejects_symlinked_paths),
-#endif
-        cmocka_unit_test(test_disk_compacted_entries_keep_record_checksums),
-        cmocka_unit_test(test_previous_snapshot_metadata_version_remains_readable),
-        cmocka_unit_test(test_mrtfl004_metadata_remains_readable),
-        cmocka_unit_test(test_mrftl006_metadata_recovers_without_certificate_and_upgrades),
-        cmocka_unit_test(test_disk_append_rejects_invalid_or_nonmonotonic_terms_before_mutation),
-        cmocka_unit_test(test_disk_append_batch_publishes_once_and_recovers_commit_boundary),
-#ifndef _WIN32
-        cmocka_unit_test(test_disk_append_batch_crash_publishes_old_or_new_prefix),
-        cmocka_unit_test(test_snapshot_generation_crashes_publish_old_or_new_complete_image),
-        cmocka_unit_test(test_disk_suffix_generation_crashes_recover_old_or_new_complete_log),
-#endif
-        cmocka_unit_test(test_missing_storage_is_not_recreated),
-        cmocka_unit_test(test_short_index_is_rejected),
-        cmocka_unit_test(test_short_entry_is_rejected),
-        cmocka_unit_test(test_invalid_entry_header_is_rejected),
-        cmocka_unit_test(test_invalid_offsets_are_rejected),
-        cmocka_unit_test(test_invalid_term_is_rejected),
-        cmocka_unit_test(test_invalid_log_count_is_rejected),
-        cmocka_unit_test(test_truncate_updates_last_term_and_restarts),
-        cmocka_unit_test(test_zero_log_entry_terms_are_rejected_without_mutation),
-        cmocka_unit_test(test_log_terms_newer_than_current_term_are_rejected),
-        cmocka_unit_test(test_decreasing_log_terms_are_rejected),
-        cmocka_unit_test(test_equal_and_skipped_terms_and_full_width_current_term_recover),
-        cmocka_unit_test(test_invalid_terms_in_logically_removed_suffix_are_ignored),
-#ifndef _WIN32
-        cmocka_unit_test(test_crash_during_metadata_publication_recovers_complete_log_prefix),
-        cmocka_unit_test(test_trusted_voter_binding_is_atomic_at_each_metadata_stage),
-        cmocka_unit_test(test_disk_snapshot_write_failure_preserves_previous_generation),
-        cmocka_unit_test(test_disk_compacted_log_write_failure_preserves_previous_generation),
-        cmocka_unit_test(test_disk_snapshot_metadata_write_failure_preserves_previous_generation),
-        cmocka_unit_test(test_disk_snapshot_metadata_rename_failure_preserves_previous_generation),
-        cmocka_unit_test(test_disk_snapshot_directory_sync_failure_recovers_published_generation),
-        cmocka_unit_test(test_disk_snapshot_image_rename_failure_preserves_previous_generation),
-        cmocka_unit_test(test_live_storage_failure_is_fatal),
-        cmocka_unit_test(test_live_invalid_log_term_is_fatal),
-        cmocka_unit_test(test_disk_term_lookups_follow_log_changes),
-#endif
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }

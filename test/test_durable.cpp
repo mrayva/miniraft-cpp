@@ -18,17 +18,16 @@
 #include <memory>
 #include <set>
 #include <tuple>
-#include <stdarg.h>
-#include <stddef.h>
-#include <setjmp.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <csignal>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <cstring>
+#include <gtest/gtest.h>
+#include "failure_format.h"
 extern "C" {
-#include <cmocka.h>
 #include <map>
 #include <sys/syscall.h>
 
@@ -72,7 +71,7 @@ struct TFiles {
             std::to_string(getpid()) + "-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
             std::to_string(next++));
-        assert_true(fs::create_directory(Directory));
+        EXPECT_TRUE(fs::create_directory(Directory));
         Name = (Directory / "raft").string();
     }
     ~TFiles() { std::error_code ignored; fs::remove_all(Directory, ignored); }
@@ -263,7 +262,7 @@ struct TDurableControlRsm : IIdempotentRsm {
 };
 std::string Data(TDurableState& state, int64_t index);
 
-void test_v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish(void**) {
+TEST(Durable, v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish) {
     for (const auto [magic, hasSnapshot, configured] : {
         std::tuple<std::string_view, bool, bool>{"MRFTD001", false, false},
         {"MRFTD002", true, false},
@@ -274,23 +273,23 @@ void test_v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish(void**) 
         { std::ofstream output(files.Image(), std::ios::binary); output.write(legacy.data(), legacy.size()); }
         {
             TDurableState state(files.Name, 1);
-            assert_int_equal(state.CurrentTerm, 3);
-            assert_int_equal(state.SnapshotIndex, hasSnapshot ? 1 : 0);
-            assert_int_equal(state.CommitIndex, state.SnapshotIndex);
-            assert_int_equal(state.LastLogIndex, hasSnapshot ? 2 : 1);
+            ASSERT_EQ(state.CurrentTerm, 3);
+            ASSERT_EQ(state.SnapshotIndex, hasSnapshot ? 1 : 0);
+            ASSERT_EQ(state.CommitIndex, state.SnapshotIndex);
+            ASSERT_EQ(state.LastLogIndex, hasSnapshot ? 2 : 1);
             if (!configured) state.BindVotersFromTrustedBaseline({1, 2});
-            assert_true((state.GetBoundVoters() == std::vector<uint32_t>{1, 2}));
-            assert_true(state.SupportsCommitIndexPersistence());
-            if (hasSnapshot) assert_true(state.GetSnapshot()->MaterializeData() == "legacy snapshot");
-            assert_string_equal(Data(state, state.LastLogIndex).c_str(), "tail");
+            ASSERT_TRUE((state.GetBoundVoters() == std::vector<uint32_t>{1, 2}));
+            ASSERT_TRUE(state.SupportsCommitIndexPersistence());
+            if (hasSnapshot) ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "legacy snapshot");
+            ASSERT_STREQ(Data(state, state.LastLogIndex).c_str(), "tail");
             state.Commit();
         }
         std::ifstream upgraded(files.Image(), std::ios::binary);
         std::string published(8, '\0'); upgraded.read(published.data(), published.size());
-        assert_true(published == "MRFTD009");
+        ASSERT_TRUE(published == "MRFTD009");
     }
 }
-void test_v4_inline_snapshot_recovers_and_upgrades_to_sidecar(void**) {
+TEST(Durable, v4_inline_snapshot_recovers_and_upgrades_to_sidecar) {
     TFiles files;
     const TSnapshot snapshot{1, 2, {1, 2}, "v4 inline snapshot"};
     const auto encodedSnapshot = EncodeSnapshot(snapshot);
@@ -310,27 +309,27 @@ void test_v4_inline_snapshot_recovers_and_upgrades_to_sidecar(void**) {
     const auto sidecarPath = files.Image().string() + ".snapshot.1.2";
     {
         TDurableState state(files.Name, 1);
-        assert_int_equal(state.CurrentTerm, 3);
-        assert_int_equal(state.CommitIndex, 1);
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_true(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
-        assert_true(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
-        assert_string_equal(Data(state, 2).c_str(), "tail");
+        ASSERT_EQ(state.CurrentTerm, 3);
+        ASSERT_EQ(state.CommitIndex, 1);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_TRUE(state.GetBoundVoters() == (std::vector<uint32_t>{1, 2}));
+        ASSERT_TRUE(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
+        ASSERT_STREQ(Data(state, 2).c_str(), "tail");
         state.Commit();
     }
     {
         std::ifstream manifest(files.Image(), std::ios::binary);
         std::string magic(8, '\0'); manifest.read(magic.data(), magic.size());
-        assert_true(magic == "MRFTD009");
+        ASSERT_TRUE(magic == "MRFTD009");
         std::ifstream sidecar(sidecarPath, std::ios::binary);
-        assert_true(bool(sidecar));
+        ASSERT_TRUE(bool(sidecar));
         TDurableState recovered(files.Name, 1);
-        assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
-        assert_int_equal(recovered.LastLogIndex, 2);
-        assert_string_equal(Data(recovered, 2).c_str(), "tail");
+        ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
+        ASSERT_EQ(recovered.LastLogIndex, 2);
+        ASSERT_STREQ(Data(recovered, 2).c_str(), "tail");
     }
 }
-void test_v5_sidecar_is_bound_on_next_manifest_publication(void**) {
+TEST(Durable, v5_sidecar_is_bound_on_next_manifest_publication) {
     TFiles files;
     const TSnapshot snapshot{1, 1, {1}, "legacy sidecar"};
     const auto encodedSnapshot = EncodeSnapshot(snapshot);
@@ -350,20 +349,20 @@ void test_v5_sidecar_is_bound_on_next_manifest_publication(void**) {
     { std::ofstream output(files.Image(), std::ios::binary); output << legacy; }
     {
         TDurableState state(files.Name, 1, [](auto stage) {
-            assert_true(stage != TStage::SnapshotTempCreated);
+            ASSERT_TRUE(stage != TStage::SnapshotTempCreated);
         });
-        assert_true(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
+        ASSERT_TRUE(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
         state.Commit();
     }
     std::ifstream manifest(files.Image(), std::ios::binary);
     std::string magic(8, '\0'); manifest.read(magic.data(), magic.size());
-    assert_true(magic == "MRFTD009");
+    ASSERT_TRUE(magic == "MRFTD009");
     TDurableState recovered(files.Name, 1);
-    assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
+    ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
 }
 
 // MRFTD008 is MRFTD009 without the trailing compaction-certificate field.
-void test_v8_manifest_recovers_without_certificate_and_upgrades(void**) {
+TEST(Durable, v8_manifest_recovers_without_certificate_and_upgrades) {
     TFiles files;
     const TSnapshot snapshot{1, 1, {1}, "v8 snapshot"};
     {
@@ -376,8 +375,8 @@ void test_v8_manifest_recovers_without_certificate_and_upgrades(void**) {
     }
     std::string image;
     { std::ifstream input(files.Image(), std::ios::binary); image.assign(std::istreambuf_iterator<char>(input), {}); }
-    assert_true(image.substr(0, 8) == "MRFTD009");
-    assert_true(image.substr(image.size() - 4) == std::string(4, '\0')); // No certificate.
+    ASSERT_TRUE(image.substr(0, 8) == "MRFTD009");
+    ASSERT_TRUE(image.substr(image.size() - 4) == std::string(4, '\0')); // No certificate.
     const auto payload = image.substr(20, image.size() - 24);
     std::string legacy("MRFTD008");
     Put(legacy, payload.size(), 8);
@@ -386,15 +385,15 @@ void test_v8_manifest_recovers_without_certificate_and_upgrades(void**) {
     { std::ofstream output(files.Image(), std::ios::binary | std::ios::trunc); output << legacy; }
     {
         TDurableState state(files.Name, 1);
-        assert_true(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
-        assert_false(state.GetSnapshotCompactionCertificate().has_value());
-        assert_int_equal(state.CommitIndex, 2);
-        assert_string_equal(Data(state, 2).c_str(), "tail");
+        ASSERT_TRUE(state.GetSnapshot() && *state.GetSnapshot() == snapshot);
+        ASSERT_FALSE(state.GetSnapshotCompactionCertificate().has_value());
+        ASSERT_EQ(state.CommitIndex, 2);
+        ASSERT_STREQ(Data(state, 2).c_str(), "tail");
         state.Commit();
     }
     std::string upgraded;
     { std::ifstream input(files.Image(), std::ios::binary); upgraded.assign(std::istreambuf_iterator<char>(input), {}); }
-    assert_true(upgraded == image);
+    ASSERT_TRUE(upgraded == image);
     // The previous version with the new field appended is not valid.
     std::string mixed("MRFTD008");
     const auto extended = payload + std::string(4, '\0');
@@ -404,9 +403,9 @@ void test_v8_manifest_recovers_without_certificate_and_upgrades(void**) {
     { std::ofstream output(files.Image(), std::ios::binary | std::ios::trunc); output << mixed; }
     bool rejected = false;
     try { TDurableState state(files.Name, 1); } catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
-void test_durable_manifest_rejects_valid_snapshot_with_wrong_payload(void**) {
+TEST(Durable, durable_manifest_rejects_valid_snapshot_with_wrong_payload) {
     TFiles files;
     const TSnapshot snapshot{1, 1, {1}, "original"};
     {
@@ -422,13 +421,13 @@ void test_durable_manifest_rejects_valid_snapshot_with_wrong_payload(void**) {
     std::string error;
     try { TDurableState state(files.Name, 1); }
     catch (const std::exception& e) { error = e.what(); }
-    assert_true(error.find("digest does not match its manifest") != std::string::npos);
+    ASSERT_TRUE(error.find("digest does not match its manifest") != std::string::npos);
     { std::ofstream output(sidecar, std::ios::binary); output << EncodeSnapshot(snapshot); }
     TDurableState recovered(files.Name, 1);
-    assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
+    ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
 }
 
-void test_legacy_configuration_snapshot_migration_requires_complete_trusted_history(void**) {
+TEST(Durable, legacy_configuration_snapshot_migration_requires_complete_trusted_history) {
     const std::vector<uint32_t> originalVoters{1, 2, 3};
     const std::vector<uint32_t> newVoters{2, 3, 4};
     auto history = TConfigurationHistory::Stable(originalVoters, 0, 0, 0, 0);
@@ -441,27 +440,27 @@ void test_legacy_configuration_snapshot_migration_requires_complete_trusted_hist
     { std::ofstream output(files.Image(), std::ios::binary); output.write(legacy.data(), legacy.size()); }
     {
         TDurableState state(files.Name, 1);
-        assert_true(state.HasUnboundRecoveredState());
-        assert_true(state.GetSnapshot()->IsJoint());
+        ASSERT_TRUE(state.HasUnboundRecoveredState());
+        ASSERT_TRUE(state.GetSnapshot()->IsJoint());
         std::string reason;
-        assert_false(state.CanBindVotersFromTrustedBaseline(originalVoters, &reason));
-        assert_true(!reason.empty());
-        assert_false(state.CanBindVotersFromTrustedHistory({1, 2, 4}, 2, &reason));
-        assert_true(!reason.empty());
-        assert_true(state.CanBindVotersFromTrustedHistory(originalVoters, 2, &reason));
-        assert_true(reason.empty());
+        ASSERT_FALSE(state.CanBindVotersFromTrustedBaseline(originalVoters, &reason));
+        ASSERT_TRUE(!reason.empty());
+        ASSERT_FALSE(state.CanBindVotersFromTrustedHistory({1, 2, 4}, 2, &reason));
+        ASSERT_TRUE(!reason.empty());
+        ASSERT_TRUE(state.CanBindVotersFromTrustedHistory(originalVoters, 2, &reason));
+        ASSERT_TRUE(reason.empty());
         state.BindVotersFromTrustedHistory(originalVoters, 2);
-        assert_false(state.HasUnboundRecoveredState());
-        assert_int_equal(state.CommitIndex, 2);
+        ASSERT_FALSE(state.HasUnboundRecoveredState());
+        ASSERT_EQ(state.CommitIndex, 2);
     }
     {
         TDurableState recovered(files.Name, 1);
-        assert_true(recovered.GetBoundVoters() == originalVoters);
+        ASSERT_TRUE(recovered.GetBoundVoters() == originalVoters);
         const auto scan = ScanCommittedConfigurationHistory(recovered,
             TConfigurationHistory::FromJointSnapshot(*recovered.GetSnapshot()));
-        assert_true(scan.Committed.IsJoint());
-        assert_true(scan.Committed.NewVoters() == newVoters);
-        assert_false(scan.HasUncommittedConfiguration());
+        ASSERT_TRUE(scan.Committed.IsJoint());
+        ASSERT_TRUE(scan.Committed.NewVoters() == newVoters);
+        ASSERT_FALSE(scan.HasUncommittedConfiguration());
     }
 
     auto stableHistory = TConfigurationHistory::Stable(originalVoters, 0, 0, 0, 0);
@@ -481,10 +480,10 @@ void test_legacy_configuration_snapshot_migration_requires_complete_trusted_hist
         TDurableState recovered(stableFiles.Name, 1);
         const auto scan = ScanCommittedConfigurationHistory(recovered,
             TConfigurationHistory::FromStableSnapshot(*recovered.GetSnapshot()));
-        assert_false(scan.Committed.IsJoint());
-        assert_true(scan.Committed.OldVoters() == newVoters);
-        assert_int_equal(scan.Committed.ConfigurationIndex(), 2);
-        assert_false(scan.HasUncommittedConfiguration());
+        ASSERT_FALSE(scan.Committed.IsJoint());
+        ASSERT_TRUE(scan.Committed.OldVoters() == newVoters);
+        ASSERT_EQ(scan.Committed.ConfigurationIndex(), 2);
+        ASSERT_FALSE(scan.HasUncommittedConfiguration());
     }
 
     auto unanchored = TSnapshot{1, 2, newVoters, "legacy snapshot"};
@@ -497,13 +496,13 @@ void test_legacy_configuration_snapshot_migration_requires_complete_trusted_hist
     {
         TDurableState state(untrustedFiles.Name, 1);
         std::string reason;
-        assert_false(state.CanBindVotersFromTrustedHistory(originalVoters, 2, &reason));
-        assert_true(!reason.empty());
+        ASSERT_FALSE(state.CanBindVotersFromTrustedHistory(originalVoters, 2, &reason));
+        ASSERT_TRUE(!reason.empty());
         bool rejected = false;
         try { state.BindVotersFromTrustedHistory(originalVoters, 2); }
         catch (const std::invalid_argument&) { rejected = true; }
-        assert_true(rejected);
-        assert_true(state.HasUnboundRecoveredState());
+        ASSERT_TRUE(rejected);
+        ASSERT_TRUE(state.HasUnboundRecoveredState());
     }
 
     auto trustedStableHistory = TConfigurationHistory::Stable(originalVoters, 0, 0, 0, 0);
@@ -529,30 +528,30 @@ void test_legacy_configuration_snapshot_migration_requires_complete_trusted_hist
             EConfigurationPhase::Joint, 2, 0, 0, wrongOriginal, newVoters}));
         wrongHistory = wrongHistory.Advance(2, EncodeConfigurationEntry({
             EConfigurationPhase::Stable, 3, 1, 2, wrongOriginal, newVoters}));
-        assert_false(state.CanBindVotersFromTrustedHistory(originalVoters, 3, &reason));
-        assert_false(state.CanBindVotersFromTrustedHistory(
+        ASSERT_FALSE(state.CanBindVotersFromTrustedHistory(originalVoters, 3, &reason));
+        ASSERT_FALSE(state.CanBindVotersFromTrustedHistory(
             originalVoters, 3, wrongHistory, &reason));
-        assert_true(!reason.empty());
-        assert_true(state.GetBoundVoters().empty());
-        assert_true(state.CanBindVotersFromTrustedHistory(
+        ASSERT_TRUE(!reason.empty());
+        ASSERT_TRUE(state.GetBoundVoters().empty());
+        ASSERT_TRUE(state.CanBindVotersFromTrustedHistory(
             originalVoters, 3, trustedStableHistory, &reason));
-        assert_true(reason.empty());
-        assert_true(state.GetBoundVoters().empty()); // Dry run leaves storage unbound.
+        ASSERT_TRUE(reason.empty());
+        ASSERT_TRUE(state.GetBoundVoters().empty()); // Dry run leaves storage unbound.
         state.BindVotersFromTrustedHistory(originalVoters, 3, trustedStableHistory);
-        assert_true(state.GetSnapshot()->ConfigurationTransitions ==
+        ASSERT_TRUE(state.GetSnapshot()->ConfigurationTransitions ==
             trustedStableHistory.ConfigurationTransitions());
     }
     {
         TDurableState recovered(externallyAnchoredFiles.Name, 1);
-        assert_true(recovered.GetBoundVoters() == originalVoters);
+        ASSERT_TRUE(recovered.GetBoundVoters() == originalVoters);
         const auto recoveredHistory = TConfigurationHistory::FromStableSnapshot(*recovered.GetSnapshot());
         const auto scan = ScanCommittedConfigurationHistory(recovered, recoveredHistory);
-        assert_false(scan.Committed.IsJoint());
-        assert_true(scan.Committed.OldVoters() == newVoters);
-        assert_false(scan.HasUncommittedConfiguration());
+        ASSERT_FALSE(scan.Committed.IsJoint());
+        ASSERT_TRUE(scan.Committed.OldVoters() == newVoters);
+        ASSERT_FALSE(scan.HasUncommittedConfiguration());
     }
 }
-void test_legacy_vote_cannot_be_justified_by_uncommitted_membership(void**) {
+TEST(Durable, legacy_vote_cannot_be_justified_by_uncommitted_membership) {
     const std::vector<uint32_t> originalVoters{1, 2, 3};
     const std::vector<uint32_t> newVoters{2, 3, 4};
     std::vector<TMessageHolder<TLogEntry>> entries;
@@ -564,27 +563,27 @@ void test_legacy_vote_cannot_be_justified_by_uncommitted_membership(void**) {
     { std::ofstream output(files.Image(), std::ios::binary); output.write(legacy.data(), legacy.size()); }
     {
         TDurableState state(files.Name, 1);
-        assert_true(state.HasUnboundRecoveredState());
+        ASSERT_TRUE(state.HasUnboundRecoveredState());
         std::string reason;
-        assert_false(state.CanBindVotersFromTrustedHistory(originalVoters, 0, &reason));
-        assert_true(reason.find("Stored vote is outside") != std::string::npos);
+        ASSERT_FALSE(state.CanBindVotersFromTrustedHistory(originalVoters, 0, &reason));
+        ASSERT_TRUE(reason.find("Stored vote is outside") != std::string::npos);
 
         bool rejected = false;
         try { state.BindVotersFromTrustedHistory(originalVoters, 0); }
         catch (const std::invalid_argument&) { rejected = true; }
-        assert_true(rejected);
-        assert_true(state.HasUnboundRecoveredState());
-        assert_true(state.GetBoundVoters().empty());
-        assert_int_equal(state.CommitIndex, 0);
+        ASSERT_TRUE(rejected);
+        ASSERT_TRUE(state.HasUnboundRecoveredState());
+        ASSERT_TRUE(state.GetBoundVoters().empty());
+        ASSERT_EQ(state.CommitIndex, 0);
 
         std::string persisted(legacy.size(), '\0');
         std::ifstream input(files.Image(), std::ios::binary);
-        assert_true(bool(input.read(persisted.data(), std::streamsize(persisted.size()))));
-        assert_true(persisted == legacy);
+        ASSERT_TRUE(bool(input.read(persisted.data(), std::streamsize(persisted.size()))));
+        ASSERT_TRUE(persisted == legacy);
     }
 }
 // Staged entries share one publication and are absent after recovery until then.
-void test_tdurablestate_staged_entries_publish_together(void**) {
+TEST(Durable, tdurablestate_staged_entries_publish_together) {
     TFiles files;
     int publications = 0;
     const auto entry = [](uint64_t term) {
@@ -598,35 +597,35 @@ void test_tdurablestate_staged_entries_publish_together(void**) {
         state.CurrentTerm = 3;
         state.Append(entry(1));
         publications = 0;
-        assert_true(state.SupportsDeferredSync());
+        ASSERT_TRUE(state.SupportsDeferredSync());
         for (uint64_t term : {2, 2, 3}) state.AppendDeferred(entry(term));
-        assert_int_equal(publications, 0);
-        assert_int_equal(state.LastLogIndex, 4);
-        assert_int_equal(state.DurableIndex(), 1);
-        assert_int_equal(state.Get(4)->Term, 3);
+        ASSERT_EQ(publications, 0);
+        ASSERT_EQ(state.LastLogIndex, 4);
+        ASSERT_EQ(state.DurableIndex(), 1);
+        ASSERT_EQ(state.Get(4)->Term, 3);
     }
     {
         TDurableState state(files.Name, 1, hook);
-        assert_int_equal(state.LastLogIndex, 1);
-        assert_int_equal(state.DurableIndex(), 1);
+        ASSERT_EQ(state.LastLogIndex, 1);
+        ASSERT_EQ(state.DurableIndex(), 1);
         for (uint64_t term : {2, 2, 3}) state.AppendDeferred(entry(term));
         publications = 0;
         state.Flush();
         state.Flush();
-        assert_int_equal(publications, 1);
-        assert_int_equal(state.DurableIndex(), 4);
+        ASSERT_EQ(publications, 1);
+        ASSERT_EQ(state.DurableIndex(), 4);
         state.AppendDeferred(entry(3));
         state.CommitIndex = 2;
         state.Commit(); // A commit publication also makes staged entries durable.
-        assert_int_equal(state.DurableIndex(), 5);
+        ASSERT_EQ(state.DurableIndex(), 5);
     }
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 5);
-    assert_int_equal(recovered.CommitIndex, 2);
-    assert_int_equal(recovered.Get(4)->Term, 3);
+    ASSERT_EQ(recovered.LastLogIndex, 5);
+    ASSERT_EQ(recovered.CommitIndex, 2);
+    ASSERT_EQ(recovered.Get(4)->Term, 3);
 }
 
-void test_tdurablestate_crash_during_flush_keeps_complete_log(void**) {
+TEST(Durable, tdurablestate_crash_during_flush_keeps_complete_log) {
     for (const auto crashAt : {TDurableState::EStage::FileSynced, TDurableState::EStage::Renamed}) {
         TFiles files;
         {
@@ -635,7 +634,7 @@ void test_tdurablestate_crash_during_flush_keeps_complete_log(void**) {
             state.Commit();
         }
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             bool flushing = false;
             TDurableState state(files.Name, 1, [&](auto stage) { if (flushing && stage == crashAt) _exit(77); });
@@ -649,10 +648,10 @@ void test_tdurablestate_crash_during_flush_keeps_complete_log(void**) {
             _exit(1);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 77);
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 77);
         TDurableState recovered(files.Name, 1);
-        assert_int_equal(recovered.LastLogIndex, crashAt == TDurableState::EStage::Renamed ? 3 : 0);
+        ASSERT_EQ(recovered.LastLogIndex, crashAt == TDurableState::EStage::Renamed ? 3 : 0);
     }
 }
 
@@ -681,34 +680,34 @@ void Operate(TDurableState& state, EOperation operation) {
     } else state.Append(Entry(3, "replacement"));
 }
 void Check(TDurableState& state, EOperation operation, bool updated) {
-    assert_int_equal(state.CurrentTerm, updated && operation == EOperation::Vote ? 4 : 3);
-    assert_int_equal(state.VotedFor, updated && operation == EOperation::Vote ? 3 : 2);
+    ASSERT_EQ(state.CurrentTerm, updated && operation == EOperation::Vote ? 4 : 3);
+    ASSERT_EQ(state.VotedFor, updated && operation == EOperation::Vote ? 3 : 2);
     const auto oldCount = operation == EOperation::Replace ? 1 : 2;
     const auto count = !updated ? oldCount : operation == EOperation::Truncate ? 1 :
         operation == EOperation::Vote || operation == EOperation::CommitIndex ? 2 : oldCount + 1;
-    assert_int_equal(state.LastLogIndex, count);
-    assert_int_equal(state.CommitIndex, updated && operation == EOperation::CommitIndex ? 1 : 0);
-    assert_string_equal(Data(state, 1).c_str(), "first");
+    ASSERT_EQ(state.LastLogIndex, count);
+    ASSERT_EQ(state.CommitIndex, updated && operation == EOperation::CommitIndex ? 1 : 0);
+    ASSERT_STREQ(Data(state, 1).c_str(), "first");
     if (count >= 2) {
         const bool replaced = updated && operation == EOperation::Replace;
-        assert_string_equal(Data(state, 2).c_str(), replaced ? "replacement" : "second");
-        assert_int_equal(state.Get(2)->Term, replaced ? 3 : 2);
+        ASSERT_STREQ(Data(state, 2).c_str(), replaced ? "replacement" : "second");
+        ASSERT_EQ(state.Get(2)->Term, replaced ? 3 : 2);
     }
-    if (count == 3) assert_string_equal(Data(state, 3).c_str(), "replacement");
-    assert_int_equal(state.LastLogTerm, state.Get(count)->Term);
+    if (count == 3) ASSERT_STREQ(Data(state, 3).c_str(), "replacement");
+    ASSERT_EQ(state.LastLogTerm, state.Get(count)->Term);
 }
 void Wait(pid_t child, int expected) {
     int status;
-    assert_int_equal(waitpid(child, &status, 0), child);
-    assert_true(WIFEXITED(status));
-    assert_int_equal(WEXITSTATUS(status), expected);
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), expected);
 }
 
 // A log keeps growing while compaction is deferred (a voter is down, or its
 // size limit is too small). Publish() lets the log sidecar grow to the
 // platform offset limit, so reopening must accept a log above the 256 MiB
 // that once bounded every mapped file; a restarted node otherwise aborts.
-void test_tdurablestate_reopens_log_above_streamed_maximum(void**) {
+TEST(Durable, tdurablestate_reopens_log_above_streamed_maximum) {
     TFiles files;
     constexpr size_t entryBytes = 60000;
     constexpr uint64_t entries = (uint64_t(TSnapshot::MaxStreamedBytes) + (16 << 20)) / entryBytes;
@@ -728,20 +727,20 @@ void test_tdurablestate_reopens_log_above_streamed_maximum(void**) {
     for (const auto& file : fs::directory_iterator(files.Directory))
         if (file.path().filename().string().find(".log.") != std::string::npos)
             logBytes = std::max<uint64_t>(logBytes, file.file_size());
-    assert_true(logBytes > TSnapshot::MaxStreamedBytes);
+    ASSERT_TRUE(logBytes > TSnapshot::MaxStreamedBytes);
     TDurableState reopened(files.Name, 1);
-    assert_int_equal(reopened.LastLogIndex, entries);
-    assert_int_equal(reopened.CommitIndex, entries);
-    assert_int_equal(reopened.LogTerm(entries), 1);
+    ASSERT_EQ(reopened.LastLogIndex, entries);
+    ASSERT_EQ(reopened.CommitIndex, entries);
+    ASSERT_EQ(reopened.LogTerm(entries), 1);
 }
-void test_crash_at_every_publication_boundary(void**) {
+TEST(Durable, crash_at_every_publication_boundary) {
     for (auto operation : {EOperation::Append, EOperation::Truncate, EOperation::Vote, EOperation::Replace, EOperation::CommitIndex}) {
         for (auto stage : {TStage::TempCreated, TStage::PayloadStarted, TStage::Written, TStage::FileSynced,
                            TStage::Renamed, TStage::DirectorySynced}) {
             TFiles files;
             files.Seed();
             const auto child = fork();
-            assert_true(child >= 0);
+            ASSERT_TRUE(child >= 0);
             if (child == 0) {
                 try {
                     bool armed = false;
@@ -761,7 +760,7 @@ void test_crash_at_every_publication_boundary(void**) {
     }
 }
 
-void test_snapshot_install_crash_at_every_publication_boundary(void**) {
+TEST(Durable, snapshot_install_crash_at_every_publication_boundary) {
     const std::array<std::pair<TStage, bool>, 16> crashStages{{
         {TStage::SnapshotTempCreated, false},
         {TStage::SnapshotWritten, false},
@@ -785,7 +784,7 @@ void test_snapshot_install_crash_at_every_publication_boundary(void**) {
         TFiles files;
         files.Seed();
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 bool armed = false;
@@ -801,22 +800,22 @@ void test_snapshot_install_crash_at_every_publication_boundary(void**) {
 
         TDurableState recovered(files.Name, 1);
         const auto imageBase = files.Image().string();
-        assert_int_equal(recovered.CurrentTerm, 3);
-        assert_int_equal(recovered.VotedFor, 2);
-        assert_int_equal(recovered.LastLogIndex, 2);
+        ASSERT_EQ(recovered.CurrentTerm, 3);
+        ASSERT_EQ(recovered.VotedFor, 2);
+        ASSERT_EQ(recovered.LastLogIndex, 2);
         if (updated) {
-            assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == installed);
-            assert_int_equal(recovered.SnapshotIndex, 2);
-            assert_int_equal(recovered.CommitIndex, 2);
+            ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == installed);
+            ASSERT_EQ(recovered.SnapshotIndex, 2);
+            ASSERT_EQ(recovered.CommitIndex, 2);
         } else {
-            assert_false(bool(recovered.GetSnapshot()));
-            assert_int_equal(recovered.CommitIndex, 0);
-            assert_string_equal(Data(recovered, 1).c_str(), "first");
-            assert_string_equal(Data(recovered, 2).c_str(), "second");
-            assert_false(fs::exists(imageBase + ".snapshot.2.2"));
-            assert_false(fs::exists(imageBase + ".snapshot.2.2.tmp"));
-            assert_false(fs::exists(imageBase + ".log.2"));
-            assert_false(fs::exists(imageBase + ".log.2.tmp"));
+            ASSERT_FALSE(bool(recovered.GetSnapshot()));
+            ASSERT_EQ(recovered.CommitIndex, 0);
+            ASSERT_STREQ(Data(recovered, 1).c_str(), "first");
+            ASSERT_STREQ(Data(recovered, 2).c_str(), "second");
+            ASSERT_FALSE(fs::exists(imageBase + ".snapshot.2.2"));
+            ASSERT_FALSE(fs::exists(imageBase + ".snapshot.2.2.tmp"));
+            ASSERT_FALSE(fs::exists(imageBase + ".log.2"));
+            ASSERT_FALSE(fs::exists(imageBase + ".log.2.tmp"));
         }
     }
 }
@@ -828,8 +827,8 @@ class TStagedPayload final : public TSnapshotDataSource, public ISnapshotDataChe
 public:
     TStagedPayload(const fs::path& directory, std::string bytes)
         : Fd(open(directory.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600)), Bytes(std::move(bytes)) {
-        assert_true(Fd >= 0);
-        assert_int_equal(write(Fd, Bytes.data(), Bytes.size()), Bytes.size());
+        EXPECT_TRUE(Fd >= 0);
+        EXPECT_EQ(write(Fd, Bytes.data(), Bytes.size()), Bytes.size());
     }
     ~TStagedPayload() override { close(Fd); }
     uint64_t Size() const override { return Bytes.size(); }
@@ -843,7 +842,7 @@ public:
     int FileDescriptor() const override { return Fd; }
     ino_t Inode() const {
         struct stat info;
-        assert_int_equal(fstat(Fd, &info), 0);
+        EXPECT_EQ(fstat(Fd, &info), 0);
         return info.st_ino;
     }
 private:
@@ -868,7 +867,7 @@ std::string SnapshotPayload(const TSnapshot& snapshot) {
     std::string bytes(snapshot.DataSize(), '\0');
     for (size_t offset = 0; offset < bytes.size();) {
         const auto read = snapshot.ReadDataRange(offset, std::span<char>(bytes.data() + offset, bytes.size() - offset));
-        assert_true(read > 0);
+        EXPECT_TRUE(read > 0);
         offset += read;
     }
     return bytes;
@@ -891,7 +890,7 @@ TDurableState::TOptions AdoptingOptions(bool copy = false) {
 // manifest binds the payload by length and CRC-32 (MRFTD010). The store
 // reopens without the option. Copying gives the same store with a file of
 // its own; without the option nothing changes.
-void test_durable_adopts_staged_snapshot_payload(void**) {
+TEST(Durable, durable_adopts_staged_snapshot_payload) {
     const auto payload = PayloadPattern(300000, 1);
     for (const auto mode : {0, 1, 2}) {  // link, copy, option off
         TFiles files;
@@ -905,24 +904,24 @@ void test_durable_adopts_staged_snapshot_payload(void**) {
             state.InstallSnapshot(snapshot);
         }
         if (mode == 2) {
-            assert_false(fs::exists(base + ".payload.2.2"));
-            assert_true(fs::file_size(base + ".snapshot.2.2") > payload.size());
-            assert_string_equal(ManifestMagic(files).c_str(), "MRFTD009");
+            ASSERT_FALSE(fs::exists(base + ".payload.2.2"));
+            ASSERT_TRUE(fs::file_size(base + ".snapshot.2.2") > payload.size());
+            ASSERT_STREQ(ManifestMagic(files).c_str(), "MRFTD009");
         } else {
-            assert_true(fs::exists(base + ".payload.2.2"));
-            assert_int_equal(fs::file_size(base + ".payload.2.2"), payload.size());
-            assert_true(fs::file_size(base + ".snapshot.2.2") < 4096);
-            assert_string_equal(ManifestMagic(files).c_str(), "MRFTD010");
+            ASSERT_TRUE(fs::exists(base + ".payload.2.2"));
+            ASSERT_EQ(fs::file_size(base + ".payload.2.2"), payload.size());
+            ASSERT_TRUE(fs::file_size(base + ".snapshot.2.2") < 4096);
+            ASSERT_STREQ(ManifestMagic(files).c_str(), "MRFTD010");
             struct stat info;
-            assert_int_equal(stat((base + ".payload.2.2").c_str(), &info), 0);
-            assert_true(mode == 0 ? info.st_ino == sourceInode : info.st_ino != sourceInode);
+            ASSERT_EQ(stat((base + ".payload.2.2").c_str(), &info), 0);
+            ASSERT_TRUE(mode == 0 ? info.st_ino == sourceInode : info.st_ino != sourceInode);
         }
         TDurableState recovered(files.Name, 1);
-        assert_int_equal(recovered.SnapshotIndex, 2);
-        assert_int_equal(recovered.CommitIndex, 2);
-        assert_int_equal(recovered.LastLogIndex, 2);
-        assert_true(bool(recovered.GetSnapshot()));
-        assert_true(SnapshotPayload(*recovered.GetSnapshot()) == payload);
+        ASSERT_EQ(recovered.SnapshotIndex, 2);
+        ASSERT_EQ(recovered.CommitIndex, 2);
+        ASSERT_EQ(recovered.LastLogIndex, 2);
+        ASSERT_TRUE(bool(recovered.GetSnapshot()));
+        ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == payload);
     }
 }
 
@@ -930,7 +929,7 @@ void test_durable_adopts_staged_snapshot_payload(void**) {
 // payload's sync and link, the sidecar, the manifest and the removal of the
 // replaced files, in both publication modes. Log-only publications leave
 // the record alone.
-void test_durable_snapshot_publication_timings(void**) {
+TEST(Durable, durable_snapshot_publication_timings) {
     for (const bool async : {false, true}) {
         TFiles files;
         files.Seed();
@@ -940,21 +939,21 @@ void test_durable_snapshot_publication_timings(void**) {
         state.InstallSnapshot(StagedSnapshot(files.Directory, 2, 2, PayloadPattern(40000, 1)));
         using EStage = TDurableState::EStage;
         const auto first = state.LastSnapshotPublicationTimings();
-        assert_int_equal(first.Index, 2);
+        ASSERT_EQ(first.Index, 2);
         for (const auto stage : {EStage::PayloadFileSynced, EStage::PayloadRenamed, EStage::SnapshotFileSynced,
                 EStage::FileSynced, EStage::DirectorySynced})
-            assert_true(first.Stages[size_t(stage)].count() > 0);
-        assert_true(first.RemoveReplaced.count() > 0);
-        assert_true(first.Total() >= first.Stages[size_t(EStage::PayloadFileSynced)]);
+            ASSERT_TRUE(first.Stages[size_t(stage)].count() > 0);
+        ASSERT_TRUE(first.RemoveReplaced.count() > 0);
+        ASSERT_TRUE(first.Total() >= first.Stages[size_t(EStage::PayloadFileSynced)]);
         state.Append(Entry(2, "third"));
         state.CommitIndex = 3;
         state.Commit();
         state.WaitDurable();
         const auto after = state.LastSnapshotPublicationTimings();
-        assert_int_equal(after.Index, 2);
-        assert_true(after.Total() == first.Total());
+        ASSERT_EQ(after.Index, 2);
+        ASSERT_TRUE(after.Total() == first.Total());
         state.InstallSnapshot(StagedSnapshot(files.Directory, 3, 2, PayloadPattern(40000, 2)));
-        assert_int_equal(state.LastSnapshotPublicationTimings().Index, 3);
+        ASSERT_EQ(state.LastSnapshotPublicationTimings().Index, 3);
     }
 }
 
@@ -963,7 +962,7 @@ void test_durable_snapshot_publication_timings(void**) {
 // when the install returns, gone once the queued removal runs. The removal
 // is not a write and completes no ticket. Reopening after a crash in
 // between removes them as orphans.
-void test_durable_async_removes_replaced_snapshot_files_on_publisher(void**) {
+TEST(Durable, durable_async_removes_replaced_snapshot_files_on_publisher) {
     for (const bool crash : {false, true}) {
         TFiles files;
         files.Seed();
@@ -975,7 +974,7 @@ void test_durable_async_removes_replaced_snapshot_files_on_publisher(void**) {
             TDurableState state(files.Name, 1, options);
             state.InstallSnapshot(StagedSnapshot(files.Directory, 2, 2, PayloadPattern(40000, 1)));
             while (state.ExecuteQueuedPublication()) { }
-            assert_true(fs::exists(base + ".payload.2.2"));
+            ASSERT_TRUE(fs::exists(base + ".payload.2.2"));
             state.Append(Entry(2, "third"));
             state.CommitIndex = 3;
             state.Commit();
@@ -983,14 +982,14 @@ void test_durable_async_removes_replaced_snapshot_files_on_publisher(void**) {
             std::vector<std::string> logs;
             for (const auto& entry : fs::directory_iterator(files.Directory))
                 if (entry.path().string().find(".log.") != std::string::npos) logs.push_back(entry.path().string());
-            assert_int_equal(logs.size(), 1);
+            ASSERT_EQ(logs.size(), 1);
             const auto ticket = state.DurableTicket();
             state.InstallSnapshot(StagedSnapshot(files.Directory, 3, 2, PayloadPattern(40000, 2)));
-            assert_true(state.LastSnapshotPublicationTimings().RemoveReplaced < std::chrono::milliseconds(50));
-            assert_true(fs::exists(base + ".payload.2.2"));
-            assert_true(fs::exists(base + ".snapshot.2.2"));
-            assert_true(fs::exists(logs.front()));
-            assert_true(fs::exists(base + ".payload.3.2"));
+            ASSERT_TRUE(state.LastSnapshotPublicationTimings().RemoveReplaced < std::chrono::milliseconds(50));
+            ASSERT_TRUE(fs::exists(base + ".payload.2.2"));
+            ASSERT_TRUE(fs::exists(base + ".snapshot.2.2"));
+            ASSERT_TRUE(fs::exists(logs.front()));
+            ASSERT_TRUE(fs::exists(base + ".payload.3.2"));
             if (crash) {
                 // Abandon the queued removal, as a crash would.
                 const auto copy = files.Directory.string() + ".crash";
@@ -1000,22 +999,22 @@ void test_durable_async_removes_replaced_snapshot_files_on_publisher(void**) {
                 fs::rename(copy, files.Directory);
             } else {
                 const auto beforeWrites = state.PublicationWrites();
-                assert_true(state.ExecuteQueuedPublication());
-                assert_false(state.ExecuteQueuedPublication());
-                assert_int_equal(state.PublicationWrites(), beforeWrites);
-                assert_int_equal(state.DurableTicket(), ticket + 1);
+                ASSERT_TRUE(state.ExecuteQueuedPublication());
+                ASSERT_FALSE(state.ExecuteQueuedPublication());
+                ASSERT_EQ(state.PublicationWrites(), beforeWrites);
+                ASSERT_EQ(state.DurableTicket(), ticket + 1);
             }
             if (!crash) {
-                assert_false(fs::exists(base + ".payload.2.2"));
-                assert_false(fs::exists(base + ".snapshot.2.2"));
-                assert_false(fs::exists(logs.front()));
+                ASSERT_FALSE(fs::exists(base + ".payload.2.2"));
+                ASSERT_FALSE(fs::exists(base + ".snapshot.2.2"));
+                ASSERT_FALSE(fs::exists(logs.front()));
             }
         }
         TDurableState recovered(files.Name, 1);
-        assert_int_equal(recovered.SnapshotIndex, 3);
-        assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
-        assert_false(fs::exists(base + ".payload.2.2"));
-        assert_false(fs::exists(base + ".snapshot.2.2"));
+        ASSERT_EQ(recovered.SnapshotIndex, 3);
+        ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+        ASSERT_FALSE(fs::exists(base + ".payload.2.2"));
+        ASSERT_FALSE(fs::exists(base + ".snapshot.2.2"));
     }
 }
 
@@ -1023,7 +1022,7 @@ void test_durable_async_removes_replaced_snapshot_files_on_publisher(void**) {
 // written before the queue drains: they come before a queued log append's
 // stages, and the log generation and manifest come after them. The result
 // recovers like any other publication.
-void test_durable_async_writes_snapshot_files_before_queue_drain(void**) {
+TEST(Durable, durable_async_writes_snapshot_files_before_queue_drain) {
     using EStage = TDurableState::EStage;
     TFiles files;
     files.Seed();
@@ -1043,28 +1042,28 @@ void test_durable_async_writes_snapshot_files_before_queue_drain(void**) {
         const auto at = [&](EStage stage) {
             return size_t(std::find(stages.begin(), stages.end(), stage) - stages.begin());
         };
-        assert_true(at(EStage::LogAppendStarted) < stages.size());
-        assert_true(at(EStage::PayloadRenamed) < at(EStage::LogAppendStarted));
-        assert_true(at(EStage::SnapshotRenamed) < at(EStage::LogAppendStarted));
-        assert_true(at(EStage::LogTempCreated) > at(EStage::LogAppendFileSynced));
-        assert_int_equal(stages.back(), EStage::DirectorySynced);
+        ASSERT_TRUE(at(EStage::LogAppendStarted) < stages.size());
+        ASSERT_TRUE(at(EStage::PayloadRenamed) < at(EStage::LogAppendStarted));
+        ASSERT_TRUE(at(EStage::SnapshotRenamed) < at(EStage::LogAppendStarted));
+        ASSERT_TRUE(at(EStage::LogTempCreated) > at(EStage::LogAppendFileSynced));
+        ASSERT_EQ(stages.back(), EStage::DirectorySynced);
         // The drain is timed apart from the stages.
         const auto& timings = state.LastSnapshotPublicationTimings();
-        assert_int_equal(timings.Index, 3);
-        assert_true(timings.Stages[size_t(EStage::PayloadFileSynced)].count() > 0);
-        assert_true(timings.Stages[size_t(EStage::DirectorySynced)].count() > 0);
+        ASSERT_EQ(timings.Index, 3);
+        ASSERT_TRUE(timings.Stages[size_t(EStage::PayloadFileSynced)].count() > 0);
+        ASSERT_TRUE(timings.Stages[size_t(EStage::DirectorySynced)].count() > 0);
         while (state.ExecuteQueuedPublication()) { }
     }
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.SnapshotIndex, 3);
-    assert_int_equal(recovered.LastLogIndex, 3);
-    assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+    ASSERT_EQ(recovered.SnapshotIndex, 3);
+    ASSERT_EQ(recovered.LastLogIndex, 3);
+    ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
 }
 
 // A later snapshot replaces the payload file and removes the previous one;
 // a snapshot that is not adoptable (a materialized payload) goes back into
 // the sidecar, removes the payload file and the manifest returns to MRFTD009.
-void test_durable_adopted_payload_follows_snapshot_replacement(void**) {
+TEST(Durable, durable_adopted_payload_follows_snapshot_replacement) {
     TFiles files;
     files.Seed();
     const auto base = files.Image().string();
@@ -1076,40 +1075,40 @@ void test_durable_adopted_payload_follows_snapshot_replacement(void**) {
         state.CommitIndex = 3;
         state.Commit();
         state.InstallSnapshot(StagedSnapshot(files.Directory, 3, 3, second));
-        assert_false(fs::exists(base + ".payload.2.2"));
-        assert_false(fs::exists(base + ".snapshot.2.2"));
-        assert_true(fs::exists(base + ".payload.3.3"));
+        ASSERT_FALSE(fs::exists(base + ".payload.2.2"));
+        ASSERT_FALSE(fs::exists(base + ".snapshot.2.2"));
+        ASSERT_TRUE(fs::exists(base + ".payload.3.3"));
     }
     {
         TDurableState reopened(files.Name, 1, AdoptingOptions());
-        assert_true(SnapshotPayload(*reopened.GetSnapshot()) == second);
+        ASSERT_TRUE(SnapshotPayload(*reopened.GetSnapshot()) == second);
         reopened.Append(Entry(3, "fourth"));
         reopened.CommitIndex = 4;
         reopened.Commit();
         reopened.InstallSnapshot(TSnapshot{4, 3, {1, 2}, "materialized"});
-        assert_false(fs::exists(base + ".payload.3.3"));
+        ASSERT_FALSE(fs::exists(base + ".payload.3.3"));
     }
-    assert_string_equal(ManifestMagic(files).c_str(), "MRFTD009");
+    ASSERT_STREQ(ManifestMagic(files).c_str(), "MRFTD009");
     TDurableState recovered(files.Name, 1);
-    assert_true(SnapshotPayload(*recovered.GetSnapshot()) == "materialized");
-    assert_false(fs::exists(base + ".payload.3.3"));
+    ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == "materialized");
+    ASSERT_FALSE(fs::exists(base + ".payload.3.3"));
 }
 
 // Recovery checks the payload file against the manifest: a missing file, a
 // wrong length or one changed byte each refuse to open, with its own message.
-void test_durable_rejects_damaged_adopted_payload(void**) {
+TEST(Durable, durable_rejects_damaged_adopted_payload) {
     const auto payload = PayloadPattern(70000, 3);
     const std::vector<std::pair<std::string, std::function<void(const std::string&)>>> damages{
-        {"missing", [](const std::string& path) { assert_int_equal(unlink(path.c_str()), 0); }},
+        {"missing", [](const std::string& path) { ASSERT_EQ(unlink(path.c_str()), 0); }},
         {"length", [](const std::string& path) { fs::resize_file(path, fs::file_size(path) - 1); }},
         {"length", [](const std::string& path) { fs::resize_file(path, fs::file_size(path) + 1); }},
         {"checksum", [](const std::string& path) {
             const int fd = open(path.c_str(), O_RDWR);
-            assert_true(fd >= 0);
+            ASSERT_TRUE(fd >= 0);
             char byte = 0;
-            assert_int_equal(pread(fd, &byte, 1, 12345), 1);
+            ASSERT_EQ(pread(fd, &byte, 1, 12345), 1);
             byte ^= 0x20;
-            assert_int_equal(pwrite(fd, &byte, 1, 12345), 1);
+            ASSERT_EQ(pwrite(fd, &byte, 1, 12345), 1);
             close(fd);
         }},
     };
@@ -1123,10 +1122,10 @@ void test_durable_rejects_damaged_adopted_payload(void**) {
         damage(files.Image().string() + ".payload.2.2");
         try {
             TDurableState recovered(files.Name, 1);
-            fail_msg("a damaged payload (%s) was accepted", expected.c_str());
+            FAIL() << FormatFailure("a damaged payload (%s) was accepted", expected.c_str());
         } catch (const std::runtime_error& error) {
             if (!strstr(error.what(), expected.c_str()))
-                fail_msg("expected '%s' in: %s", expected.c_str(), error.what());
+                FAIL() << FormatFailure("expected '%s' in: %s", expected.c_str(), error.what());
         }
     }
 }
@@ -1134,7 +1133,7 @@ void test_durable_rejects_damaged_adopted_payload(void**) {
 // A crash at any boundary of an adopted publication recovers either the
 // previous state, with no payload or sidecar left behind, or the new
 // snapshot with its payload, never a manifest naming a missing payload.
-void test_adopted_payload_crash_at_every_publication_boundary(void**) {
+TEST(Durable, adopted_payload_crash_at_every_publication_boundary) {
     const std::vector<std::pair<TStage, bool>> crashStages{
         {TStage::PayloadFileSynced, false},
         {TStage::PayloadRenamed, false},
@@ -1156,7 +1155,7 @@ void test_adopted_payload_crash_at_every_publication_boundary(void**) {
             TFiles files;
             files.Seed();
             const auto child = fork();
-            assert_true(child >= 0);
+            ASSERT_TRUE(child >= 0);
             if (child == 0) {
                 try {
                     bool armed = false;
@@ -1172,30 +1171,30 @@ void test_adopted_payload_crash_at_every_publication_boundary(void**) {
             Wait(child, 90);
             TDurableState recovered(files.Name, 1);
             const auto base = files.Image().string();
-            assert_int_equal(recovered.CurrentTerm, 3);
+            ASSERT_EQ(recovered.CurrentTerm, 3);
             if (updated) {
-                assert_true(bool(recovered.GetSnapshot()));
-                assert_true(SnapshotPayload(*recovered.GetSnapshot()) == payload);
-                assert_true(fs::exists(base + ".payload.2.2"));
+                ASSERT_TRUE(bool(recovered.GetSnapshot()));
+                ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == payload);
+                ASSERT_TRUE(fs::exists(base + ".payload.2.2"));
             } else {
-                assert_false(bool(recovered.GetSnapshot()));
-                assert_string_equal(Data(recovered, 2).c_str(), "second");
-                assert_false(fs::exists(base + ".payload.2.2"));
-                assert_false(fs::exists(base + ".payload.2.2.tmp"));
-                assert_false(fs::exists(base + ".snapshot.2.2"));
+                ASSERT_FALSE(bool(recovered.GetSnapshot()));
+                ASSERT_STREQ(Data(recovered, 2).c_str(), "second");
+                ASSERT_FALSE(fs::exists(base + ".payload.2.2"));
+                ASSERT_FALSE(fs::exists(base + ".payload.2.2.tmp"));
+                ASSERT_FALSE(fs::exists(base + ".snapshot.2.2"));
             }
         }
     }
 }
 
-void test_crash_before_manifest_publication_discards_unpublished_log_changes(void**) {
+TEST(Durable, crash_before_manifest_publication_discards_unpublished_log_changes) {
     const auto generationStages = {TStage::LogTempCreated, TStage::LogWritten, TStage::LogFileSynced,
         TStage::LogRenamed, TStage::LogDirectorySynced};
     for (auto stage : generationStages) {
         TFiles files;
         files.Seed();
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 bool armed = false;
@@ -1210,15 +1209,15 @@ void test_crash_before_manifest_publication_discards_unpublished_log_changes(voi
         Wait(child, 90);
         TDurableState recovered(files.Name, 1);
         Check(recovered, EOperation::Truncate, false);
-        assert_false(fs::exists(files.Name + ".durable.1.log.2"));
-        assert_false(fs::exists(files.Name + ".durable.1.log.2.tmp"));
+        ASSERT_FALSE(fs::exists(files.Name + ".durable.1.log.2"));
+        ASSERT_FALSE(fs::exists(files.Name + ".durable.1.log.2.tmp"));
     }
 
     for (auto stage : {TStage::LogAppendStarted, TStage::LogAppendWritten, TStage::LogAppendFileSynced}) {
         TFiles files;
         files.Seed();
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 bool armed = false;
@@ -1236,12 +1235,12 @@ void test_crash_before_manifest_publication_discards_unpublished_log_changes(voi
     }
 }
 
-void test_acknowledged_updates_survive_immediate_exit(void**) {
+TEST(Durable, acknowledged_updates_survive_immediate_exit) {
     for (auto operation : {EOperation::Append, EOperation::Truncate, EOperation::Vote, EOperation::Replace, EOperation::CommitIndex}) {
         TFiles files;
         files.Seed();
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 TDurableState state(files.Name, 1);
@@ -1266,7 +1265,7 @@ struct TEndpoint : INode {
     void Drain() override {}
 };
 
-void test_follower_persists_commit_before_ack_and_recovers_it(void**) {
+TEST(Durable, follower_persists_commit_before_ack_and_recovers_it) {
     TFiles files;
     std::vector<std::string> events;
     auto peer = std::make_shared<TEndpoint>();
@@ -1283,26 +1282,26 @@ void test_follower_persists_commit_before_ack_and_recovers_it(void**) {
         request.InitPayload(1);
         request.Payload[0] = Entry(1, "committed");
         raft.Process(ITimeSource::Time{}, request);
-        assert_int_equal(state->CommitIndex, 1);
-        assert_int_equal(peer->Sent.size(), 1);
-        assert_true(peer->Sent.back().Cast<TAppendEntriesResponse>()->Success);
-        assert_true((events == std::vector<std::string>{"durable", "ack"}));
+        ASSERT_EQ(state->CommitIndex, 1);
+        ASSERT_EQ(peer->Sent.size(), 1);
+        ASSERT_TRUE(peer->Sent.back().Cast<TAppendEntriesResponse>()->Success);
+        ASSERT_TRUE((events == std::vector<std::string>{"durable", "ack"}));
     }
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.CommitIndex, 1);
-    assert_int_equal(recovered.LastLogIndex, 1);
+    ASSERT_EQ(recovered.CommitIndex, 1);
+    ASSERT_EQ(recovered.LastLogIndex, 1);
     bool protectedEntry = false;
     try { recovered.RemoveLast(); }
     catch (const std::logic_error&) { protectedEntry = true; }
-    assert_true(protectedEntry);
-    assert_int_equal(recovered.LastLogIndex, 1);
+    ASSERT_TRUE(protectedEntry);
+    ASSERT_EQ(recovered.LastLogIndex, 1);
 }
 
 TDurableState::TOptions AsyncCompactionOptions(bool manual);
 // TOptions::AsyncCompaction through Raft: CompactShared returns before the
 // snapshot files are written, and a one-voter leader's next entry commits
 // once its own publication is durable, without phase 1.
-void test_leader_commits_during_async_compaction(void**) {
+TEST(Durable, leader_commits_during_async_compaction) {
     TFiles files;
     const auto options = AsyncCompactionOptions(true);
     {
@@ -1327,34 +1326,34 @@ void test_leader_commits_during_async_compaction(void**) {
         for (const auto* data : {"one", "two", "three"}) append(data);
         settle();
         const auto base = state->CommitIndex;
-        assert_true(base >= 3);
-        assert_int_equal(rsm->LastAppliedIndex, base);
+        ASSERT_TRUE(base >= 3);
+        ASSERT_EQ(rsm->LastAppliedIndex, base);
 
         const auto snapshot = raft->CompactShared();
-        assert_int_equal(snapshot->Index, base);
-        assert_int_equal(state->SnapshotIndex, base);
-        assert_true(state->HasPendingCompaction());
+        ASSERT_EQ(snapshot->Index, base);
+        ASSERT_EQ(state->SnapshotIndex, base);
+        ASSERT_TRUE(state->HasPendingCompaction());
 
         append("four");
-        assert_int_equal(state->CommitIndex, base);  // Not durable yet.
+        ASSERT_EQ(state->CommitIndex, base);  // Not durable yet.
         settle();
-        assert_int_equal(state->CommitIndex, base + 1);
-        assert_int_equal(rsm->LastAppliedIndex, base + 1);
-        assert_true(state->HasPendingCompaction());  // Phase 1 has not run.
+        ASSERT_EQ(state->CommitIndex, base + 1);
+        ASSERT_EQ(rsm->LastAppliedIndex, base + 1);
+        ASSERT_TRUE(state->HasPendingCompaction());  // Phase 1 has not run.
 
-        assert_true(state->ExecutePendingCompactionFiles());
+        ASSERT_TRUE(state->ExecutePendingCompactionFiles());
         append("five");
-        assert_false(state->HasPendingCompaction());
+        ASSERT_FALSE(state->HasPendingCompaction());
         settle();
-        assert_int_equal(state->CommitIndex, base + 2);
+        ASSERT_EQ(state->CommitIndex, base + 2);
     }
     TDurableState recovered(files.Name, 1);
-    assert_true(recovered.SnapshotIndex >= 3);
-    assert_true(Data(recovered, recovered.LastLogIndex) == "five");
-    assert_true(Data(recovered, recovered.LastLogIndex - 1) == "four");
+    ASSERT_TRUE(recovered.SnapshotIndex >= 3);
+    ASSERT_TRUE(Data(recovered, recovered.LastLogIndex) == "five");
+    ASSERT_TRUE(Data(recovered, recovered.LastLogIndex - 1) == "four");
 }
 
-void test_follower_batches_durable_append_before_ack(void**) {
+TEST(Durable, follower_batches_durable_append_before_ack) {
     TFiles files;
     std::vector<std::string> events;
     auto peer = std::make_shared<TEndpoint>();
@@ -1375,24 +1374,24 @@ void test_follower_batches_durable_append_before_ack(void**) {
         request.Payload[2] = Entry(1, "third");
         raft.Process(ITimeSource::Time{}, request);
 
-        assert_int_equal(state->LastLogIndex, 3);
-        assert_int_equal(state->CommitIndex, 2);
-        assert_int_equal(peer->Sent.size(), 1);
+        ASSERT_EQ(state->LastLogIndex, 3);
+        ASSERT_EQ(state->CommitIndex, 2);
+        ASSERT_EQ(peer->Sent.size(), 1);
         const auto response = peer->Sent.back().Cast<TAppendEntriesResponse>();
-        assert_true(response->Success);
-        assert_int_equal(response->MatchIndex, 3);
-        assert_true((events == std::vector<std::string>{"durable", "ack"}));
+        ASSERT_TRUE(response->Success);
+        ASSERT_EQ(response->MatchIndex, 3);
+        ASSERT_TRUE((events == std::vector<std::string>{"durable", "ack"}));
     }
 
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 3);
-    assert_int_equal(recovered.CommitIndex, 2);
-    assert_string_equal(Data(recovered, 1).c_str(), "first");
-    assert_string_equal(Data(recovered, 2).c_str(), "second");
-    assert_string_equal(Data(recovered, 3).c_str(), "third");
+    ASSERT_EQ(recovered.LastLogIndex, 3);
+    ASSERT_EQ(recovered.CommitIndex, 2);
+    ASSERT_STREQ(Data(recovered, 1).c_str(), "first");
+    ASSERT_STREQ(Data(recovered, 2).c_str(), "second");
+    ASSERT_STREQ(Data(recovered, 3).c_str(), "third");
 }
 
-void test_durable_append_rejects_invalid_terms_before_mutation(void**) {
+TEST(Durable, durable_append_rejects_invalid_terms_before_mutation) {
     TFiles files;
     files.Seed();
     auto readImage = [&] {
@@ -1406,12 +1405,12 @@ void test_durable_append_rejects_invalid_terms_before_mutation(void**) {
             bool rejected = false;
             try { operation(); }
             catch (const std::invalid_argument&) { rejected = true; }
-            assert_true(rejected);
-            assert_int_equal(state.LastLogIndex, 2);
-            assert_int_equal(state.LastLogTerm, 2);
-            assert_int_equal(state.CommitIndex, 0);
-            assert_string_equal(Data(state, 1).c_str(), "first");
-            assert_string_equal(Data(state, 2).c_str(), "second");
+            ASSERT_TRUE(rejected);
+            ASSERT_EQ(state.LastLogIndex, 2);
+            ASSERT_EQ(state.LastLogTerm, 2);
+            ASSERT_EQ(state.CommitIndex, 0);
+            ASSERT_STREQ(Data(state, 1).c_str(), "first");
+            ASSERT_STREQ(Data(state, 2).c_str(), "second");
         };
 
         rejectsInvalid([&] { state.Append(Entry(0, "zero term")); });
@@ -1426,30 +1425,30 @@ void test_durable_append_rejects_invalid_terms_before_mutation(void**) {
             Entry(2, "valid replacement"), Entry(1, "decreasing replacement")};
         rejectsInvalid([&] { state.ReplaceSuffixAndAppendBatch(2, invalidReplacement, 0); });
     }
-    assert_true(readImage() == originalImage);
+    ASSERT_TRUE(readImage() == originalImage);
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.LastLogTerm, 2);
-    assert_int_equal(recovered.CommitIndex, 0);
-    assert_string_equal(Data(recovered, 1).c_str(), "first");
-    assert_string_equal(Data(recovered, 2).c_str(), "second");
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.LastLogTerm, 2);
+    ASSERT_EQ(recovered.CommitIndex, 0);
+    ASSERT_STREQ(Data(recovered, 1).c_str(), "first");
+    ASSERT_STREQ(Data(recovered, 2).c_str(), "second");
 }
 
-void test_in_memory_state_rejects_invalid_terms_before_mutation(void**) {
+TEST(Durable, in_memory_state_rejects_invalid_terms_before_mutation) {
     std::vector<TMessageHolder<TLogEntry>> original{Entry(1, "first"), Entry(2, "second")};
     TState state(3, 0, original);
     auto rejectsInvalid = [&](auto operation) {
         bool rejected = false;
         try { operation(); }
         catch (const std::invalid_argument&) { rejected = true; }
-        assert_true(rejected);
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_int_equal(state.LastLogTerm, 2);
-        assert_int_equal(state.CommitIndex, 0);
+        ASSERT_TRUE(rejected);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.LastLogTerm, 2);
+        ASSERT_EQ(state.CommitIndex, 0);
         auto first = state.Get(1);
         auto second = state.Get(2);
-        assert_string_equal(std::string(first->Data, first->Len - sizeof(TLogEntry)).c_str(), "first");
-        assert_string_equal(std::string(second->Data, second->Len - sizeof(TLogEntry)).c_str(), "second");
+        ASSERT_STREQ(std::string(first->Data, first->Len - sizeof(TLogEntry)).c_str(), "first");
+        ASSERT_STREQ(std::string(second->Data, second->Len - sizeof(TLogEntry)).c_str(), "second");
     };
 
     rejectsInvalid([&] { state.Append(Entry(0, "zero term")); });
@@ -1468,10 +1467,10 @@ void test_in_memory_state_rejects_invalid_terms_before_mutation(void**) {
     bool rejected = false;
     try { TState malformed(3, 0, {Entry(1, "first"), Entry(0, "zero term")}); }
     catch (const std::invalid_argument&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
 
-void test_follower_replaces_durable_suffix_in_one_publish(void**) {
+TEST(Durable, follower_replaces_durable_suffix_in_one_publish) {
     TFiles files;
     std::vector<std::string> events;
     auto peer = std::make_shared<TEndpoint>();
@@ -1496,20 +1495,20 @@ void test_follower_replaces_durable_suffix_in_one_publish(void**) {
         request.Payload[1] = Entry(2, "new-third");
         raft.Process(ITimeSource::Time{}, request);
 
-        assert_int_equal(state->LastLogIndex, 3);
-        assert_int_equal(state->CommitIndex, 2);
-        assert_true((events == std::vector<std::string>{"durable", "ack"}));
+        ASSERT_EQ(state->LastLogIndex, 3);
+        ASSERT_EQ(state->CommitIndex, 2);
+        ASSERT_TRUE((events == std::vector<std::string>{"durable", "ack"}));
     }
 
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.LastLogIndex, 3);
-    assert_int_equal(recovered.CommitIndex, 2);
-    assert_string_equal(Data(recovered, 1).c_str(), "first");
-    assert_string_equal(Data(recovered, 2).c_str(), "new-second");
-    assert_string_equal(Data(recovered, 3).c_str(), "new-third");
+    ASSERT_EQ(recovered.LastLogIndex, 3);
+    ASSERT_EQ(recovered.CommitIndex, 2);
+    ASSERT_STREQ(Data(recovered, 1).c_str(), "first");
+    ASSERT_STREQ(Data(recovered, 2).c_str(), "new-second");
+    ASSERT_STREQ(Data(recovered, 3).c_str(), "new-third");
 }
 
-void test_publication_order(void**) {
+TEST(Durable, publication_order) {
     TFiles files;
     files.Seed();
     std::vector<TStage> stages;
@@ -1518,19 +1517,19 @@ void test_publication_order(void**) {
     state.Commit();
     const std::vector<TStage> expected{TStage::TempCreated, TStage::PayloadStarted, TStage::Written,
                                       TStage::FileSynced, TStage::Renamed, TStage::DirectorySynced};
-    assert_true(stages == expected);
+    ASSERT_TRUE(stages == expected);
 }
 
 // Asynchronous publication (TDurableState::TOptions::AsyncPublication):
 // tickets in order, completions in ticket order, everything durable once
 // waited for, and on disk after a reopen.
-void test_async_publication_completes_in_ticket_order(void**) {
+TEST(Durable, async_publication_completes_in_ticket_order) {
     TFiles files;
     std::vector<uint64_t> completed;
     std::mutex completedMutex;
     {
         TDurableState state(files.Name, 1, TDurableState::TOptions{.AsyncPublication = true});
-        assert_true(state.PublishesAsynchronously());
+        ASSERT_TRUE(state.PublishesAsynchronously());
         state.SetCompletionCallback([&](uint64_t ticket) {
             std::lock_guard lock(completedMutex);
             completed.push_back(ticket);
@@ -1539,22 +1538,22 @@ void test_async_publication_completes_in_ticket_order(void**) {
         state.Commit();
         for (int i = 0; i < 50; ++i) state.Append(Entry(2, "entry " + std::to_string(i)));
         state.WaitDurable();
-        assert_int_equal(state.DurableTicket(), state.MutationTicket());
-        assert_int_equal(state.DurableIndex(), 50);
-        assert_int_equal(state.PendingPublications(), 0);
+        ASSERT_EQ(state.DurableTicket(), state.MutationTicket());
+        ASSERT_EQ(state.DurableIndex(), 50);
+        ASSERT_EQ(state.PendingPublications(), 0);
     }
-    assert_true(std::is_sorted(completed.begin(), completed.end()));
-    assert_true(std::adjacent_find(completed.begin(), completed.end()) == completed.end());
-    assert_int_equal(completed.back(), 51);  // One commit, then 50 appends.
+    ASSERT_TRUE(std::is_sorted(completed.begin(), completed.end()));
+    ASSERT_TRUE(std::adjacent_find(completed.begin(), completed.end()) == completed.end());
+    ASSERT_EQ(completed.back(), 51);  // One commit, then 50 appends.
     TDurableState reopened(files.Name, 1);
-    assert_int_equal(reopened.LastLogIndex, 50);
-    assert_true(Data(reopened, 1) == "entry 0");
-    assert_true(Data(reopened, 50) == "entry 49");
+    ASSERT_EQ(reopened.LastLogIndex, 50);
+    ASSERT_TRUE(Data(reopened, 1) == "entry 0");
+    ASSERT_TRUE(Data(reopened, 50) == "entry 49");
 }
 
 // Until the I/O thread has written a publication, its ticket and log index
 // are not reported durable.
-void test_async_publication_reports_durability_late(void**) {
+TEST(Durable, async_publication_reports_durability_late) {
     TFiles files;
     std::atomic<bool> hold{false};
     TDurableState state(files.Name, 1, TDurableState::TOptions{.AsyncPublication = true}, [&](auto stage) {
@@ -1566,17 +1565,17 @@ void test_async_publication_reports_durability_late(void**) {
     state.WaitDurable();
     hold = true;
     state.Append(Entry(2, "held"));
-    assert_int_equal(state.LastLogIndex, 1);
-    assert_true(state.DurableTicket() < state.MutationTicket());
-    assert_int_equal(state.DurableIndex(), 0);
+    ASSERT_EQ(state.LastLogIndex, 1);
+    ASSERT_TRUE(state.DurableTicket() < state.MutationTicket());
+    ASSERT_EQ(state.DurableIndex(), 0);
     hold = false;
     state.WaitDurable();
-    assert_int_equal(state.DurableTicket(), state.MutationTicket());
-    assert_int_equal(state.DurableIndex(), 1);
+    ASSERT_EQ(state.DurableTicket(), state.MutationTicket());
+    ASSERT_EQ(state.DurableIndex(), 1);
 }
 
 // Destroying the store drains the queue: every prepared entry is on disk.
-void test_async_publication_drains_on_shutdown(void**) {
+TEST(Durable, async_publication_drains_on_shutdown) {
     TFiles files;
     {
         TDurableState state(files.Name, 1, TDurableState::TOptions{.AsyncPublication = true});
@@ -1585,13 +1584,13 @@ void test_async_publication_drains_on_shutdown(void**) {
         for (int i = 0; i < 200; ++i) state.Append(Entry(3, std::to_string(i)));
     }
     TDurableState reopened(files.Name, 1);
-    assert_int_equal(reopened.LastLogIndex, 200);
-    assert_true(Data(reopened, 200) == "199");
+    ASSERT_EQ(reopened.LastLogIndex, 200);
+    ASSERT_TRUE(Data(reopened, 200) == "199");
 }
 
 // A full queue blocks mutations: with room for one publication and a slow
 // disk, at most two are pending (one queued, one being written).
-void test_async_publication_applies_backpressure(void**) {
+TEST(Durable, async_publication_applies_backpressure) {
     TFiles files;
     TDurableState::TOptions options{.AsyncPublication = true, .MaxQueuedPublications = 1};
     TDurableState state(files.Name, 1, options, [](auto stage) {
@@ -1607,12 +1606,12 @@ void test_async_publication_applies_backpressure(void**) {
         maxPending = std::max(maxPending, state.PendingPublications());
     }
     const auto elapsed = std::chrono::steady_clock::now() - started;
-    assert_true(maxPending <= 2);
+    ASSERT_TRUE(maxPending <= 2);
     // Six publications of at least 20 ms each, at most two in flight when
     // the loop ends: the appends waited for at least four.
-    assert_true(elapsed >= std::chrono::milliseconds(80));
+    ASSERT_TRUE(elapsed >= std::chrono::milliseconds(80));
     state.WaitDurable();
-    assert_int_equal(state.DurableIndex(), 6);
+    ASSERT_EQ(state.DurableIndex(), 6);
 }
 
 // Holds the I/O thread inside the first append's write, so the appends made
@@ -1640,7 +1639,7 @@ struct TAppendGate {
     }
 };
 
-void test_async_publication_coalesces_queued_appends(void**) {
+TEST(Durable, async_publication_coalesces_queued_appends) {
     TFiles files;
     TAppendGate gate;
     std::vector<uint64_t> completed;
@@ -1658,26 +1657,26 @@ void test_async_publication_coalesces_queued_appends(void**) {
         gate.Fill(state, 9);
         state.WaitDurable();
         // The held append, then one write for the nine queued behind it.
-        assert_int_equal(state.PublicationWrites() - writesBefore, 2);
-        assert_int_equal(gate.Appends.load(), 2);
-        assert_int_equal(state.DurableTicket(), state.MutationTicket());
-        assert_int_equal(state.DurableIndex(), 10);
+        ASSERT_EQ(state.PublicationWrites() - writesBefore, 2);
+        ASSERT_EQ(gate.Appends.load(), 2);
+        ASSERT_EQ(state.DurableTicket(), state.MutationTicket());
+        ASSERT_EQ(state.DurableIndex(), 10);
         // Later appends extend the same generation.
         state.Append(Entry(2, "after"));
         state.WaitDurable();
     }
-    assert_true((completed == std::vector<uint64_t>{2, 11, 12}));
+    ASSERT_TRUE((completed == std::vector<uint64_t>{2, 11, 12}));
     TDurableState reopened(files.Name, 1);
-    assert_int_equal(reopened.LastLogIndex, 11);
-    assert_true(Data(reopened, 1) == "first");
-    assert_true(Data(reopened, 2) == "queued 0");
-    assert_true(Data(reopened, 10) == "queued 8");
-    assert_true(Data(reopened, 11) == "after");
+    ASSERT_EQ(reopened.LastLogIndex, 11);
+    ASSERT_TRUE(Data(reopened, 1) == "first");
+    ASSERT_TRUE(Data(reopened, 2) == "queued 0");
+    ASSERT_TRUE(Data(reopened, 10) == "queued 8");
+    ASSERT_TRUE(Data(reopened, 11) == "after");
 }
 
 // A process crash at each stage of a coalesced write leaves either the state
 // before the batch or all of it, never part.
-void test_async_publication_coalesced_crash_recovers(void**) {
+TEST(Durable, async_publication_coalesced_crash_recovers) {
     const TStage stages[] = {TStage::LogAppendStarted, TStage::LogAppendWritten, TStage::LogAppendFileSynced,
         TStage::TempCreated, TStage::PayloadStarted, TStage::Written, TStage::FileSynced,
         TStage::Renamed, TStage::DirectorySynced};
@@ -1689,7 +1688,7 @@ void test_async_publication_coalesced_crash_recovers(void**) {
             state.Commit();
         }
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             TAppendGate gate;
             gate.OnStage = [crashAt](TStage stage, int appends) {
@@ -1701,48 +1700,48 @@ void test_async_publication_coalesced_crash_recovers(void**) {
             _exit(75);  // The crash stage was never reached.
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 0);
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 0);
         TDurableState reopened(files.Name, 1);
         // Once the manifest is renamed, the batch survives a process crash.
         const bool published = crashAt == TStage::Renamed || crashAt == TStage::DirectorySynced;
-        assert_int_equal(reopened.LastLogIndex, published ? 10 : 1);
-        assert_true(Data(reopened, 1) == "first");
-        if (published) assert_true(Data(reopened, 10) == "queued 8");
+        ASSERT_EQ(reopened.LastLogIndex, published ? 10 : 1);
+        ASSERT_TRUE(Data(reopened, 1) == "first");
+        if (published) ASSERT_TRUE(Data(reopened, 10) == "queued 8");
         // The store keeps working after recovery.
         reopened.Append(Entry(2, "later"));
-        assert_true(Data(reopened, reopened.LastLogIndex) == "later");
+        ASSERT_TRUE(Data(reopened, reopened.LastLogIndex) == "later");
     }
 }
 
 // TOptions::ManualExecution: nothing is written until the caller executes
 // it, queued appends coalesce, and destroying the store loses the queue.
-void test_async_publication_manual_execution(void**) {
+TEST(Durable, async_publication_manual_execution) {
     TFiles files;
     TDurableState::TOptions options{.AsyncPublication = true, .ManualExecution = true};
     {
         TDurableState state(files.Name, 1, options);
         state.CurrentTerm = 2;
         state.Commit();
-        assert_int_equal(state.PendingPublications(), 1);
-        assert_true(state.ExecuteQueuedPublication());
-        assert_false(state.ExecuteQueuedPublication());
+        ASSERT_EQ(state.PendingPublications(), 1);
+        ASSERT_TRUE(state.ExecuteQueuedPublication());
+        ASSERT_FALSE(state.ExecuteQueuedPublication());
         for (int i = 0; i < 5; ++i) state.Append(Entry(2, std::to_string(i)));
-        assert_int_equal(state.DurableIndex(), 0);
-        assert_true(state.ExecuteQueuedPublication());  // All five at once.
-        assert_int_equal(state.PendingPublications(), 0);
-        assert_int_equal(state.DurableIndex(), 5);
-        assert_int_equal(state.DurableTicket(), state.MutationTicket());
+        ASSERT_EQ(state.DurableIndex(), 0);
+        ASSERT_TRUE(state.ExecuteQueuedPublication());  // All five at once.
+        ASSERT_EQ(state.PendingPublications(), 0);
+        ASSERT_EQ(state.DurableIndex(), 5);
+        ASSERT_EQ(state.DurableTicket(), state.MutationTicket());
         state.Append(Entry(2, "lost"));
         state.CurrentTerm = 3;
         state.Commit();
-        assert_int_equal(state.PendingPublications(), 2);
+        ASSERT_EQ(state.PendingPublications(), 2);
     }
     TDurableState reopened(files.Name, 1);
-    assert_int_equal(reopened.LastLogIndex, 5);
-    assert_int_equal(reopened.CurrentTerm, 2);
-    assert_true(Data(reopened, 5) == "4");
+    ASSERT_EQ(reopened.LastLogIndex, 5);
+    ASSERT_EQ(reopened.CurrentTerm, 2);
+    ASSERT_TRUE(Data(reopened, 5) == "4");
 }
 
 // TOptions::AsyncCompaction (docs/large-snapshot-design.md). A store with a
@@ -1780,15 +1779,15 @@ void RecoverCopy(TFiles& files, TCheck check) {
     fs::remove_all(copy);
 }
 void CheckFullLog(TDurableState& state, uint64_t last) {
-    assert_int_equal(state.LastLogIndex, last);
+    ASSERT_EQ(state.LastLogIndex, last);
     for (uint64_t i = std::max<uint64_t>(state.SnapshotIndex + 1, 3); i <= std::min<uint64_t>(last, 6); ++i)
-        assert_true(Data(state, i) == "entry " + std::to_string(i));
+        ASSERT_TRUE(Data(state, i) == "entry " + std::to_string(i));
 }
 
 // Phase 1 writes nothing the manifest names: the current view has the new
 // snapshot at once, appends complete their tickets without waiting for the
 // files, and the next publication after they are written switches to them.
-void test_async_compaction_switches_with_next_publication(void**) {
+TEST(Durable, async_compaction_switches_with_next_publication) {
     TFiles files;
     const auto options = AsyncCompactionOptions(true);
     PrepareCompactionStore(files, options);
@@ -1796,53 +1795,53 @@ void test_async_compaction_switches_with_next_publication(void**) {
     {
         TDurableState state(files.Name, 1, options);
         state.InstallLocalCompaction(LocalCompaction(files, 4, 2));
-        assert_true(state.HasPendingCompaction());
-        assert_int_equal(state.SnapshotIndex, 4);
-        assert_int_equal(state.GetSnapshot()->Index, 4);
-        assert_int_equal(state.LastLogIndex, 6);
-        assert_int_equal(state.DurableIndex(), 6);
-        assert_false(fs::exists(base + ".snapshot.4.3"));
+        ASSERT_TRUE(state.HasPendingCompaction());
+        ASSERT_EQ(state.SnapshotIndex, 4);
+        ASSERT_EQ(state.GetSnapshot()->Index, 4);
+        ASSERT_EQ(state.LastLogIndex, 6);
+        ASSERT_EQ(state.DurableIndex(), 6);
+        ASSERT_FALSE(fs::exists(base + ".snapshot.4.3"));
         state.Append(Entry(3, "seven"));
-        assert_true(state.ExecuteQueuedPublication());
-        assert_false(state.ExecuteQueuedPublication());
-        assert_int_equal(state.DurableIndex(), 7);
-        assert_int_equal(state.DurableTicket(), state.MutationTicket());
+        ASSERT_TRUE(state.ExecuteQueuedPublication());
+        ASSERT_FALSE(state.ExecuteQueuedPublication());
+        ASSERT_EQ(state.DurableIndex(), 7);
+        ASSERT_EQ(state.DurableTicket(), state.MutationTicket());
         RecoverCopy(files, [](TDurableState& recovered) {
-            assert_int_equal(recovered.SnapshotIndex, 2);
+            ASSERT_EQ(recovered.SnapshotIndex, 2);
             CheckFullLog(recovered, 7);
-            assert_true(Data(recovered, 7) == "seven");
+            ASSERT_TRUE(Data(recovered, 7) == "seven");
         });
-        assert_true(state.ExecutePendingCompactionFiles());
-        assert_false(state.ExecutePendingCompactionFiles());
-        assert_true(fs::exists(base + ".snapshot.4.3"));
-        assert_true(fs::exists(base + ".payload.4.3"));
-        assert_true(state.HasPendingCompaction());
+        ASSERT_TRUE(state.ExecutePendingCompactionFiles());
+        ASSERT_FALSE(state.ExecutePendingCompactionFiles());
+        ASSERT_TRUE(fs::exists(base + ".snapshot.4.3"));
+        ASSERT_TRUE(fs::exists(base + ".payload.4.3"));
+        ASSERT_TRUE(state.HasPendingCompaction());
         // Written but not switched: a crash recovers the previous snapshot.
         RecoverCopy(files, [](TDurableState& recovered) {
-            assert_int_equal(recovered.SnapshotIndex, 2);
+            ASSERT_EQ(recovered.SnapshotIndex, 2);
             CheckFullLog(recovered, 7);
         });
         state.Append(Entry(3, "eight"));
-        assert_false(state.HasPendingCompaction());
+        ASSERT_FALSE(state.HasPendingCompaction());
         while (state.ExecuteQueuedPublication()) { }
-        assert_int_equal(state.DurableIndex(), 8);
-        assert_false(fs::exists(base + ".snapshot.2.2"));
-        assert_false(fs::exists(base + ".payload.2.2"));
+        ASSERT_EQ(state.DurableIndex(), 8);
+        ASSERT_FALSE(fs::exists(base + ".snapshot.2.2"));
+        ASSERT_FALSE(fs::exists(base + ".payload.2.2"));
         state.Append(Entry(3, "nine"));
         while (state.ExecuteQueuedPublication()) { }
     }
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.SnapshotIndex, 4);
-    assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+    ASSERT_EQ(recovered.SnapshotIndex, 4);
+    ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
     CheckFullLog(recovered, 9);
-    assert_true(Data(recovered, 8) == "eight");
-    assert_true(Data(recovered, 9) == "nine");
+    ASSERT_TRUE(Data(recovered, 8) == "eight");
+    ASSERT_TRUE(Data(recovered, 9) == "nine");
 }
 
 // The switch also comes with PublishPendingSnapshot() on an idle store, and
 // first with a second compaction, a suffix replacement, a received snapshot
 // or the destructor.
-void test_async_compaction_completes_before_other_changes(void**) {
+TEST(Durable, async_compaction_completes_before_other_changes) {
     enum class EWay { Publish, Second, Suffix, Received, Destructor };
     for (const auto way : {EWay::Publish, EWay::Second, EWay::Suffix, EWay::Received, EWay::Destructor}) {
         TFiles files;
@@ -1853,62 +1852,62 @@ void test_async_compaction_completes_before_other_changes(void**) {
         {
             TDurableState state(files.Name, 1, options);
             state.InstallLocalCompaction(LocalCompaction(files, 4, 2));
-            assert_true(state.HasPendingCompaction());
+            ASSERT_TRUE(state.HasPendingCompaction());
             if (way == EWay::Publish) {
                 state.PublishPendingSnapshot();  // Files not written yet: nothing to switch.
-                assert_true(state.HasPendingCompaction());
-                assert_true(state.ExecutePendingCompactionFiles());
+                ASSERT_TRUE(state.HasPendingCompaction());
+                ASSERT_TRUE(state.ExecutePendingCompactionFiles());
                 state.PublishPendingSnapshot();
-                assert_false(state.HasPendingCompaction());
+                ASSERT_FALSE(state.HasPendingCompaction());
             } else if (way == EWay::Second) {
                 state.InstallLocalCompaction(LocalCompaction(files, 5, 3));
-                assert_true(state.HasPendingCompaction());
-                assert_int_equal(state.SnapshotIndex, 5);
+                ASSERT_TRUE(state.HasPendingCompaction());
+                ASSERT_EQ(state.SnapshotIndex, 5);
                 RecoverCopy(files, [](TDurableState&) {});
                 while (state.ExecuteQueuedPublication()) { }
                 RecoverCopy(files, [](TDurableState& recovered) {
-                    assert_int_equal(recovered.SnapshotIndex, 4);
-                    assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+                    ASSERT_EQ(recovered.SnapshotIndex, 4);
+                    ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
                     CheckFullLog(recovered, 6);
                 });
-                assert_true(state.ExecutePendingCompactionFiles());
+                ASSERT_TRUE(state.ExecutePendingCompactionFiles());
                 state.PublishPendingSnapshot();
                 snapshot = 5;
             } else if (way == EWay::Suffix) {
                 state.Append(Entry(3, "seven"));  // A plain append leaves it pending.
-                assert_true(state.HasPendingCompaction());
+                ASSERT_TRUE(state.HasPendingCompaction());
                 state.ReplaceSuffixAndAppendBatch(7, {Entry(3, "replaced")}, 6);
-                assert_false(state.HasPendingCompaction());
-                assert_true(Data(state, 7) == "replaced");
+                ASSERT_FALSE(state.HasPendingCompaction());
+                ASSERT_TRUE(Data(state, 7) == "replaced");
                 last = 7;
             } else if (way == EWay::Received) {
                 state.InstallSnapshot(StagedSnapshot(files.Directory, 6, 3, PayloadPattern(40000, 4)));
-                assert_false(state.HasPendingCompaction());
+                ASSERT_FALSE(state.HasPendingCompaction());
                 snapshot = 6;
             }
             if (manual) while (state.ExecuteQueuedPublication()) { }
         }
         TDurableState recovered(files.Name, 1);
-        assert_int_equal(recovered.SnapshotIndex, snapshot);
+        ASSERT_EQ(recovered.SnapshotIndex, snapshot);
         CheckFullLog(recovered, last);
-        if (way == EWay::Suffix) assert_true(Data(recovered, 7) == "replaced");
+        if (way == EWay::Suffix) ASSERT_TRUE(Data(recovered, 7) == "replaced");
         if (way == EWay::Received)
-            assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 4));
+            ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 4));
         else if (snapshot == 4)
-            assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+            ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
     }
 }
 
 // A crash at every stage of phase 1 and of the switch, with an append in
 // flight, recovers one of the two snapshots with the full log.
-void test_async_compaction_crash_recovers_either_snapshot(void**) {
+TEST(Durable, async_compaction_crash_recovers_either_snapshot) {
     bool sawOld = false, sawNew = false;
     for (int crashAt = 1;; ++crashAt) {
         TFiles files;
         const auto options = AsyncCompactionOptions(false);
         PrepareCompactionStore(files, options);
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             std::atomic<int> seen{0};
             auto state = std::make_unique<TDurableState>(files.Name, 1, options, [&](TDurableState::EStage) {
@@ -1921,25 +1920,25 @@ void test_async_compaction_crash_recovers_either_snapshot(void**) {
             _exit(75);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
         TDurableState recovered(files.Name, 1);
-        assert_true(recovered.SnapshotIndex == 2 || recovered.SnapshotIndex == 4);
+        ASSERT_TRUE(recovered.SnapshotIndex == 2 || recovered.SnapshotIndex == 4);
         (recovered.SnapshotIndex == 2 ? sawOld : sawNew) = true;
-        assert_true(recovered.LastLogIndex == 6 || recovered.LastLogIndex == 7);
+        ASSERT_TRUE(recovered.LastLogIndex == 6 || recovered.LastLogIndex == 7);
         CheckFullLog(recovered, recovered.LastLogIndex);
         if (recovered.SnapshotIndex == 4)
-            assert_true(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
+            ASSERT_TRUE(SnapshotPayload(*recovered.GetSnapshot()) == PayloadPattern(40000, 2));
         if (WEXITSTATUS(status) == 75) {
-            assert_int_equal(recovered.SnapshotIndex, 4);
-            assert_int_equal(recovered.LastLogIndex, 7);
-            assert_true(crashAt > 10);
+            ASSERT_EQ(recovered.SnapshotIndex, 4);
+            ASSERT_EQ(recovered.LastLogIndex, 7);
+            ASSERT_TRUE(crashAt > 10);
             break;
         }
-        assert_int_equal(WEXITSTATUS(status), 0);
-        assert_true(crashAt < 200);
+        ASSERT_EQ(WEXITSTATUS(status), 0);
+        ASSERT_TRUE(crashAt < 200);
     }
-    assert_true(sawOld && sawNew);
+    ASSERT_TRUE(sawOld && sawNew);
 }
 
 // Twice in CI (run 47463197563, large-image power-loss jobs) a server that lost
@@ -1989,7 +1988,7 @@ void LosePower(const fs::path& directory, const std::map<std::pair<dev_t, ino_t>
         off_t keep = 0;
         if (auto found = synced.find(key); found != synced.end()) keep = found->second;
         else if (auto old = before.find(key); old != before.end()) keep = old->second;
-        if (info.st_size > keep) assert_int_equal(truncate(entry.path().c_str(), keep), 0);
+        if (info.st_size > keep) ASSERT_EQ(truncate(entry.path().c_str(), keep), 0);
     }
 }
 std::map<std::pair<dev_t, ino_t>, off_t> FileSizes(const fs::path& directory) {
@@ -2001,7 +2000,7 @@ std::map<std::pair<dev_t, ino_t>, off_t> FileSizes(const fs::path& directory) {
     }
     return sizes;
 }
-void test_async_compaction_power_loss_keeps_log_recoverable(void**) {
+TEST(Durable, async_compaction_power_loss_keeps_log_recoverable) {
     std::set<uint64_t> snapshotsSeen;
     for (int crashAt = 1;; ++crashAt) {
         TFiles files;
@@ -2010,7 +2009,7 @@ void test_async_compaction_power_loss_keeps_log_recoverable(void**) {
         const auto before = FileSizes(files.Directory);
         const auto syncedFile = files.Directory.string() + ".synced";
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             std::atomic<int> seen{0};
             RecordSyncs = true;
@@ -2046,8 +2045,8 @@ void test_async_compaction_power_loss_keeps_log_recoverable(void**) {
             _exit(75);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
         std::map<std::pair<dev_t, ino_t>, off_t> synced;
         if (WEXITSTATUS(status) == 0) {
             std::ifstream in(syncedFile);
@@ -2061,27 +2060,27 @@ void test_async_compaction_power_loss_keeps_log_recoverable(void**) {
             TDurableState recovered(files.Name, 1);
             const auto index = recovered.SnapshotIndex;
             if (index != 2 && index != 4 && index != 8)
-                fail_msg("crash at stage %d: snapshot at %llu", crashAt, (unsigned long long)index);
+                FAIL() << FormatFailure("crash at stage %d: snapshot at %llu", crashAt, (unsigned long long)index);
             snapshotsSeen.insert(index);
             if (SnapshotPayload(*recovered.GetSnapshot()) != PayloadPattern(40000, index == 2 ? 1 : unsigned(index)))
-                fail_msg("crash at stage %d: wrong payload for snapshot %llu", crashAt, (unsigned long long)index);
+                FAIL() << FormatFailure("crash at stage %d: wrong payload for snapshot %llu", crashAt, (unsigned long long)index);
             for (uint64_t i = index + 1; i <= recovered.LastLogIndex; ++i) {
                 const auto data = Data(recovered, int64_t(i));
                 const auto term = recovered.RetainedLogTerm(int64_t(i));
                 const bool ok = i == 10 ? (data == "entry 10" || data == "entry 10b") && term == 4 :
                     data == "entry " + std::to_string(i) && term == (i <= 7 ? 3u : 4u);
                 if (!ok)
-                    fail_msg("crash at stage %d: entry %llu is \"%s\" of term %llu", crashAt,
+                    FAIL() << FormatFailure("crash at stage %d: entry %llu is \"%s\" of term %llu", crashAt,
                         (unsigned long long)i, data.c_str(), (unsigned long long)term);
             }
         } catch (const std::exception& error) {
-            fail_msg("crash at stage %d: recovery failed: %s", crashAt, error.what());
+            FAIL() << FormatFailure("crash at stage %d: recovery failed: %s", crashAt, error.what());
         }
         if (WEXITSTATUS(status) == 75) break;
-        assert_int_equal(WEXITSTATUS(status), 0);
-        assert_true(crashAt < 400);
+        ASSERT_EQ(WEXITSTATUS(status), 0);
+        ASSERT_TRUE(crashAt < 400);
     }
-    assert_true(snapshotsSeen.contains(2) && snapshotsSeen.contains(8));
+    ASSERT_TRUE(snapshotsSeen.contains(2) && snapshotsSeen.contains(8));
 }
 
 // The same power-loss emulation over random operation sequences: at least
@@ -2189,7 +2188,7 @@ TPowerLossPlan MakePowerLossPlan(unsigned seed) {
         }
         plan.Ops.push_back(std::move(op));
     }
-    assert_true(compactions >= 4);
+    EXPECT_TRUE(compactions >= 4);
     return plan;
 }
 // Returns how many compactions were left pending, that is, took the
@@ -2238,19 +2237,19 @@ void CheckPowerLossRecovery(TDurableState& recovered, const TPowerLossPlan& plan
     const auto index = recovered.SnapshotIndex;
     const auto made = plan.Snapshots.find(index);
     if (made == plan.Snapshots.end())
-        fail_msg("seed %u, crash at stage %d: snapshot at %llu", seed, crashAt, (unsigned long long)index);
+        FAIL() << FormatFailure("seed %u, crash at stage %d: snapshot at %llu", seed, crashAt, (unsigned long long)index);
     if (SnapshotPayload(*recovered.GetSnapshot()) != PayloadPattern(made->second.first, made->second.second))
-        fail_msg("seed %u, crash at stage %d: wrong payload for snapshot %llu", seed, crashAt,
+        FAIL() << FormatFailure("seed %u, crash at stage %d: wrong payload for snapshot %llu", seed, crashAt,
             (unsigned long long)index);
     for (uint64_t i = index + 1; i <= recovered.LastLogIndex; ++i) {
         const std::pair written{recovered.RetainedLogTerm(int64_t(i)), Data(recovered, int64_t(i))};
         const auto found = plan.Written.find(i);
         if (found == plan.Written.end() || !found->second.contains(written))
-            fail_msg("seed %u, crash at stage %d: entry %llu is \"%s\" of term %llu, never written",
+            FAIL() << FormatFailure("seed %u, crash at stage %d: entry %llu is \"%s\" of term %llu, never written",
                 seed, crashAt, (unsigned long long)i, written.second.c_str(), (unsigned long long)written.first);
     }
 }
-void test_async_compaction_power_loss_random_sequences(void**) {
+TEST(Durable, async_compaction_power_loss_random_sequences) {
     unsigned seeds = 4;
     if (const char* value = getenv("MINIRAFT_POWER_LOSS_SEEDS")) seeds = unsigned(std::max(1, atoi(value)));
     unsigned first = 1;
@@ -2268,7 +2267,7 @@ void test_async_compaction_power_loss_random_sequences(void**) {
             PrepareCompactionStore(files, options);
             TDurableState state(files.Name, 1, options);
             const auto pending = RunPowerLossPlan(state, plan, files.Directory);
-            if (pending < 2) fail_msg("seed %u: only %u compactions were left pending", seed, pending);
+            if (pending < 2) FAIL() << FormatFailure("seed %u: only %u compactions were left pending", seed, pending);
         }
         for (int crashAt = 1;; ++crashAt) {
             TFiles files;
@@ -2277,7 +2276,7 @@ void test_async_compaction_power_loss_random_sequences(void**) {
             const auto before = FileSizes(files.Directory);
             const auto syncedFile = files.Directory.string() + ".synced";
             const auto child = fork();
-            assert_true(child >= 0);
+            ASSERT_TRUE(child >= 0);
             if (child == 0) {
                 std::atomic<int> seen{0};
                 RecordSyncs = true;
@@ -2301,9 +2300,9 @@ void test_async_compaction_power_loss_random_sequences(void**) {
                 _exit(75);
             }
             int status = 0;
-            assert_int_equal(waitpid(child, &status, 0), child);
-            assert_true(WIFEXITED(status));
-            if (WEXITSTATUS(status) == 76) fail_msg("seed %u: the plan is invalid for the store", seed);
+            ASSERT_EQ(waitpid(child, &status, 0), child);
+            ASSERT_TRUE(WIFEXITED(status));
+            if (WEXITSTATUS(status) == 76) FAIL() << FormatFailure("seed %u: the plan is invalid for the store", seed);
             if (WEXITSTATUS(status) == 0) {
                 std::map<std::pair<dev_t, ino_t>, off_t> synced;
                 std::ifstream in(syncedFile);
@@ -2317,20 +2316,20 @@ void test_async_compaction_power_loss_random_sequences(void**) {
                 TDurableState recovered(files.Name, 1);
                 CheckPowerLossRecovery(recovered, plan, seed, crashAt);
             } catch (const std::exception& error) {
-                fail_msg("seed %u, crash at stage %d: recovery failed: %s", seed, crashAt, error.what());
+                FAIL() << FormatFailure("seed %u, crash at stage %d: recovery failed: %s", seed, crashAt, error.what());
             }
             if (WEXITSTATUS(status) == 75) break;
-            assert_int_equal(WEXITSTATUS(status), 0);
-            assert_true(crashAt < 2000);
+            ASSERT_EQ(WEXITSTATUS(status), 0);
+            ASSERT_TRUE(crashAt < 2000);
         }
     }
-    if (!receives) fail_msg("no seed generated a received snapshot");
+    if (!receives) FAIL() << FormatFailure("no seed generated a received snapshot");
 }
 
 // A log record that recovery rejects is named in the error, with the
 // manifest it was checked against: after a power loss in the fault harness
 // the files may be gone before anyone can look at them.
-void test_invalid_log_record_error_names_record_and_manifest(void**) {
+TEST(Durable, invalid_log_record_error_names_record_and_manifest) {
     TFiles files;
     {
         TDurableState state(files.Name, 1);
@@ -2343,7 +2342,7 @@ void test_invalid_log_record_error_names_record_and_manifest(void**) {
         const auto name = entry.path().filename().string();
         if (name.find(".log.") != std::string::npos && !name.ends_with(".tmp")) logFile = entry.path();
     }
-    assert_false(logFile.empty());
+    ASSERT_FALSE(logFile.empty());
     {
         // The second record's term (header 20 bytes, then term, flags and
         // length before each record's data) becomes 9, past the current term.
@@ -2352,26 +2351,26 @@ void test_invalid_log_record_error_names_record_and_manifest(void**) {
         log.seekp(std::streamoff(secondRecord));
         const char term[8] = {9, 0, 0, 0, 0, 0, 0, 0};
         log.write(term, sizeof(term));
-        assert_true(bool(log));
+        ASSERT_TRUE(bool(log));
     }
     try {
         TDurableState recovered(files.Name, 1);
-        fail_msg("recovery accepted a log record of a future term");
+        FAIL() << FormatFailure("recovery accepted a log record of a future term");
     } catch (const std::runtime_error& error) {
         const std::string message = error.what();
         for (const char* part : {"Invalid durable log entry: record 2 of 3 (index 2)", "term 9",
                 "previous term 3", "current term 3", "snapshot 0/0", "log generation "}) {
             if (message.find(part) == std::string::npos)
-                fail_msg("missing \"%s\" in: %s", part, message.c_str());
+                FAIL() << FormatFailure("missing \"%s\" in: %s", part, message.c_str());
         }
     }
 }
 
-void test_live_publication_failure_is_fatal(void**) {
+TEST(Durable, live_publication_failure_is_fatal) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -2385,15 +2384,15 @@ void test_live_publication_failure_is_fatal(void**) {
     }
     Wait(child, 73);
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.CurrentTerm, 3);
-    assert_int_equal(recovered.VotedFor, 2);
+    ASSERT_EQ(recovered.CurrentTerm, 3);
+    ASSERT_EQ(recovered.VotedFor, 2);
 }
 
-void test_mid_payload_failure_is_fatal_and_preserves_image(void**) {
+TEST(Durable, mid_payload_failure_is_fatal_and_preserves_image) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -2407,15 +2406,15 @@ void test_mid_payload_failure_is_fatal_and_preserves_image(void**) {
     }
     Wait(child, 73);
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.CurrentTerm, 3);
-    assert_int_equal(recovered.VotedFor, 2);
+    ASSERT_EQ(recovered.CurrentTerm, 3);
+    ASSERT_EQ(recovered.VotedFor, 2);
 }
 
-void test_write_error_is_fatal_and_preserves_image(void**) {
+TEST(Durable, write_error_is_fatal_and_preserves_image) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -2434,11 +2433,11 @@ void test_write_error_is_fatal_and_preserves_image(void**) {
     Check(recovered, EOperation::Append, false);
 }
 
-void test_snapshot_install_write_error_is_fatal_and_preserves_old_state(void**) {
+TEST(Durable, snapshot_install_write_error_is_fatal_and_preserves_old_state) {
     TFiles files;
     files.Seed();
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         std::set_terminate([] { _exit(73); });
         try {
@@ -2454,24 +2453,24 @@ void test_snapshot_install_write_error_is_fatal_and_preserves_old_state(void**) 
     }
     Wait(child, 73);
     TDurableState recovered(files.Name, 1);
-    assert_int_equal(recovered.CurrentTerm, 3);
-    assert_int_equal(recovered.VotedFor, 2);
-    assert_int_equal(recovered.LastLogIndex, 2);
-    assert_int_equal(recovered.CommitIndex, 0);
-    assert_false(bool(recovered.GetSnapshot()));
-    assert_string_equal(Data(recovered, 1).c_str(), "first");
-    assert_string_equal(Data(recovered, 2).c_str(), "second");
+    ASSERT_EQ(recovered.CurrentTerm, 3);
+    ASSERT_EQ(recovered.VotedFor, 2);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.CommitIndex, 0);
+    ASSERT_FALSE(bool(recovered.GetSnapshot()));
+    ASSERT_STREQ(Data(recovered, 1).c_str(), "first");
+    ASSERT_STREQ(Data(recovered, 2).c_str(), "second");
     const auto imageBase = files.Image().string();
-    assert_false(fs::exists(imageBase + ".snapshot.2.2"));
-    assert_false(fs::exists(imageBase + ".snapshot.2.2.tmp"));
+    ASSERT_FALSE(fs::exists(imageBase + ".snapshot.2.2"));
+    ASSERT_FALSE(fs::exists(imageBase + ".snapshot.2.2.tmp"));
 }
 
-void test_interrupted_initialization_is_not_reset(void**) {
+TEST(Durable, interrupted_initialization_is_not_reset) {
     for (auto stage : {TStage::TempCreated, TStage::PayloadStarted, TStage::Written, TStage::FileSynced,
                        TStage::Renamed, TStage::DirectorySynced}) {
         TFiles files;
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             try {
                 TDurableState state(files.Name, 1, [&](auto point) {
@@ -2484,11 +2483,11 @@ void test_interrupted_initialization_is_not_reset(void**) {
         bool rejected = false;
         try {
             TDurableState recovered(files.Name, 1);
-            assert_int_equal(recovered.CurrentTerm, 1);
-            assert_int_equal(recovered.VotedFor, 0);
-            assert_int_equal(recovered.LastLogIndex, 0);
+            ASSERT_EQ(recovered.CurrentTerm, 1);
+            ASSERT_EQ(recovered.VotedFor, 0);
+            ASSERT_EQ(recovered.LastLogIndex, 0);
         } catch (const std::runtime_error&) { rejected = true; }
-        assert_int_equal(rejected, stage < TStage::Renamed);
+        ASSERT_EQ(rejected, stage < TStage::Renamed);
     }
 }
 
@@ -2496,9 +2495,9 @@ void Reject(const TFiles& files) {
     bool rejected = false;
     try { TDurableState state(files.Name, 1); }
     catch (const std::runtime_error&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
 }
-void test_corrupt_images_are_rejected(void**) {
+TEST(Durable, corrupt_images_are_rejected) {
     for (const auto offset : {0, 8, 16, 20, 30, 45}) {
         TFiles files;
         files.Seed();
@@ -2519,7 +2518,7 @@ void test_corrupt_images_are_rejected(void**) {
         Reject(files);
     }
 }
-void test_single_writer_lock(void**) {
+TEST(Durable, single_writer_lock) {
     TFiles files;
     files.Seed();
     {
@@ -2527,22 +2526,22 @@ void test_single_writer_lock(void**) {
         Reject(files);
     }
     TDurableState afterClose(files.Name, 1);
-    assert_int_equal(afterClose.CurrentTerm, 3);
+    ASSERT_EQ(afterClose.CurrentTerm, 3);
 }
-void test_missing_image_is_not_recreated(void**) {
+TEST(Durable, missing_image_is_not_recreated) {
     TFiles files;
     files.Seed();
     fs::remove(files.Image());
     Reject(files);
-    assert_false(fs::exists(files.Image()));
+    ASSERT_FALSE(fs::exists(files.Image()));
 }
-void test_legacy_store_is_not_silently_migrated(void**) {
+TEST(Durable, legacy_store_is_not_silently_migrated) {
     TFiles files;
     { TDiskState legacy(files.Name, 1); }
     Reject(files);
-    assert_false(fs::exists(files.Image()));
+    ASSERT_FALSE(fs::exists(files.Image()));
 }
-void test_split_legacy_disk_state_migration_requires_trusted_baselines(void**) {
+TEST(Durable, split_legacy_disk_state_migration_requires_trusted_baselines) {
     TFiles files;
     const auto legacy = (files.Directory / "legacy").string();
     const auto durable = (files.Directory / "durable").string();
@@ -2566,38 +2565,38 @@ void test_split_legacy_disk_state_migration_requires_trusted_baselines(void**) {
     const auto stateBefore = bytesBefore(".state");
 
     const auto checked = CheckLegacyDiskStateMigration(legacy, 2, voters, 1);
-    assert_int_equal(checked.CurrentTerm, 4);
-    assert_int_equal(checked.VotedFor, 3);
-    assert_int_equal(checked.LastLogIndex, 2);
-    assert_int_equal(checked.LastLogTerm, 4);
-    assert_int_equal(checked.CommitIndex, 1);
-    assert_true(bytesBefore(".entries") == entriesBefore);
-    assert_true(bytesBefore(".index") == indexBefore);
-    assert_true(bytesBefore(".state") == stateBefore);
+    ASSERT_EQ(checked.CurrentTerm, 4);
+    ASSERT_EQ(checked.VotedFor, 3);
+    ASSERT_EQ(checked.LastLogIndex, 2);
+    ASSERT_EQ(checked.LastLogTerm, 4);
+    ASSERT_EQ(checked.CommitIndex, 1);
+    ASSERT_TRUE(bytesBefore(".entries") == entriesBefore);
+    ASSERT_TRUE(bytesBefore(".index") == indexBefore);
+    ASSERT_TRUE(bytesBefore(".state") == stateBefore);
 
     const auto migrated = MigrateLegacyDiskState(legacy, durable, 2, voters, 1);
-    assert_int_equal(migrated.LastLogIndex, 2);
+    ASSERT_EQ(migrated.LastLogIndex, 2);
     {
         TDurableState state(durable, 2);
-        assert_int_equal(state.CurrentTerm, 4);
-        assert_int_equal(state.VotedFor, 3);
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_int_equal(state.LastLogTerm, 4);
-        assert_int_equal(state.CommitIndex, 1);
-        assert_true(state.GetBoundVoters() == voters);
-        assert_string_equal(Data(state, 1).c_str(), "committed");
-        assert_string_equal(Data(state, 2).c_str(), "tail");
+        ASSERT_EQ(state.CurrentTerm, 4);
+        ASSERT_EQ(state.VotedFor, 3);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.LastLogTerm, 4);
+        ASSERT_EQ(state.CommitIndex, 1);
+        ASSERT_TRUE(state.GetBoundVoters() == voters);
+        ASSERT_STREQ(Data(state, 1).c_str(), "committed");
+        ASSERT_STREQ(Data(state, 2).c_str(), "tail");
     }
-    assert_true(bytesBefore(".entries") == entriesBefore);
-    assert_true(bytesBefore(".index") == indexBefore);
-    assert_true(bytesBefore(".state") == stateBefore);
+    ASSERT_TRUE(bytesBefore(".entries") == entriesBefore);
+    ASSERT_TRUE(bytesBefore(".index") == indexBefore);
+    ASSERT_TRUE(bytesBefore(".state") == stateBefore);
 
     const auto rejectedOutput = (files.Directory / "rejected").string();
     bool invalidCommitRejected = false;
     try { MigrateLegacyDiskState(legacy, rejectedOutput, 2, voters, 3); }
     catch (const std::exception&) { invalidCommitRejected = true; }
-    assert_true(invalidCommitRejected);
-    assert_false(std::filesystem::exists(rejectedOutput + ".durable.2"));
+    ASSERT_TRUE(invalidCommitRejected);
+    ASSERT_FALSE(std::filesystem::exists(rejectedOutput + ".durable.2"));
 
     const auto configuredLegacy = (files.Directory / "configured-legacy").string();
     const std::vector<uint32_t> newVoters{2, 3, 4};
@@ -2617,18 +2616,18 @@ void test_split_legacy_disk_state_migration_requires_trusted_baselines(void**) {
     }
     const auto configDurable = (files.Directory / "configured-durable").string();
     const auto configInfo = MigrateLegacyDiskState(configuredLegacy, configDurable, 2, voters, 2);
-    assert_int_equal(configInfo.CommitIndex, 2);
+    ASSERT_EQ(configInfo.CommitIndex, 2);
     {
         TDurableState state(configDurable, 2);
-        assert_int_equal(state.VotedFor, 4);
-        assert_true(state.GetBoundVoters() == voters);
+        ASSERT_EQ(state.VotedFor, 4);
+        ASSERT_TRUE(state.GetBoundVoters() == voters);
         const auto history = ScanCommittedConfigurationHistory(
             state, TConfigurationHistory::Stable(voters, 0, 0, 0, 0));
-        assert_true(history.Committed.IsJoint());
-        assert_true(history.Committed.OldVoters() == voters);
-        assert_true(history.Committed.NewVoters() == newVoters);
-        assert_false(history.Latest.IsJoint());
-        assert_true(history.Latest.OldVoters() == newVoters);
+        ASSERT_TRUE(history.Committed.IsJoint());
+        ASSERT_TRUE(history.Committed.OldVoters() == voters);
+        ASSERT_TRUE(history.Committed.NewVoters() == newVoters);
+        ASSERT_FALSE(history.Latest.IsJoint());
+        ASSERT_TRUE(history.Latest.OldVoters() == newVoters);
     }
 
     // An uncommitted configuration suffix must not be used to justify a
@@ -2646,13 +2645,13 @@ void test_split_legacy_disk_state_migration_requires_trusted_baselines(void**) {
     bool uncommittedVoteRejected = false;
     try { CheckLegacyDiskStateMigration(uncommittedVoteLegacy, 2, voters, 0); }
     catch (const std::exception&) { uncommittedVoteRejected = true; }
-    assert_true(uncommittedVoteRejected);
+    ASSERT_TRUE(uncommittedVoteRejected);
     const auto uncommittedVoteDurable = (files.Directory / "uncommitted-vote-durable").string();
     bool uncommittedVoteMigrationRejected = false;
     try { MigrateLegacyDiskState(uncommittedVoteLegacy, uncommittedVoteDurable, 2, voters, 0); }
     catch (const std::exception&) { uncommittedVoteMigrationRejected = true; }
-    assert_true(uncommittedVoteMigrationRejected);
-    assert_false(fs::exists(uncommittedVoteDurable + ".durable.2"));
+    ASSERT_TRUE(uncommittedVoteMigrationRejected);
+    ASSERT_FALSE(fs::exists(uncommittedVoteDurable + ".durable.2"));
 
     const auto invalidConfig = (files.Directory / "invalid-config").string();
     {
@@ -2667,21 +2666,21 @@ void test_split_legacy_disk_state_migration_requires_trusted_baselines(void**) {
     bool configHistoryRejected = false;
     try { CheckLegacyDiskStateMigration(invalidConfig, 2, voters, 1); }
     catch (const std::exception&) { configHistoryRejected = true; }
-    assert_true(configHistoryRejected);
+    ASSERT_TRUE(configHistoryRejected);
 
     const auto missingLegacy = (files.Directory / "missing-legacy").string();
     bool missingRejected = false;
     try { CheckLegacyDiskStateMigration(missingLegacy, 2, voters, 0); }
     catch (const std::exception&) { missingRejected = true; }
-    assert_true(missingRejected);
-    assert_false(fs::exists(missingLegacy + ".entries.2"));
-    assert_false(fs::exists(missingLegacy + ".index.2"));
-    assert_false(fs::exists(missingLegacy + ".state.2"));
+    ASSERT_TRUE(missingRejected);
+    ASSERT_FALSE(fs::exists(missingLegacy + ".entries.2"));
+    ASSERT_FALSE(fs::exists(missingLegacy + ".index.2"));
+    ASSERT_FALSE(fs::exists(missingLegacy + ".state.2"));
 }
 // Binding attaches history to a snapshot whose boundary does not change. The
 // replacement image must survive restarts, and a crash while publishing it
 // must leave the old or the new store.
-void test_external_history_binding_republishes_the_snapshot(void**) {
+TEST(Durable, external_history_binding_republishes_the_snapshot) {
     const std::vector<uint32_t> original{1, 2, 3}, active{2, 3, 4};
     auto history = TConfigurationHistory::Stable(original, 0, 0, 0, 0);
     history = history.Advance(1, EncodeConfigurationEntry({
@@ -2694,10 +2693,10 @@ void test_external_history_binding_republishes_the_snapshot(void**) {
         state.InstallSnapshot(TSnapshot{2, 3, original, "legacy image"});
     };
     const auto bound = [&](const TDurableState& state) {
-        assert_true(state.GetBoundVoters() == original);
-        assert_true(state.GetSnapshot()->Voters == active);
-        assert_true(state.GetSnapshot()->ConfigurationTransitions == history.ConfigurationTransitions());
-        assert_true(state.GetSnapshot()->MaterializeData() == "legacy image");
+        ASSERT_TRUE(state.GetBoundVoters() == original);
+        ASSERT_TRUE(state.GetSnapshot()->Voters == active);
+        ASSERT_TRUE(state.GetSnapshot()->ConfigurationTransitions == history.ConfigurationTransitions());
+        ASSERT_TRUE(state.GetSnapshot()->MaterializeData() == "legacy image");
     };
     {
         TFiles files;
@@ -2718,7 +2717,7 @@ void test_external_history_binding_republishes_the_snapshot(void**) {
         size_t images = 0;
         for (const auto& file : fs::directory_iterator(files.Directory))
             images += file.path().filename().string().find(".snapshot.") != std::string::npos;
-        assert_int_equal(images, 1);
+        ASSERT_EQ(images, 1);
     }
 #ifdef __linux__
     using EStage = TDurableState::EStage;
@@ -2727,7 +2726,7 @@ void test_external_history_binding_republishes_the_snapshot(void**) {
         TFiles files;
         seed(files.Name);
         const auto child = fork();
-        assert_true(child >= 0);
+        ASSERT_TRUE(child >= 0);
         if (child == 0) {
             bool armed = false;
             TDurableState state(files.Name, 1, [&](auto stage) { if (armed && stage == crashAt) _exit(77); });
@@ -2736,18 +2735,18 @@ void test_external_history_binding_republishes_the_snapshot(void**) {
             _exit(1);
         }
         int status = 0;
-        assert_int_equal(waitpid(child, &status, 0), child);
-        assert_true(WIFEXITED(status));
-        assert_int_equal(WEXITSTATUS(status), 77);
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 77);
         {
             TDurableState state(files.Name, 1);
             if (crashAt == EStage::Renamed) bound(state);
             else {
                 // Recovery reclaims the unreferenced replacement image.
                 for (const auto& file : fs::directory_iterator(files.Directory))
-                    assert_true(file.path().filename().string().find(".alt") == std::string::npos);
-                assert_true(state.GetBoundVoters().empty());
-                assert_true(state.GetSnapshot()->Voters == original);
+                    ASSERT_TRUE(file.path().filename().string().find(".alt") == std::string::npos);
+                ASSERT_TRUE(state.GetBoundVoters().empty());
+                ASSERT_TRUE(state.GetSnapshot()->Voters == original);
                 state.BindVotersFromTrustedHistory(original, 2, history);
             }
         }
@@ -2756,7 +2755,7 @@ void test_external_history_binding_republishes_the_snapshot(void**) {
     }
 #endif
 }
-void test_split_legacy_disk_state_migration_keeps_idempotency_records(void**) {
+TEST(Durable, split_legacy_disk_state_migration_keeps_idempotency_records) {
     TFiles files;
     const auto legacy = (files.Directory / "legacy").string();
     const auto durable = (files.Directory / "durable").string();
@@ -2774,17 +2773,17 @@ void test_split_legacy_disk_state_migration_keeps_idempotency_records(void**) {
         source.CommitIndex = 1;
         source.Commit();
     }
-    assert_int_equal(CheckLegacyDiskStateMigration(legacy, 2, voters, 1).LastLogIndex, 2);
+    ASSERT_EQ(CheckLegacyDiskStateMigration(legacy, 2, voters, 1).LastLogIndex, 2);
     MigrateLegacyDiskState(legacy, durable, 2, voters, 1);
     TDurableState state(durable, 2);
-    assert_int_equal(state.LastLogIndex, 2);
+    ASSERT_EQ(state.LastLogIndex, 2);
     for (size_t i = 0; i < entries.size(); ++i) {
         const auto migrated = state.Get(int64_t(i + 1));
-        assert_int_equal(migrated->Len, entries[i]->Len);
-        assert_memory_equal(migrated.Mes, entries[i].Mes, entries[i]->Len);
+        ASSERT_EQ(migrated->Len, entries[i]->Len);
+        ASSERT_EQ(0, std::memcmp(migrated.Mes, entries[i].Mes, entries[i]->Len));
     }
 }
-void test_compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix(void**) {
+TEST(Durable, compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix) {
     TFiles files;
     const auto legacy = (files.Directory / "compacted-legacy").string();
     const auto durable = (files.Directory / "compacted-durable").string();
@@ -2827,27 +2826,27 @@ void test_compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix(vo
     }
 
     const auto info = CheckLegacyDiskStateMigration(legacy, 2, original, 9);
-    assert_int_equal(info.SnapshotIndex, 7);
-    assert_int_equal(info.SnapshotTerm, 3);
-    assert_int_equal(info.LastLogIndex, 10);
-    assert_int_equal(info.CommitIndex, 9);
+    ASSERT_EQ(info.SnapshotIndex, 7);
+    ASSERT_EQ(info.SnapshotTerm, 3);
+    ASSERT_EQ(info.LastLogIndex, 10);
+    ASSERT_EQ(info.CommitIndex, 9);
     const auto migrated = MigrateLegacyDiskState(legacy, durable, 2, original, 9);
-    assert_int_equal(migrated.SnapshotIndex, snapshot.Index);
+    ASSERT_EQ(migrated.SnapshotIndex, snapshot.Index);
 
     TDurableState recovered(durable, 2);
-    assert_true(recovered.GetBoundVoters() == original);
-    assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
-    assert_int_equal(recovered.SnapshotIndex, snapshot.Index);
-    assert_int_equal(recovered.SnapshotTerm, snapshot.Term);
-    assert_int_equal(recovered.LastLogIndex, 10);
-    assert_int_equal(recovered.LastLogTerm, 4);
-    assert_int_equal(recovered.CommitIndex, 9);
-    assert_int_equal(recovered.VotedFor, 5);
-    assert_string_equal(Data(recovered, 10).c_str(), "retained suffix");
+    ASSERT_TRUE(recovered.GetBoundVoters() == original);
+    ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
+    ASSERT_EQ(recovered.SnapshotIndex, snapshot.Index);
+    ASSERT_EQ(recovered.SnapshotTerm, snapshot.Term);
+    ASSERT_EQ(recovered.LastLogIndex, 10);
+    ASSERT_EQ(recovered.LastLogTerm, 4);
+    ASSERT_EQ(recovered.CommitIndex, 9);
+    ASSERT_EQ(recovered.VotedFor, 5);
+    ASSERT_STREQ(Data(recovered, 10).c_str(), "retained suffix");
     const auto membership = ScanConfigurationHistory(recovered,
         TConfigurationHistory::FromStableSnapshot(snapshot), recovered.CommitIndex);
-    assert_true(membership.Committed.OldVoters() == finalVoters);
-    assert_false(membership.Committed.IsJoint());
+    ASSERT_TRUE(membership.Committed.OldVoters() == finalVoters);
+    ASSERT_FALSE(membership.Committed.IsJoint());
 
     const auto occupiedBase = (files.Directory / "occupied-destination").string();
     {
@@ -2864,23 +2863,23 @@ void test_compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix(vo
     bool occupiedDestinationRejected = false;
     try { MigrateLegacyDiskState(legacy, occupiedBase, 2, original, 9); }
     catch (const std::exception&) { occupiedDestinationRejected = true; }
-    assert_true(occupiedDestinationRejected);
-    assert_true(readImage(occupiedImagePath) == occupiedBytes);
+    ASSERT_TRUE(occupiedDestinationRejected);
+    ASSERT_TRUE(readImage(occupiedImagePath) == occupiedBytes);
 
     const auto collidingBase = (files.Directory / "colliding-destination").string();
     const auto collidingImagePath = collidingBase + ".durable.2";
     {
         std::ofstream collision(collidingImagePath, std::ios::binary);
         collision << "preserve this pre-existing image";
-        assert_true(bool(collision));
+        ASSERT_TRUE(bool(collision));
     }
     const auto collidingBytes = readImage(collidingImagePath);
     bool collidingDestinationRejected = false;
     try { MigrateLegacyDiskState(legacy, collidingBase, 2, original, 9); }
     catch (const std::exception&) { collidingDestinationRejected = true; }
-    assert_true(collidingDestinationRejected);
-    assert_true(readImage(collidingImagePath) == collidingBytes);
-    assert_false(fs::exists(collidingImagePath + ".lock"));
+    ASSERT_TRUE(collidingDestinationRejected);
+    ASSERT_TRUE(readImage(collidingImagePath) == collidingBytes);
+    ASSERT_FALSE(fs::exists(collidingImagePath + ".lock"));
 
     const auto unanchoredLegacy = (files.Directory / "unanchored-legacy").string();
     const auto rejectedDurable = (files.Directory / "unanchored-durable").string();
@@ -2909,15 +2908,15 @@ void test_compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix(vo
     bool unanchoredRejected = false;
     try { CheckLegacyDiskStateMigration(unanchoredLegacy, 2, original, 3); }
     catch (const std::exception&) { unanchoredRejected = true; }
-    assert_true(unanchoredRejected);
+    ASSERT_TRUE(unanchoredRejected);
     bool unanchoredMigrationRejected = false;
     try { MigrateLegacyDiskState(unanchoredLegacy, rejectedDurable, 2, original, 3); }
     catch (const std::exception&) { unanchoredMigrationRejected = true; }
-    assert_true(unanchoredMigrationRejected);
-    assert_false(fs::exists(rejectedDurable + ".durable.2"));
-    assert_false(fs::exists(rejectedDurable + ".durable.2.lock"));
+    ASSERT_TRUE(unanchoredMigrationRejected);
+    ASSERT_FALSE(fs::exists(rejectedDurable + ".durable.2"));
+    ASSERT_FALSE(fs::exists(rejectedDurable + ".durable.2.lock"));
 }
-void test_durable_snapshot_sidecar_is_not_rewritten_with_log_updates(void**) {
+TEST(Durable, durable_snapshot_sidecar_is_not_rewritten_with_log_updates) {
     TFiles files;
     std::vector<TDurableState::EStage> stages;
     const auto snapshotData = std::string(256 * 1024, 's');
@@ -2936,39 +2935,39 @@ void test_durable_snapshot_sidecar_is_not_rewritten_with_log_updates(void**) {
         state.Commit();
         state.InstallSnapshot(snapshot);
         snapshotImage = readFile(snapshotPath);
-        assert_true(!snapshotImage.empty());
-        assert_true(readFile(files.Image()).find(snapshotData) == std::string::npos);
+        ASSERT_TRUE(!snapshotImage.empty());
+        ASSERT_TRUE(readFile(files.Image()).find(snapshotData) == std::string::npos);
 
         stages.clear();
         state.Append(Entry(2, "retained tail"));
-        assert_true(std::none_of(stages.begin(), stages.end(), [](auto stage) {
+        ASSERT_TRUE(std::none_of(stages.begin(), stages.end(), [](auto stage) {
             return stage == TDurableState::EStage::SnapshotTempCreated ||
                 stage == TDurableState::EStage::SnapshotWritten ||
                 stage == TDurableState::EStage::SnapshotFileSynced ||
                 stage == TDurableState::EStage::SnapshotRenamed ||
                 stage == TDurableState::EStage::SnapshotDirectorySynced;
         }));
-        assert_true(readFile(snapshotPath) == snapshotImage);
+        ASSERT_TRUE(readFile(snapshotPath) == snapshotImage);
     }
     {
         std::vector<TDurableState::EStage> recoveredStages;
         TDurableState recovered(files.Name, 1,
             [&](auto stage) { recoveredStages.push_back(stage); });
-        assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
-        assert_int_equal(recovered.LastLogIndex, 2);
-        assert_string_equal(Data(recovered, 2).c_str(), "retained tail");
+        ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
+        ASSERT_EQ(recovered.LastLogIndex, 2);
+        ASSERT_STREQ(Data(recovered, 2).c_str(), "retained tail");
         recovered.Append(Entry(2, "post-restart tail"));
-        assert_true(std::none_of(recoveredStages.begin(), recoveredStages.end(), [](auto stage) {
+        ASSERT_TRUE(std::none_of(recoveredStages.begin(), recoveredStages.end(), [](auto stage) {
             return stage == TDurableState::EStage::SnapshotTempCreated ||
                 stage == TDurableState::EStage::SnapshotWritten ||
                 stage == TDurableState::EStage::SnapshotFileSynced ||
                 stage == TDurableState::EStage::SnapshotRenamed ||
                 stage == TDurableState::EStage::SnapshotDirectorySynced;
         }));
-        assert_true(readFile(snapshotPath) == snapshotImage);
+        ASSERT_TRUE(readFile(snapshotPath) == snapshotImage);
     }
 }
-void test_durable_recovery_reclaims_unreferenced_snapshot_files(void**) {
+TEST(Durable, durable_recovery_reclaims_unreferenced_snapshot_files) {
     TFiles files;
     const TSnapshot selected{1, 1, {1, 2}, "selected snapshot"};
     const TSnapshot orphan{2, 2, {1, 2}, "orphan snapshot"};
@@ -2988,7 +2987,7 @@ void test_durable_recovery_reclaims_unreferenced_snapshot_files(void**) {
     }
 
     const auto child = fork();
-    assert_true(child >= 0);
+    ASSERT_TRUE(child >= 0);
     if (child == 0) {
         try {
             TDurableState state(files.Name, 1, [](auto stage) {
@@ -2999,60 +2998,60 @@ void test_durable_recovery_reclaims_unreferenced_snapshot_files(void**) {
         _exit(3);
     }
     Wait(child, 90);
-    assert_true(fs::exists(orphanPath));
+    ASSERT_TRUE(fs::exists(orphanPath));
     { std::ofstream temporary(temporaryPath, std::ios::binary); temporary << "incomplete"; }
 
     {
         TDurableState recovered(files.Name, 1);
-        assert_true(recovered.GetSnapshot() && *recovered.GetSnapshot() == selected);
-        assert_int_equal(recovered.LastLogIndex, 2);
-        assert_string_equal(Data(recovered, 2).c_str(), "retained tail");
+        ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == selected);
+        ASSERT_EQ(recovered.LastLogIndex, 2);
+        ASSERT_STREQ(Data(recovered, 2).c_str(), "retained tail");
     }
-    assert_true(fs::exists(selectedPath));
-    assert_false(fs::exists(orphanPath));
-    assert_false(fs::exists(temporaryPath));
+    ASSERT_TRUE(fs::exists(selectedPath));
+    ASSERT_FALSE(fs::exists(orphanPath));
+    ASSERT_FALSE(fs::exists(temporaryPath));
 }
-void test_fresh_durable_state_refuses_snapshot_sidecar_without_manifest(void**) {
+TEST(Durable, fresh_durable_state_refuses_snapshot_sidecar_without_manifest) {
     TFiles files;
     const auto sidecarPath = files.Image().string() + ".snapshot.1.1";
     { std::ofstream sidecar(sidecarPath, std::ios::binary); sidecar << "possibly migrated snapshot"; }
     bool rejected = false;
     try { TDurableState fresh(files.Name, 1); }
     catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
-    assert_true(fs::exists(sidecarPath));
-    assert_false(fs::exists(files.Image()));
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(fs::exists(sidecarPath));
+    ASSERT_FALSE(fs::exists(files.Image()));
 }
-void test_fresh_durable_state_refuses_log_sidecar_without_manifest(void**) {
+TEST(Durable, fresh_durable_state_refuses_log_sidecar_without_manifest) {
     TFiles files;
     const auto sidecarPath = files.Image().string() + ".log.1";
     { std::ofstream sidecar(sidecarPath, std::ios::binary); sidecar << "possibly migrated log"; }
     bool rejected = false;
     try { TDurableState fresh(files.Name, 1); }
     catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
-    assert_true(fs::exists(sidecarPath));
-    assert_false(fs::exists(files.Image()));
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(fs::exists(sidecarPath));
+    ASSERT_FALSE(fs::exists(files.Image()));
 }
-void test_durable_log_corruption_is_rejected_without_rewriting(void**) {
+TEST(Durable, durable_log_corruption_is_rejected_without_rewriting) {
     TFiles files;
     files.Seed();
     const auto logPath = files.Image().string() + ".log.1";
     std::ifstream input(logPath, std::ios::binary);
     std::string corrupted(std::istreambuf_iterator<char>(input), {});
     input.close();
-    assert_true(corrupted.size() > 20);
+    ASSERT_TRUE(corrupted.size() > 20);
     corrupted.back() ^= 1;
     { std::ofstream output(logPath, std::ios::binary); output.write(corrupted.data(), corrupted.size()); }
 
     bool rejected = false;
     try { TDurableState invalid(files.Name, 1); }
     catch (const std::exception&) { rejected = true; }
-    assert_true(rejected);
+    ASSERT_TRUE(rejected);
     std::ifstream after(logPath, std::ios::binary);
-    assert_true(std::string(std::istreambuf_iterator<char>(after), {}) == corrupted);
+    ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(after), {}) == corrupted);
 }
-void test_get_and_append_do_not_share_mutable_entries(void**) {
+TEST(Durable, get_and_append_do_not_share_mutable_entries) {
     TFiles files;
     {
         TDurableState state(files.Name, 1);
@@ -3060,37 +3059,37 @@ void test_get_and_append_do_not_share_mutable_entries(void**) {
         state.Append(entry);
         entry->Term = 100;
         auto result = state.Get(1);
-        assert_int_equal(result->Term, 1);
+        ASSERT_EQ(result->Term, 1);
         result->Term = 99;
-        assert_int_equal(state.Get(1)->Term, 1);
+        ASSERT_EQ(state.Get(1)->Term, 1);
         state.Commit();
     }
     TDurableState state(files.Name, 1);
-    assert_int_equal(state.Get(1)->Term, 1);
+    ASSERT_EQ(state.Get(1)->Term, 1);
 }
-void test_raft_election_and_application_replay_after_restart(void**) {
+TEST(Durable, raft_election_and_application_replay_after_restart) {
     TFiles files;
     uint64_t term = 0, index = 0;
     for (int restart = 0; restart < 2; ++restart) {
         auto state = std::make_shared<TDurableState>(files.Name, 1);
         auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
         raft->ProcessTimeout(ITimeSource::Time{});
-        assert_int_equal(raft->CurrentStateName(), EState::LEADER);
-        assert_true(state->CurrentTerm > term);
+        ASSERT_EQ(raft->CurrentStateName(), EState::LEADER);
+        ASSERT_TRUE(state->CurrentTerm > term);
         term = state->CurrentTerm;
         if (restart == 0) {
             index = raft->Append(Entry(term, "application-command"));
             raft->ProcessTimeout(ITimeSource::Time{});
         }
-        assert_true(raft->GetVolatileState()->CommitIndex >= index);
-        assert_string_equal(Data(*state, index).c_str(), "application-command");
+        ASSERT_TRUE(raft->GetVolatileState()->CommitIndex >= index);
+        ASSERT_STREQ(Data(*state, index).c_str(), "application-command");
         auto rsm = std::make_shared<TDummyRsm>();
         TRequestProcessor processor(raft, rsm, {});
         processor.ProcessCommitted();
-        assert_int_equal(rsm->LastAppliedIndex, state->LastLogIndex);
+        ASSERT_EQ(rsm->LastAppliedIndex, state->LastLogIndex);
     }
 }
-void test_idempotency_control_survives_durable_restart_and_replays_atomically(void**) {
+TEST(Durable, idempotency_control_survives_durable_restart_and_replays_atomically) {
     TFiles files;
     const TIdempotencyControlOperation operation{
         .Kind = EIdempotencyControlKind::AdvanceEpoch,
@@ -3106,21 +3105,21 @@ void test_idempotency_control_survives_durable_restart_and_replays_atomically(vo
     }
 
     auto state = std::make_shared<TDurableState>(files.Name, 1);
-    assert_int_equal(state->LastLogIndex, 1);
-    assert_int_equal(state->CommitIndex, 1);
-    assert_int_equal(state->Get(1)->Flags, TLogEntry::EIdempotencyControl);
+    ASSERT_EQ(state->LastLogIndex, 1);
+    ASSERT_EQ(state->CommitIndex, 1);
+    ASSERT_EQ(state->Get(1)->Flags, TLogEntry::EIdempotencyControl);
     auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
     auto rsm = std::make_shared<TDurableControlRsm>();
     rsm->State.Epoch = 2;
     TRequestProcessor processor(raft, rsm, {});
     processor.ProcessCommitted();
 
-    assert_int_equal(rsm->LastAppliedIndex, 1);
-    assert_int_equal(rsm->State.LastAppliedIndex, 1);
-    assert_int_equal(rsm->State.Epoch, 3);
-    assert_true(rsm->State.ApplicationData == "durable-control");
+    ASSERT_EQ(rsm->LastAppliedIndex, 1);
+    ASSERT_EQ(rsm->State.LastAppliedIndex, 1);
+    ASSERT_EQ(rsm->State.Epoch, 3);
+    ASSERT_TRUE(rsm->State.ApplicationData == "durable-control");
 }
-void test_duplicate_idempotent_records_apply_once_after_durable_restart(void**) {
+TEST(Durable, duplicate_idempotent_records_apply_once_after_durable_restart) {
     TFiles files;
     TIdempotentOperationIdentity identity;
     identity.Epoch = 1;
@@ -3137,29 +3136,29 @@ void test_duplicate_idempotent_records_apply_once_after_durable_restart(void**) 
     }
 
     auto state = std::make_shared<TDurableState>(files.Name, 1);
-    assert_int_equal(state->LastLogIndex, 2);
-    assert_int_equal(state->CommitIndex, 2);
-    assert_int_equal(state->Get(1)->Flags, TLogEntry::EIdempotent);
-    assert_int_equal(state->Get(2)->Flags, TLogEntry::EIdempotent);
+    ASSERT_EQ(state->LastLogIndex, 2);
+    ASSERT_EQ(state->CommitIndex, 2);
+    ASSERT_EQ(state->Get(1)->Flags, TLogEntry::EIdempotent);
+    ASSERT_EQ(state->Get(2)->Flags, TLogEntry::EIdempotent);
     auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
     auto rsm = std::make_shared<TDurableControlRsm>();
     rsm->State.Epoch = identity.Epoch;
     TRequestProcessor processor(raft, rsm, {});
     processor.ProcessCommitted();
 
-    assert_int_equal(rsm->LastAppliedIndex, 2);
-    assert_int_equal(rsm->State.LastAppliedIndex, 2);
-    assert_int_equal(rsm->IdempotentApplicationCalls, 1);
-    assert_true(rsm->State.ApplicationData == "durable-command");
-    assert_int_equal(rsm->State.Sessions.size(), 1);
-    assert_int_equal(rsm->State.Sessions.front().LogIndex, 1);
-    assert_true(rsm->State.Sessions.front().ResponseData == "durable-result");
-    assert_int_equal(rsm->LastIdempotentResultIndex, 1);
-    assert_int_equal(rsm->LastIdempotentResultError, TCommandResponse::Success);
-    assert_true(rsm->LastIdempotentResultData == "durable-result");
+    ASSERT_EQ(rsm->LastAppliedIndex, 2);
+    ASSERT_EQ(rsm->State.LastAppliedIndex, 2);
+    ASSERT_EQ(rsm->IdempotentApplicationCalls, 1);
+    ASSERT_TRUE(rsm->State.ApplicationData == "durable-command");
+    ASSERT_EQ(rsm->State.Sessions.size(), 1);
+    ASSERT_EQ(rsm->State.Sessions.front().LogIndex, 1);
+    ASSERT_TRUE(rsm->State.Sessions.front().ResponseData == "durable-result");
+    ASSERT_EQ(rsm->LastIdempotentResultIndex, 1);
+    ASSERT_EQ(rsm->LastIdempotentResultError, TCommandResponse::Success);
+    ASSERT_TRUE(rsm->LastIdempotentResultData == "durable-result");
 }
 
-void test_idempotent_retry_after_durable_snapshot_restart_returns_cached_result(void**) {
+TEST(Durable, idempotent_retry_after_durable_snapshot_restart_returns_cached_result) {
     TFiles files;
     const auto makeRequest = [](uint32_t cookie) {
         constexpr std::string_view payload = "client-payload";
@@ -3186,67 +3185,67 @@ void test_idempotent_retry_after_durable_snapshot_restart_returns_cached_result(
 
         auto client = std::make_shared<TEndpoint>();
         processor.OnIdempotentCommandRequest(makeRequest(61), client);
-        assert_int_equal(state->LastLogIndex, 1);
+        ASSERT_EQ(state->LastLogIndex, 1);
         raft->ProcessTimeout(ITimeSource::Time{});
         processor.ProcessCommitted();
-        assert_int_equal(state->CommitIndex, 1);
-        assert_int_equal(rsm->IdempotentApplicationCalls, 1);
-        assert_true(rsm->State.ApplicationData == "client-payload");
-        assert_int_equal(client->Sent.size(), 1);
+        ASSERT_EQ(state->CommitIndex, 1);
+        ASSERT_EQ(rsm->IdempotentApplicationCalls, 1);
+        ASSERT_TRUE(rsm->State.ApplicationData == "client-payload");
+        ASSERT_EQ(client->Sent.size(), 1);
         auto response = client->Sent.back().Cast<TIdempotentCommandResponse>();
         ValidateIdempotentCommandResponse(response);
-        assert_int_equal(response->ErrorCode, TCommandResponse::Success);
-        assert_int_equal(response->Index, 1);
-        assert_true(std::string(response->Data,
+        ASSERT_EQ(response->ErrorCode, TCommandResponse::Success);
+        ASSERT_EQ(response->Index, 1);
+        ASSERT_TRUE(std::string(response->Data,
             response->Len - sizeof(TIdempotentCommandResponse)) == "durable-result");
 
         const auto snapshot = raft->CompactShared();
-        assert_int_equal(snapshot->Index, 1);
-        assert_int_equal(state->SnapshotIndex, 1);
-        assert_true(state->GetSnapshot()->MaterializeData() == snapshot->MaterializeData());
+        ASSERT_EQ(snapshot->Index, 1);
+        ASSERT_EQ(state->SnapshotIndex, 1);
+        ASSERT_TRUE(state->GetSnapshot()->MaterializeData() == snapshot->MaterializeData());
     }
 
     auto state = std::make_shared<TDurableState>(files.Name, 1);
-    assert_int_equal(state->SnapshotIndex, 1);
-    assert_int_equal(state->CommitIndex, 1);
+    ASSERT_EQ(state->SnapshotIndex, 1);
+    ASSERT_EQ(state->CommitIndex, 1);
     auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
     auto rsm = std::make_shared<TDurableControlRsm>();
     TRequestProcessor processor(raft, rsm, {}); // Restores app data and dedup state from Raft's durable snapshot.
-    assert_int_equal(rsm->LastAppliedIndex, 1);
-    assert_true(rsm->State.ApplicationData == "client-payload");
-    assert_int_equal(rsm->State.Sessions.size(), 1);
-    assert_int_equal(rsm->State.Sessions.front().HighestSequence, 1);
-    assert_int_equal(rsm->State.Sessions.front().LogIndex, 1);
-    assert_true(rsm->State.Sessions.front().PayloadDigest ==
+    ASSERT_EQ(rsm->LastAppliedIndex, 1);
+    ASSERT_TRUE(rsm->State.ApplicationData == "client-payload");
+    ASSERT_EQ(rsm->State.Sessions.size(), 1);
+    ASSERT_EQ(rsm->State.Sessions.front().HighestSequence, 1);
+    ASSERT_EQ(rsm->State.Sessions.front().LogIndex, 1);
+    ASSERT_TRUE(rsm->State.Sessions.front().PayloadDigest ==
         ComputeIdempotentPayloadDigest("client-payload"));
-    assert_true(rsm->State.Sessions.front().ResponseData == "durable-result");
+    ASSERT_TRUE(rsm->State.Sessions.front().ResponseData == "durable-result");
 
     // Elect a fresh leader process from the recovered durable image. Its retry
     // is logged and committed, but replay returns the cached original response
     // without a second application mutation.
     const auto restartTime = ITimeSource::Time{} + std::chrono::seconds(30);
     raft->ProcessTimeout(restartTime);
-    assert_int_equal(raft->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(raft->CurrentStateName(), EState::LEADER);
     auto retryClient = std::make_shared<TEndpoint>();
     processor.OnIdempotentCommandRequest(makeRequest(62), retryClient);
-    assert_int_equal(state->LastLogIndex, 3); // New-term leader stub plus the retry.
+    ASSERT_EQ(state->LastLogIndex, 3); // New-term leader stub plus the retry.
     raft->ProcessTimeout(restartTime + std::chrono::milliseconds(500));
     processor.ProcessCommitted();
 
-    assert_int_equal(state->CommitIndex, 3);
-    assert_int_equal(rsm->LastAppliedIndex, 3);
-    assert_int_equal(rsm->IdempotentApplicationCalls, 0);
-    assert_true(rsm->State.ApplicationData == "client-payload");
-    assert_int_equal(rsm->State.Sessions.size(), 1);
-    assert_int_equal(rsm->State.Sessions.front().HighestSequence, 1);
-    assert_int_equal(rsm->State.Sessions.front().LogIndex, 1);
-    assert_int_equal(retryClient->Sent.size(), 1);
+    ASSERT_EQ(state->CommitIndex, 3);
+    ASSERT_EQ(rsm->LastAppliedIndex, 3);
+    ASSERT_EQ(rsm->IdempotentApplicationCalls, 0);
+    ASSERT_TRUE(rsm->State.ApplicationData == "client-payload");
+    ASSERT_EQ(rsm->State.Sessions.size(), 1);
+    ASSERT_EQ(rsm->State.Sessions.front().HighestSequence, 1);
+    ASSERT_EQ(rsm->State.Sessions.front().LogIndex, 1);
+    ASSERT_EQ(retryClient->Sent.size(), 1);
     auto response = retryClient->Sent.back().Cast<TIdempotentCommandResponse>();
     ValidateIdempotentCommandResponse(response);
-    assert_int_equal(response->Cookie, 62);
-    assert_int_equal(response->ErrorCode, TCommandResponse::Success);
-    assert_int_equal(response->Index, 1);
-    assert_true(std::string(response->Data,
+    ASSERT_EQ(response->Cookie, 62);
+    ASSERT_EQ(response->ErrorCode, TCommandResponse::Success);
+    ASSERT_EQ(response->Index, 1);
+    ASSERT_TRUE(std::string(response->Data,
         response->Len - sizeof(TIdempotentCommandResponse)) == "durable-result");
 }
 
@@ -3290,7 +3289,7 @@ struct TDurableIdempotencyCluster {
                 state->CurrentTerm = 1;
                 state->BindVoters({1, 2, 3});
             } else {
-                assert_true((state->GetBoundVoters() == std::vector<uint32_t>{1, 2, 3}));
+                EXPECT_TRUE((state->GetBoundVoters() == std::vector<uint32_t>{1, 2, 3}));
             }
             States.push_back(std::move(state));
         }
@@ -3320,7 +3319,7 @@ struct TDurableIdempotencyCluster {
     void Drain() {
         size_t budget = 50000;
         while (!Packets.empty()) {
-            assert_true(budget-- > 0);
+            ASSERT_TRUE(budget-- > 0);
             auto message = std::move(Packets.front());
             Packets.pop_front();
             auto rpc = message.Cast<TMessageEx>();
@@ -3341,7 +3340,7 @@ struct TDurableIdempotencyCluster {
             raft->ProcessTimeout(Clock->Value);
             Drain();
         }
-        assert_int_equal(raft->CurrentStateName(), EState::LEADER);
+        ASSERT_EQ(raft->CurrentStateName(), EState::LEADER);
     }
 
     void Replicate(uint32_t id, int rounds = 12) {
@@ -3354,7 +3353,7 @@ struct TDurableIdempotencyCluster {
     }
 };
 
-void test_idempotent_retry_after_multi_voter_durable_snapshot_restart(void**) {
+TEST(Durable, idempotent_retry_after_multi_voter_durable_snapshot_restart) {
     TFiles files;
     const auto makeRequest = [](uint32_t cookie) {
         constexpr std::string_view payload = "client-payload";
@@ -3373,74 +3372,74 @@ void test_idempotent_retry_after_multi_voter_durable_snapshot_restart(void**) {
         TDurableIdempotencyCluster cluster(files, false);
         cluster.Elect(1);
         cluster.Replicate(1);
-        assert_true(cluster.Rafts[0]->CanAppendIdempotentLogEntries());
+        ASSERT_TRUE(cluster.Rafts[0]->CanAppendIdempotentLogEntries());
 
         // Voter 2 misses the committed write and is brought current by the
         // snapshot. The client has no reply route, modeling a lost response.
         cluster.Isolated.insert(2);
         cluster.Processors[0]->OnIdempotentCommandRequest(makeRequest(71), {});
         cluster.Replicate(1);
-        assert_int_equal(cluster.States[0]->CommitIndex, 2);
-        assert_int_equal(cluster.States[2]->CommitIndex, 2);
-        assert_int_equal(cluster.Applications[0]->IdempotentApplicationCalls, 1);
-        assert_int_equal(cluster.Applications[2]->IdempotentApplicationCalls, 1);
+        ASSERT_EQ(cluster.States[0]->CommitIndex, 2);
+        ASSERT_EQ(cluster.States[2]->CommitIndex, 2);
+        ASSERT_EQ(cluster.Applications[0]->IdempotentApplicationCalls, 1);
+        ASSERT_EQ(cluster.Applications[2]->IdempotentApplicationCalls, 1);
 
         const auto snapshot = cluster.Rafts[0]->CompactShared();
-        assert_int_equal(snapshot->Index, 2);
+        ASSERT_EQ(snapshot->Index, 2);
         cluster.Isolated.erase(2);
         cluster.Replicate(1);
-        assert_int_equal(cluster.States[1]->SnapshotIndex, 2);
-        assert_int_equal(cluster.Applications[1]->LastAppliedIndex, 2);
-        assert_true(cluster.Applications[1]->State.ApplicationData == "client-payload");
+        ASSERT_EQ(cluster.States[1]->SnapshotIndex, 2);
+        ASSERT_EQ(cluster.Applications[1]->LastAppliedIndex, 2);
+        ASSERT_TRUE(cluster.Applications[1]->State.ApplicationData == "client-payload");
     }
 
     {
         TDurableIdempotencyCluster cluster(files, true);
-        assert_int_equal(cluster.States[0]->SnapshotIndex, 2);
-        assert_int_equal(cluster.States[1]->SnapshotIndex, 2);
-        assert_int_equal(cluster.Applications[0]->LastAppliedIndex, 2);
-        assert_int_equal(cluster.Applications[1]->LastAppliedIndex, 2);
-        assert_int_equal(cluster.Applications[1]->State.Sessions.size(), 1);
-        assert_int_equal(cluster.Applications[1]->State.Sessions.front().HighestSequence, 1);
-        assert_int_equal(cluster.Applications[1]->State.Sessions.front().LogIndex, 2);
-        assert_true(cluster.Applications[1]->State.Sessions.front().PayloadDigest ==
+        ASSERT_EQ(cluster.States[0]->SnapshotIndex, 2);
+        ASSERT_EQ(cluster.States[1]->SnapshotIndex, 2);
+        ASSERT_EQ(cluster.Applications[0]->LastAppliedIndex, 2);
+        ASSERT_EQ(cluster.Applications[1]->LastAppliedIndex, 2);
+        ASSERT_EQ(cluster.Applications[1]->State.Sessions.size(), 1);
+        ASSERT_EQ(cluster.Applications[1]->State.Sessions.front().HighestSequence, 1);
+        ASSERT_EQ(cluster.Applications[1]->State.Sessions.front().LogIndex, 2);
+        ASSERT_TRUE(cluster.Applications[1]->State.Sessions.front().PayloadDigest ==
             ComputeIdempotentPayloadDigest("client-payload"));
-        assert_true(cluster.Applications[1]->State.Sessions.front().ResponseData == "durable-result");
+        ASSERT_TRUE(cluster.Applications[1]->State.Sessions.front().ResponseData == "durable-result");
 
         // Voter 2 recovers the combined snapshot, wins a new term, and commits
         // a retry. Voter 3 recovers the same history by replaying its durable log.
         cluster.Elect(2);
         cluster.Replicate(2);
-        assert_true(cluster.Rafts[1]->CanAppendIdempotentLogEntries());
+        ASSERT_TRUE(cluster.Rafts[1]->CanAppendIdempotentLogEntries());
         auto retryClient = std::make_shared<TDurableIdempotencyPeer>();
         cluster.Processors[1]->OnIdempotentCommandRequest(makeRequest(72), retryClient);
         cluster.Replicate(2);
 
-        assert_int_equal(retryClient->Sent.size(), 1);
+        ASSERT_EQ(retryClient->Sent.size(), 1);
         auto response = retryClient->Sent.back().Cast<TIdempotentCommandResponse>();
         ValidateIdempotentCommandResponse(response);
-        assert_int_equal(response->Cookie, 72);
-        assert_int_equal(response->ErrorCode, TCommandResponse::Success);
-        assert_int_equal(response->Index, 2);
-        assert_true(std::string(response->Data,
+        ASSERT_EQ(response->Cookie, 72);
+        ASSERT_EQ(response->ErrorCode, TCommandResponse::Success);
+        ASSERT_EQ(response->Index, 2);
+        ASSERT_TRUE(std::string(response->Data,
             response->Len - sizeof(TIdempotentCommandResponse)) == "durable-result");
 
         for (size_t i = 0; i < cluster.States.size(); ++i) {
-            assert_int_equal(cluster.States[i]->CommitIndex, 4);
-            assert_int_equal(cluster.Applications[i]->LastAppliedIndex, 4);
-            assert_true(cluster.Applications[i]->State.ApplicationData == "client-payload");
-            assert_int_equal(cluster.Applications[i]->State.Sessions.size(), 1);
-            assert_int_equal(cluster.Applications[i]->State.Sessions.front().HighestSequence, 1);
-            assert_int_equal(cluster.Applications[i]->State.Sessions.front().LogIndex, 2);
-            assert_true(cluster.Applications[i]->State.Sessions.front().ResponseData == "durable-result");
+            ASSERT_EQ(cluster.States[i]->CommitIndex, 4);
+            ASSERT_EQ(cluster.Applications[i]->LastAppliedIndex, 4);
+            ASSERT_TRUE(cluster.Applications[i]->State.ApplicationData == "client-payload");
+            ASSERT_EQ(cluster.Applications[i]->State.Sessions.size(), 1);
+            ASSERT_EQ(cluster.Applications[i]->State.Sessions.front().HighestSequence, 1);
+            ASSERT_EQ(cluster.Applications[i]->State.Sessions.front().LogIndex, 2);
+            ASSERT_TRUE(cluster.Applications[i]->State.Sessions.front().ResponseData == "durable-result");
         }
-        assert_int_equal(cluster.Applications[0]->IdempotentApplicationCalls, 0);
-        assert_int_equal(cluster.Applications[1]->IdempotentApplicationCalls, 0);
-        assert_int_equal(cluster.Applications[2]->IdempotentApplicationCalls, 1);
+        ASSERT_EQ(cluster.Applications[0]->IdempotentApplicationCalls, 0);
+        ASSERT_EQ(cluster.Applications[1]->IdempotentApplicationCalls, 0);
+        ASSERT_EQ(cluster.Applications[2]->IdempotentApplicationCalls, 1);
     }
 }
 
-void test_closed_idempotent_session_survives_durable_snapshot_restart(void**) {
+TEST(Durable, closed_idempotent_session_survives_durable_snapshot_restart) {
     TFiles files;
     const auto makeRequest = [](uint32_t cookie) {
         constexpr std::string_view payload = "client-payload";
@@ -3465,55 +3464,55 @@ void test_closed_idempotent_session_survives_durable_snapshot_restart(void**) {
         TDurableIdempotencyCluster cluster(files, false);
         cluster.Elect(1);
         cluster.Replicate(1);
-        assert_true(cluster.Rafts[0]->CanAppendIdempotentLogEntries());
-        assert_true(cluster.Rafts[0]->CanAppendIdempotencyControlEntries());
+        ASSERT_TRUE(cluster.Rafts[0]->CanAppendIdempotentLogEntries());
+        ASSERT_TRUE(cluster.Rafts[0]->CanAppendIdempotencyControlEntries());
 
         cluster.Isolated.insert(2);
         cluster.Processors[0]->OnIdempotentCommandRequest(makeRequest(81), {});
         cluster.Replicate(1);
-        assert_int_equal(cluster.States[0]->CommitIndex, 2);
-        assert_int_equal(cluster.States[2]->CommitIndex, 2);
+        ASSERT_EQ(cluster.States[0]->CommitIndex, 2);
+        ASSERT_EQ(cluster.States[2]->CommitIndex, 2);
 
         const auto closeIndex = cluster.Processors[0]->ProposeIdempotencyControl(closeSession);
-        assert_int_equal(closeIndex, 3);
+        ASSERT_EQ(closeIndex, 3);
         cluster.Replicate(1);
-        assert_int_equal(cluster.States[0]->CommitIndex, 3);
-        assert_int_equal(cluster.States[2]->CommitIndex, 3);
+        ASSERT_EQ(cluster.States[0]->CommitIndex, 3);
+        ASSERT_EQ(cluster.States[2]->CommitIndex, 3);
         for (size_t node : {size_t(0), size_t(2)}) {
             const auto& session = cluster.Applications[node]->State.Sessions.front();
-            assert_true(session.Closed);
-            assert_int_equal(session.HighestSequence, 1);
-            assert_int_equal(session.LogIndex, 2);
-            assert_true(session.ResponseData.empty());
-            assert_int_equal(session.ErrorCode, TCommandResponse::Success);
-            assert_true(cluster.Applications[node]->State.ApplicationData == "client-payload");
+            ASSERT_TRUE(session.Closed);
+            ASSERT_EQ(session.HighestSequence, 1);
+            ASSERT_EQ(session.LogIndex, 2);
+            ASSERT_TRUE(session.ResponseData.empty());
+            ASSERT_EQ(session.ErrorCode, TCommandResponse::Success);
+            ASSERT_TRUE(cluster.Applications[node]->State.ApplicationData == "client-payload");
         }
 
         const auto snapshot = cluster.Rafts[0]->CompactShared();
-        assert_int_equal(snapshot->Index, 3);
+        ASSERT_EQ(snapshot->Index, 3);
         cluster.Isolated.erase(2);
         cluster.Replicate(1);
-        assert_int_equal(cluster.States[1]->SnapshotIndex, 3);
-        assert_true(cluster.Applications[1]->State.Sessions.front().Closed);
-        assert_true(cluster.Applications[1]->State.ApplicationData == "client-payload");
+        ASSERT_EQ(cluster.States[1]->SnapshotIndex, 3);
+        ASSERT_TRUE(cluster.Applications[1]->State.Sessions.front().Closed);
+        ASSERT_TRUE(cluster.Applications[1]->State.ApplicationData == "client-payload");
     }
 
     {
         TDurableIdempotencyCluster cluster(files, true);
-        assert_int_equal(cluster.States[0]->SnapshotIndex, 3);
-        assert_int_equal(cluster.States[1]->SnapshotIndex, 3);
+        ASSERT_EQ(cluster.States[0]->SnapshotIndex, 3);
+        ASSERT_EQ(cluster.States[1]->SnapshotIndex, 3);
         for (size_t node : {size_t(0), size_t(1)}) {
             const auto& session = cluster.Applications[node]->State.Sessions.front();
-            assert_true(session.Closed);
-            assert_int_equal(session.HighestSequence, 1);
-            assert_true(session.ResponseData.empty());
-            assert_true(cluster.Applications[node]->State.ApplicationData == "client-payload");
+            ASSERT_TRUE(session.Closed);
+            ASSERT_EQ(session.HighestSequence, 1);
+            ASSERT_TRUE(session.ResponseData.empty());
+            ASSERT_TRUE(cluster.Applications[node]->State.ApplicationData == "client-payload");
         }
 
         cluster.Elect(2);
         cluster.Replicate(2);
-        assert_true(cluster.Rafts[1]->CanAppendIdempotentLogEntries());
-        assert_true(cluster.Rafts[1]->CanAppendIdempotencyControlEntries());
+        ASSERT_TRUE(cluster.Rafts[1]->CanAppendIdempotentLogEntries());
+        ASSERT_TRUE(cluster.Rafts[1]->CanAppendIdempotencyControlEntries());
         const auto lastLogIndex = cluster.States[1]->LastLogIndex;
         auto retryClient = std::make_shared<TDurableIdempotencyPeer>();
         bool rejected = false;
@@ -3523,22 +3522,22 @@ void test_closed_idempotent_session_survives_durable_snapshot_restart(void**) {
             rejected = true;
         }
 
-        assert_true(rejected);
-        assert_true(retryClient->Sent.empty());
-        assert_int_equal(cluster.States[1]->LastLogIndex, lastLogIndex);
-        assert_int_equal(cluster.Applications[1]->IdempotentApplicationCalls, 0);
-        assert_int_equal(cluster.Applications[1]->State.Sessions.size(), 1);
-        assert_true(cluster.Applications[1]->State.Sessions.front().Closed);
-        assert_true(cluster.Applications[1]->State.Sessions.front().ResponseData.empty());
+        ASSERT_TRUE(rejected);
+        ASSERT_TRUE(retryClient->Sent.empty());
+        ASSERT_EQ(cluster.States[1]->LastLogIndex, lastLogIndex);
+        ASSERT_EQ(cluster.Applications[1]->IdempotentApplicationCalls, 0);
+        ASSERT_EQ(cluster.Applications[1]->State.Sessions.size(), 1);
+        ASSERT_TRUE(cluster.Applications[1]->State.Sessions.front().Closed);
+        ASSERT_TRUE(cluster.Applications[1]->State.Sessions.front().ResponseData.empty());
         for (size_t node = 0; node < cluster.States.size(); ++node) {
-            assert_true(cluster.Applications[node]->State.Sessions.front().Closed);
-            assert_true(cluster.Applications[node]->State.Sessions.front().ResponseData.empty());
-            assert_true(cluster.Applications[node]->State.ApplicationData == "client-payload");
+            ASSERT_TRUE(cluster.Applications[node]->State.Sessions.front().Closed);
+            ASSERT_TRUE(cluster.Applications[node]->State.Sessions.front().ResponseData.empty());
+            ASSERT_TRUE(cluster.Applications[node]->State.ApplicationData == "client-payload");
         }
     }
 }
 
-void test_reference_kv_idempotency_replays_from_durable_snapshot_and_log(void**) {
+TEST(Durable, reference_kv_idempotency_replays_from_durable_snapshot_and_log) {
     TFiles files;
     auto request = NewHoldedMessage<TIdempotentCommandRequest>(
         sizeof(TIdempotentCommandRequest) + sizeof(TKvEntry) + 3 + 3);
@@ -3564,8 +3563,8 @@ void test_reference_kv_idempotency_replays_from_durable_snapshot_and_log(void**)
         prepared->Term = 1;
         const auto result = application.ApplyIdempotentLogRecord(
             EncodeIdempotentLogEntry(identity, std::move(prepared)), 1);
-        assert_int_equal(result.ErrorCode, TCommandResponse::Success);
-        assert_int_equal(result.Index, 1);
+        ASSERT_EQ(result.ErrorCode, TCommandResponse::Success);
+        ASSERT_EQ(result.Index, 1);
         raftSnapshot = TSnapshot{1, 1, {1}, application.SaveSnapshot()};
 
         TDurableState state(files.Name, 1);
@@ -3578,7 +3577,7 @@ void test_reference_kv_idempotency_replays_from_durable_snapshot_and_log(void**)
     {
         TDurableState state(files.Name, 1);
         const auto savedSnapshot = state.GetSnapshot();
-        assert_true(savedSnapshot && *savedSnapshot == raftSnapshot);
+        ASSERT_TRUE(savedSnapshot && *savedSnapshot == raftSnapshot);
         TIdempotentKvRsm application;
         application.LoadSnapshot(savedSnapshot->MaterializeData(), savedSnapshot->Index);
         auto retry = application.PrepareIdempotent(request);
@@ -3592,98 +3591,25 @@ void test_reference_kv_idempotency_replays_from_durable_snapshot_and_log(void**)
     // Replaying the log entry returns the cached original result at index 1.
     {
         TDurableState state(files.Name, 1);
-        assert_int_equal(state.SnapshotIndex, 1);
-        assert_int_equal(state.LastLogIndex, 2);
-        assert_int_equal(state.CommitIndex, 2);
+        ASSERT_EQ(state.SnapshotIndex, 1);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.CommitIndex, 2);
         const auto savedSnapshot = state.GetSnapshot();
-        assert_true(bool(savedSnapshot));
+        ASSERT_TRUE(bool(savedSnapshot));
         TIdempotentKvRsm application;
         application.LoadSnapshot(savedSnapshot->MaterializeData(), savedSnapshot->Index);
         const auto result = application.ApplyIdempotentLogRecord(state.Get(2), 2);
-        assert_int_equal(result.ErrorCode, TCommandResponse::Success);
-        assert_int_equal(result.Index, 1);
-        assert_true(result.Data == "one");
-        assert_int_equal(application.LastAppliedIndex, 2);
+        ASSERT_EQ(result.ErrorCode, TCommandResponse::Success);
+        ASSERT_EQ(result.Index, 1);
+        ASSERT_TRUE(result.Data == "one");
+        ASSERT_EQ(application.LastAppliedIndex, 2);
 
         auto read = NewHoldedMessage<TReadKv>(sizeof(TReadKv) + 3);
         read->KeySize = 3;
         memcpy(read->Data, "key", 3);
         const auto response = application.Read(read, 2).Cast<TCommandResponse>();
-        assert_true(std::string(response->Data,
+        ASSERT_TRUE(std::string(response->Data,
             response->Len - sizeof(TCommandResponse)) == "one");
     }
 }
-}
-
-int main() {
-    const CMUnitTest tests[] = {
-        cmocka_unit_test(test_tdurablestate_staged_entries_publish_together),
-        cmocka_unit_test(test_tdurablestate_crash_during_flush_keeps_complete_log),
-        cmocka_unit_test(test_tdurablestate_reopens_log_above_streamed_maximum),
-        cmocka_unit_test(test_crash_at_every_publication_boundary),
-        cmocka_unit_test(test_snapshot_install_crash_at_every_publication_boundary),
-        cmocka_unit_test(test_durable_adopts_staged_snapshot_payload),
-        cmocka_unit_test(test_durable_snapshot_publication_timings),
-        cmocka_unit_test(test_durable_async_removes_replaced_snapshot_files_on_publisher),
-        cmocka_unit_test(test_durable_async_writes_snapshot_files_before_queue_drain),
-        cmocka_unit_test(test_durable_adopted_payload_follows_snapshot_replacement),
-        cmocka_unit_test(test_durable_rejects_damaged_adopted_payload),
-        cmocka_unit_test(test_adopted_payload_crash_at_every_publication_boundary),
-        cmocka_unit_test(test_crash_before_manifest_publication_discards_unpublished_log_changes),
-        cmocka_unit_test(test_acknowledged_updates_survive_immediate_exit),
-        cmocka_unit_test(test_follower_persists_commit_before_ack_and_recovers_it),
-        cmocka_unit_test(test_follower_batches_durable_append_before_ack),
-        cmocka_unit_test(test_leader_commits_during_async_compaction),
-        cmocka_unit_test(test_durable_append_rejects_invalid_terms_before_mutation),
-        cmocka_unit_test(test_in_memory_state_rejects_invalid_terms_before_mutation),
-        cmocka_unit_test(test_follower_replaces_durable_suffix_in_one_publish),
-        cmocka_unit_test(test_publication_order),
-        cmocka_unit_test(test_async_publication_completes_in_ticket_order),
-        cmocka_unit_test(test_async_publication_reports_durability_late),
-        cmocka_unit_test(test_async_publication_drains_on_shutdown),
-        cmocka_unit_test(test_async_publication_applies_backpressure),
-        cmocka_unit_test(test_async_publication_coalesces_queued_appends),
-        cmocka_unit_test(test_async_publication_coalesced_crash_recovers),
-        cmocka_unit_test(test_async_publication_manual_execution),
-        cmocka_unit_test(test_async_compaction_switches_with_next_publication),
-        cmocka_unit_test(test_async_compaction_completes_before_other_changes),
-        cmocka_unit_test(test_async_compaction_crash_recovers_either_snapshot),
-        cmocka_unit_test(test_v1_v2_v3_images_recover_conservatively_and_upgrade_on_publish),
-        cmocka_unit_test(test_v4_inline_snapshot_recovers_and_upgrades_to_sidecar),
-        cmocka_unit_test(test_v5_sidecar_is_bound_on_next_manifest_publication),
-        cmocka_unit_test(test_v8_manifest_recovers_without_certificate_and_upgrades),
-        cmocka_unit_test(test_durable_manifest_rejects_valid_snapshot_with_wrong_payload),
-        cmocka_unit_test(test_async_compaction_power_loss_keeps_log_recoverable),
-        cmocka_unit_test(test_async_compaction_power_loss_random_sequences),
-        cmocka_unit_test(test_invalid_log_record_error_names_record_and_manifest),
-        cmocka_unit_test(test_live_publication_failure_is_fatal),
-        cmocka_unit_test(test_mid_payload_failure_is_fatal_and_preserves_image),
-        cmocka_unit_test(test_write_error_is_fatal_and_preserves_image),
-        cmocka_unit_test(test_snapshot_install_write_error_is_fatal_and_preserves_old_state),
-        cmocka_unit_test(test_interrupted_initialization_is_not_reset),
-        cmocka_unit_test(test_corrupt_images_are_rejected),
-        cmocka_unit_test(test_single_writer_lock),
-        cmocka_unit_test(test_missing_image_is_not_recreated),
-        cmocka_unit_test(test_legacy_store_is_not_silently_migrated),
-        cmocka_unit_test(test_split_legacy_disk_state_migration_requires_trusted_baselines),
-        cmocka_unit_test(test_external_history_binding_republishes_the_snapshot),
-        cmocka_unit_test(test_split_legacy_disk_state_migration_keeps_idempotency_records),
-        cmocka_unit_test(test_compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix),
-        cmocka_unit_test(test_legacy_configuration_snapshot_migration_requires_complete_trusted_history),
-        cmocka_unit_test(test_legacy_vote_cannot_be_justified_by_uncommitted_membership),
-        cmocka_unit_test(test_durable_snapshot_sidecar_is_not_rewritten_with_log_updates),
-        cmocka_unit_test(test_durable_recovery_reclaims_unreferenced_snapshot_files),
-        cmocka_unit_test(test_fresh_durable_state_refuses_snapshot_sidecar_without_manifest),
-        cmocka_unit_test(test_fresh_durable_state_refuses_log_sidecar_without_manifest),
-        cmocka_unit_test(test_durable_log_corruption_is_rejected_without_rewriting),
-        cmocka_unit_test(test_get_and_append_do_not_share_mutable_entries),
-        cmocka_unit_test(test_raft_election_and_application_replay_after_restart),
-        cmocka_unit_test(test_idempotency_control_survives_durable_restart_and_replays_atomically),
-        cmocka_unit_test(test_duplicate_idempotent_records_apply_once_after_durable_restart),
-        cmocka_unit_test(test_idempotent_retry_after_durable_snapshot_restart_returns_cached_result),
-        cmocka_unit_test(test_idempotent_retry_after_multi_voter_durable_snapshot_restart),
-        cmocka_unit_test(test_closed_idempotent_session_survives_durable_snapshot_restart),
-        cmocka_unit_test(test_reference_kv_idempotency_replays_from_durable_snapshot_and_log),
-    };
-    return cmocka_run_group_tests(tests, nullptr, nullptr);
 }
