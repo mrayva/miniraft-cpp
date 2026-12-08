@@ -330,6 +330,16 @@ nothing for 120 seconds, naming the leader and why writes failed; the CI
 step has a 30-minute timeout; and server and LazyFS logs upload on
 cancellation too, so a recurrence leaves evidence.
 
+The local harness hang was the fault FIFO: n1's LazyFS mount disconnected on
+its own about 72 s in (its server failed with "Transport endpoint is not
+connected"; the kernel logged no LazyFS crash then), and at n1's next power
+loss the harness opened the FIFO for writing, which blocks until a reader
+opens it, freezing the event loop. Fault commands now go through
+`Cluster.send_fault`, which fails the run at once, naming the node, when its
+LazyFS has exited or nothing reads the FIFO. Why the mount disconnected is not
+known. LazyFS also aborts (SIGABRT) when unmounted at the end of each run here,
+which the runs tolerate.
+
 ### Code audit (2026-12-07)
 
 Stage 3 read against `HEAD` (`4c4bfa1`) before writing any code. Line numbers

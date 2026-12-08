@@ -458,12 +458,31 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             atexit.register(self.unmount_all)  # Also when the run fails.
             self.unmount_registered = True
 
+    def send_fault(self, i, command):
+        """Writes a command to server i's LazyFS fault FIFO. Opening a FIFO for
+        writing blocks until a reader opens it, so a LazyFS that had exited
+        froze the whole run (a local run whose n1 mount disconnected on its own
+        hung at the next power loss): open it without blocking, and fail when
+        LazyFS is gone."""
+        process, mount, fifo = self.mounts[i]
+        directory = os.path.join(self.workdir, f"n{i}")
+        if process.poll() is not None:
+            raise RuntimeError(f"n{i}'s LazyFS exited with status {process.returncode}; "
+                               f"see {directory}/lazyfs.out and lazyfs.log")
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            raise RuntimeError(f"n{i}'s LazyFS does not read its fault FIFO ({error.strerror}); "
+                               f"see {directory}/lazyfs.out and lazyfs.log") from error
+        try:
+            os.write(fd, command.encode())
+        finally:
+            os.close(fd)
+
     def lose_power(self, i):
         """Kill server i, then drop everything its LazyFS mount had not synced."""
         self.kill(i)
-        _, _, fifo = self.mounts[i]
-        with open(fifo, "w") as handle:
-            handle.write("lazyfs::clear-cache\n")
+        self.send_fault(i, "lazyfs::clear-cache\n")
         time.sleep(0.2)
 
     async def torn_write(self, i, log):
@@ -478,8 +497,7 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         torn = False
         if logs:
             log(f"  tearing the next write to {os.path.basename(logs[-1])}")
-            with open(fifo, "w") as handle:
-                handle.write(f"lazyfs::torn-op::file={logs[-1]}::persist=1::parts=2::occurrence=1\n")
+            self.send_fault(i, f"lazyfs::torn-op::file={logs[-1]}::persist=1::parts=2::occurrence=1\n")
             # LazyFS kills itself after the torn write. Wait without blocking
             # the event loop: the clients' writes are what reach the log.
             for _ in range(50):
