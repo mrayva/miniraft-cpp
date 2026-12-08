@@ -25,6 +25,10 @@ on:
       power_loss_copies:
         description: With power_loss_only, how many copies of that job to run in parallel, all on the same seed (1-10)
         default: "1"
+      power_loss_kill_lazyfs:
+        description: With power_loss_only, SIGKILL one server's LazyFS 20 s into each run; a job then passes only if the fault harness reports a LazyFS failure (exit status 3)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -336,6 +340,7 @@ jobs:
           SECONDS_LIMIT: ${{ inputs.time_limit || '60' }}
           STORAGE: ${{ matrix.storage }}
           REPEAT: ${{ matrix.repeat }}
+          KILL_LAZYFS: ${{ inputs.power_loss_only != '' && inputs.power_loss_kill_lazyfs }}
         run: |
           case "$STORAGE" in
             async) FLAGS="--torn-writes"; OFFSET=0 ;;
@@ -346,6 +351,7 @@ jobs:
             large-image-staged) FLAGS="--large-image 300 --snapshot-heap-mib 256 --latency"; OFFSET=65000 ;;
             *) echo "unknown storage variant $STORAGE"; exit 1 ;;
           esac
+          [ "$KILL_LAZYFS" = true ] && FLAGS="$FLAGS --kill-lazyfs 20"
           if [ -n "$FIXED_SEED" ]; then
             SEED=$FIXED_SEED
           else
@@ -355,6 +361,7 @@ jobs:
             echo "SEED=$SEED"
             echo "FLAGS=$FLAGS"
             echo "SECONDS_LIMIT=$SECONDS_LIMIT"
+            echo "KILL_LAZYFS=$KILL_LAZYFS"
           } >> "$GITHUB_ENV"
           echo "fault schedule seed: $SEED (power loss, $STORAGE storage, repeat $REPEAT, copy ${{ matrix.copy }})"
           # FLAGS holds several options, split on purpose. Status 3: only
@@ -365,8 +372,14 @@ jobs:
             --lazyfs "$RUNNER_TEMP/lazyfs/lazyfs/build/lazyfs" \
             --seconds "$SECONDS_LIMIT" --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-power-loss" || status=$?
           echo "STATUS=$status" >> "$GITHUB_ENV"
+          if [ "$KILL_LAZYFS" = true ]; then
+            # The harness killed a LazyFS on purpose: only status 3 is right.
+            if [ "$status" = 3 ]; then echo "LazyFS killed on purpose, reported as a LazyFS failure: as expected"; exit 0; fi
+            echo "::error::LazyFS was killed on purpose, but the harness exited with status $status, not 3"
+            exit 1
+          fi
           if [ "$status" = 3 ]; then
-            echo "::warning title=LazyFS failure::the history checked out; the run failed because LazyFS failed (see INFRASTRUCTURE above)"
+            echo "::warning title=LazyFS failure::the run failed only because LazyFS failed (see INFRASTRUCTURE above)"
           fi
           exit "$status"
       - name: Record the seed and result in the job summary
@@ -374,6 +387,7 @@ jobs:
         run: |
           outcome="${{ steps.faults.outcome }}"
           [ "${STATUS:-}" = 3 ] && outcome="failure (LazyFS, not miniraft)"
+          [ "$KILL_LAZYFS" = true ] && outcome="LazyFS killed on purpose, harness status ${STATUS:-?} (3 expected): ${{ steps.faults.outcome }}"
           echo "kv-faults-power-loss ${{ matrix.storage }} repeat ${{ matrix.repeat }} copy ${{ matrix.copy }}: seed $SEED, $outcome" >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.faults.outcome }}" = failure ]; then
             echo "Reproduce: \`tools/faults/kv_linearizability.py --binary build/examples/kv $FLAGS --power-loss --lazyfs PATH --seconds $SECONDS_LIMIT --seed $SEED\`" >> "$GITHUB_STEP_SUMMARY"

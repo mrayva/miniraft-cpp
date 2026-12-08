@@ -121,6 +121,9 @@ mount disconnected, and nothing else was wrong: the history checked
 linearizable and every crashed server had lost its mount, or the run stopped
 when a fault command found LazyFS gone. It prints a line starting
 "INFRASTRUCTURE:". A non-linearizable history is status 1 whatever LazyFS did.
+--kill-lazyfs SECONDS (with --power-loss) tests that path: that many seconds
+into the run it SIGKILLs one server's LazyFS, so the run should end with
+status 3.
 Writes whose outcome is unknown (timeout, connection loss, an error that may
 still commit) may or may not take effect; failed reads are discarded.
 """
@@ -1465,6 +1468,8 @@ async def run(args):
     def log(message):
         print(f"[{time.monotonic() - started:6.1f}s] {message}", flush=True)
 
+    if args.kill_lazyfs is not None and not args.power_loss:
+        raise SystemExit("--kill-lazyfs needs --power-loss")
     if args.power_loss and not args.lazyfs:
         raise SystemExit("--power-loss needs --lazyfs PATH")
     if args.torn_writes and not args.power_loss:
@@ -1594,6 +1599,14 @@ async def run(args):
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
     if args.netem:
         tasks.append(asyncio.create_task(network_shaper(cluster, stats, deadline, random.Random(args.seed * 131 + 3), log)))
+    if args.kill_lazyfs is not None:
+        async def kill_lazyfs():
+            await asyncio.sleep(max(0, start + args.kill_lazyfs - time.monotonic()))
+            victim = random.Random(args.seed * 17 + 5).choice(sorted(cluster.mounts))
+            log(f"kill-lazyfs: SIGKILL n{victim}'s LazyFS (testing the INFRASTRUCTURE path)")
+            cluster.mounts[victim][0].kill()
+            stats.faults["lazyfs killed"] = stats.faults.get("lazyfs killed", 0) + 1
+        tasks.append(asyncio.create_task(kill_lazyfs()))
     if cluster.clock_drift:
         tasks.append(asyncio.create_task(clock_drifter(cluster, stats, deadline, random.Random(args.seed * 31 + 7), log)))
     final_voters = None
@@ -2073,6 +2086,8 @@ def main():
     parser.add_argument("--netem", action="store_true")
     parser.add_argument("--faketime", default="/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1")
     parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")
+    parser.add_argument("--kill-lazyfs", type=float, metavar="SECONDS",
+                        help="SIGKILL one server's LazyFS this far into the run (tests exit status 3)")
     parser.add_argument("--lazyfs-multithreaded", action="store_true",
                         help="run LazyFS with FUSE's worker threads, which race (lazyfs issue #19)")
     args = parser.parse_args()

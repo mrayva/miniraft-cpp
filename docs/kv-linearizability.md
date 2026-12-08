@@ -350,6 +350,9 @@ To chase one seed on GitHub's runners, dispatch the workflow with
 `power_loss_seed` set to the seed and `power_loss_copies` up to 10: the run
 skips every other job and runs that many copies of the one variant in
 parallel, all on the seed as given, without the variant's seed offset.
+With `power_loss_kill_lazyfs` as well, each run SIGKILLs one server's LazyFS
+20 s in (`--kill-lazyfs 20`), and a job passes only if the harness exits with
+status 3: this checks that LazyFS failures are still told apart.
 
 ## Clock skew
 
