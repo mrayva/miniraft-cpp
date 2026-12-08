@@ -239,6 +239,67 @@ and delay batches within the window; reconnect mid-window; leadership change
 with a full window; rejections arriving for several in-flight requests; queue
 rejection.
 
+### Status (2026-12-07)
+
+Implemented in `67c9539`, `8664378`, `db24157`, `0194873` and this change.
+Against the lists above:
+
+- **Outbound queue coalescing:** done. Entry-bearing AppendEntries have their
+  own queue class, never coalesced, sharing `MaxQueuedWindowMessages` (256);
+  heartbeats still coalesce.
+- **`NextIndex` only on accepted sends:** done (`SendAppendEntries`).
+- **`TRaft` learning of disconnects:** not done, and not needed. Batches lost
+  with a connection make the next heartbeat fail (its `PrevIndex` is past the
+  follower's log), which returns the peer to Probe within a heartbeat
+  interval; batches unanswered for `RpcTimeout` do the same.
+- **Window sizes with read probes:** done. `MaxInflightAppends` is at most 128
+  (half of `MaxPendingAppendRpcs`), and reads stop adding probes at
+  `MaxReadProbeWindow` (128).
+- **Deviation from "Change":** a rejection does not forget the pending
+  window; a success for any request still proves the follower's log. Instead
+  a rejection of a request sent before the last backoff is stale
+  (`TVolatileState::BackOffSeqno`, by send order). The first version judged
+  staleness by position (`PrevIndex + 1 > NextIndex`), which wrongly treated
+  every snapshot-boundary probe's rejection as stale;
+  `test_rejection_sent_after_a_backoff_is_not_stale` covers the difference.
+  Disconnects are not a trigger (above). The partial-batch hold
+  (`PipelineHold`) is an addition.
+
+Tests, against the list:
+
+| Case | Covered by |
+| --- | --- |
+| Drop a batch in the window | `test_rejection_in_a_window_backs_off_once`; simulation drops |
+| Duplicate, delay | Simulation duplicates; kv-faults `netem` and `netem-pipeline` (loss, duplication, reordering, delay) |
+| Reconnect mid-window | Simulation crashes and partitions, kv-faults; no targeted unit test |
+| Leadership change with a full window | Simulation (a new leader starts every peer in Probe); no targeted unit test |
+| Rejections for several in-flight requests | `test_rejection_in_a_window_backs_off_once`, `test_rejection_sent_after_a_backoff_is_not_stale` |
+| Queue rejection | `test_refused_append_entries_is_not_recorded_as_sent`, `test_queued_append_batches_all_reach_the_socket` |
+
+Coverage: `SIM_PIPELINE=N` sets the simulation's window to N with no hold, and
+every run now reports "steps with pipelined batches" (steps where a leader has
+more than one entry-bearing request in flight to a peer): about 200,000 to
+300,000 per 400 seeds at the defaults. The nightly kv-faults matrix has a
+`netem-pipeline` mode (window 4, no hold); a 60 s local run passed.
+
+**Open: a removed member with a divergent uncommitted configuration never
+catches up.** Two simulation seeds fail liveness this way:
+`SIM_FIRST_SEED=37778 SIM_SEEDS=1 SIM_PIPELINE=4` (also 5; 1, 2, 3, 8 and 16
+pass) and `SIM_FIRST_SEED=2158 SIM_SEEDS=1 SIM_TRANSFERS=1 SIM_CLOCK_SKEW=1`.
+In both, a node outside the configuration holds an uncommitted configuration
+entry from an old leader (n3 at 11/2 in 37778, n4 at 21/2 in 2158); the
+leader has compacted past what the node holds and offers a snapshot, and the
+node refuses it, every round: `ProbeSnapshotMetadata` reports it unsupported
+(37778) or the install throws "Snapshot metadata mismatch" (2158). The
+snapshot's configuration history extends the node's committed configuration;
+what blocks it is the uncommitted entry, which Raft may overwrite. The
+refusal logic predates pipelining, but the pre-pipeline build (`8664378`)
+passed 2,567 seeds of the same mixes, including the range with 2158, so it is
+not shown to be reachable without pipelining; pipelining plausibly makes it
+likelier by putting bursts of uncommitted entries on a peer just before it is
+removed. Until it is fixed, CI does not run `SIM_PIPELINE`, since regression
+seed 37778 fails at window 4.
+
 ### Code audit (2026-12-07)
 
 Stage 3 read against `HEAD` (`4c4bfa1`) before writing any code. Line numbers

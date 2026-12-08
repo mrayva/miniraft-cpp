@@ -25,7 +25,9 @@
 // seed, SIM_GROUP_COMMIT=1 enables leader group commit, SIM_CLIENTS=1 sends
 // client requests through the request processor, SIM_TRANSFERS=1 makes
 // leaders hand leadership to random voters, SIM_PRIORITY=1 gives nodes
-// election priorities, SIM_ADMIN=1 sends membership targets as admin requests. Safety violations always fail the test. A cluster that does not
+// election priorities, SIM_ADMIN=1 sends membership targets as admin requests,
+// SIM_PIPELINE=N gives leaders a window of N AppendEntries batches per peer
+// with no pipeline hold (default: the library's window and hold). Safety violations always fail the test. A cluster that does not
 // recover is reported, and fails the test with SIM_STRICT_LIVENESS=1 (set in
 // CI). Seeds that found bugs since fixed always run, and must recover. A
 // failure prints the seed and the last actions; rerun it with
@@ -216,6 +218,8 @@ struct TSimulation {
     // are staged in memory and published by a later flush, so a crash can
     // lose them before they are durable.
     bool GroupCommit = false;
+    // With SIM_PIPELINE=N: TLogLimits::MaxInflightAppends = N, PipelineHold 0.
+    uint32_t Pipeline = 0;
     // Client requests through TRequestProcessor, with their outcomes checked.
     bool Clients = false;
     // Per-node clock rates: with SIM_CLOCK_SKEW=1 each node's clock runs at a
@@ -257,6 +261,7 @@ struct TSimulation {
     TSimulation(uint64_t seed, const std::filesystem::path& dir)
         : Seed(seed), Rng(seed), Dir(dir), Verbose(EnvNumber("SIM_VERBOSE", 0) != 0)
         , GroupCommit(EnvNumber("SIM_GROUP_COMMIT", 0) != 0)
+        , Pipeline(uint32_t(EnvNumber("SIM_PIPELINE", 0)))
         , Clients(EnvNumber("SIM_CLIENTS", 0) != 0)
         , Transfers(EnvNumber("SIM_TRANSFERS", 0) != 0)
         , Admin(EnvNumber("SIM_ADMIN", 0) != 0)
@@ -321,6 +326,10 @@ struct TSimulation {
     TRaft::TLogLimits Limits() const {
         TRaft::TLogLimits limits;
         limits.GroupCommit = GroupCommit;
+        if (Pipeline) {
+            limits.MaxInflightAppends = Pipeline;
+            limits.PipelineHold = std::chrono::milliseconds::zero();
+        }
         limits.ElectionPriority = Priorities;
         limits.ElectionTimeout = std::chrono::milliseconds(300);
         limits.HeartbeatInterval = std::chrono::milliseconds(150);
@@ -684,6 +693,16 @@ struct TSimulation {
 
     void CheckInvariants() {
         if (Leaders().size() > 1) ++Stats["steps with two leaders"];
+        // Coverage: the Replicate window holds more than one batch.
+        for (auto id : Leaders()) {
+            for (const auto& [peer, pending] : Nodes[id].Raft->GetVolatileState()->PendingAppendRpcs) {
+                if (std::count_if(pending.begin(), pending.end(),
+                        [](const auto& rpc) { return rpc.LastIndex > rpc.PrevIndex; }) > 1) {
+                    ++Stats["steps with pipelined batches"];
+                    break;
+                }
+            }
+        }
         for (uint32_t id = 1; id <= NodeCount; ++id) {
             auto& node = Nodes[id];
             if (!node.Up) continue;

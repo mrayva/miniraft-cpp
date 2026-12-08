@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Base fault schedule seed for kv-faults (default the run number; membership-replay always runs seed 700651; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000, sync-storage 1700000; repeat N adds (N-1)*50000)
+        description: Base fault schedule seed for kv-faults (default the run number; membership-replay always runs seed 700651; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000, sync-storage 1700000, netem-pipeline 2300000; repeat N adds (N-1)*50000)
         default: ""
       repeats:
         description: Runs of each kv-faults and power-loss configuration, with different seeds (1-3; the nightly schedule runs 3)
@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [default, idempotent, membership, membership-replay, clock-skew, clock-drift, netem, netem-large-snapshot, netem-large-image, membership-long, sync-storage]
+        mode: [default, idempotent, membership, membership-replay, clock-skew, clock-drift, netem, netem-pipeline, netem-large-snapshot, netem-large-image, membership-long, sync-storage]
         # Repeat each mode with a different seed to find rare failures.
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
         # Each entry matches a mode and adds its flags and seed offset to
@@ -93,6 +93,12 @@ jobs:
           - mode: netem
             flags: --netem
             offset: 1300000
+          # Pipelined replication at its most eager: a small window that
+          # fills (4 batches) and no hold, so every write is its own batch,
+          # under netem's loss, duplication and reordering.
+          - mode: netem-pipeline
+            flags: --netem --max-inflight-appends 4 --pipeline-hold-ms 0
+            offset: 2300000
           # Values of 60 KB make snapshot images of about 2 MiB, which go
           # through the windowed manifest transfer under netem's loss,
           # duplication and reordering.

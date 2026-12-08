@@ -313,6 +313,8 @@ class Cluster:
         self.large_image = False  # Large-image mode (--large-image).
         self.snapshot_heap_mib = None  # Servers' held-capture heap budget (--snapshot-heap-mib).
         self.election_timeout_ms = 300
+        self.max_inflight_appends = None  # --max-inflight-appends for every server.
+        self.pipeline_hold_ms = None  # --pipeline-hold-ms for every server.
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
         self.faketime_checked = set()
@@ -366,6 +368,10 @@ class Cluster:
                 # A large image is captured in seconds; compact rarely.
                 "--snapshots", "2000" if self.torn_writes else "1000" if self.large_image else "50",
                 "--election-timeout-ms", str(self.election_timeout_ms),
+                *(["--max-inflight-appends", str(self.max_inflight_appends)]
+                  if self.max_inflight_appends is not None else []),
+                *(["--pipeline-hold-ms", str(self.pipeline_hold_ms)]
+                  if self.pipeline_hold_ms is not None else []),
                 *(["--idempotent"] if self.idempotent else [])]
 
     def leader_snapshot_bytes(self):
@@ -1372,6 +1378,8 @@ async def run(args):
     cluster.snapshot_window = args.snapshot_transfer_window
     cluster.large_image = bool(args.large_image)
     cluster.snapshot_heap_mib = args.snapshot_heap_mib
+    cluster.max_inflight_appends = args.max_inflight_appends
+    cluster.pipeline_hold_ms = args.pipeline_hold_ms
     # Compaction holds the Raft worker while it captures: seconds for a
     # 300 MiB image. At 300 ms every large compaction could cost an election,
     # and each election ages the compaction certificate that lets the leader
@@ -1926,6 +1934,10 @@ def main():
                              "the 1 GiB limit); below the image size every capture is staged")
     parser.add_argument("--election-timeout-ms", type=int, default=0, metavar="MS",
                         help="servers' election timeout (default 300, or 3000 with --large-image)")
+    parser.add_argument("--max-inflight-appends", type=int, metavar="N",
+                        help="servers' AppendEntries window per peer (default kv's, 16)")
+    parser.add_argument("--pipeline-hold-ms", type=int, metavar="MS",
+                        help="servers' pipeline hold (default kv's, 10)")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--clock-skew", action="store_true")
