@@ -349,8 +349,22 @@ active exception" after FTRUNCATE calls, and n3 then refused its own log after
 a power loss ("Invalid durable log entry: record 1195 of 1291 ... length
 100664320"). LazyFS also aborts when unmounted at the end of every run here.
 So local LazyFS runs cannot tell a miniraft durability bug from a LazyFS
-failure; GitHub's runners have not shown these crashes. The invalid log entry
-is worth reproducing on a runner-like Ubuntu host before it is ruled out.
+failure. The invalid log entry is worth reproducing on a runner-like Ubuntu
+host before it is ruled out.
+
+**Seed 45751 on GitHub's runners (2026-12-08).** Run 48089789856 dispatched
+ten parallel copies of `large-image` on seed 45751 at `e161e1f`
+(`power_loss_only`, `power_loss_seed`, `power_loss_copies`). None hung: every
+preload finished in about 29 s, and every copy ended in 4 to 6 minutes. Eight
+passed. Two failed, both on LazyFS and neither on the history: in copy 2 n1's
+LazyFS aborted with "Resource deadlock avoided", the crash seen locally, and
+the harness stopped at the next power loss; in copy 8 n2's mount disconnected
+and its server stopped on "open durable log for append: Transport endpoint is
+not connected" (36 keys and 7,747 operations still checked linearizable). So
+LazyFS at `3edad01` crashes on the runners too, in about one run in five
+here. The 6-hour hang most likely had the same cause: a LazyFS that died, and
+a harness that then blocked opening its fault FIFO, which `Cluster.send_fault`
+now refuses to do. That is likely, not shown: the hung run kept no logs.
 
 ### Code audit (2026-12-07)
 
