@@ -312,6 +312,24 @@ Both tests fail on the code before the fix and under removal of their part of
 it. 2158 joined the simulation's regression seeds, and CI now runs
 `SIM_PIPELINE=4` with clients, group commit, transfers and clock skew.
 
+**Open: a nightly power-loss job hung (2026-12-08).** The first nightly run
+with pipelining on (run 47955125157 at `de90443`) passed 25 of 26 jobs,
+`netem-pipeline` among them. `kv-faults-power-loss (1, large-image)`, seed
+45751, stopped making progress during its preload at 3000 of 5243 values and
+sat until the 6-hour job limit; it normally takes 4 to 6 minutes, and no logs
+were kept. Locally, with LazyFS at the pinned commit and two CPUs, the seed
+did not hang in the preload. In ten runs alternating the default window and
+`--max-inflight-appends 1`, all five pipelined runs passed, and two of the
+five unpipelined runs failed: a server lost its LazyFS mount after a power
+loss ("Transport endpoint is not connected"), and in one the harness then
+hung. Earlier local runs also aborted in recovery after power losses
+("Unknown external durable log format", "External durable snapshot digest
+does not match its manifest"). Nothing ties the hang to pipelining, but the
+cause is not known. The harness now fails a preload that acknowledges
+nothing for 120 seconds, naming the leader and why writes failed; the CI
+step has a 30-minute timeout; and server and LazyFS logs upload on
+cancellation too, so a recurrence leaves evidence.
+
 ### Code audit (2026-12-07)
 
 Stage 3 read against `HEAD` (`4c4bfa1`) before writing any code. Line numbers

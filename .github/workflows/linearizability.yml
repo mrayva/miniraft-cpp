@@ -295,6 +295,9 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - run: cmake --build build --target kv --parallel 2
       - name: Power losses of five durable KV servers on LazyFS (${{ matrix.storage }} storage, repeat ${{ matrix.repeat }})
+        # About 10 minutes at most when healthy. A hang fails this step
+        # instead of reaching the 6-hour job limit, so the logs below upload.
+        timeout-minutes: 30
         id: faults
         env:
           BASE_SEED: ${{ inputs.seed || format('{0}{1}', github.run_number, github.run_attempt) }}
@@ -320,7 +323,7 @@ jobs:
       # a power loss this is what recovery read, so a server that failed to
       # recover can be replayed from it.
       - name: Collect durable files
-        if: failure()
+        if: failure() || cancelled()
         run: |
           for root in "$RUNNER_TEMP"/kv-faults-power-loss/n*/lazyfs-root; do
             [ -d "$root" ] || continue
@@ -331,7 +334,7 @@ jobs:
             find "$root" -maxdepth 1 -type f -name 'state.durable.*' -size -64M -exec cp -p {} "$out/" \;
           done
       - name: Upload server and LazyFS logs and durable files
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: kv-faults-power-loss-${{ matrix.storage }}-${{ matrix.repeat }}

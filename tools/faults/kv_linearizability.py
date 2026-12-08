@@ -915,14 +915,28 @@ class Session:
         return None, float("inf"), None
 
 
+class PreloadStalled(Exception):
+    pass
+
+
+# A preload with no acknowledged write for this long has stalled: the cluster
+# stopped committing. Without a bound its workers retried forever (nightly run
+# 47955125157: a large-image preload sat at 3000 values until the 6-hour job
+# limit, and no server logs were kept).
+PRELOAD_STALL_SECONDS = 120
+
+
 async def preload(cluster, total_bytes, log, workers=8, first_key=0):
     """Writes about total_bytes of 60 KB values to distinct keys from
-    fill{first_key}, outside the checked history, through any running server."""
+    fill{first_key}, outside the checked history, through any running server.
+    Raises PreloadStalled when no write succeeds for PRELOAD_STALL_SECONDS."""
     value = ("f" * 60000).encode()
     count = (total_bytes + len(value) - 1) // len(value)
     next_key = first_key
     count += first_key
     written = 0
+    last_progress = time.monotonic()
+    failures = {}  # Why writes failed since the last success, by reason.
 
     async def worker(number):
         nonlocal next_key, written
@@ -939,28 +953,60 @@ async def preload(cluster, total_bytes, log, workers=8, first_key=0):
                     try:
                         connection = await asyncio.wait_for(
                             asyncio.open_connection("127.0.0.1", cluster.ports[node]), 1)
-                    except (OSError, asyncio.TimeoutError):
+                    except (OSError, asyncio.TimeoutError) as e:
+                        reason = f"n{node} connect {type(e).__name__}"
+                        failures[reason] = failures.get(reason, 0) + 1
                         await asyncio.sleep(0.1)
                         continue
                 frame = (struct.pack("<IIIIHH", 8, 24 + len(key) + len(value), 1, 1, len(key), len(value))
                          + key + value + bytes(4))
                 try:
                     _, error, _ = await asyncio.wait_for(exchange(*connection, frame), 10)
-                except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+                except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as e:
+                    reason = f"n{node} {type(e).__name__}"
+                    failures[reason] = failures.get(reason, 0) + 1
                     connection[1].close()
                     connection = None
                     await asyncio.sleep(0.1)
                     continue
                 if not error:
                     written += 1
+                    last_progress = time.monotonic()
+                    failures.clear()
                     if (first_key + written) % 1000 == 0:
                         log(f"preload: {first_key + written}/{count} values")
                     break
+                reason = f"n{node} error {error}"
+                failures[reason] = failures.get(reason, 0) + 1
                 await asyncio.sleep(0.05)  # No leader yet, or overloaded.
         if connection:
             connection[1].close()
 
-    await asyncio.gather(*(worker(n) for n in range(workers)))
+    async def watchdog():
+        while True:
+            await asyncio.sleep(5)
+            stalled = time.monotonic() - last_progress
+            if stalled >= PRELOAD_STALL_SECONDS:
+                reasons = ", ".join(f"{reason} x{n}" for reason, n in
+                                    sorted(failures.items(), key=lambda item: -item[1])[:6]) or "none"
+                raise PreloadStalled(
+                    f"preload stalled at {first_key + written}/{count} values: no write acknowledged for "
+                    f"{stalled:.0f} s, leader {cluster.leader()}, failures {reasons}")
+
+    workers_done = asyncio.gather(*(worker(n) for n in range(workers)))
+    guard = asyncio.create_task(watchdog())
+    try:
+        await asyncio.wait({workers_done, guard}, return_when=asyncio.FIRST_COMPLETED)
+        if guard.done():
+            workers_done.cancel()
+            try:
+                await workers_done
+            except asyncio.CancelledError:
+                pass
+            guard.result()  # Raises PreloadStalled.
+    finally:
+        guard.cancel()
+    await workers_done
     return written * len(value)
 
 
@@ -1411,6 +1457,21 @@ async def run(args):
         log("clock rates: " + ", ".join(f"n{i} x{rate}" for i, rate in sorted(cluster.clock_rates.items())))
         cluster.check_faketime()
     large_transfer_seconds = None
+
+    async def setup_preload(*a, **kw):
+        # Setup runs before the fault phase's cleanup guard: never leave
+        # servers or mounts behind, and keep their logs.
+        try:
+            return await preload(*a, **kw)
+        except PreloadStalled as stalled:
+            log(f"FAIL: {stalled}")
+            if sampler:
+                sampler.cancel()
+            cluster.stop_all()
+            cluster.unmount_all()
+            log(f"server logs kept in {workdir}")
+            raise SystemExit(1)
+
     if args.large_image:
         # A lagging server (n3, or n4 when n3 leads) misses most of the
         # preload; the leader compacts past it meanwhile, so it must catch up
@@ -1422,7 +1483,7 @@ async def run(args):
         # and mints a certificate with its large-image limit.
         began = time.monotonic()
         warmup = 1100 * 60000
-        await preload(cluster, warmup, log)
+        await setup_preload(cluster, warmup, log)
         await asyncio.sleep(3)  # The new certificate commits.
         # The lagging server is n3 unless n3 leads: killing the leader would
         # add an election and a new leader's first certificate to the
@@ -1432,7 +1493,7 @@ async def run(args):
         if lagger != 3:
             log(f"n3 leads after the warm-up; n{lagger} lags instead")
         cluster.kill(lagger)
-        loaded = warmup + await preload(cluster, args.large_image * 2**20 - warmup, log, first_key=1100)
+        loaded = warmup + await setup_preload(cluster, args.large_image * 2**20 - warmup, log, first_key=1100)
         # The lagging server receives its leader's newest snapshot, whose
         # size depends on when the 1000-entry compactions ran. Keep writing
         # until every running server's own snapshot exceeds 256 MiB: the
@@ -1444,7 +1505,7 @@ async def run(args):
         # deferred would otherwise be pushed past the 1 GiB image limit.
         while (smallest := cluster.smallest_running_snapshot_bytes()) <= STREAMED_MAX_BYTES and \
                 time.monotonic() - began < 240 and loaded < args.large_image * 2**20 * 3 // 2:
-            loaded += await preload(cluster, 200 * 60000, log, first_key=next_key)
+            loaded += await setup_preload(cluster, 200 * 60000, log, first_key=next_key)
             next_key += 200
             await asyncio.sleep(1.5)  # kv checks for compaction every second.
         snapshot = cluster.leader_snapshot_bytes()
