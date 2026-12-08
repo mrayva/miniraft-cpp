@@ -1822,6 +1822,37 @@ void test_replicate_window_sends_batches_without_waiting(void**) {
     assert_int_equal(progress.NextIndex.at(2), start + 5);
     assert_true(progress.Replicating.contains(2));
 }
+// Staleness is by send order: a rejection of a request sent after the last
+// backoff counts even when the request starts beyond NextIndex, as a snapshot
+// boundary probe does (it starts at the snapshot, wherever NextIndex is).
+void test_rejection_sent_after_a_backoff_is_not_stale(void**) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto& leader = *cluster.Nodes[0];
+    auto& progress = *const_cast<TVolatileState*>(leader.GetVolatileState());
+    const auto term = leader.GetState()->CurrentTerm;
+    progress.Replicating.erase(2);
+    progress.MatchIndex[2] = 0;
+    progress.NextIndex[2] = 2;
+    progress.BackOff[2] = 4;
+    progress.BackOffSeqno[2] = 100;
+    progress.LastSentSeqno[2] = 101;
+    auto& pending = progress.PendingAppendRpcs[2];
+    pending.clear();
+    pending.push_back({100, 5, 5, 0}); // Sent before the backoff: stale.
+    pending.push_back({101, 5, 5, 0}); // Sent after it, from beyond NextIndex.
+    auto reject = [&](uint64_t seqno) {
+        leader.Process(cluster.Now, NewHoldedMessage(
+            TMessageEx{.Src = 2, .Dst = 1, .Term = term, .Seqno = seqno},
+            TAppendEntriesResponse{.MatchIndex = 0, .Success = false}));
+    };
+    reject(100);
+    assert_int_equal(progress.BackOff.at(2), 4);
+    reject(101);
+    assert_int_equal(progress.BackOff.at(2), 8);
+    assert_int_equal(progress.BackOffSeqno.at(2), 101);
+}
 // With a batch in flight, a partial batch waits out PipelineHold, so writes
 // arriving one at a time are sent together; a full batch goes at once, and an
 // empty window never waits.
@@ -2434,6 +2465,7 @@ int main() {
         cmocka_unit_test(test_replicate_window_sends_batches_without_waiting),
         cmocka_unit_test(test_rejection_in_a_window_backs_off_once),
         cmocka_unit_test(test_partial_pipelined_batch_waits_out_the_hold),
+        cmocka_unit_test(test_rejection_sent_after_a_backoff_is_not_stale),
         cmocka_unit_test(test_failed_application_write_is_reported_and_retried),
         cmocka_unit_test(test_follower_restarted_without_storage_catches_up),
         cmocka_unit_test(test_refused_entries_do_not_reset_follower_progress),

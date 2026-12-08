@@ -594,6 +594,9 @@ struct TVolatileState {
     std::unordered_set<uint32_t> Replicating;
     // When the last pipelined batch went to each peer (TLogLimits::PipelineHold).
     std::unordered_map<uint32_t, ITimeSource::Time> LastPipelinedBatch;
+    // The newest request sent to each peer when a rejection last backed off;
+    // rejections of requests up to it are stale and back off no further.
+    std::unordered_map<uint32_t, uint64_t> BackOffSeqno;
     struct TSnapshotRpc {
         // Pinned for this transfer even if the local store compacts again.
         std::shared_ptr<const TSnapshot> Snapshot;

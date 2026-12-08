@@ -2567,12 +2567,14 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
         (*VolatileState).SetNextIndex(nodeId, std::max(VolatileState->MatchIndex[nodeId] + 1, message->MatchIndex + 1))
             .SetRpcDue(nodeId, ITimeSource::Time{}).SetBatchSize(nodeId, 1).SetBackOff(nodeId, 1);
     } else if (!VolatileState->Replicating.contains(nodeId) &&
-        requestPrevIndex + 1 > VolatileState->NextIndex[nodeId])
+        message->Seqno <= VolatileState->BackOffSeqno[nodeId])
     {
-        // Stale: sent from beyond where the leader now probes, before an
-        // earlier rejection moved NextIndex back. It was already backed off
-        // for; a window of batches backs off once.
+        // Stale: sent before the last backoff, so built on what that
+        // rejection already corrected; a window of batches backs off once.
+        // (By send order, not position: a snapshot boundary probe starts at
+        // the snapshot, wherever NextIndex is.)
     } else {
+        VolatileState->BackOffSeqno[nodeId] = VolatileState->LastSentSeqno[nodeId];
         // Back off from this request's position, not from the end of the
         // window still in flight.
         if (VolatileState->Replicating.erase(nodeId))
@@ -5020,6 +5022,7 @@ void TRaft::ReplacePeerTarget(uint32_t id, std::shared_ptr<INode> node) {
     VolatileState->PendingAppendRpcs.erase(id);
     VolatileState->Replicating.erase(id);
     VolatileState->LastPipelinedBatch.erase(id);
+    VolatileState->BackOffSeqno.erase(id);
     VolatileState->SnapshotRpcs.erase(id);
     VolatileState->ConfigurationBarrierRpcs.erase(id);
     VolatileState->ConfigurationBarrierAckIndex.erase(id);
@@ -5058,6 +5061,7 @@ std::shared_ptr<INode> TRaft::UnregisterPeerTarget(uint32_t id) {
     VolatileState->QuorumResponseTime.erase(id);
     VolatileState->PendingAppendRpcs.erase(id); VolatileState->SnapshotRpcs.erase(id);
     VolatileState->Replicating.erase(id); VolatileState->LastPipelinedBatch.erase(id);
+    VolatileState->BackOffSeqno.erase(id);
     VolatileState->ConfigurationBarrierRpcs.erase(id);
     VolatileState->ConfigurationBarrierAckIndex.erase(id);
     VolatileState->ConfigurationBarrierAckDue.erase(id);
