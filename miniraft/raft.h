@@ -708,7 +708,6 @@ struct TVolatileState {
 
     TVolatileState& Vote(uint32_t id);
     // Compatibility helper for all-voter fixtures; mixed roles require IDs below.
-    TVolatileState& CommitAdvance(int nservers, const IState& state);
     TVolatileState& CommitAdvance(const std::vector<uint32_t>& voters, uint32_t self, const IState& state);
     TVolatileState& CommitAdvance(const TQuorum& quorum, uint32_t self, const IState& state);
     TVolatileState& SetCommitIndex(uint64_t index);
@@ -1175,6 +1174,9 @@ private:
     // Send at once if the newest mutation is durable, otherwise queue in order
     // until it is.
     void SendWhenDurable(uint32_t to, TMessageHolder<TMessage> message);
+    // Send at once unless messages are held, otherwise queue behind them:
+    // for replies that need nothing durable but must keep their order.
+    void SendAfterHeld(uint32_t to, TMessageHolder<TMessage> message);
     struct TDurableMessage { uint64_t Ticket; uint32_t To; TMessageHolder<TMessage> Message; };
     uint64_t LastReleasedDurableTicket = 0;
     std::deque<TDurableMessage> DurableOutbox;

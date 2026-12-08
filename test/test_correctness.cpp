@@ -1530,8 +1530,10 @@ void test_majority_all_cluster_sizes(void**) {
         state.Append(NewHoldedMessage<TLogEntry>());
         for (int copies = 1; copies <= count; ++copies) {
             TVolatileState v;
+            std::vector<uint32_t> voters;
+            for (int id = 1; id <= count; ++id) voters.push_back(id);
             for (int peer = 1; peer < copies; ++peer) v.MatchIndex[peer + 1] = 1;
-            v.CommitAdvance(count, state);
+            v.CommitAdvance(voters, 1, state);
             assert_int_equal(v.CommitIndex, copies >= count / 2 + 1 ? 1 : 0);
         }
     }

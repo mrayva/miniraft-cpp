@@ -314,6 +314,82 @@ void test_follower_append_entries_7a(void**) {
     assert_true(raft->GetState()->LastLogIndex == 10);
 }
 
+// A store whose appends become durable only when the test says so.
+struct TLaggingState : TState {
+    explicit TLaggingState(const TState& state) : TState(state) {}
+    uint64_t Ticket = 0, Durable = 0;
+    void Commit() override { TState::Commit(); ++Ticket; }
+    void Append(TMessageHolder<TLogEntry> entry) override { TState::Append(std::move(entry)); ++Ticket; }
+    void AppendBatch(const std::vector<TMessageHolder<TLogEntry>>& entries) override {
+        TState::AppendBatch(entries); ++Ticket;
+    }
+    void AppendBatchAndCommit(const std::vector<TMessageHolder<TLogEntry>>& entries, uint64_t commitIndex) override {
+        TState::AppendBatchAndCommit(entries, commitIndex); ++Ticket;
+    }
+    void ReplaceSuffixAndAppendBatch(uint64_t firstIndex,
+            const std::vector<TMessageHolder<TLogEntry>>& entries, uint64_t commitIndex) override {
+        TState::ReplaceSuffixAndAppendBatch(firstIndex, entries, commitIndex); ++Ticket;
+    }
+    bool PublishesAsynchronously() const override { return true; }
+    uint64_t MutationTicket() const override { return Ticket; }
+    uint64_t DurableTicket() const override { return Durable; }
+};
+
+// A rejection needs nothing durable, but it must not overtake a success that
+// waits for its entries: the leader would rewind for the rejection and then
+// drop the success as stale.
+void test_follower_rejection_waits_behind_held_success(void**) {
+    std::vector<TMessageHolder<TMessage>> messages;
+    auto onSend = [&](const TMessageHolder<TMessage>& message) {
+        messages.push_back(message);
+    };
+    auto ts = std::make_shared<TFakeTimeSource>();
+    auto state = std::make_shared<TLaggingState>(TState{
+        /*.CurrentTerm =*/ 6,
+        /*.VotedFor =*/ 2,
+        /*.Log =*/ MakeLog<TLogEntry>({1,1,1,4,4,5,5,6,6})
+    });
+    state->Durable = state->Ticket;
+    TNodeDict nodes;
+    for (int i = 2; i <= 3; i++) nodes[i] = std::make_shared<TFakeNode>(onSend);
+    auto raft = std::make_shared<TRaft>(state, 1, nodes);
+    auto request = [](uint64_t prevIndex, uint64_t seqno, int entries) {
+        return NewHoldedMessage(TMessageEx {.Src = 2, .Dst = 1, .Term = 6, .Seqno = seqno},
+            TAppendEntriesRequest {
+                .PrevLogIndex = prevIndex,
+                .PrevLogTerm = 6,
+                .LeaderCommit = 9,
+                .LeaderId = 2,
+                .Nentries = uint32_t(entries),
+            });
+    };
+    auto append = request(9, 1, 1);
+    SetPayload(append, MakeLog({6}));
+    raft->Process(ts->Now(), append);
+    assert_int_equal(raft->GetState()->LastLogIndex, 10);
+    assert_int_equal(messages.size(), 0);   // The success waits for entry 10.
+
+    raft->Process(ts->Now(), request(20, 2, 0));  // Index 20 is missing: rejected.
+    assert_int_equal(messages.size(), 0);   // Held behind the success.
+    assert_int_equal(raft->PendingDurableMessages(), 2);
+
+    state->Durable = state->Ticket;
+    raft->ReleaseDurableMessages();
+    assert_int_equal(messages.size(), 2);
+    auto first = messages[0].Cast<TAppendEntriesResponse>();
+    auto second = messages[1].Cast<TAppendEntriesResponse>();
+    assert_true(first->Success);
+    assert_int_equal(first->MatchIndex, 10);
+    assert_false(second->Success);
+    assert_int_equal(second->Seqno, 2);
+
+    // With nothing held, a rejection goes out at once.
+    messages.clear();
+    raft->Process(ts->Now(), request(30, 3, 0));
+    assert_int_equal(messages.size(), 1);
+    assert_false(messages[0].Cast<TAppendEntriesResponse>()->Success);
+}
+
 void test_follower_append_entries_7b(void**) {
     // leader: 1,1,1,4,4,5,5,6,6,6
     std::vector<TMessageHolder<TMessage>> messages;
@@ -674,27 +750,36 @@ void test_commit_advance(void**) {
         0,
         /*.Log =*/ MakeLog<TLogEntry>({1})
     };
+    const std::vector<uint32_t> three{1, 2, 3}, five{1, 2, 3, 4, 5};
 
+    // Node 1 leads; its own durable copy counts.
     auto s = TVolatileState {
-        .MatchIndex = {{1, 1}}
+        .MatchIndex = {{2, 1}}
     };
 
-    auto s1 = TVolatileState(s).CommitAdvance(3, state);
+    auto s1 = TVolatileState(s).CommitAdvance(three, 1, state);
     assert_int_equal(s1.CommitIndex, 1);
-    s1 = TVolatileState(s).CommitAdvance(5, state);
+    s1 = TVolatileState(s).CommitAdvance(five, 1, state);
     assert_int_equal(s1.CommitIndex, 0);
 
     s = TVolatileState {
-        .MatchIndex = {{1, 1}, {2, 2}}
+        .MatchIndex = {{2, 1}, {3, 2}}
     };
     auto add = MakeLog<TLogEntry>({1});
     for (auto& entry : add) {
         state.Append(entry);
     }
-    s1 = TVolatileState(s).CommitAdvance(3, state);
+    s1 = TVolatileState(s).CommitAdvance(three, 1, state);
     assert_int_equal(s1.CommitIndex, 2);
-    s1 = TVolatileState(s).CommitAdvance(5, state);
+    s1 = TVolatileState(s).CommitAdvance(five, 1, state);
     assert_int_equal(s1.CommitIndex, 1);
+
+    // A learner's copy (node 4) does not count toward the voters' quorum.
+    s = TVolatileState {
+        .MatchIndex = {{2, 0}, {3, 0}, {4, 2}}
+    };
+    s1 = TVolatileState(s).CommitAdvance(three, 1, state);
+    assert_int_equal(s1.CommitIndex, 0);
 }
 
 void test_commit_advance_wrong_term(void**) {
@@ -704,9 +789,9 @@ void test_commit_advance_wrong_term(void**) {
         /*.Log =*/ MakeLog<TLogEntry>({1,1})
     };
     auto s = TVolatileState {
-        .MatchIndex = {{1, 1}, {2, 2}}
+        .MatchIndex = {{2, 1}, {3, 2}}
     };
-    auto s1 = TVolatileState(s).CommitAdvance(3, state);
+    auto s1 = TVolatileState(s).CommitAdvance(std::vector<uint32_t>{1, 2, 3}, 1, state);
     assert_int_equal(s1.CommitIndex, 0);
 }
 
@@ -859,6 +944,7 @@ int main() {
         cmocka_unit_test(test_follower_append_entries_small_term),
         cmocka_unit_test(test_stale_append_entries_does_not_postpone_election),
         cmocka_unit_test(test_follower_append_entries_7a),
+        cmocka_unit_test(test_follower_rejection_waits_behind_held_success),
         cmocka_unit_test(test_follower_append_entries_7b),
         cmocka_unit_test(test_follower_append_entries_7c),
         cmocka_unit_test(test_follower_append_entries_7f),

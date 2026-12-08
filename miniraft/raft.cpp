@@ -1777,27 +1777,6 @@ TVolatileState& TVolatileState::Vote(uint32_t nodeId)
     return *this;
 }
 
-TVolatileState& TVolatileState::CommitAdvance(int nservers, const IState& state)
-{
-    auto lastIndex = state.DurableIndex();
-    Indices.clear(); Indices.reserve(nservers);
-    for (auto [_, index] : MatchIndex) {
-        Indices.push_back(index);
-    }
-    Indices.push_back(lastIndex);
-    while (Indices.size() < nservers) {
-        Indices.push_back(0);
-    }
-    std::sort(Indices.begin(), Indices.end());
-    // Ascending order: a strict majority must have replicated this index.
-    // For even cluster sizes, the upper median would accept only half.
-    auto commitIndex = std::max(CommitIndex, Indices[(nservers - 1) / 2]);
-    if (state.LogTerm(commitIndex) == state.CurrentTerm) {
-        CommitIndex = commitIndex;
-    }
-    return *this;
-}
-
 TVolatileState& TVolatileState::CommitAdvance(const std::vector<uint32_t>& voters, uint32_t self, const IState& state) {
     return CommitAdvance(TQuorum(voters), self, state);
 }
@@ -2491,9 +2470,11 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
     VolatileState->Votes.clear();
     Become(EState::FOLLOWER);
     // A success counts toward the leader's commit quorum: only once the
-    // entries survive a crash. A failure promises nothing.
+    // entries survive a crash. A failure promises nothing, but it must not
+    // overtake held successes: the leader would rewind for it, then drop
+    // those successes as stale and resend what they acknowledged.
     if (success) SendWhenDurable(reply->Dst, std::move(reply));
-    else (void)Nodes[reply->Dst]->TrySend(std::move(reply));
+    else SendAfterHeld(reply->Dst, std::move(reply));
 }
 
 void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntriesResponse> message) {
@@ -4687,6 +4668,16 @@ void TRaft::SendWhenDurable(uint32_t to, TMessageHolder<TMessage> message) {
         return;
     }
     DurableOutbox.push_back({ticket, to, std::move(message)});
+}
+
+void TRaft::SendAfterHeld(uint32_t to, TMessageHolder<TMessage> message) {
+    if (DurableOutbox.empty()) {
+        if (const auto node = Nodes.find(to); node != Nodes.end()) (void)node->second->TrySend(std::move(message));
+        return;
+    }
+    // Released right after the newest held message, without waiting for
+    // anything newer to become durable.
+    DurableOutbox.push_back({DurableOutbox.back().Ticket, to, std::move(message)});
 }
 
 void TRaft::ReleaseDurableMessages() {
