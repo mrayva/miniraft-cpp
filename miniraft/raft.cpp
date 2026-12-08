@@ -836,6 +836,21 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
             pendingConfiguration);
         if (!withoutPending.Complete || withoutPending.Supported) return withoutPending;
     }
+    // An image that ends before the pending entry with a newer term: a
+    // snapshot holds only committed entries, and terms never decrease along
+    // the one committed log, so an entry after (index, term) with an older
+    // term was never committed. The image replaces it like a newer history
+    // would; validate without it (randomized simulation, seed 37778 with
+    // SIM_PIPELINE=4: a removed voter holding such an entry refused every
+    // snapshot).
+    if (pendingConfiguration && committedConfiguration &&
+        pendingConfiguration->ConfigurationIndex() > committedConfiguration->ConfigurationIndex() &&
+        index < pendingConfiguration->ConfigurationIndex() && term > pendingConfiguration->ConfigurationTerm()) {
+        const auto withoutPending = ProbeSnapshotMetadata(prefix, totalBytes, index, term, voters, knownSnapshot,
+            committedConfiguration, nullptr, false, allowStaleStoreMembershipRecovery, leaderId, receiverId,
+            followedLeader);
+        if (!withoutPending.Complete || withoutPending.Supported) return withoutPending;
+    }
     if (prefix.size() < 8) return {false, false, 8};
     const auto magic = prefix.substr(0, 8);
     const bool stable = magic == "MRFTS003" || magic == "MRFTS014";
@@ -6211,7 +6226,28 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         const bool pendingConfigurationSnapshot = pendingConfiguration &&
             SnapshotMatchesPendingConfiguration(snapshot, Configuration->Committed,
                 *pendingConfiguration, request->LeaderId, FollowsLeader(request->Term, request->LeaderId));
-        const bool committedJointStableSuccessor = !pendingConfiguration &&
+        // A newer history that continues from the committed configuration
+        // without naming the pending entry proves it was never committed (see
+        // ProbeSnapshotMetadata); its checks then run from the committed one.
+        // Or the image ends before the pending entry with a newer term (see
+        // ProbeSnapshotMetadata): terms never decrease along the committed log.
+        const bool pendingDiscardedByTerm = pendingConfiguration &&
+            snapshot.Index < pendingConfiguration->ConfigurationIndex() &&
+            snapshot.Term > pendingConfiguration->ConfigurationTerm();
+        const bool pendingDiscardedByHistory = pendingDiscardedByTerm || (pendingConfiguration &&
+            snapshot.Term > pendingConfiguration->ConfigurationTerm() &&
+            snapshot.Index > pendingConfiguration->ConfigurationIndex() &&
+            !(snapshot.ConfigurationIndex == pendingConfiguration->ConfigurationIndex() &&
+              snapshot.ConfigurationTerm == pendingConfiguration->ConfigurationTerm()) &&
+            !snapshot.ConfigurationTransitions.empty() &&
+            std::none_of(snapshot.ConfigurationTransitions.begin(), snapshot.ConfigurationTransitions.end(),
+                [&](const auto& transition) {
+                    return (transition.JointIndex == pendingConfiguration->ConfigurationIndex() &&
+                            transition.JointTerm == pendingConfiguration->ConfigurationTerm()) ||
+                        (transition.StableIndex == pendingConfiguration->ConfigurationIndex() &&
+                         transition.StableTerm == pendingConfiguration->ConfigurationTerm());
+                }));
+        const bool committedJointStableSuccessor = (!pendingConfiguration || pendingDiscardedByHistory) &&
             SnapshotMetadataCompletesKnownJoint(knownSnapshot.get(), &Configuration->Committed,
                 snapshot.StableConfiguration, snapshot.HasStablePredecessor(),
                 snapshot.Voters, snapshot.JointVoters, snapshot.PreviousVoters,
@@ -6248,22 +6284,6 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
             : pendingAtEntry && pendingAtEntry->IsJoint()
                 ? CompleteJointFromHistory(*pendingAtEntry, snapshot.ConfigurationTransitions)
                 : std::nullopt;
-        // A newer history that continues from the committed configuration
-        // without naming the pending entry proves it was never committed (see
-        // ProbeSnapshotMetadata); its checks then run from the committed one.
-        const bool pendingDiscardedByHistory = pendingConfiguration &&
-            snapshot.Term > pendingConfiguration->ConfigurationTerm() &&
-            snapshot.Index > pendingConfiguration->ConfigurationIndex() &&
-            !(snapshot.ConfigurationIndex == pendingConfiguration->ConfigurationIndex() &&
-              snapshot.ConfigurationTerm == pendingConfiguration->ConfigurationTerm()) &&
-            !snapshot.ConfigurationTransitions.empty() &&
-            std::none_of(snapshot.ConfigurationTransitions.begin(), snapshot.ConfigurationTransitions.end(),
-                [&](const auto& transition) {
-                    return (transition.JointIndex == pendingConfiguration->ConfigurationIndex() &&
-                            transition.JointTerm == pendingConfiguration->ConfigurationTerm()) ||
-                        (transition.StableIndex == pendingConfiguration->ConfigurationIndex() &&
-                         transition.StableTerm == pendingConfiguration->ConfigurationTerm());
-                });
         const TConfigurationHistory* lineageBase = completedJoint ? &*completedJoint :
             !pendingConfiguration || pendingDiscardedByHistory ? &Configuration->Committed :
             pendingAtEntry && !pendingAtEntry->IsJoint() ? &*pendingAtEntry : nullptr;

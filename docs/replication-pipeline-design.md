@@ -282,23 +282,35 @@ more than one entry-bearing request in flight to a peer): about 200,000 to
 300,000 per 400 seeds at the defaults. The nightly kv-faults matrix has a
 `netem-pipeline` mode (window 4, no hold); a 60 s local run passed.
 
-**Open: a removed member with a divergent uncommitted configuration never
-catches up.** Two simulation seeds fail liveness this way:
-`SIM_FIRST_SEED=37778 SIM_SEEDS=1 SIM_PIPELINE=4` (also 5; 1, 2, 3, 8 and 16
-pass) and `SIM_FIRST_SEED=2158 SIM_SEEDS=1 SIM_TRANSFERS=1 SIM_CLOCK_SKEW=1`.
-In both, a node outside the configuration holds an uncommitted configuration
-entry from an old leader (n3 at 11/2 in 37778, n4 at 21/2 in 2158); the
-leader has compacted past what the node holds and offers a snapshot, and the
-node refuses it, every round: `ProbeSnapshotMetadata` reports it unsupported
-(37778) or the install throws "Snapshot metadata mismatch" (2158). The
-snapshot's configuration history extends the node's committed configuration;
-what blocks it is the uncommitted entry, which Raft may overwrite. The
-refusal logic predates pipelining, but the pre-pipeline build (`8664378`)
-passed 2,567 seeds of the same mixes, including the range with 2158, so it is
-not shown to be reachable without pipelining; pipelining plausibly makes it
-likelier by putting bursts of uncommitted entries on a peer just before it is
-removed. Until it is fixed, CI does not run `SIM_PIPELINE`, since regression
-seed 37778 fails at window 4.
+**Fixed: a removed member with a divergent uncommitted configuration never
+caught up.** Two simulation seeds failed liveness this way:
+`SIM_FIRST_SEED=37778 SIM_SEEDS=1 SIM_PIPELINE=4` (also 5) and
+`SIM_FIRST_SEED=2158 SIM_SEEDS=1 SIM_TRANSFERS=1 SIM_CLOCK_SKEW=1`. A node
+outside the configuration held an uncommitted configuration entry from an old
+leader; the leader had compacted past what the node held, and the node refused
+every snapshot. Two gaps in the snapshot membership checks
+(`ProbeSnapshotMetadata` and `OnInstallSnapshot`), not in pipelining, which
+only made the state likelier (the pre-pipeline build passed 2,567 seeds of the
+same mixes):
+
+- **37778:** the image ended *before* the pending entry (index 7 against 11)
+  with a newer term (3 against 2). A snapshot holds only committed entries and
+  terms never decrease along the one committed log, so an entry after
+  (index, term) with an older term was never committed. The existing discard
+  paths needed the image to reach past the entry. Both checks now discard such
+  an entry and validate against the committed configuration
+  (`test_image_before_older_term_pending_entry_discards_it`; a pending entry
+  with a newer term than the image is still kept).
+- **2158:** the receiver's committed configuration was a joint one, and the
+  image's history finalized it without naming the pending entry, which
+  already proved the entry uncommitted (`pendingDiscardedByHistory`). But the
+  check that an image completes the committed joint ran only when nothing was
+  pending. It now also runs when the pending entry is discarded
+  (`test_history_completing_committed_joint_discards_pending_successor`).
+
+Both tests fail on the code before the fix and under removal of their part of
+it. 2158 joined the simulation's regression seeds, and CI now runs
+`SIM_PIPELINE=4` with clients, group commit, transfers and clock skew.
 
 ### Code audit (2026-12-07)
 
