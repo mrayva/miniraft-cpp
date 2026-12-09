@@ -46,12 +46,13 @@ ASSUME Gates \subseteq {"vote", "grant", "append", "win", "install"}
 
 VARIABLES currentTerm, votedFor, role, log, commitIndex, votesGranted,
           committed,  \* History: every entry ever committed, by index.
+          commitTerm, \* History: the term of the leader that first committed each index.
           snapIndex,  \* Entries 1..snapIndex[i] form server i's snapshot.
           dTerm, dVote, dLog, \* With Durability: what survives a crash.
           dSnap               \* With Durability and Snapshots: the durable snapIndex.
 
 durable == <<dTerm, dVote, dLog, dSnap>>
-vars == <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, snapIndex, durable>>
+vars == <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, commitTerm, snapIndex, durable>>
 
 \* Entries: [term, kind \in {"data", "joint", "stable"}, old, new].
 DataEntry(t) == [term |-> t, kind |-> "data", old |-> {}, new |-> {}]
@@ -83,6 +84,7 @@ Init ==
     /\ commitIndex = [i \in Server |-> 0]
     /\ votesGranted = [i \in Server |-> {}]
     /\ committed = [n \in 1..MaxLogLen |-> Nil]
+    /\ commitTerm = [n \in 1..MaxLogLen |-> 0]
     /\ snapIndex = [i \in Server |-> 0]
     /\ dTerm = [i \in Server |-> 1]
     /\ dVote = [i \in Server |-> Nil]
@@ -106,7 +108,7 @@ Timeout(i) ==
     /\ votedFor' = [votedFor EXCEPT ![i] = i]
     /\ role' = [role EXCEPT ![i] = "candidate"]
     /\ votesGranted' = [votesGranted EXCEPT ![i] = {i}]
-    /\ UNCHANGED <<log, commitIndex, committed, snapIndex, durable>>
+    /\ UNCHANGED <<log, commitIndex, committed, commitTerm, snapIndex, durable>>
 
 \* Any server answers, adopting a newer term; it grants one vote per term to
 \* an up-to-date log, whatever its own role.
@@ -130,7 +132,7 @@ RequestVote(i, j) ==
                   /\ dLog' = [dLog EXCEPT ![j] = log[j]]
                   /\ dSnap' = [dSnap EXCEPT ![j] = snapIndex[j]]
              ELSE UNCHANGED durable
-    /\ UNCHANGED <<log, commitIndex, committed, snapIndex>>
+    /\ UNCHANGED <<log, commitIndex, committed, commitTerm, snapIndex>>
 
 \* A candidate counts votes against its own latest configuration.
 BecomeLeader(i) ==
@@ -138,13 +140,13 @@ BecomeLeader(i) ==
     /\ Quorum(Config(i), votesGranted[i])
     /\ Gated("win") => ElectionDurable(i)
     /\ role' = [role EXCEPT ![i] = "leader"]
-    /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, votesGranted, committed, snapIndex, durable>>
+    /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, votesGranted, committed, commitTerm, snapIndex, durable>>
 
 LeaderAppend(i, e) ==
     /\ role[i] = "leader"
     /\ Len(log[i]) < MaxLogLen
     /\ log' = [log EXCEPT ![i] = Append(@, e)]
-    /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votesGranted, committed, snapIndex, durable>>
+    /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votesGranted, committed, commitTerm, snapIndex, durable>>
 
 ClientRequest(i) == LeaderAppend(i, DataEntry(currentTerm[i]))
 
@@ -186,7 +188,7 @@ AppendEntries(i, j) ==
     /\ currentTerm' = [currentTerm EXCEPT ![j] = currentTerm[i]]
     /\ role' = [role EXCEPT ![j] = "follower"]
     /\ votedFor' = [votedFor EXCEPT ![j] = IF currentTerm[j] < currentTerm[i] THEN Nil ELSE @]
-    /\ UNCHANGED <<votesGranted, committed, snapIndex, durable>>
+    /\ UNCHANGED <<votesGranted, committed, commitTerm, snapIndex, durable>>
 
 \* The leader commits its own-term entries acknowledged by a quorum of its own
 \* latest configuration.
@@ -198,6 +200,8 @@ AdvanceCommit(i) ==
         /\ commitIndex' = [commitIndex EXCEPT ![i] = n]
         /\ committed' = [k \in 1..MaxLogLen |->
              IF k <= n /\ committed[k] = Nil THEN log[i][k] ELSE committed[k]]
+        /\ commitTerm' = [k \in 1..MaxLogLen |->
+             IF k <= n /\ committed[k] = Nil THEN currentTerm[i] ELSE commitTerm[k]]
     /\ UNCHANGED <<currentTerm, votedFor, role, log, votesGranted, snapIndex, durable>>
 
 \* A server compacts part of its committed prefix into its snapshot.
@@ -205,7 +209,7 @@ Compact(i) ==
     /\ Snapshots
     /\ \E k \in (snapIndex[i] + 1)..commitIndex[i] :
         snapIndex' = [snapIndex EXCEPT ![i] = k]
-    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, durable>>
+    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, commitTerm, durable>>
 
 \* The receiver's latest configuration entry past its commit index, if any.
 PendingIndex(j) ==
@@ -245,7 +249,7 @@ InstallSnapshot(i, j) ==
             /\ dLog' = [dLog EXCEPT ![j] = log'[j]]
             /\ dSnap' = [dSnap EXCEPT ![j] = snapIndex'[j]]
        ELSE UNCHANGED durable
-    /\ UNCHANGED <<votesGranted, committed>>
+    /\ UNCHANGED <<votesGranted, committed, commitTerm>>
 
 \* Everything server i has changed in memory reaches disk at once, as one
 \* coalesced publication does.
@@ -256,7 +260,7 @@ Persist(i) ==
     /\ dVote' = [dVote EXCEPT ![i] = votedFor[i]]
     /\ dLog' = [dLog EXCEPT ![i] = log[i]]
     /\ dSnap' = [dSnap EXCEPT ![i] = snapIndex[i]]
-    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, snapIndex>>
+    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votesGranted, committed, commitTerm, snapIndex>>
 
 \* Server i crashes with publications outstanding and restarts from disk as
 \* a follower that knows only its durable snapshot is committed.
@@ -270,7 +274,7 @@ Crash(i) ==
     /\ commitIndex' = [commitIndex EXCEPT ![i] = dSnap[i]]
     /\ snapIndex' = [snapIndex EXCEPT ![i] = dSnap[i]]
     /\ votesGranted' = [votesGranted EXCEPT ![i] = {}]
-    /\ UNCHANGED <<committed, durable>>
+    /\ UNCHANGED <<committed, commitTerm, durable>>
 
 Next ==
     \/ \E i \in Server : Timeout(i) \/ BecomeLeader(i) \/ ClientRequest(i) \/ Finalize(i)
@@ -291,11 +295,15 @@ ElectionSafety ==
 CommittedNeverChange ==
     \A i \in Server : \A n \in 1..commitIndex[i] : log[i][n] = committed[n]
 
-\* Every leader holds every committed entry from a term before its own.
+\* Every leader holds every entry committed in a term before its own. The
+\* test is the term in which the entry was committed, not the entry's own
+\* term: a leader of a stale term can outlive a newer leader that commits an
+\* entry of a term older than the stale one (RaftMessages.tla
+\* reaches this).
 LeaderCompleteness ==
     \A i \in Server : role[i] = "leader" =>
         \A n \in 1..MaxLogLen :
-            (committed[n] # Nil /\ committed[n].term < currentTerm[i]) =>
+            (committed[n] # Nil /\ commitTerm[n] < currentTerm[i]) =>
                 n <= Len(log[i]) /\ log[i][n] = committed[n]
 
 \* If two logs hold an entry with the same index and term, they agree on
