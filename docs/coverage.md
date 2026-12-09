@@ -87,22 +87,42 @@ exceptions worth knowing:
   ends in. Neither side of that check ran. The test
   `Snapshots.diverging_configuration_history_is_refused_unless_it_completes_the_known_joint`
   now covers the accepted case and two refused ones.
-- **Fixes whose regression seeds no longer reach them.** Code commented as
-  fixing a bug that a simulation seed found never runs in two places:
-  `SnapshotMetadataExtendsKnownStable` past its first check (`raft.cpp:651`,
-  seed 2967) and the acceptance of an image at a locally pending
-  configuration entry in `ProbeSnapshotMetadata` (`raft.cpp:1230-1246`, seed
-  5465). The seeds that found them no longer lead there: 2967 is in
-  `test_simulation`'s regression list and runs in every mode, but the
-  simulator has changed since, so the same seed no longer produces the same
-  schedule; 5465 is not in the list at all. Three other seed-cited fixes run
-  (seeds 23007 and others at `raft.cpp:542`, 37778 at 1147, 544 at 1173), but
-  the refusal next to each does not: a sender outside the new voters (543), a
-  history naming the discarded entry with its term (1149, 1155), and a
-  history that does not continue the known one (1178). Each needs a
-  deterministic test that builds the state directly, as
-  `Snapshots.restore_checkpoint_across_a_whole_membership_change` does for
-  the kv harness's seed 11.
+- **Fixes whose regression seeds no longer reach them.** The randomized
+  simulation found bugs whose fixes it no longer exercises: the simulator has
+  changed since, so a regression seed no longer produces the schedule that
+  found its bug. Deterministic tests now cover what they can:
+  - `SnapshotMetadataExtendsKnownStable` (`raft.cpp:634`, seed 2967) applies
+    only to images that carry a lineage and no history, which older servers
+    send; the simulation sends histories only. The test
+    `Configuration.leader_that_joined_in_reported_transition_can_send_lineage`
+    installs such an image from a newer term's leader and refuses it from a
+    sender in neither voter set once another node leads the term.
+  - `SnapshotMetadataCompletesKnownJoint` (seeds 23007, 32421, 35455 and
+    41793) trusts the leader of a newer term; the refusal of any other sender
+    outside the new voters (`raft.cpp:543`) had not run. The test
+    `Configuration.stable_successor_image_from_a_removed_voter_needs_its_term`
+    covers both.
+  - The acceptance of an image at a locally pending configuration entry in
+    `ProbeSnapshotMetadata` (`raft.cpp:1230-1246`, seed 5465; the seed is not
+    in the regression list) still never runs. Images at or past the pending
+    entry are first probed as if the entry had committed (see the comments
+    citing seeds 957892 and 7933), and this block runs only after that probe refused
+    the image. The seed's case in
+    `Configuration.snapshot_transfer_before_uncommitted_configuration_preserves_suffix`
+    now passes through the earlier probe. Whether the block can still accept
+    anything is open.
+  - Seed 37778's check of a discarded pending entry (`raft.cpp:1147`) runs;
+    only the comparison of the entry's term, after an index match, does not.
+- **The strict history check applies only to empty stores.** An image's
+  history must share the committed history's tail (`raft.cpp:1177`), but
+  only when stale-store recovery is off, and `MayRecoverMembershipFromSnapshot`
+  allows it for every node with persisted state. Such a node validates the
+  history only from where it meets the committed configuration on, so an
+  image whose earlier transitions contradict the node's committed log (for
+  example a different term for the first joint entry) is installed. No
+  correct leader can send that, since its committed log matches, so this is
+  outside Raft's crash-fault model; it is a gap in the defence against
+  corrupted or buggy snapshot metadata, which this code otherwise checks.
 - **Pre-vote during a staged snapshot.** `TRaft::StartPreVote` keeps the
   synced cursor of a snapshot being received into durable staging
   (`raft.cpp:3577`), so that a later leader can resume the transfer. No run
