@@ -421,7 +421,8 @@ jobs:
           if-no-files-found: ignore
   # The TLA+ model's durability configurations (formal/README.md): every gate
   # enforced passes, and without the sole voter's win gate TLC must find the
-  # LogMatching violation.
+  # LogMatching violation. The message-passing model passes, and TLC must
+  # catch each of its deliberate bugs.
   tlc-durability:
     if: inputs.power_loss_only == ''
     runs-on: ubuntu-latest
@@ -449,6 +450,24 @@ jobs:
             cat "$RUNNER_TEMP/mutant.log"; echo "TLC found no violation without the win gate"; exit 1
           fi
           grep "Invariant LogMatching is violated" "$RUNNER_TEMP/mutant.log"
+      - name: Message passing and reads
+        run: |
+          java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers auto \
+            -metadir "$RUNNER_TEMP/tlc-messages" -config formal/RaftMessages.cfg formal/RaftMessages.tla
+      - name: Each deliberate bug in the message-passing model is caught
+        run: |
+          check() { # config bug invariant
+            sed "s/Bugs = {}/Bugs = {\"$2\"}/" "formal/$1.cfg" > "formal/Bug_$2.cfg"
+            if java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers auto \
+                -metadir "$RUNNER_TEMP/tlc-$2" -config "formal/Bug_$2.cfg" \
+                formal/RaftMessages.tla > "$RUNNER_TEMP/$2.log" 2>&1; then
+              cat "$RUNNER_TEMP/$2.log"; echo "TLC found no violation with $2"; exit 1
+            fi
+            grep "Invariant $3 is violated" "$RUNNER_TEMP/$2.log"
+          }
+          check RaftMessages no_read_barrier ReadsLinearizable
+          check RaftMessages stale_read_acks ReadsLinearizable
+          check RaftMessagesFourTerms match_whole_log LeaderCompleteness
   # Longer libFuzzer runs than the per-push job in Consensus correctness. Each
   # target's corpus is cached between runs, so coverage accumulates. See
   # docs/fuzzing.md.
