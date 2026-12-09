@@ -1007,7 +1007,8 @@ struct TSimulation {
         Cut.clear();
         for (uint32_t id = 1; id <= NodeCount; ++id)
             if (!Nodes[id].Up) Restart(id);
-        uint64_t finalIndex = 0;
+        uint64_t finalIndex = 0, finalTerm = 0;
+        uint32_t finalLeader = 0;
         const auto deadline = Now + std::chrono::seconds(120);
         while (Now < deadline && Checker.Failure.empty()) {
             ++Step;
@@ -1049,8 +1050,32 @@ struct TSimulation {
                         const auto target = raft.GetCommittedMembershipTarget();
                         if (!target || target->second.Voters != Target) continue;
                     }
-                    if (ClientAppend(id)) finalIndex = Nodes[id].State->LastLogIndex;
+                    if (ClientAppend(id)) {
+                        finalIndex = Nodes[id].State->LastLogIndex;
+                        finalTerm = Nodes[id].State->CurrentTerm;
+                        finalLeader = id;
+                    }
                 }
+                continue;
+            }
+            // Right after the heal a deposed leader may not have heard of the
+            // newer term yet, and the entry appended there is then replaced
+            // by the new leader's log. Propose again unless some node
+            // committed it (randomized simulation, seed 1091214 with
+            // SIM_GROUP_COMMIT=1: the wait was for an entry no log held).
+            bool committed = false;
+            for (uint32_t id = 1; id <= NodeCount && !committed; ++id) {
+                const auto& state = *Nodes[id].State;
+                committed = Nodes[id].Raft->GetVolatileState()->CommitIndex >= finalIndex &&
+                    (finalIndex <= state.SnapshotIndex || state.LogTerm(finalIndex) == finalTerm);
+            }
+            const auto& leader = Nodes[finalLeader];
+            if (!committed && (!leader.Up || leader.Raft->CurrentStateName() != EState::LEADER ||
+                    leader.State->CurrentTerm != finalTerm)) {
+                Note("final entry " + std::to_string(finalIndex) + " of n" + std::to_string(finalLeader) +
+                    " was not committed before it lost term " + std::to_string(finalTerm) + "; proposing again");
+                finalIndex = finalTerm = 0;
+                finalLeader = 0;
                 continue;
             }
             bool done = true;
@@ -1344,7 +1369,7 @@ TEST(Simulation, randomized_cluster_simulation) {
     std::map<std::string, uint64_t> totals;
     uint64_t failures = 0, livenessFailures = 0;
     // Seeds that found bugs now fixed; they must also recover.
-    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443, 475, 525, 544, 546, 880, 1164, 1757, 1870, 2158, 2631, 2967, 3354, 3817, 4094, 5021, 5188, 5904, 6517, 7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685, 35455, 37778, 41793, 824420, 957892};
+    const std::set<uint64_t> regressionSeeds{5, 6, 18, 35, 81, 153, 187, 233, 271, 439, 443, 475, 525, 544, 546, 880, 1164, 1757, 1870, 2158, 2631, 2967, 3354, 3817, 4094, 5021, 5188, 5904, 6517, 7933, 10323, 18736, 21036, 21220, 23007, 30694, 32421, 32685, 35455, 37778, 41793, 824420, 957892, 1091214};
     std::vector<uint64_t> schedule(regressionSeeds.begin(), regressionSeeds.end());
     for (uint64_t seed = first; seed < first + seeds; ++seed)
         if (!regressionSeeds.contains(seed)) schedule.push_back(seed);
