@@ -6,8 +6,8 @@ builds with clang source-based coverage (`-DMINIRAFT_COVERAGE=ON`), runs:
 - every ctest test,
 - `test_simulation` in each of its modes (`SIM_GROUP_COMMIT`, `SIM_CLIENTS`,
   `SIM_TRANSFERS`, `SIM_PRIORITY`, `SIM_ADMIN`, `SIM_PIPELINE=1` and `4`,
-  `SIM_WIPE_PERCENT`, all of them together, and 8000-step runs), 200 seeds each
-  by default,
+  `SIM_WIPE_PERCENT`, `SIM_ASYNC_STORAGE`, `SIM_CLOCK_SKEW`, all of them
+  together, and 8000-step runs), 200 seeds each by default,
 - with `--kv SECONDS`, the kv fault harness (`tools/faults/kv_linearizability.py`)
   in seven modes: default, `--idempotent`, `--membership`, `--membership-long`,
   `--storage-faults`, `--sync-storage` and 60 KB values,
@@ -123,6 +123,7 @@ exceptions worth knowing:
   correct leader can send that, since its committed log matches, so this is
   outside Raft's crash-fault model; it is a gap in the defence against
   corrupted or buggy snapshot metadata, which this code otherwise checks.
+  PR #78 makes both stale-store history checks refuse such an image.
 - **Pre-vote during a staged snapshot.** `TRaft::StartPreVote` keeps the
   synced cursor of a snapshot being received into durable staging
   (`raft.cpp:3577`), so that a later leader can resume the transfer. No run
