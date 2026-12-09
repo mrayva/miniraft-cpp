@@ -87,13 +87,19 @@ exceptions worth knowing:
   ends in. Neither side of that check ran. The test
   `Snapshots.diverging_configuration_history_is_refused_unless_it_completes_the_known_joint`
   now covers the accepted case and two refused ones.
-- **Fixes whose regression seeds no longer reach them.** Six places in
-  `raft.cpp` carry a comment naming the simulation seed that found the bug
-  they fix, and none of them runs: lines 543 (seeds 23007, 32421, 35455,
-  41793), 651 (2967), 1149 and 1155 (37778), 1178 (544) and 1239 (5465). The
-  seeds are in `test_simulation`'s regression list and run in every mode, but
-  the simulator has changed since, so the same seed no longer produces the
-  same schedule. Seed 5465 is not in the list at all. Each of these needs a
+- **Fixes whose regression seeds no longer reach them.** Code commented as
+  fixing a bug that a simulation seed found never runs in two places:
+  `SnapshotMetadataExtendsKnownStable` past its first check (`raft.cpp:651`,
+  seed 2967) and the acceptance of an image at a locally pending
+  configuration entry in `ProbeSnapshotMetadata` (`raft.cpp:1230-1246`, seed
+  5465). The seeds that found them no longer lead there: 2967 is in
+  `test_simulation`'s regression list and runs in every mode, but the
+  simulator has changed since, so the same seed no longer produces the same
+  schedule; 5465 is not in the list at all. Three other seed-cited fixes run
+  (seeds 23007 and others at `raft.cpp:542`, 37778 at 1147, 544 at 1173), but
+  the refusal next to each does not: a sender outside the new voters (543), a
+  history naming the discarded entry with its term (1149, 1155), and a
+  history that does not continue the known one (1178). Each needs a
   deterministic test that builds the state directly, as
   `Snapshots.restore_checkpoint_across_a_whole_membership_change` does for
   the kv harness's seed 11.
