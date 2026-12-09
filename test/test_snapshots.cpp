@@ -751,6 +751,67 @@ TEST(Snapshots, restore_rejects_checkpoint_with_conflicting_stable_identity) {
     ASSERT_EQ(legacy.LastAppliedIndex, 3);
     ASSERT_TRUE(Read(legacy, "a") == "checkpoint value");
 }
+// A checkpoint exported after a whole membership change (joint and stable
+// entries) is restored over a storage snapshot taken before that change: the
+// committed log between them, not one-step snapshot continuity, vouches for
+// its configuration. A checkpoint whose change the log does not hold is still
+// refused. Found by tools/faults/kv_linearizability.py --membership --seed 11.
+TEST(Snapshots, restore_checkpoint_across_a_whole_membership_change) {
+    const std::vector<uint32_t> initial{1, 2, 3}, shrunk{1, 2};
+    auto history = TConfigurationHistory::Stable(initial, 0, 0, 0, 0);
+    std::vector<TMessageHolder<TLogEntry>> entries;
+    auto append = [&](uint64_t index, TMessageHolder<TLogEntry> entry, bool configuration) {
+        history = configuration ? history.Advance(index, entry) : history.Observe(index, entry);
+        entries.push_back(entry);
+    };
+    auto ordinary = [] { auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1; return entry; };
+    append(1, ordinary(), false);
+    append(2, EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, 0, 0, initial, shrunk}), true);
+    append(3, EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, 2, 1, initial, shrunk}), true);
+    append(4, ordinary(), false);
+    TKv atStorage; Apply(atStorage, "a", "stored", 4);
+    const auto storageSnapshot = history.MakeSnapshot(atStorage.SaveSnapshot());
+    ASSERT_EQ(storageSnapshot.ConfigurationTransitions.size(), 1);
+
+    const auto beforeSecondChange = history;
+    append(5, EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, 3, 1, shrunk, initial}), true);
+    append(6, EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, 5, 1, shrunk, initial}), true);
+    append(7, ordinary(), false);
+    TKv atCheckpoint; Apply(atCheckpoint, "a", "checkpoint", 7);
+    const auto checkpoint = history.MakeSnapshot(atCheckpoint.SaveSnapshot());
+    ASSERT_EQ(checkpoint.ConfigurationTransitions.size(), 2);
+
+    // The same boundary with a different second change, which the log lacks.
+    const std::vector<uint32_t> other{1, 2, 4};
+    auto forged = beforeSecondChange
+        .Advance(5, EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, 3, 1, shrunk, other}))
+        .Advance(6, EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, 5, 1, shrunk, other}))
+        .Observe(7, ordinary())
+        .MakeSnapshot(atCheckpoint.SaveSnapshot());
+
+    // Durable storage records the commit index; the retained second change
+    // is committed.
+    struct TPersistedCommitState : TState {
+        bool SupportsCommitIndexPersistence() const override { return true; }
+    };
+    auto state = std::make_shared<TPersistedCommitState>();
+    state->BindVoters(initial);
+    state->CurrentTerm = 1;
+    state->InstallSnapshot(storageSnapshot);
+    for (size_t i = 4; i < entries.size(); ++i) state->Append(entries[i]);
+    state->CommitIndex = 7;
+    TRaft raft(state, 1, {{2, std::make_shared<TSink>()}, {3, std::make_shared<TSink>()}});
+    ASSERT_EQ(raft.GetVolatileState()->CommitIndex, 7);
+
+    TKv refused;
+    Reject([&] { RestoreSnapshot(forged, raft, refused); });
+    ASSERT_EQ(refused.LastAppliedIndex, 0);
+
+    TKv restored;
+    RestoreSnapshot(checkpoint, raft, restored);
+    ASSERT_EQ(restored.LastAppliedIndex, 7);
+    ASSERT_TRUE(Read(restored, "a") == "checkpoint");
+}
 TEST(Snapshots, startup_restores_stale_application_from_durable_snapshot_boundary) {
     auto state = std::make_shared<TState>();
     TKv source; Apply(source, "snapshot", "committed", 2);

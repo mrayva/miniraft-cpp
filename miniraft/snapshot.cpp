@@ -308,6 +308,28 @@ bool MatchesConfiguration(const TSnapshot& snapshot, const TConfigurationHistory
     return snapshot.Index >= committed.ConfigurationIndex();
 }
 
+// Whether a configuration-bearing snapshot carries exactly the configuration
+// the committed log implies at its boundary: identity, both voter sets, the
+// predecessor lineage and the whole transition history. Such a snapshot needs
+// no one-step continuity with the stored snapshot, which may predate several
+// committed changes.
+bool MatchesCommittedConfigurationExactly(const TSnapshot& snapshot,
+        const TConfigurationHistory& committed) {
+    if (!snapshot.HasConfigurationMetadata() || !committed.ConfigurationIndex()) return false;
+    const std::vector<uint32_t> noVoters;
+    return snapshot.StableConfiguration == !committed.IsJoint() &&
+        snapshot.Voters == committed.OldVoters() &&
+        snapshot.JointVoters == (committed.IsJoint() ? committed.NewVoters() : noVoters) &&
+        snapshot.ConfigurationIndex == committed.ConfigurationIndex() &&
+        snapshot.ConfigurationTerm == committed.ConfigurationTerm() &&
+        snapshot.PreviousVoters == committed.PreviousVoters() &&
+        snapshot.PreviousConfigurationIndex == committed.PreviousConfigurationIndex() &&
+        snapshot.PreviousConfigurationTerm == committed.PreviousConfigurationTerm() &&
+        snapshot.PreviousJointIndex == committed.PreviousJointIndex() &&
+        snapshot.PreviousJointTerm == committed.PreviousJointTerm() &&
+        snapshot.ConfigurationTransitions == committed.ConfigurationTransitions();
+}
+
 void CheckLocalLog(const TSnapshot& snapshot, const TRaft& raft,
         const TConfigurationHistory& configurationAtBoundary) {
     Validate(snapshot);
@@ -1459,13 +1481,18 @@ TSnapshot CaptureSnapshot(const TRaft& raft, const IRsm& rsm,
 void RestoreSnapshot(const TSnapshot& snapshot, const TRaft& raft, IRsm& rsm) {
     const auto knownSnapshot = raft.GetState()->GetSnapshot();
     ValidateSnapshot(snapshot);
-    CheckSnapshotConfigurationContinuity(knownSnapshot.get(), snapshot);
     if (snapshot.Index < raft.GetState()->SnapshotIndex ||
         snapshot.Index > raft.GetVolatileState()->CommitIndex || !raft.ConfigurationBaseline)
         throw std::runtime_error("Snapshot is outside the committed retained configuration history");
     const auto configurationAtBoundary = ScanConfigurationHistoryPrefix(*raft.GetState(),
         *raft.ConfigurationBaseline, snapshot.Index);
     CheckLocalLog(snapshot, raft, configurationAtBoundary);
+    // A checkpoint exported after whole membership changes that the stored
+    // snapshot predates is vouched for by the committed log between them
+    // (tools/faults/kv_linearizability.py --membership --seed 11). Otherwise
+    // it must extend the stored snapshot's configuration by at most one step.
+    if (!MatchesCommittedConfigurationExactly(snapshot, configurationAtBoundary))
+        CheckSnapshotConfigurationContinuity(knownSnapshot.get(), snapshot);
     if (rsm.LastAppliedIndex >= snapshot.Index)
         throw std::runtime_error("Application is not behind the snapshot");
     auto installation = PrepareApplicationSnapshotInstallation(rsm, snapshot);
