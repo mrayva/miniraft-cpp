@@ -1,0 +1,117 @@
+# Coverage
+
+`tools/coverage.sh` measures which code in `miniraft/` the tests reach. It
+builds with clang source-based coverage (`-DMINIRAFT_COVERAGE=ON`), runs:
+
+- every ctest test,
+- `test_simulation` in each of its modes (`SIM_GROUP_COMMIT`, `SIM_CLIENTS`,
+  `SIM_TRANSFERS`, `SIM_PRIORITY`, `SIM_ADMIN`, `SIM_PIPELINE=1` and `4`,
+  `SIM_WIPE_PERCENT`, all of them together, and 8000-step runs), 200 seeds each
+  by default,
+- with `--kv SECONDS`, the kv fault harness (`tools/faults/kv_linearizability.py`)
+  in seven modes: default, `--idempotent`, `--membership`, `--membership-long`,
+  `--storage-faults`, `--sync-storage` and 60 KB values,
+
+and merges what they ran into `build-cov/coverage/`: `summary.txt` (lines,
+functions and branches per file), `sources.txt` (the same split by source),
+`uncovered.txt` (library functions no run executed) and `html/index.html`
+(annotated sources). The `Coverage` workflow runs it nightly with `--kv 60`
+and puts the summary on the job page and the rest in an artifact. Locally:
+
+```sh
+tools/coverage.sh --kv 60        # about 4 minutes on 24 CPUs
+```
+
+Fuzzing and Maelstrom are not included.
+
+## Notes on the measurement
+
+- kv servers are stopped by SIGTERM and SIGKILL, so they never reach the exit
+  hook that writes a profile. The build uses counter relocation, and every
+  `LLVM_PROFILE_FILE` pattern contains `%c` (continuous mode): the counters
+  live in the mapped `.profraw` file, and a killed process keeps them. Without
+  `%c` the files of killed servers are empty, which first made
+  `net/server.cpp` look 64% covered and `membership_reconciler.cpp` 39%
+  (90% and 98% measured correctly).
+- llvm-cov warns that about a thousand functions "have mismatched data". These
+  are test helpers that share a name across test binaries with different
+  bodies. Library code is compiled once into `libminiraft.a`, so its counts
+  are not affected; a single binary reported alone shows no mismatch.
+- A `^0` marker under a line in the annotated sources is a region that never
+  ran, which is often the other arm of a conditional (such as the `nullptr`
+  arm of `Configuration ? &*Configuration : nullptr`). Lines with a count of 0
+  are the reliable signal.
+
+## Results (2026-12-09)
+
+All tests, 200 simulation seeds in each mode and seven 60 s kv harness runs
+(all passing):
+
+| File | Lines | Functions | Branches |
+| --- | ---: | ---: | ---: |
+| `raft.cpp` | 93.6% | 98.6% | 76.3% |
+| `durable.cpp` | 91.6% | 95.5% | 72.3% |
+| `snapshot.cpp` | 90.1% | 94.1% | 72.4% |
+| `configuration.cpp` | 92.1% | 100% | 70.0% |
+| `persist.cpp` | 89.3% | 94.7% | 68.0% |
+| `net/server.cpp` | 90.9% | 96.2% | 75.1% |
+| all of `miniraft/` | 92.2% | 95.4% | 74.4% |
+
+Each source alone, for lines:
+
+| File | ctest | Simulation | kv harness |
+| --- | ---: | ---: | ---: |
+| `raft.cpp` | 93.1% | 61.4% | 67.1% |
+| `durable.cpp` | 91.5% | 51.7% | 57.9% |
+| `snapshot.cpp` | 90.1% | 50.8% | 62.0% |
+| `configuration.cpp` | 92.1% | 59.7% | 59.7% |
+
+The randomized simulation reaches 61% of `raft.cpp`, and more seeds do not
+change that: 150 and 200 seeds in each mode both reach 61.4% of its lines. It explores schedules over a fixed set of code paths; the rest
+is reached only by unit tests that build a particular state by hand. A
+simulator whose choices are steered by coverage (libFuzzer driving message
+order, drops, crashes and timers) would aim at what it misses.
+
+## What is not covered
+
+`raft.cpp` has 426 uncovered lines in 207 places, `durable.cpp` 175 and
+`snapshot.cpp` 141. Most are short rejection paths: a malformed or
+inconsistent snapshot header, message or stored file that a correct peer
+never sends and a healthy disk never returns (`return {true, false, 0}` in
+`ProbeSnapshotMetadata`, `throw` and `errno` checks in storage). The
+exceptions worth knowing:
+
+- **Snapshot history continuity.** `CheckSnapshotConfigurationContinuity`
+  refuses a snapshot whose membership history differs from the known one,
+  unless its last change completes the joint configuration the known history
+  ends in. Neither side of that check ran. The test
+  `Snapshots.diverging_configuration_history_is_refused_unless_it_completes_the_known_joint`
+  now covers the accepted case and two refused ones.
+- **Fixes whose regression seeds no longer reach them.** Six places in
+  `raft.cpp` carry a comment naming the simulation seed that found the bug
+  they fix, and none of them runs: lines 543 (seeds 23007, 32421, 35455,
+  41793), 651 (2967), 1149 and 1155 (37778), 1178 (544) and 1239 (5465). The
+  seeds are in `test_simulation`'s regression list and run in every mode, but
+  the simulator has changed since, so the same seed no longer produces the
+  same schedule. Seed 5465 is not in the list at all. Each of these needs a
+  deterministic test that builds the state directly, as
+  `Snapshots.restore_checkpoint_across_a_whole_membership_change` does for
+  the kv harness's seed 11.
+- **Pre-vote during a staged snapshot.** `TRaft::StartPreVote` keeps the
+  synced cursor of a snapshot being received into durable staging
+  (`raft.cpp:3577`), so that a later leader can resume the transfer. No run
+  starts an election while such a transfer is in progress.
+- **Snapshot-membership recovery paths.** Parts of
+  `SnapshotMatchesPendingConfiguration`, `SnapshotMetadataExtendsKnownStable`,
+  `SnapshotMetadataContinuesKnown` and the stale-lineage branches of
+  `OnInstallSnapshot` (around `raft.cpp:6150` and `6305`) never run.
+- **Unused overloads.** `TDurableState` and `TDiskState` implement the two-
+  and three-argument `InstallRaftSnapshot` overloads, but Raft calls only the
+  four-argument one; nothing calls the others.
+
+`uncovered.txt` lists the 57 library functions that never run, most of them
+default implementations in `state.h` that every store overrides.
+
+Mutation testing (Mull), which would show changes to the covered code that no
+test notices, is not set up: Mull is not packaged for Ubuntu and needs its own
+release build.
