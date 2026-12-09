@@ -1139,10 +1139,10 @@ void TDurableState::Publish()
     // A new log generation while a compaction is pending also carries its
     // switch: both describe the in-memory log, which no longer holds the
     // compacted entries.
-    if (Impl->Pending && Impl->ForceLogGeneration) {
-        try { WaitPendingCompactionFiles(); }
-        catch (...) { Impl->Pending.reset(); throw; }
-    }
+    // Wait for (or, if they failed, stop on) the pending compaction's files
+    // before a switch to them is prepared: a new log generation carries the
+    // switch, and so does any publication once the files are ready.
+    if (Impl->Pending && (Impl->ForceLogGeneration || Impl->Pending->Ready)) WaitPendingCompactionFiles();
     auto publication = PreparePublication();
     if (publication.Switch) {
         if (Impl->Pending->Writer.joinable()) Impl->Pending->Writer.join();
@@ -2006,7 +2006,18 @@ void TDurableState::WaitPendingCompactionFiles() {
         catch (...) { pending.Error = std::current_exception(); }
         pending.Ready = true;
     }
-    if (pending.Error) std::rethrow_exception(pending.Error);
+    // The files of a compaction failed to write or sync. The store cannot
+    // switch to them, and the in-memory state already dropped the compacted
+    // entries, so it cannot continue either: stop, like any storage error.
+    // Retrying is not safe after a failed fsync (the kernel may have dropped
+    // the dirty pages); what is on disk still holds the previous snapshot.
+    if (pending.Error) {
+        try { std::rethrow_exception(pending.Error); }
+        catch (const std::exception& error) {
+            std::cerr << "Fatal durable storage error: " << error.what() << '\n';
+        } catch (...) { }
+        std::terminate();
+    }
 }
 
 void TDurableState::CompletePendingCompaction() {
