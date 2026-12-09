@@ -1838,6 +1838,48 @@ TEST(Durable, async_compaction_switches_with_next_publication) {
     ASSERT_TRUE(Data(recovered, 9) == "nine");
 }
 
+// A background compaction whose files fail to write or sync (an fsync error,
+// injected after the sidecar is synced and before it is renamed) is a storage
+// failure: the store stops instead of switching the manifest to files that
+// are not durable. kv's checkpoint loop catches compaction errors and carries
+// on; the next publication must not then switch to the failed image and drop
+// the compacted entries from the log. What is on disk keeps them.
+TEST(Durable, failed_async_compaction_files_stop_the_store) {
+    for (const auto stage : {TStage::PayloadFileSynced, TStage::SnapshotWritten, TStage::SnapshotFileSynced}) {
+        TFiles files;
+        const auto options = AsyncCompactionOptions(true);
+        PrepareCompactionStore(files, options);
+        const auto child = fork();
+        ASSERT_TRUE(child >= 0);
+        if (child == 0) {
+            try {
+                bool armed = false;
+                TDurableState state(files.Name, 1, options, [&](auto point) {
+                    if (armed && point == stage) {
+                        armed = false;
+                        errno = EIO;
+                        throw std::system_error(EIO, std::generic_category(), "injected fsync failure");
+                    }
+                });
+                state.InstallLocalCompaction(LocalCompaction(files, 4, 2));
+                armed = true;
+                try { state.ExecutePendingCompactionFiles(); } catch (...) { }  // As kv's checkpoint loop.
+                state.Append(Entry(3, "seven"));
+                while (state.ExecuteQueuedPublication()) { }
+                state.PublishPendingSnapshot();
+                while (state.ExecuteQueuedPublication()) { }
+            } catch (...) { _exit(2); }
+            _exit(0);
+        }
+        int status;
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        TDurableState recovered(files.Name, 1);
+        ASSERT_EQ(recovered.SnapshotIndex, 2);
+        CheckFullLog(recovered, 6);
+    }
+}
+
 // The switch also comes with PublishPendingSnapshot() on an idle store, and
 // first with a second compaction, a suffix replacement, a received snapshot
 // or the destructor.

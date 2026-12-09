@@ -354,6 +354,62 @@ With `power_loss_kill_lazyfs` as well, each run SIGKILLs one server's LazyFS
 20 s in (`--kill-lazyfs 20`), and a job passes only if the harness exits with
 status 3: this checks that LazyFS failures are still told apart.
 
+## Storage errors
+
+`--storage-faults` makes one storage call fail in a running server: `write`,
+`pwrite`, `fsync`, `fdatasync` or `rename` returns EIO or ENOSPC, as a disk
+or a full filesystem would. Every server preloads `tools/faults/storage_fault.c`,
+which the harness compiles into the work directory. The shim does nothing
+until the harness writes the server's arm file, which names the call, the
+error, a path filter and how many matching calls to let through first. The
+targets are the Raft store's manifest and log (`.durable.`), snapshot images
+(`.snapshot.`, which background compaction writes; `.payload.` too with
+`--large-image`) and anything in the server's directory, including the
+directory's own fsync and the checkpoint export. One call fails and later
+calls succeed again: a server that retried after a failed fsync would look
+healthy, though the kernel may have discarded the data.
+
+Each fault ends one of these ways:
+
+- **fail-stop**: the server logs `Fatal durable storage error` (or
+  `Fatal Raft storage error` for the legacy store) and exits. The harness
+  restarts it after 1-3 s; it must recover from what is on disk and catch up.
+- **checkpoint export failed**: the error hit the checkpoint export
+  (`state.snapshot.N`), which kv logs as `Checkpoint failed` and repeats a
+  second later. The export is a startup shortcut; the Raft store holds the
+  snapshot.
+- **not triggered**: no matching call within 8 s; the shim is disarmed.
+- **survived**: the call failed on the Raft store and the server kept running.
+  The run fails and the report lists the call and the server's next log lines.
+
+A run passes when the history is linearizable, no server crashed (an exit
+without the fatal message, or a failed restart), nothing survived, and at
+least one fault stopped a server.
+
+The mode found that background compaction did not stop on a failed write,
+sync or rename of its snapshot files: the writer thread's error reached kv's
+checkpoint loop, which logged it, and the next publication switched the
+manifest to the incomplete files and removed the previous snapshot. Until a
+later compaction replaced it, a crash left a store that could not be opened
+(see [durable-state.md](durable-state.md)). On the code before the fix, two
+of eight 90 s runs (seeds 3 and 7) reported a server that kept running after
+a failed rename of `state.durable.N.snapshot.I.T`.
+
+Results with the fix (2026-12-09, 90 s each, 24 CPUs), all passing:
+
+| Mode | Runs | Fail-stop, then recovery | Checkpoint export failed | Not triggered |
+| --- | ---: | ---: | ---: | ---: |
+| default (asynchronous storage and compaction) | 16 | 58 | 5 | 14 |
+| `--sync-compaction` | 8 | 39 | 4 | 2 |
+| `--sync-storage` | 8 | 23 | 3 | 7 |
+
+The 120 fail-stops covered `write` (26), `pwrite` (14), `fsync` (42, 22 of
+them the directory's), `fdatasync` (17) and `rename` (21), 12 of them on
+snapshot images. Not covered: errors on reads, a device that reports success
+and loses the write, and errors during startup recovery, which are already
+exceptions that stop the server. The nightly `kv-faults` job runs
+`storage-faults` and `storage-faults-sync` (with `--sync-storage`).
+
 ## Clock skew
 
 Raft here reads time only from `steady_clock`, and nodes never compare clocks,

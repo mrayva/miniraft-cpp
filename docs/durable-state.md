@@ -193,6 +193,19 @@ ordinary exceptions and would otherwise keep an unsafe node running. An error
 after rename has an uncertain outcome; clients must not assume it rolled back.
 Startup errors are exceptions and do not fall back to older/temp images.
 
+This includes background compaction (`TOptions::AsyncCompaction`): when the
+writer thread fails to write, sync or rename a compaction's snapshot or payload
+files, the store terminates as soon as the failure is observed (the next
+publication, `PublishPendingSnapshot`, or another compaction). It cannot
+continue: the in-memory state already dropped the compacted entries, and
+switching the manifest to files that are not durable would leave a store that
+cannot be opened. Retrying is not safe either, since a failed fsync may have
+discarded the dirty pages. What is on disk still names the previous snapshot
+and the full log. Before this was fixed the error was only rethrown to the
+caller, which kv's checkpoint loop logged; the next publication then switched
+to the incomplete files. `tools/faults/kv_linearizability.py --storage-faults`
+reproduces that against the old code, with a failed rename of a snapshot image.
+
 ## Format and ownership
 
 The manifest has version magic, payload length and CRC32. Recovery checks the

@@ -369,6 +369,10 @@ class Cluster:
         # Started at least once: later starts must find their storage, so a
         # server never silently recreates lost state (docs/durable-state.md).
         self.initialized = set()
+        # --storage-faults: the shim every server preloads (inert until its arm
+        # file exists), and faults that fired without stopping the server.
+        self.storage_fault_lib = None
+        self.storage_survivals = []
         self.pending_reload = set()
         self.crashes = []
 
@@ -597,10 +601,16 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         if i not in self.initialized:
             command.append("--initialize")
             self.initialized.add(i)
+        preloads = []
+        if self.storage_fault_lib:
+            # A fault armed for the previous process must not fire on restart.
+            arm = self.storage_fault_arm(i)
+            if os.path.exists(arm):
+                os.remove(arm)
+            preloads.append(self.storage_fault_lib)
+            env["STORAGE_FAULT_ARM"] = arm
         if i in self.clock_rates:
-            # Some stdbuf implementations replace LD_PRELOAD rather than add to
-            # it, so add libfaketime after stdbuf; exec keeps the process id.
-            env["MINIRAFT_FAKETIME"] = self.faketime
+            preloads.append(self.faketime)
             env["FAKETIME_NO_CACHE"] = "1"
             if self.clock_drift:
                 # A new process starts its fake clock afresh: offset 0.
@@ -608,7 +618,11 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
                 env["FAKETIME_TIMESTAMP_FILE"] = self.write_clock_spec(i)
             else:
                 env["FAKETIME"] = f"+0 x{self.clock_rates[i]}"
-            command = ["sh", "-c", 'LD_PRELOAD="$LD_PRELOAD${LD_PRELOAD:+:}$MINIRAFT_FAKETIME" exec "$@"',
+        if preloads:
+            # Some stdbuf implementations replace LD_PRELOAD rather than add to
+            # it, so add the libraries after stdbuf; exec keeps the process id.
+            env["MINIRAFT_PRELOAD"] = ":".join(preloads)
+            command = ["sh", "-c", 'LD_PRELOAD="$LD_PRELOAD${LD_PRELOAD:+:}$MINIRAFT_PRELOAD" exec "$@"',
                        "kv", *command]
         def allow_core():
             # A crash leaves a core file in the server's directory for gdb.
@@ -620,6 +634,51 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             ["stdbuf", "-oL", "-eL", *command], cwd=self.data_dir(i), stdout=log, stderr=log, env=env,
             preexec_fn=allow_core)
         self.expected_down.discard(i)
+
+    def storage_fault_arm(self, i):
+        return os.path.join(self.workdir, f"n{i}", "storage-fault.arm")
+
+    async def storage_fault(self, i, settings):
+        """Arm server i's storage fault and wait for its outcome: "fail-stop"
+        (the server reported a fatal storage error and exited), "survived" (the
+        fault fired and the server kept running; recorded for the report),
+        "not triggered", or "crash" (it exited without the fatal message)."""
+        path = os.path.join(self.workdir, f"n{i}", "server.log")
+        since = os.path.getsize(path)
+        self.expected_down.add(i)
+        arm = self.storage_fault_arm(i)
+        with open(arm + ".tmp", "w") as handle:
+            handle.write("".join(f"{key}={value}\n" for key, value in settings.items()))
+        os.replace(arm + ".tmp", arm)
+        proc = self.procs[i]
+        deadline = time.monotonic() + 8
+        while proc.poll() is None and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(0.2)  # Let the log catch up.
+        with open(path, errors="replace") as handle:
+            handle.seek(since)
+            text = handle.read()
+        if os.path.exists(arm):
+            os.remove(arm)
+        fired = [line for line in text.splitlines() if line.startswith("storage fault: ")]
+        if proc.poll() is not None:
+            if "Fatal durable storage error" in text or "Fatal Raft storage error" in text:
+                return "fail-stop"
+            self.expected_down.discard(i)  # check_alive reports it as a crash.
+            return "crash"
+        self.expected_down.discard(i)
+        if fired:
+            # A failed checkpoint export (state.snapshot.N, not the Raft store)
+            # is only a shortcut that the next checkpoint replaces. Durable
+            # storage's own errors name it ("fsync durable state", ...).
+            failures = [line for line in text.splitlines() if line.startswith("Checkpoint failed: ")]
+            if all(".durable." not in line for line in fired) and failures and \
+                    all("durable" not in line for line in failures):
+                return "checkpoint export failed"
+            after = text[text.index(fired[0]):].splitlines()[1:6]
+            self.storage_survivals.append((i, fired[0], after))
+            return "survived"
+        return "not triggered"
 
     def write_clock_spec(self, i):
         """Write server i's libfaketime spec (offset and rate) atomically."""
@@ -1313,7 +1372,8 @@ async def sample_memory(memory, cluster):
 async def nemesis(cluster, stats, deadline, rng, log):
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(2, 4))
-        fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"])
+        fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"] +
+                           ["storage-fault"] * (3 if cluster.storage_fault_lib else 0))
         if cluster.lazyfs:
             fault = {"kill": "power-loss", "kill-two": "power-loss-two"}.get(fault, fault)
             if cluster.torn_writes and "torn-write" not in stats.faults:
@@ -1322,7 +1382,37 @@ async def nemesis(cluster, stats, deadline, rng, log):
                 fault = "torn-write"
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
         nodes = cluster.active()
-        if fault == "torn-write":
+        if fault == "storage-fault":
+            running = [i for i in nodes if i not in cluster.paused and cluster.procs[i].poll() is None]
+            if not running:
+                continue
+            victim = rng.choice(running)
+            # One failing call on the Raft store's files, its snapshot images
+            # (compaction), or anything in the server's directory (the
+            # directory itself, the checkpoint export), after a random number
+            # of matching calls go through.
+            # Each file kind with the calls that reach it: the manifest and log
+            # (".durable."), snapshot images and, with large images, payload
+            # files (compaction), and the directory itself (its fsync).
+            where, calls = rng.choice(
+                [(".durable.", ["write", "pwrite", "fsync", "fdatasync", "rename"])] * 2 +
+                [(".snapshot.", ["write", "fsync", "rename"])] +
+                [(".payload.", ["write", "fsync", "rename"])] * cluster.large_image +
+                [(cluster.data_dir(victim), ["fsync", "write", "rename"])])
+            settings = {"OPS": rng.choice(calls),
+                        "ERRNO": rng.choice(["EIO", "ENOSPC"]),
+                        "PATH": where,
+                        # A compaction touches its image files a few times a second.
+                        "SKIP": rng.randint(0, 2) if where in (".snapshot.", ".payload.") else rng.randint(0, 30)}
+            log(f"storage fault n{victim}: {settings['OPS']} {settings['ERRNO']} on {settings['PATH']} "
+                f"after {settings['SKIP']} calls")
+            outcome = await cluster.storage_fault(victim, settings)
+            log(f"storage fault n{victim}: {outcome}")
+            stats.faults[f"storage {outcome}"] = stats.faults.get(f"storage {outcome}", 0) + 1
+            if outcome == "fail-stop":
+                await asyncio.sleep(rng.uniform(1, 3))
+                cluster.start(victim)
+        elif fault == "torn-write":
             victim = rng.choice(nodes)
             log(f"torn write n{victim}")
             if await cluster.torn_write(victim, log):
@@ -1487,6 +1577,13 @@ async def run(args):
     cluster.torn_writes = args.torn_writes
     cluster.lazyfs_multithreaded = args.lazyfs_multithreaded
     cluster.sync_storage = args.sync_storage
+    if args.storage_faults:
+        # The shim fails one storage call when armed (tools/faults/storage_fault.c).
+        library = os.path.join(workdir, "storage_fault.so")
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", library,
+                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage_fault.c"), "-ldl"],
+                       check=True)
+        cluster.storage_fault_lib = library
     cluster.sync_compaction = args.sync_compaction
     cluster.snapshot_window = args.snapshot_transfer_window
     cluster.large_image = bool(args.large_image)
@@ -1793,6 +1890,12 @@ async def run(args):
             # kv logs expected compaction waits as "Checkpoint deferred";
             # a failed checkpoint is a bug, such as an invalid snapshot.
             if line.startswith("Checkpoint failed: "):
+                # With --storage-faults an injected error may fail a checkpoint
+                # export, which is only a shortcut: the Raft store keeps the
+                # snapshot.
+                if cluster.storage_fault_lib and ("Input/output error" in line or
+                                                  "No space left on device" in line):
+                    continue
                 checkpoint_failures[line] = checkpoint_failures.get(line, 0) + 1
 
     by_key = {}
@@ -1946,6 +2049,22 @@ async def run(args):
             torn_ok = False
     modes_ok = torn_ok and not cluster.faketime_missing and \
         cluster.faketime_checked == set(cluster.clock_rates)
+    if args.storage_faults:
+        # Every storage error stops the server (fail-stop) and it recovers on
+        # restart; a fault that fired while the server kept running is listed.
+        log("storage faults: " + ", ".join(f"{count} {name.removeprefix('storage ')}"
+                                           for name, count in sorted(stats.faults.items())
+                                           if name.startswith("storage ")))
+        for i, line, after in cluster.storage_survivals:
+            print(f"  n{i} kept running after {line.removeprefix('storage fault: ')}")
+            for following in after:
+                print(f"      {following}")
+        if not stats.faults.get("storage fail-stop"):
+            log("no storage fault stopped a server")
+            modes_ok = False
+        if cluster.storage_survivals:
+            log("a server kept running after a failed call on its Raft store")
+            modes_ok = False
     ok = not bad and not cluster.crashes and not sanitizer and not checkpoint_failures and \
         membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
@@ -2095,6 +2214,9 @@ def main():
                         help="servers' pipeline hold (default kv's, 10)")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
+    parser.add_argument("--storage-faults", action="store_true",
+                        help="make one storage call (write, fsync, rename, ...) fail with EIO or "
+                             "ENOSPC in a running server; it must stop, and recover on restart")
     parser.add_argument("--clock-skew", action="store_true")
     parser.add_argument("--clock-drift", action="store_true")
     parser.add_argument("--netem", action="store_true")
