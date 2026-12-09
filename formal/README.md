@@ -48,7 +48,7 @@ Results (TLC 1.8.0), both over the complete state space:
 | Configuration | Servers, changes | Bounds | Distinct states | Depth | Time (8 workers) |
 | --- | --- | --- | --- | --- | --- |
 | `JointConsensus.cfg` | 4; {1,2,3} to {1,2} or {2,3,4} | 3 terms, 4 entries | 102,089,128 | 32 | 58 min |
-| `JointConsensusSnapshots.cfg` | 4; {1,2,3} to {1,2} or {2,3,4} | 3 terms, 3 entries | 437,264,347 | 31 | 1 h 57 min |
+| `JointConsensusSnapshots.cfg` | 4; {1,2,3} to {1,2} or {2,3,4} | 3 terms, 3 entries | 482,717,299 | 31 | 2 h 19 min |
 
 No invariant is violated. The invariants are not vacuous: with the joint
 quorum weakened to the old voters only, TLC finds a `LeaderCompleteness`
@@ -131,11 +131,12 @@ java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 12 \
 
 | Configuration | Servers, changes | Bounds | Distinct states | Depth | Time (12 workers) |
 | --- | --- | --- | --- | --- | --- |
-| `JointConsensusDurableSnapshots.cfg` | 3; {1,2,3} to {1,2} | 3 terms, 3 entries | 316,786,451 | 44 | 50 min |
+| `JointConsensusDurableSnapshots.cfg` | 3; {1,2,3} to {1,2} | 3 terms, 3 entries | 358,665,999 | 44 | 1 h 31 min (8 workers) |
 
-No invariant is violated, `SnapshotsCommitted` included. A rerun on 2026-12-05
-(TLC 1.8.0, 2 workers, 4 GB heap, 5 h 35 min) found the same 316,786,451
-distinct states and depth 44, and 3,734,846,916 states generated. Checks of
+No invariant is violated, `SnapshotsCommitted` included. Before `commitTerm`
+the configuration had 316,786,451 distinct states (50 min, 12 workers); a
+rerun on 2026-12-05 (TLC 1.8.0, 2 workers, 4 GB heap, 5 h 35 min) found the
+same count and depth 44, and 3,734,846,916 states generated. Checks of
 the extension (2026-12-04):
 - **Unchanged without snapshots.** `JointConsensusDurable.cfg` still had
   9,255,711 distinct states (before `commitTerm`) at depth 37, since `dSnap` stays 0.
