@@ -46,3 +46,13 @@ storage; the lower-level storage API does not infer a missing configuration
 history on its own. A same-configuration refresh must share its known history
 tail, and the receiver retains only the lineage it already trusts; a longer
 incoming chain cannot add unverified older transitions.
+
+Application checkpoint recovery (`RestoreSnapshot`) is checked against the
+committed log first. A checkpoint exported after whole membership changes can
+be several steps ahead of the stored snapshot, because durable compaction lags
+checkpoint export: in `tools/faults/kv_linearizability.py --membership --seed
+11`, node 1's stored snapshot held voters 1,2,3,5 while its checkpoint held
+2,3,4,5 after a joint and a stable entry. When the checkpoint's configuration
+identity, voter sets, predecessor lineage and transition history equal what
+the committed retained log implies at its boundary, the one-step continuity
+rules above are not applied to it; otherwise they are.

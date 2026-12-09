@@ -1715,12 +1715,20 @@ async def run(args):
         concurrent_admin = []  # (command, returncode, output) of the racing admin clients
 
         async def admin_client(server, *command):
-            process = await asyncio.create_subprocess_exec(
-                cluster.binary, "--admin", f"127.0.0.1:{cluster.ports[server]}", *command,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-            output, _ = await process.communicate()
-            concurrent_admin.append((f"n{server} {' '.join(command)}", process.returncode,
-                                     output.decode(errors="replace").strip()))
+            # A server the nemesis just restarted counts as active before it
+            # listens; retry a refused connection briefly (seed 11 picked n5
+            # 3.5 s after it was killed).
+            deadline = time.monotonic() + 10
+            while True:
+                process = await asyncio.create_subprocess_exec(
+                    cluster.binary, "--admin", f"127.0.0.1:{cluster.ports[server]}", *command,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                output, _ = await process.communicate()
+                text = output.decode(errors="replace").strip()
+                if process.returncode == 0 or "Connection refused" not in text or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.2)
+            concurrent_admin.append((f"n{server} {' '.join(command)}", process.returncode, text))
 
         async def membership():
             for delay, voters in ((12, [1, 2, 3, 4, 5]), (32, final_voters)):
