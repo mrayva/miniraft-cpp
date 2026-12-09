@@ -3,6 +3,7 @@
 A write replicates through certificate-authenticated peer connections, and a
 client needs a certificate from the cluster CA. Needs the openssl command line
 tool."""
+from smoke_storage import initialize_if_new
 import hashlib
 import pathlib
 import re
@@ -53,7 +54,7 @@ def main():
         for address, tls, warned in (("0.0.0.0", False, True), ("127.0.0.1", False, False),
                                      ("0.0.0.0", True, False)):
             extra = [*flags(node_certs[1]), "--tls-cluster-id", CLUSTER] if tls else []
-            running, output = startup_output(binary, root, address, *extra)
+            running, output = startup_output(binary, root, address, *extra, storage="sql_state")
             assert running, (address, tls, output)
             assert output.count("WARNING: listening on") == (1 if warned else 0), (address, tls, output)
 
@@ -69,9 +70,9 @@ def main():
         # A running server repeats the expiry report, so an expiring certificate is
         # logged without a SIGHUP: at start, then each interval.
         running, output = startup_output(binary, root, "127.0.0.1", *[*flags(node_certs[1]), "--tls-cluster-id", CLUSTER],
-                                         "--tls-expiry-report-seconds", "1", wait=4.5)
+                                         "--tls-expiry-report-seconds", "1", wait=4.5, storage="sql_state")
         assert running and output.count("expires soon") >= 4, output
-        running, output = startup_output(binary, root, "127.0.0.1", *[*flags(node_certs[1]), "--tls-cluster-id", CLUSTER], wait=3)
+        running, output = startup_output(binary, root, "127.0.0.1", *[*flags(node_certs[1]), "--tls-cluster-id", CLUSTER], storage="sql_state", wait=3)
         assert running and output.count("expires soon") == 1, output
         result = subprocess.run([binary, "--server", "--id", "1", "--node", "127.0.0.1:1:1", *[*flags(node_certs[1]), "--tls-cluster-id", CLUSTER],
                                  "--tls-expiry-report-seconds", "0"],
@@ -107,7 +108,7 @@ def main():
                     own = ["--tls-ca", str(node1_ca), "--tls-cert", str(node1_cert), "--tls-key", str(node1_key)] \
                         if n == 1 else flags(node_certs[n])
                     children[n] = subprocess.Popen(
-                        [binary, "--server", "--id", str(n), *nodes, "--durable", *own,
+                        [binary, "--server", "--id", str(n), *nodes, "--durable", *initialize_if_new(root, n, "sql_state"), *own,
                          "--membership-admin", "--membership-admin-cert-name", "ops",
                          "--tls-cluster-id", CLUSTER, "--tls-crl", str(crl),
                          "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),

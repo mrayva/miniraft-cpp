@@ -51,6 +51,12 @@ jobs:
           SIM_PIPELINE=4 SIM_CLIENTS=1 SIM_GROUP_COMMIT=1 SIM_TRANSFERS=1 SIM_CLOCK_SKEW=1 \
             SIM_FIRST_SEED=$(( ${{ github.run_number }} * 1000 )) SIM_SEEDS=500 \
             build/core/test/test_simulation
+          # Lost storage: one restart in ten finds the node's files deleted.
+          # The node must refuse to start, and the others stay safe
+          # (docs/durable-state.md, "Lost storage").
+          SIM_WIPE_PERCENT=10 SIM_CLIENTS=1 SIM_GROUP_COMMIT=1 SIM_ASYNC_STORAGE=1 \
+            SIM_FIRST_SEED=$(( ${{ github.run_number }} * 1000 )) SIM_SEEDS=500 \
+            build/core/test/test_simulation
   sanitizers:
     runs-on: ubuntu-latest
     steps:

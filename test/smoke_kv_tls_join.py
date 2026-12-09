@@ -3,6 +3,7 @@
 The existing nodes compact their logs (--snapshots 1), so the new node can only
 catch up by installing a snapshot over its TLS peer connection. The join is
 requested with kv --admin and an administrator certificate. Needs openssl."""
+from smoke_storage import initialize_if_new
 import pathlib
 import shutil
 import signal
@@ -40,7 +41,7 @@ def main():
             directory.mkdir(exist_ok=True)
             logs[n] = (directory / "output.log").open("w+")
             children[n] = subprocess.Popen(
-                [binary, "--server", "--id", str(n), "--durable", "--membership-admin",
+                [binary, "--server", "--id", str(n), "--durable", *initialize_if_new(directory, n), "--membership-admin",
                  "--membership-admin-cert-name", "ops", *tls(n), *extra],
                 cwd=directory, stdout=logs[n], stderr=logs[n], preexec_fn=no_core)
 

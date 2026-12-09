@@ -25,12 +25,14 @@ and learner endpoint in `--node`; mark each learner by ID on every process. For
 example, with voters 1/2/3 and learner 4:
 
 ```sh
-./build/full/examples/kv --server --id 4 --durable \
+./build/full/examples/kv --server --id 4 --durable --initialize \
   --node 127.0.0.1:8001:1 --node 127.0.0.1:8002:2 \
   --node 127.0.0.1:8003:3 --node 127.0.0.1:8004:4 --learner 4
 ```
 
 Use the same endpoints and `--learner 4` on voter processes, with their own IDs.
+`--initialize` creates a node's storage on its first start only; omit it when
+restarting ([lost storage](durable-state.md#lost-storage)).
 Learners can catch up from a compacted prefix even without local periodic
 snapshotting. Clients can connect through them: writes and strong/default reads
 are forwarded to the known voter leader; explicit stale reads use local applied

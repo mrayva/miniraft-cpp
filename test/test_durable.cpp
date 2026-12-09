@@ -3612,4 +3612,64 @@ TEST(Durable, reference_kv_idempotency_replays_from_durable_snapshot_and_log) {
             response->Len - sizeof(TCommandResponse)) == "one");
     }
 }
+
+// A voter that comes back under its ID with an empty store has forgotten its
+// votes and acknowledged entries (docs/durable-state.md, "Lost storage").
+TEST(Durable, open_existing_refuses_a_missing_store_without_creating_files) {
+    TFiles files;
+    TDurableState::TOptions options;
+    options.Open = TDurableState::EOpen::OpenExisting;
+    ASSERT_FALSE(TDurableState::StoreExists(files.Name, 1));
+    try {
+        TDurableState state(files.Name, 1, options);
+        FAIL() << "a missing store was created";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string(error.what()).find("No durable state for node 1"), std::string::npos) << error.what();
+    }
+    EXPECT_TRUE(fs::is_empty(files.Directory));
+}
+
+TEST(Durable, create_new_then_open_existing_and_refusals_after_a_wipe) {
+    TFiles files;
+    TDurableState::TOptions create, open;
+    create.Open = TDurableState::EOpen::CreateNew;
+    open.Open = TDurableState::EOpen::OpenExisting;
+    {
+        TDurableState state(files.Name, 1, create);
+        state.CurrentTerm = 4;
+        state.VotedFor = 2;
+        state.Commit();
+    }
+    ASSERT_TRUE(TDurableState::StoreExists(files.Name, 1));
+    ASSERT_FALSE(TDurableState::StoreExists(files.Name, 2));  // Another node's store is separate.
+    EXPECT_THROW(TDurableState(files.Name, 1, create), std::runtime_error);
+    {
+        TDurableState state(files.Name, 1, open);
+        EXPECT_EQ(state.CurrentTerm, 4u);
+        EXPECT_EQ(state.VotedFor, 2u);
+    }
+    // The disk is replaced: the node must not come back with term 0 and no vote.
+    for (const auto& entry : fs::directory_iterator(files.Directory)) fs::remove(entry.path());
+    EXPECT_FALSE(TDurableState::StoreExists(files.Name, 1));
+    EXPECT_THROW(TDurableState(files.Name, 1, open), std::runtime_error);
+    EXPECT_TRUE(fs::is_empty(files.Directory));
+}
+
+TEST(Durable, create_new_refuses_any_file_of_an_existing_store) {
+    TDurableState::TOptions create;
+    create.Open = TDurableState::EOpen::CreateNew;
+    // A lone lock (an interrupted first start), a log generation, a temporary
+    // image and a legacy TDiskState file each mean the node has run before.
+    for (const auto* suffix : {".durable.1.lock", ".durable.1.log.1", ".durable.1.tmp", ".state.1"}) {
+        TFiles files;
+        { std::ofstream output(files.Name + suffix); }
+        EXPECT_TRUE(TDurableState::StoreExists(files.Name, 1)) << suffix;
+        EXPECT_THROW(TDurableState(files.Name, 1, create), std::runtime_error) << suffix;
+    }
+    // A store of node 11 is not node 1's.
+    TFiles files;
+    { std::ofstream output(files.Name + ".durable.11"); }
+    EXPECT_FALSE(TDurableState::StoreExists(files.Name, 1));
+    TDurableState state(files.Name, 1, create);
+}
 }

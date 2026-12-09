@@ -34,6 +34,12 @@ After 2000 steps the network heals and every node restarts. Within 120
 simulated seconds a leader with the target voters must append an entry, and
 every node must apply it.
 
+With `SIM_WIPE_PERCENT=N`, N% of restarts first delete the node's storage, as
+a replaced disk would. Nodes restart with `TDurableState::EOpen::OpenExisting`,
+as servers do, so a wiped node must refuse to start; it then stays down, and a
+seed with such a node checks safety only, since rejoining takes a new ID
+([lost storage](durable-state.md#lost-storage)). CI runs 500 seeds at 10%.
+
 With `SIM_CLOCK_SKEW=1`, each node's clock runs at a fixed rate between 0.5
 and 2 of simulated time. Raft must not depend on clocks for safety. Message
 delivery here is slow next to the leadership expiration, so a deposed leader

@@ -240,6 +240,50 @@ dedicated directory without legacy state files. --persist and the SQL example
 continue to use the legacy backend. Other platforms build the library but
 TDurableState construction throws an explicit unsupported-platform exception.
 
+## Lost storage
+
+A voter whose storage is lost (a replaced disk, a deleted or restored-from-
+nothing data directory) must not come back under its old ID with an empty
+store. It has forgotten its term, whom it voted for, and which entries it
+acknowledged. It can then vote for a candidate that lacks entries it helped to
+commit, or vote twice in one term, and the cluster can lose committed entries.
+CRCs and the recovery checks above catch damaged files, but not a missing store:
+by default a missing store is created.
+
+`TDurableState::TOptions::Open` chooses what a missing store means:
+
+- `CreateIfMissing` (the default, for compatibility): create it.
+- `OpenExisting`: throw, naming this section, and change nothing.
+- `CreateNew`: throw if any file of the store exists; otherwise create it.
+
+`TDurableState::StoreExists(name, id)` reports whether any file of the store
+exists: the manifest, its lock or temporary image, a snapshot sidecar, payload
+or log generation, or a legacy `TDiskState` file of the same base name.
+
+Servers should open with `OpenExisting` and use `CreateNew` only the first
+time a node runs. The KV and SQL examples do this for both storage backends:
+they create storage only with `--initialize`, refuse `--initialize` when any
+storage file exists, and without it refuse to start with no storage. A script that
+passes `--initialize` on every start fails on its second start
+instead of silently masking a lost disk later.
+
+To bring the machine back, give it a new ID: remove the old ID from the
+configuration (`kv --admin <server> remove <old-id>`), start the replacement
+with `--initialize` and a new ID, and add it (`kv --admin <server> add
+<new-id> <ip:port>`). It catches up from the leader's log or snapshot like any
+new member. `test/smoke_lost_storage.py` runs this procedure.
+
+Do not re-add the old ID with empty storage, even after removing it. The new
+store starts at term 0, and a vote request delayed from a term in which the
+old store voted could then be granted a second time. Membership changes make
+this unlikely but do not rule it out, and nothing checks it.
+
+The randomized simulation exercises this with `SIM_WIPE_PERCENT=N`: in N% of
+restarts the node's files are deleted first. When stores were created on
+demand, 10% wipes broke committed-entry safety in dozens of seeds per few
+hundred; with `OpenExisting` every wiped node refuses to start and stays down,
+and no seed fails.
+
 ## Validation and self-review
 
 Tests cover publication ordering, process-crash boundaries across

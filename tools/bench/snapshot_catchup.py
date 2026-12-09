@@ -31,12 +31,14 @@ procs = {}
 
 def start(i):
     d = os.path.join(workdir, f"n{i}")
+    # The first start creates the node's storage; a restart must find it.
+    first = not os.path.isdir(d)
     os.makedirs(d, exist_ok=True)
     nodes = []
     for j, p in ports.items():
         nodes += ["--node", f"127.0.0.1:{p}:{j}"]
     procs[i] = subprocess.Popen(
-        [binary, "--server", "--id", str(i), *nodes, "--durable", "--snapshots", "50",
+        [binary, "--server", "--id", str(i), *nodes, "--durable", *(["--initialize"] if first else []), "--snapshots", "50",
          "--election-timeout-ms", "1000", "--snapshot-transfer-window", str(window)],
         cwd=d, stdout=open(os.path.join(d, "server.log"), "ab"), stderr=subprocess.STDOUT)
 

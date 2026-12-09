@@ -506,13 +506,46 @@ struct TDurableState::TImpl {
     }
 };
 
+bool TDurableState::StoreExists(const std::string& name, uint32_t id) {
+    const auto base = std::filesystem::path(name);
+    auto directory = base.parent_path();
+    if (directory.empty()) directory = ".";
+    const auto suffix = "." + std::to_string(id);
+    const auto file = base.filename().string() + ".durable" + suffix;
+    for (const auto* kind : {"entries", "index", "state"})
+        if (std::filesystem::exists(directory / (base.filename().string() + "." + kind + suffix)))
+            return true;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const auto entryName = entry.path().filename().string();
+        if (entryName == file || entryName.starts_with(file + ".")) return true;
+    }
+    return false;
+}
+
 TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
+        TApplicationSnapshotGenerationResolver generationResolver)
+    : TDurableState(name, id, EOpen::CreateIfMissing, std::move(hook), std::move(generationResolver))
+{ }
+
+TDurableState::TDurableState(const std::string& name, uint32_t id, EOpen openMode, THook hook,
         TApplicationSnapshotGenerationResolver generationResolver)
     : Impl(std::make_unique<TImpl>())
 {
 #ifndef __linux__
+    (void)openMode;
     throw std::runtime_error("TDurableState currently requires Linux");
 #else
+    if (openMode != EOpen::CreateIfMissing) {
+        const bool exists = StoreExists(name, id);
+        if (openMode == EOpen::OpenExisting && !exists)
+            throw std::runtime_error("No durable state for node " + std::to_string(id) + " at " + name +
+                ". If this node has run before, its storage is lost: it must not rejoin under ID " +
+                std::to_string(id) + ". Remove that ID from the cluster and add the node under a new ID "
+                "(docs/durable-state.md, \"Lost storage\"). Create the store only for a node that never ran.");
+        if (openMode == EOpen::CreateNew && exists)
+            throw std::runtime_error("Durable state for node " + std::to_string(id) + " already exists at " +
+                name + "; refusing to initialize over it");
+    }
     const auto base = std::filesystem::path(name);
     auto directory = base.parent_path();
     if (directory.empty()) directory = ".";
@@ -866,7 +899,7 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
 
 TDurableState::TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook,
         TApplicationSnapshotGenerationResolver generationResolver)
-    : TDurableState(name, id, std::move(hook), std::move(generationResolver))
+    : TDurableState(name, id, options.Open, std::move(hook), std::move(generationResolver))
 {
 #ifdef __linux__
     Impl->AdoptPayload = options.AdoptSnapshotPayload;

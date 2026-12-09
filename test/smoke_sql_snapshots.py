@@ -1,4 +1,5 @@
 """SQL CLI compaction and restart smoke; fault schedules live in C++ tests."""
+from smoke_storage import initialize_if_new
 import pathlib
 import re
 import socket
@@ -26,7 +27,7 @@ def main():
                 extra = ["--snapshots", "1"] if periodic else []
                 extra += ["--snapshot-staging-dir", str(staging),
                           "--snapshot-staging-namespace", "smoke-sql"]
-                return subprocess.Popen([*args, *extra], cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
+                return subprocess.Popen([*args, *initialize_if_new(root, 1, "sql_state"), *extra], cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
 
             def stop(child):
                 child.terminate()

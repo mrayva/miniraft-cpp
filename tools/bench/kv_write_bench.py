@@ -78,7 +78,7 @@ class Servers:
             os.makedirs(directory)
             log = open(os.path.join(directory, "server.log"), "ab")
             self.procs[i] = subprocess.Popen(
-                ["stdbuf", "-oL", "-eL", binary, "--server", "--id", str(i), *nodes, "--durable", *extra],
+                ["stdbuf", "-oL", "-eL", binary, "--server", "--id", str(i), *nodes, "--durable", "--initialize", *extra],
                 cwd=directory, stdout=log, stderr=log)
 
     def leader(self):

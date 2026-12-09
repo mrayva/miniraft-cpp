@@ -1,5 +1,6 @@
 """Membership admin requests are refused unless the server authorizes the
 client (kv --membership-admin-from); status requests stay open."""
+from smoke_storage import initialize_if_new
 import pathlib
 import resource
 import socket
@@ -76,7 +77,7 @@ def main():
                 endpoint = port()
                 child = subprocess.Popen(
                     [binary, "--server", "--id", "1", "--node", f"127.0.0.1:{endpoint}:1", "--durable",
-                     "--membership-admin", *extra], cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
+                     *initialize_if_new(root, 1), "--membership-admin", *extra], cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 end = time.monotonic() + 8
                 while True:
                     assert child.poll() is None, "server exited during startup"
