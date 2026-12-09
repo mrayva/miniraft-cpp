@@ -4,6 +4,12 @@ name: Coverage
 # docs/coverage.md). The summary goes to the job page; the annotated sources
 # and the list of functions nothing executes are an artifact.
 on:
+  # Also on changes to the coverage tooling itself.
+  pull_request:
+    paths:
+      - tools/coverage.sh
+      - .github/workflows/coverage.yml
+      - CMakeLists.txt
   schedule:
     - cron: "41 4 * * *"
   workflow_dispatch:
