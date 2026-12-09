@@ -16,6 +16,21 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 option(MINIRAFT_BUILD_NETWORK "Build coroio networking and examples" ON)
 option(MINIRAFT_BUILD_FUZZERS "Build libFuzzer targets (clang)" OFF)
+# Source-based coverage (clang): every binary writes a .profraw file named by
+# LLVM_PROFILE_FILE. tools/coverage.sh builds with this and makes the report.
+option(MINIRAFT_COVERAGE "Instrument for llvm-cov source-based coverage (clang)" OFF)
+if(MINIRAFT_COVERAGE)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "MINIRAFT_COVERAGE needs clang (set CMAKE_CXX_COMPILER=clang++)")
+  endif()
+  # Counter relocation lets continuous mode (%c in LLVM_PROFILE_FILE) keep the
+  # counters in the mmapped .profraw file, so a server stopped by SIGTERM or
+  # SIGKILL (as the smoke tests and the fault harness stop kv) still leaves its
+  # profile. Without %c the counters are written only at a clean exit. (Clang
+  # 21 and later also spell this -fprofile-continuous.)
+  add_compile_options(-fprofile-instr-generate -fcoverage-mapping -mllvm -runtime-counter-relocation)
+  add_link_options(-fprofile-instr-generate)
+endif()
 
 add_subdirectory(miniraft)
 add_subdirectory(tools)

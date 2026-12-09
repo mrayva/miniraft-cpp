@@ -1,0 +1,59 @@
+name: Coverage
+# Line, function and branch coverage of the library (miniraft/) from the unit
+# tests, a simulation sweep and short kv fault-harness runs (tools/coverage.sh,
+# docs/coverage.md). The summary goes to the job page; the annotated sources
+# and the list of functions nothing executes are an artifact.
+on:
+  # Also on changes to the coverage tooling itself.
+  pull_request:
+    paths:
+      - tools/coverage.sh
+      - .github/workflows/coverage.yml
+      - CMakeLists.txt
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Simulation seeds in each of its modes
+        default: "200"
+      kv_seconds:
+        description: Seconds of each kv fault-harness run (0 skips them)
+        default: "60"
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y clang llvm libgtest-dev liburing-dev libssl-dev libsqlite3-dev
+      - name: Coverage
+        env:
+          CC: clang
+          CXX: clang++
+        run: tools/coverage.sh --seeds "${{ inputs.seeds || '200' }}" --kv "${{ inputs.kv_seconds || '60' }}"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Coverage of miniraft/'
+            echo '```'
+            cat build-cov/coverage/summary.txt
+            echo
+            cat build-cov/coverage/sources.txt
+            echo '```'
+            echo "$(wc -l < build-cov/coverage/uncovered.txt) library functions never executed (uncovered.txt in the artifact)."
+          } >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: |
+            build-cov/coverage/summary.txt
+            build-cov/coverage/sources.txt
+            build-cov/coverage/uncovered.txt
+            build-cov/coverage/html
+            build-cov/coverage/*.log
+          if-no-files-found: ignore

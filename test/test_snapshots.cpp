@@ -812,6 +812,56 @@ TEST(Snapshots, restore_checkpoint_across_a_whole_membership_change) {
     ASSERT_EQ(restored.LastAppliedIndex, 7);
     ASSERT_TRUE(Read(restored, "a") == "checkpoint");
 }
+// A snapshot whose membership history differs from the known one is refused,
+// unless the only difference is that its last change completes the joint
+// configuration the known history ends in. Neither side of that check ran in
+// any test, simulation or fault-harness run (tools/coverage.sh).
+TEST(Snapshots, diverging_configuration_history_is_refused_unless_it_completes_the_known_joint) {
+    const std::vector<uint32_t> initial{1, 2, 3}, shrunk{1, 2}, grown{1, 2, 4};
+    auto ordinary = [] { auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1; return entry; };
+    auto joint = [](uint64_t previousIndex, const std::vector<uint32_t>& from, const std::vector<uint32_t>& to) {
+        return EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, previousIndex, previousIndex ? 1u : 0u, from, to});
+    };
+    auto stable = [](uint64_t jointIndex, const std::vector<uint32_t>& from, const std::vector<uint32_t>& to) {
+        return EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, jointIndex, 1, from, to});
+    };
+    TKv kv; Apply(kv, "a", "b", 1);
+    // initial -> shrunk at 2-3, then shrunk -> grown at 5-6.
+    const auto shrunkHistory = TConfigurationHistory::Stable(initial, 0, 0, 0, 0)
+        .Observe(1, ordinary()).Advance(2, joint(0, initial, shrunk)).Advance(3, stable(2, initial, shrunk))
+        .Observe(4, ordinary());
+    const auto inJoint = shrunkHistory.Advance(5, joint(3, shrunk, grown));
+    const auto known = inJoint.MakeSnapshot(kv.SaveSnapshot());
+    ASSERT_TRUE(known.IsJoint());
+    ASSERT_EQ(known.ConfigurationTransitions.size(), 2);
+    const auto completed = inJoint.Advance(6, stable(5, shrunk, grown)).MakeSnapshot(kv.SaveSnapshot());
+    ASSERT_EQ(completed.ConfigurationTransitions.size(), 2);
+
+    // The last change is a different one: shrunk -> {1, 2, 5}.
+    const auto otherChange = shrunkHistory.Advance(5, joint(3, shrunk, {1, 2, 5}))
+        .Advance(6, stable(5, shrunk, {1, 2, 5})).MakeSnapshot(kv.SaveSnapshot());
+    // The same last change after a different earlier history: initial -> shrunk at 1-2.
+    const auto otherPast = TConfigurationHistory::Stable(initial, 0, 0, 0, 0)
+        .Advance(1, joint(0, initial, shrunk)).Advance(2, stable(1, initial, shrunk))
+        .Observe(3, ordinary()).Observe(4, ordinary())
+        .Advance(5, joint(2, shrunk, grown)).Advance(6, stable(5, shrunk, grown)).MakeSnapshot(kv.SaveSnapshot());
+    ASSERT_EQ(otherChange.ConfigurationTransitions.size(), 2);
+    ASSERT_EQ(otherPast.ConfigurationTransitions.size(), 2);
+
+    for (const auto* incoming : {&otherChange, &otherPast}) {
+        auto state = std::make_shared<TState>();
+        state->BindVoters(initial);
+        state->InstallSnapshot(known);
+        Reject([&] { state->InstallSnapshot(*incoming); });
+        ASSERT_EQ(state->SnapshotIndex, 5);
+    }
+    auto state = std::make_shared<TState>();
+    state->BindVoters(initial);
+    state->InstallSnapshot(known);
+    state->InstallSnapshot(completed);
+    ASSERT_EQ(state->SnapshotIndex, 6);
+    ASSERT_FALSE(state->GetSnapshot()->IsJoint());
+}
 TEST(Snapshots, startup_restores_stale_application_from_durable_snapshot_boundary) {
     auto state = std::make_shared<TState>();
     TKv source; Apply(source, "snapshot", "committed", 2);

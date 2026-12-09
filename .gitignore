@@ -1,4 +1,5 @@
 build/**
+build-cov/**
 .cache/**
 
 # Left by tests run from the source directory

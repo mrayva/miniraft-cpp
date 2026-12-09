@@ -37,7 +37,7 @@ services.
 | Snapshots | [Log compaction](docs/compaction.md), [streamed](docs/snapshot-streaming-design.md) InstallSnapshot, and a [large-image mode](docs/large-snapshot-design.md) for images above 256 MiB |
 | Membership | [Learners](docs/learners.md), [joint-consensus](docs/configuration-entries.md) voter changes and a [membership admin API](docs/membership-admin-api-design.md) |
 | Clients | Leader [forwarding](docs/forwarding.md), bounded [pending requests](docs/pending-requests.md) and [idempotent writes](docs/client-idempotency-design.md) |
-| Testing | Deterministic [simulation](docs/simulation.md), [fuzzing](docs/fuzzing.md), a [KV linearizability fault harness](docs/kv-linearizability.md) and [Maelstrom](docs/maelstrom.md) checks |
+| Testing | Deterministic [simulation](docs/simulation.md), [fuzzing](docs/fuzzing.md), a [KV linearizability fault harness](docs/kv-linearizability.md) and [Maelstrom](docs/maelstrom.md) checks, with [coverage](docs/coverage.md) measured |
 
 ## Project layout
 
@@ -175,7 +175,7 @@ grouped by topic.
 - SQL: [application](docs/sql-application.md), [read-only policy](docs/sql-readonly.md), [read budgets](docs/sql-read-budgets.md), [snapshots](docs/sql-snapshots.md)
 
 **Testing**
-- [Simulation](docs/simulation.md), [fuzzing](docs/fuzzing.md), [KV linearizability harness](docs/kv-linearizability.md), [Maelstrom](docs/maelstrom.md)
+- [Simulation](docs/simulation.md), [fuzzing](docs/fuzzing.md), [KV linearizability harness](docs/kv-linearizability.md), [Maelstrom](docs/maelstrom.md), [coverage](docs/coverage.md)
 
 ## Media
 
