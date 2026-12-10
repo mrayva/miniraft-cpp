@@ -2159,6 +2159,7 @@ struct TCluster {
     bool AsymmetricManifest = false;
     bool SnapshotTransferResume = false;
     bool SnapshotTransferWindow = false;
+    uint32_t SnapshotTransferWindowRanges = 0; // 0: the TLogLimits default.
     std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<TEndpoint>> Endpoints; // (src, dst)
     uint64_t MaxSnapshotImageBytes = TSnapshot::MaxBytes;
     std::string SnapshotStagingDirectory;
@@ -2192,6 +2193,7 @@ struct TCluster {
         limits.CompactionCertificateMaxTermAge = CompactionCertificateMaxTermAge;
         limits.SnapshotStagingDirectory = SnapshotStagingDirectory;
         if (!SnapshotStagingDirectory.empty()) limits.SnapshotStagingNamespace = "test-cluster";
+        if (SnapshotTransferWindowRanges) limits.SnapshotTransferWindow = SnapshotTransferWindowRanges;
         Nodes[id - 1] = std::make_shared<TRaft>(state, id, peers, Learners, limits);
         Apps[id - 1] = std::make_shared<TApplication>();
         Processors[id - 1] = std::make_unique<TRequestProcessor>(Nodes[id - 1], Apps[id - 1], peers);
@@ -6047,6 +6049,86 @@ TEST(Compaction, manifest_snapshot_transfer_resumes_after_pre_vote) {
     ASSERT_EQ(app->Loads, 1);
     ASSERT_TRUE(Read(*app, "prevote") == std::string(60000, 'p'));
     ASSERT_FALSE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-prevote-test-2.state"));
+}
+
+// A follower that resumes a transfer from its staged cursor answers the
+// leader's restarted first window with an offset past everything the leader
+// has sent. The leader continues from that offset instead of resending what
+// the follower already holds. No test, simulation or harness run reached
+// that (tools/coverage.sh): the resume tests played the leader by hand. The
+// test fails if the leader sends from its own window end instead.
+TEST(Compaction, windowed_leader_continues_from_a_resumed_follower_cursor) {
+    TFiles files;
+    TCluster cluster({}, 3, true, TSnapshot::MaxBytes, files.Directory.string(), false, true);
+    cluster.SnapshotTransferWindow = true;
+    cluster.SnapshotTransferWindowRanges = 4;
+    for (uint32_t id = 1; id <= 3; ++id) cluster.Restart(id);
+    cluster.Elect(1);
+    cluster.Pump(1);
+    cluster.Isolated = {3};
+    std::map<std::string, std::string> values;
+    for (unsigned key = 0; key < 20; ++key) {
+        const auto name = "k" + std::to_string(key);
+        values[name] = std::string(60000, char('a' + key));
+        cluster.Write(1, name, values[name]);
+    }
+    cluster.Nodes[0]->Compact();
+    cluster.Packets.clear();
+    cluster.Isolated.clear();
+    const uint64_t window = 4 * uint64_t(TInstallSnapshotRangeRequest::MaxChunkBytes);
+    auto acknowledged = [&]() -> uint64_t {
+        const auto& rpcs = cluster.Nodes[0]->GetVolatileState()->SnapshotRpcs;
+        const auto rpc = rpcs.find(3);
+        return rpc == rpcs.end() ? 0 : rpc->second.Offset;
+    };
+    auto step = [&] {
+        cluster.Now += std::chrono::milliseconds(20);
+        cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+        cluster.Drain();
+    };
+
+    // Node 3 receives three windows, then hears nothing until its election
+    // timeout starts a pre-vote, which syncs what it received.
+    for (unsigned i = 0; i < 2000 && acknowledged() < 3 * window; ++i) step();
+    const auto received = acknowledged();
+    ASSERT_GE(received, 3 * window);
+    cluster.Isolated = {3};
+    cluster.Now += 2 * TTimeout::Election + std::chrono::seconds(2);
+    cluster.Nodes[2]->ProcessTimeout(cluster.Now);
+    ASSERT_EQ(cluster.Nodes[2]->CurrentStateName(), EState::CANDIDATE);
+    cluster.Drain();
+    cluster.Isolated.clear();
+
+    // The leader's ranges after the gap find no transfer on node 3 and are
+    // refused; the leader restarts at offset 0, and node 3 resumes. Count the
+    // payload bytes sent from here on.
+    uint64_t resentPayload = 0;
+    bool installed = false;
+    for (unsigned i = 0; i < 4000 && !installed; ++i) {
+        cluster.Now += std::chrono::milliseconds(20);
+        cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+        while (!cluster.Packets.empty()) {
+            auto message = cluster.Packets.front();
+            cluster.Packets.pop_front();
+            if (message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST)) {
+                const auto range = message.Cast<TInstallSnapshotRangeRequest>();
+                if (range->Phase == uint32_t(TInstallSnapshotRangeRequest::EPhase::Payload))
+                    resentPayload += range->Len - sizeof(TInstallSnapshotRangeRequest);
+            }
+            cluster.Deliver(message);
+        }
+        for (auto& processor : cluster.Processors) {
+            processor->ProcessCommitted();
+            processor->ProcessWaiting();
+        }
+        installed = cluster.Apps[2]->LastAppliedIndex >= cluster.Nodes[0]->GetState()->SnapshotIndex;
+    }
+    ASSERT_TRUE(installed);
+    const auto payloadBytes = cluster.Nodes[0]->GetState()->GetSnapshot()->DataSize();
+    // Only the first window after the restart and the bytes past the
+    // resumed cursor went out again.
+    ASSERT_LE(resentPayload + received, payloadBytes + 2 * window);
+    for (const auto& [key, value] : values) ASSERT_TRUE(Read(*cluster.Apps[2], key) == value);
 }
 
 TEST(Compaction, manifest_snapshot_restart_rejects_cursor_bound_to_another_leader) {
