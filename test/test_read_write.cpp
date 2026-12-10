@@ -2426,6 +2426,14 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
             for (uint32_t peer = 1; peer <= 4; ++peer)
                 if (transports[id][peer]) transports[id][peer]->Drain();
     };
+    // Each wait below advances the manual clock one second per tick and stops
+    // as soon as its condition holds. A follower learns a new commit index
+    // from the leader's next heartbeat (every 2.5 s), and one that missed a
+    // reply is probed again only after the 10 s RPC timeout: four to eight
+    // ticks were not enough when the previous stage's majority had left one
+    // follower behind (CI sanitizers job, stage 14). Cover a whole RPC timeout
+    // and two heartbeats.
+    constexpr unsigned maxTicks = (TTimeout::Rpc + 2 * TTimeout::Heartbeat) / std::chrono::seconds(1);
     auto pumpUntil = [&](const auto& ready, size_t maxSteps) {
         for (size_t step = 0; step < maxSteps && !ready(); ++step) {
             drainPeers();
@@ -2466,7 +2474,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
         return rafts[1]->IsLearnerCommitAcknowledged(3) &&
             servers[1]->CheckJointConfigurationReadiness(newVoters).Ready();
     };
-    for (unsigned retry = 0; retry < 4 && !learnerReady(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !learnerReady(); ++retry) {
         tickLeader();
         if (pumpUntil(learnerReady, 500)) break;
     }
@@ -2516,7 +2524,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
                 rafts[id]->GetVoterIds() != std::vector<uint32_t>({1, 2, 3})) return false;
         return true;
     };
-    for (unsigned retry = 0; retry < 4 && !jointPropagated(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !jointPropagated(); ++retry) {
         tickLeader();
         if (pumpUntil(jointPropagated, 500)) break;
     }
@@ -2539,7 +2547,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
             leaderState->CommitAckIndex.contains(2) &&
             leaderState->CommitAckIndex.at(2) >= leaderState->CommitIndex;
     };
-    for (unsigned retry = 0; retry < 4 && !transferReady(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !transferReady(); ++retry) {
         tickLeader();
         if (pumpUntil(transferReady, 500)) break;
     }
@@ -2553,7 +2561,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
         return rafts[2]->GetVolatileState()->CommitIndex > jointIndex &&
             states[2]->LogTerm(rafts[2]->GetVolatileState()->CommitIndex) == states[2]->CurrentTerm;
     };
-    for (unsigned retry = 0; retry < 4 && !currentTermEntryCommitted(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !currentTermEntryCommitted(); ++retry) {
         timeSource->Current += std::chrono::seconds(1);
         rafts[2]->ProcessTimeout(timeSource->Now());
         drainPeers();
@@ -2574,11 +2582,29 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
                 applications[id]->LastAppliedIndex < payloadIndex) return false;
         return true;
     };
-    for (unsigned retry = 0; retry < 6 && !payloadApplied(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !payloadApplied(); ++retry) {
         tickNewLeader();
         if (pumpUntil(payloadApplied, 1000)) break;
     }
-    if (!payloadApplied()) return 14;
+    if (!payloadApplied()) {
+        const auto* leaderState = rafts[2]->GetVolatileState();
+        std::cerr << "socket membership: payload index=" << payloadIndex << " leader commit="
+            << leaderState->CommitIndex << " term=" << states[2]->CurrentTerm << '\n';
+        for (uint32_t id = 1; id <= 3; ++id) {
+            std::cerr << "node " << id << " state=" << int(rafts[id]->CurrentStateName())
+                << " term=" << states[id]->CurrentTerm << " durable commit=" << states[id]->CommitIndex
+                << " volatile commit=" << rafts[id]->GetVolatileState()->CommitIndex
+                << " last=" << states[id]->LastLogIndex << " applied="
+                << applications[id]->LastAppliedIndex;
+            if (id != 2)
+                std::cerr << " match=" << (leaderState->MatchIndex.contains(id) ? leaderState->MatchIndex.at(id) : 0)
+                    << " commit-ack=" << (leaderState->CommitAckIndex.contains(id) ?
+                        leaderState->CommitAckIndex.at(id) : 0)
+                    << " connected=" << (transports[2][id] && transports[2][id]->IsConnected());
+            std::cerr << '\n';
+        }
+        return 14;
+    }
 
     const auto compactionReady = [&] {
         const auto readiness = servers[2]->CheckCompactionMembershipReadiness();
@@ -2588,7 +2614,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
             readiness.ActiveVotersWithoutConfigurationAck.empty() &&
             (!readiness.RequiresLeaderAcknowledgementBarrier || readiness.HasLeaderAcknowledgementBarrier);
     };
-    for (unsigned retry = 0; retry < 6 && !compactionReady(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !compactionReady(); ++retry) {
         tickNewLeader();
         if (pumpUntil(compactionReady, 1000)) break;
     }
@@ -2634,7 +2660,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
             rafts[4]->GetVoterIds() == std::vector<uint32_t>({1, 2, 3}) &&
             rafts[4]->GetConfigurationState().Committed.IsJoint();
     };
-    for (unsigned retry = 0; retry < 8 && !learnerInstalledJointSnapshot(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !learnerInstalledJointSnapshot(); ++retry) {
         tickNewLeader();
         if (pumpUntil(learnerInstalledJointSnapshot, 1000)) break;
     }
@@ -2669,7 +2695,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
                 rafts[id]->IsVoter(id) != (id != 1)) return false;
         return true;
     };
-    for (unsigned retry = 0; retry < 6 && !stablePropagated(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !stablePropagated(); ++retry) {
         tickNewLeader();
         if (pumpUntil(stablePropagated, 500)) break;
     }
@@ -2681,7 +2707,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
             rafts[4]->GetVoterIds() == newVoters &&
             !rafts[4]->GetConfigurationState().Committed.IsJoint();
     };
-    for (unsigned retry = 0; retry < 6 && !learnerAppliedStableConfiguration(); ++retry) {
+    for (unsigned retry = 0; retry < maxTicks && !learnerAppliedStableConfiguration(); ++retry) {
         tickNewLeader();
         if (pumpUntil(learnerAppliedStableConfiguration, 1000)) break;
     }
