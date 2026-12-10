@@ -9,16 +9,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from smoke_ports import free_port as port, log_tail
 
 
 def no_core():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-
-def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def receive(sock, size):
@@ -85,7 +80,7 @@ def checkpoint_ahead_of_durable_state(binary):
                                          preexec_fn=no_core)
                 end = time.monotonic() + 8
                 while time.monotonic() < end:
-                    assert child.poll() is None, "server exited during startup"
+                    assert child.poll() is None, "server exited during startup:\n" + log_tail(log)
                     try:
                         sock = socket.create_connection(("127.0.0.1", endpoint), timeout=2)
                         sock.settimeout(5)
@@ -159,7 +154,7 @@ def main():
             def connect(child, endpoint):
                 end = time.monotonic() + 8
                 while time.monotonic() < end:
-                    assert child.poll() is None, "server exited during startup"
+                    assert child.poll() is None, "server exited during startup:\n" + log_tail(log)
                     try:
                         sock = socket.create_connection(("127.0.0.1", endpoint), timeout=2)
                         sock.settimeout(5)

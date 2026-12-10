@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from smoke_ports import free_port  # noqa: F401 (other smoke tests import it from here)
 
 CLUSTER = "tlscluster"
 EWRITE, ESTALE, EFORWARDED = 1, 2, 8
@@ -26,12 +27,6 @@ FORWARDED_COMMAND_REQUEST, FORWARDED_COMMAND_RESPONSE = 15, 16
 
 def no_core():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def run(*args, **kwargs):
