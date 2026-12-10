@@ -104,13 +104,13 @@ exceptions worth knowing:
     covers both.
   - The acceptance of an image at a locally pending configuration entry in
     `ProbeSnapshotMetadata` (`raft.cpp:1230-1246`, seed 5465; the seed is not
-    in the regression list) still never runs. Images at or past the pending
-    entry are first probed as if the entry had committed (see the comments
-    citing seeds 957892 and 7933), and this block runs only after that probe refused
-    the image. The seed's case in
-    `Configuration.snapshot_transfer_before_uncommitted_configuration_preserves_suffix`
-    now passes through the earlier probe. Whether the block can still accept
-    anything is open.
+    in the regression list) never ran. Images at or past the pending entry are
+    first probed as if the entry had committed (see the comments citing seeds
+    957892 and 7933), and this block ran only after that probe refused the
+    image. It could accept one case the probe refuses: a sender that does not
+    lead the term and that the pending change removes. PR #81 removes the
+    block, so only the as-committed probe accepts such images
+    (`Configuration.image_at_pending_entry_is_accepted_only_as_committed`).
   - Seed 37778's check of a discarded pending entry (`raft.cpp:1147`) runs;
     only the comparison of the entry's term, after an index match, does not.
 - **The strict history check applies only to empty stores.** An image's

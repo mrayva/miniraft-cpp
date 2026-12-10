@@ -6434,6 +6434,68 @@ TEST(Configuration, stable_successor_image_from_a_removed_voter_needs_its_term) 
 #endif
 }
 
+// An image at a locally pending configuration entry is probed with that
+// entry treated as committed, and only that probe may accept it. Node 3 holds
+// the joint {1,2,3}->{2,3} committed and its stable successor pending; node 2
+// leads term 5. The leader's image of the stable entry installs. The same
+// image from node 1, which the change removes and which does not lead the
+// term, is refused; a fallback after that probe used to accept it from any
+// voter of the committed joint (randomized simulation, seed 5465).
+TEST(Configuration, image_at_pending_entry_is_accepted_only_as_committed) {
+#ifdef __linux__
+    for (const uint32_t sender : {2u, 1u}) {
+        auto dir = std::filesystem::temp_directory_path() / ("miniraft-pending-entry-image-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
+        auto state = std::make_shared<TDurableState>((dir / "raft").string(), 3);
+        state->BindVoters({1, 2, 3});
+        state->CurrentTerm = 3;
+        state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 3, 0, 0, {1, 2, 3}, {2, 3}}));
+        state->Append(EncodeConfigurationEntry({EConfigurationPhase::Stable, 3, 1, 3, {1, 2, 3}, {2, 3}}));
+        state->CommitIndex = 1; state->Commit();
+        std::vector<TMessageHolder<TMessage>> toSender;
+        auto senderEndpoint = std::make_shared<TEndpoint>();
+        senderEndpoint->Route = [&](auto message) { toSender.push_back(message); };
+        TNodeDict peers{{1, sender == 1 ? senderEndpoint : std::make_shared<TEndpoint>()},
+            {2, sender == 2 ? senderEndpoint : std::make_shared<TEndpoint>()}};
+        auto raft = std::make_shared<TRaft>(state, 3, peers);
+        auto app = std::make_shared<TSnapshotRsm>();
+        TRequestProcessor processor(raft, app, peers);
+        processor.ProcessCommitted();
+        raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 3, .Term = 5, .Seqno = 1},
+            TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 3, .LeaderCommit = 1, .LeaderId = 2}));
+        ASSERT_EQ(state->CurrentTerm, 5);
+        ASSERT_EQ(raft->GetLeaderId(), 2);
+        ASSERT_EQ(raft->GetVolatileState()->CommitIndex, 1);
+
+        TSnapshot image{6, 5, {2, 3}, "6"};
+        image.StableConfiguration = true;
+        image.ConfigurationIndex = 2; image.ConfigurationTerm = 3;
+        image.PreviousVoters = {1, 2, 3};
+        image.PreviousJointIndex = 1; image.PreviousJointTerm = 3;
+        const auto bytes = EncodeSnapshot(image);
+        ASSERT_EQ(bytes.substr(0, 8), "MRFTS004");
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 2; request->Src = sender; request->Dst = 3; request->Term = 5;
+        request->SnapshotIndex = 6; request->SnapshotTerm = 5; request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = sender;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+        if (sender == 1) {
+            ASSERT_EQ(state->SnapshotIndex, 0);
+        } else {
+            ASSERT_FALSE(toSender.empty());
+            const auto reply = toSender.back().Cast<TInstallSnapshotResponse>();
+            ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+            ASSERT_EQ(state->SnapshotIndex, 6);
+            ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
+        }
+        std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+    }
+#endif
+}
+
 // An image's membership history must agree with the history this node has
 // committed wherever both hold a transition. Node 2 has data on disk, so it
 // recovers its membership from images (stale-store recovery), which compared
