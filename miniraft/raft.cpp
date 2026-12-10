@@ -653,6 +653,21 @@ bool SnapshotMetadataExtendsKnownStable(const TConfigurationHistory* committed,
         std::binary_search(incomingVoters.begin(), incomingVoters.end(), leaderId);
 }
 
+// The transitions an image reports before the one that leaves this node's
+// committed configuration are history this node has committed too: a leader's
+// log holds every committed entry (Leader Completeness), so wherever both
+// histories retain a transition it must be the same one. Compare them as tails,
+// since either side may have dropped an older prefix from its bounded window.
+// A store that recovers its membership from the image (stale-store recovery)
+// keeps its own prefix on install (ExtendTrustedTransitionHistory), but an image
+// that contradicts it comes from a log that differs from this node's committed
+// one and is refused.
+bool SnapshotHistoryPrefixMatchesCommitted(const std::vector<TSnapshotConfigurationTransition>& transitions,
+        size_t anchor, const TConfigurationHistory& committed) {
+    const std::vector<TSnapshotConfigurationTransition> prefix(transitions.begin(), transitions.begin() + anchor);
+    return SnapshotHistorySharesKnownTail(prefix, committed.ConfigurationTransitions());
+}
+
 bool SnapshotHistoryExtendsKnownStable(const TConfigurationHistory* committed,
         bool staleState, const std::vector<TSnapshotConfigurationTransition>& transitions,
         const std::vector<uint32_t>& incomingVoters, uint64_t configurationIndex,
@@ -674,6 +689,8 @@ bool SnapshotHistoryExtendsKnownStable(const TConfigurationHistory* committed,
         }
     }
     if (anchor == transitions.size())
+        return false;
+    if (!SnapshotHistoryPrefixMatchesCommitted(transitions, anchor, *committed))
         return false;
     // Any other sender must have been a voter through every reported
     // transition. The leader of the request's term is trusted for its
@@ -718,6 +735,7 @@ bool SnapshotHistoryExtendsKnownStableToJoint(const TConfigurationHistory* commi
         }
     }
     if (anchor == transitions.size()) return false;
+    if (!SnapshotHistoryPrefixMatchesCommitted(transitions, anchor, *committed)) return false;
     const bool absentLeader = senderLeadsTerm;  // See SnapshotHistoryExtendsKnownStable.
     for (size_t i = anchor; !absentLeader && i + 1 < transitions.size(); ++i) {
         const auto& transition = transitions[i];

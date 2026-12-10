@@ -73,7 +73,14 @@ Snapshots retain at most 1,024 contiguous membership transitions. MRFTS006/
 MRFTS007 remain limited to 32; MRFTS008/MRFTS009 carry up to 256, and
 MRFTS010/MRFTS011 carry longer chains. The runtime can use these chains for
 online stale-store recovery when a transition predecessor matches the
-receiver's trusted stable baseline. AppendEntries responses advertise support
+receiver's trusted stable baseline. The transitions an image reports before
+that anchor are history the receiver has committed too, so wherever both
+histories retain a transition it must be the same one (compared as tails, since
+either side may have dropped an older prefix); an image that contradicts the
+receiver's committed history is refused. Before 2026-12-09 only the anchor and
+what follows it were checked, and such an image was installed with the
+receiver's own prefix (`Configuration.snapshot_history_contradicting_the_committed_one_is_refused`).
+AppendEntries responses advertise support
 for 32-, 256- and 1,024-transition history formats; the leader chooses the
 highest advertised level. Peers advertising lineage support without a history
 feature receive only MRFTS004/MRFTS005 predecessor lineage; their trusted
