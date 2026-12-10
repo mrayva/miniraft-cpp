@@ -6903,6 +6903,16 @@ void TRequestProcessor::OnReadRequest(TMessageHolder<TCommandRequest> command,
     StrongWaiting.emplace(TWaiting{index, seqno, std::move(command), replyTo, term, admissionId});
 }
 
+// ProcessWaiting prunes before its loops, and nothing in them changes the
+// Raft role or term, so they never find a waiter from another term or role
+// (tools/coverage.sh). If one did, PruneRequests would return early while the
+// role, term and leader matched its last call, leave the waiter in place and
+// the loop would spin; forget that call so the waiter is removed.
+void TRequestProcessor::ForcePruneRequests() {
+    RequestsState = EState::NONE;
+    PruneRequests();
+}
+
 void TRequestProcessor::PruneRequests(const std::shared_ptr<INode>& disconnected) {
     ExpireRequests(TimeSource->Now(), disconnected);
     const auto term = Raft->GetState()->CurrentTerm;
@@ -7663,7 +7673,7 @@ void TRequestProcessor::ProcessWaiting() {
     while (!Waiting.empty()) {
         if (Waiting.front().Term != 0 && (Raft->CurrentStateName() != EState::LEADER ||
             Waiting.front().Term != Raft->GetState()->CurrentTerm)) {
-            PruneRequests();
+            ForcePruneRequests();
             continue;
         }
         if (Waiting.front().Index > lastApplied) break;
@@ -7699,7 +7709,7 @@ void TRequestProcessor::ProcessWaiting() {
     while (!StrongWaiting.empty()) {
         if (Raft->CurrentStateName() != EState::LEADER ||
             StrongWaiting.front().Term != Raft->GetState()->CurrentTerm) {
-            PruneRequests();
+            ForcePruneRequests();
             continue;
         }
         if (StrongWaiting.front().Index > lastApplied ||

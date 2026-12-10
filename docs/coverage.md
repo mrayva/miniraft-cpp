@@ -186,6 +186,27 @@ exceptions worth knowing:
     instead). The rest are refusals of malformed ranges, staging I/O errors,
     the rollback of a send the transport refused, and replacing the peer
     target of a node leadership is being transferred to.
+  - Read leases, waiting reads and compaction (PR #86):
+    - The lease code runs everywhere except a clamp for a response time
+      near the clock's maximum. Compaction's unrun lines are precondition
+      `throw`s.
+    - A leader had never received a snapshot chunk or configuration
+      barrier. A chunk delayed from an earlier term is the reachable case:
+      the leader refuses it with its own term and keeps leading.
+      `Compaction.leader_refuses_snapshot_and_barrier_from_an_earlier_term`
+      covers it; without the refusal the leader steps down to the stale
+      sender. `ValidateRpc` drops barriers from any other term, so the
+      leader's barrier branch would need two leaders in one term.
+    - `ProcessWaiting` called `PruneRequests` again when it met a waiter
+      from another term or role, then looked at the same waiter. That
+      never happens, since it prunes first and nothing in its loops changes
+      the role, but if it did, `PruneRequests` would return early (nothing
+      changed since its last call) and the loop would spin. It now forgets
+      that call first, so the waiter is removed.
+    - A strong read whose deadline passes between the prune and its reply
+      is answered `TimedOut`; only a real clock reaches that window. The
+      forwarded-reply wrapper's `TrySend` is never called but completes the
+      `INode` interface.
 - **Unused overloads.** `TDurableState` and `TDiskState` implement the two-
   and three-argument `InstallRaftSnapshot` overloads, but Raft calls only the
   four-argument one; nothing calls the others.

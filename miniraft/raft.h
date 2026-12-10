@@ -1478,6 +1478,7 @@ private:
     void OnIdempotentCommandRequestInternal(TMessageHolder<TIdempotentCommandRequest> message,
                                             const std::shared_ptr<INode>& replyTo, bool forwarded);
     void PruneRequests(const std::shared_ptr<INode>& disconnected = {});
+    void ForcePruneRequests();
     void ExpireRequests(ITimeSource::Time now, const std::shared_ptr<INode>& disconnected = {});
     void CancelForwarded(const std::shared_ptr<INode>& disconnected = {}, bool peerFailure = false);
 
