@@ -3564,9 +3564,10 @@ void TRaft::FollowerTimeout(ITimeSource::Time now) {
                 .ConfigurationTerm = transfer.ConfigurationTerm,
             }));
     }
-    if (VolatileState->ElectionDue <= now) {
-        Become(EState::CANDIDATE);
-    }
+    // An expired election deadline never reaches here: ProcessTimeoutImpl
+    // starts a pre-vote first, which makes this node a candidate. Becoming
+    // one here skipped the pre-vote and its state; it never ran
+    // (tools/coverage.sh).
 }
 
 void TRaft::CandidateTimeout(ITimeSource::Time now) {
