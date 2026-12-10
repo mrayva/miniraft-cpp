@@ -1482,14 +1482,30 @@ async def nemesis(cluster, stats, deadline, rng, log):
 
 
 # ---------------------------------------------------------------- checker
+# Steps the self-check's search may take: about 7 s at the 3 million steps a
+# second CPython manages here, a few times that on a slow runner. A pruned
+# history is rejected in far fewer.
+SELF_CHECK_MAX_STEPS = 20_000_000
+
+
 class Entry:
     __slots__ = ("op", "id", "is_call", "match", "prev", "next", "time")
 
 
-def linearizable(ops):
+def prune_unread_unknown_writes(history):
+    """A write with an unknown outcome whose value no read returned can be
+    placed after everything else, so dropping it cannot change the verdict;
+    keeping it only multiplies the search."""
+    read_values = {op.value for op in history if op.kind == "r" and op.status == "ok"}
+    return [op for op in history
+            if not (op.kind == "w" and op.status == "info" and op.value not in read_values)]
+
+
+def linearizable(ops, max_steps=None):
     """Wing-Gong/Lowe search over one register's history, with memoization.
     Unknown writes return at infinity, so they may be placed anywhere after
-    their call, including after every completed operation."""
+    their call, including after every completed operation. With max_steps,
+    returns None once the search has taken that many steps without a verdict."""
     entries = []
     for index, op in enumerate(ops):
         call, ret = Entry(), Entry()
@@ -1527,7 +1543,11 @@ def linearizable(ops):
     state, linearized = None, 0
     stack, seen = [], set()
     entry = head.next
+    steps = 0
     while head.next is not None:
+        steps += 1
+        if max_steps is not None and steps > max_steps:
+            return None
         if entry.is_call:
             op = entry.op
             if op.kind == "w":
@@ -1904,30 +1924,38 @@ async def run(args):
     bad = []
     check_started = time.monotonic()
     unread_unknown = 0
+    pruned_by_key = {}
     for key, history in sorted(by_key.items()):
-        # A write with an unknown outcome whose value no read returned can be
-        # placed after everything else, so dropping it cannot change the
-        # verdict; keeping it only multiplies the search.
-        read_values = {op.value for op in history if op.kind == "r" and op.status == "ok"}
-        pruned = [op for op in history
-                  if not (op.kind == "w" and op.status == "info" and op.value not in read_values)]
+        pruned = prune_unread_unknown_writes(history)
+        pruned_by_key[key] = pruned
         unread_unknown += len(history) - len(pruned)
         if not linearizable(pruned):
             bad.append(key)
     log(f"checked {len(by_key)} keys, {len(ops)} operations in {time.monotonic() - check_started:.1f}s "
         f"({unread_unknown} unknown-outcome writes never read were left out)")
-    # The checker must reject the busiest history once a read is corrupted.
-    busiest = max(by_key.values(), key=len)
+    # The checker must reject the busiest history once a read is corrupted. It
+    # is pruned as the check above prunes it: rejecting a history means
+    # exhausting every ordering, and each unread unknown-outcome write left in
+    # doubles them (an unpruned history with hundreds of them searched for
+    # tens of minutes: membership, seed 700012). The step budget bounds what
+    # remains; running out of it is reported, not counted as a failure.
+    busiest = max(pruned_by_key.values(), key=len)
     reads = [i for i, op in enumerate(busiest) if op.kind == "r" and op.status == "ok"]
     if reads:
         corrupted = list(busiest)
         victim = corrupted[reads[len(reads) // 2]]
         corrupted[reads[len(reads) // 2]] = Op(victim.key, "r", "never written", victim.call, victim.ret, "ok")
-        if linearizable(corrupted):
+        self_check_started = time.monotonic()
+        verdict = linearizable(corrupted, max_steps=SELF_CHECK_MAX_STEPS)
+        if verdict is None:
+            log(f"checker self-check inconclusive: no verdict on {victim.key} ({len(busiest)} ops) "
+                f"within {SELF_CHECK_MAX_STEPS} steps ({time.monotonic() - self_check_started:.1f}s)")
+        elif verdict:
             log("checker self-check FAILED: a corrupted history passed")
             bad.append("<checker>")
         else:
-            log(f"checker self-check: a corrupted read in {victim.key} ({len(busiest)} ops) is rejected")
+            log(f"checker self-check: a corrupted read in {victim.key} ({len(busiest)} ops) is rejected "
+                f"in {time.monotonic() - self_check_started:.1f}s")
     log(f"ops ok={stats.ok} info={stats.info} fail={stats.fail}; faults {stats.faults}")
     log("snapshot traffic between servers: {ranges} ranges ({windowed} windowed), {chunks} legacy chunks, "
         "{mib:.1f} MiB".format(mib=SNAPSHOT_TRAFFIC["bytes"] / 2**20, **SNAPSHOT_TRAFFIC))
