@@ -1241,28 +1241,16 @@ TSnapshotMetadataProbe ProbeSnapshotMetadata(std::string_view prefix, uint64_t t
             followedLeader))
         return {true, true, size_t(headerBytes)};
 
-    if (pendingConfigurationBoundary) {
-        if (incomingOld != pendingConfiguration->OldVoters() ||
-            incomingNew != pendingConfiguration->NewVoters())
-            return {true, false, 0};
-        if ((stableLineage || jointLineage) &&
-            (incomingPrevious != pendingConfiguration->PreviousVoters() ||
-             previousConfigurationIndex != pendingConfiguration->PreviousConfigurationIndex() ||
-             previousConfigurationTerm != pendingConfiguration->PreviousConfigurationTerm() ||
-             previousJointIndex != pendingConfiguration->PreviousJointIndex() ||
-             previousJointTerm != pendingConfiguration->PreviousJointTerm()))
-            return {true, false, 0};
-        // The term's leader is trusted outside the voters this node knows, as
-        // on the other paths (randomized simulation, seed 5465).
-        const auto activeVoters = ConfigurationVoterUnion(
-            SnapshotLeaderConfiguration(*committedConfiguration, *pendingConfiguration));
-        if ((!followedLeader && !std::binary_search(activeVoters.begin(), activeVoters.end(), leaderId)) ||
-            !SnapshotMetadataContinuesKnown(knownSnapshot, joint, stableImage,
-                pendingConfiguration->OldVoters(), pendingConfiguration->NewVoters(),
-                configurationIndex, configurationTerm))
-            return {true, false, 0};
-        return {true, true, size_t(headerBytes)};
-    }
+    // An image that names the pending entry (checked above) was first probed
+    // with that entry treated as committed, at the top of this function: its
+    // configuration is at the entry, so it reaches index and term of the entry.
+    // That probe accepts what this node can trust there, including the term's
+    // leader outside the voters it knows (randomized simulation, seed 5465).
+    // It refused this image. A fallback here that accepted it from any voter
+    // of the committed joint let a node that does not lead the term, and that
+    // the pending change removes, install it
+    // (Configuration.image_at_pending_entry_is_accepted_only_as_committed).
+    if (pendingConfigurationBoundary) return {true, false, 0};
 
     const auto& expectedOld = committedConfiguration->OldVoters();
     const auto& expectedNew = committedConfiguration->NewVoters();
