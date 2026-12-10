@@ -6306,6 +6306,134 @@ TEST(Configuration, leader_that_joined_in_reported_transition_can_send_history) 
 #endif
 }
 
+// The same for an image that carries only its predecessor (lineage), not the
+// whole history, as older servers send (SnapshotMetadataExtendsKnownStable).
+// The randomized simulation sends histories only and stopped reaching this
+// path (tools/coverage.sh). Once another node is known to lead the term, node
+// 5, in neither the committed voters nor both of the image's sets, is
+// refused.
+TEST(Configuration, leader_that_joined_in_reported_transition_can_send_lineage) {
+#ifdef __linux__
+    for (const bool otherLeaderKnown : {false, true}) {
+        auto dir = std::filesystem::temp_directory_path() / ("miniraft-joined-leader-lineage-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
+        auto state = std::make_shared<TDurableState>((dir / "raft").string(), 4);
+        state->BindVoters({1, 2, 3});
+        state->CurrentTerm = 3;
+        state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 3, 0, 0, {1, 2, 3}, {2, 3}}));
+        state->Append(EncodeConfigurationEntry({EConfigurationPhase::Stable, 3, 1, 3, {1, 2, 3}, {2, 3}}));
+        state->Append(Ordinary(3));
+        state->CommitIndex = 3; state->Commit();
+        std::vector<TMessageHolder<TMessage>> toLeader;
+        auto leader = std::make_shared<TEndpoint>();
+        leader->Route = [&](auto message) { toLeader.push_back(message); };
+        TNodeDict peers{{1, std::make_shared<TEndpoint>()}, {2, std::make_shared<TEndpoint>()},
+            {3, std::make_shared<TEndpoint>()}, {5, leader}};
+        auto raft = std::make_shared<TRaft>(state, 4, peers, std::vector<uint32_t>{4, 5});
+        auto app = std::make_shared<TSnapshotRsm>();
+        TRequestProcessor processor(raft, app, peers);
+        processor.ProcessCommitted();
+        if (otherLeaderKnown) {
+            raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 4, .Term = 5, .Seqno = 1},
+                TAppendEntriesRequest{.PrevLogIndex = 3, .PrevLogTerm = 3, .LeaderCommit = 3, .LeaderId = 2}));
+            ASSERT_EQ(state->CurrentTerm, 5);
+            ASSERT_EQ(raft->GetLeaderId(), 2);
+        }
+
+        TSnapshot image{10, 5, {2, 3, 5}, "10"};
+        image.StableConfiguration = true;
+        image.ConfigurationIndex = 8; image.ConfigurationTerm = 5;
+        image.PreviousVoters = {2, 3};
+        image.PreviousConfigurationIndex = 2; image.PreviousConfigurationTerm = 3;
+        image.PreviousJointIndex = 6; image.PreviousJointTerm = 4;
+        ASSERT_TRUE(image.ConfigurationTransitions.empty());
+        const auto bytes = EncodeSnapshot(image);
+        ASSERT_EQ(bytes.substr(0, 8), "MRFTS004");
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 2; request->Src = 5; request->Dst = 4; request->Term = 5;
+        request->SnapshotIndex = 10; request->SnapshotTerm = 5; request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 5;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+        if (otherLeaderKnown) {
+            ASSERT_EQ(state->SnapshotIndex, 0);
+            ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
+        } else {
+            ASSERT_FALSE(toLeader.empty());
+            const auto reply = toLeader.back().Cast<TInstallSnapshotResponse>();
+            ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+            ASSERT_EQ(state->SnapshotIndex, 10);
+            ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3, 5}));
+        }
+        std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+    }
+#endif
+}
+
+// A follower that committed a joint configuration accepts the image of its
+// stable successor from the leader of a newer term even if that leader left
+// in the transition (randomized simulation, seeds 23007, 32421, 35455 and
+// 41793). Any other sender must stay a voter: once node 2 is known to lead
+// the term, node 1, which the change removed, is refused. No test,
+// simulation or harness run reached that refusal (tools/coverage.sh).
+TEST(Configuration, stable_successor_image_from_a_removed_voter_needs_its_term) {
+#ifdef __linux__
+    for (const bool otherLeaderKnown : {false, true}) {
+        auto dir = std::filesystem::temp_directory_path() / ("miniraft-removed-sender-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
+        auto state = std::make_shared<TDurableState>((dir / "raft").string(), 3);
+        state->BindVoters({1, 2, 3});
+        state->CurrentTerm = 3;
+        state->Append(EncodeConfigurationEntry({EConfigurationPhase::Joint, 3, 0, 0, {1, 2, 3}, {2, 3}}));
+        state->Append(Ordinary(3));
+        state->CommitIndex = 2; state->Commit();
+        std::vector<TMessageHolder<TMessage>> toSender;
+        auto sender = std::make_shared<TEndpoint>();
+        sender->Route = [&](auto message) { toSender.push_back(message); };
+        TNodeDict peers{{1, sender}, {2, std::make_shared<TEndpoint>()}};
+        auto raft = std::make_shared<TRaft>(state, 3, peers);
+        auto app = std::make_shared<TSnapshotRsm>();
+        TRequestProcessor processor(raft, app, peers);
+        processor.ProcessCommitted();
+        if (otherLeaderKnown) {
+            raft->Process(ITimeSource::Time{}, NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 3, .Term = 5, .Seqno = 1},
+                TAppendEntriesRequest{.PrevLogIndex = 2, .PrevLogTerm = 3, .LeaderCommit = 2,
+                    .LeaderId = 2}));
+            ASSERT_EQ(state->CurrentTerm, 5);
+            ASSERT_EQ(raft->GetLeaderId(), 2);
+        }
+
+        TSnapshot image{6, 5, {2, 3}, "6"};
+        image.StableConfiguration = true;
+        image.ConfigurationIndex = 4; image.ConfigurationTerm = 4;
+        image.PreviousVoters = {1, 2, 3};
+        image.PreviousJointIndex = 1; image.PreviousJointTerm = 3;
+        image.ConfigurationTransitions = {{{1, 2, 3}, {2, 3}, 0, 0, 1, 3, 4, 4}};
+        const auto bytes = EncodeSnapshot(image);
+        auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+        request->Seqno = 2; request->Src = 1; request->Dst = 3; request->Term = 5;
+        request->SnapshotIndex = 6; request->SnapshotTerm = 5; request->TotalBytes = bytes.size();
+        request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+        request->LeaderId = 1;
+        memcpy(request->Data, bytes.data(), bytes.size());
+        raft->Process(ITimeSource::Time{}, request);
+        if (otherLeaderKnown) {
+            ASSERT_EQ(state->SnapshotIndex, 0);
+        } else {
+            ASSERT_FALSE(toSender.empty());
+            const auto reply = toSender.back().Cast<TInstallSnapshotResponse>();
+            ASSERT_TRUE(reply->Installed); ASSERT_TRUE(reply->Success);
+            ASSERT_EQ(state->SnapshotIndex, 6);
+            ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{2, 3}));
+        }
+        std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+    }
+#endif
+}
+
 // An image's membership history must agree with the history this node has
 // committed wherever both hold a transition. Node 2 has data on disk, so it
 // recovers its membership from images (stale-store recovery), which compared
