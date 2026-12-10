@@ -7282,6 +7282,68 @@ TEST(Configuration, joint_snapshot_install_requires_matching_joint_history_and_r
     std::error_code ignored; std::filesystem::remove_all(dir, ignored);
 #endif
 }
+// An older server sends the stable successor of a joint configuration
+// without lineage (MRFTS003). When the receiver's joint snapshot carries its
+// lineage, the installed image inherits it: the predecessor is the joint's
+// old set at the joint entry, and the joint's transition is completed by the
+// stable entry. No test, simulation or harness run reached this
+// (tools/coverage.sh): the simulation and current servers send histories.
+TEST(Configuration, stable_successor_without_lineage_inherits_the_joint_lineage) {
+#ifdef __linux__
+    auto dir = std::filesystem::temp_directory_path() / ("miniraft-successor-inherits-lineage-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    auto state = std::make_shared<TDurableState>((dir / "raft").string(), 2);
+    state->BindVoters({1, 3});
+    state->CurrentTerm = 3;
+    TSnapshot joint{4, 2, {1, 3}, "4"};
+    joint.JointVoters = {1, 2};
+    joint.ConfigurationIndex = 2; joint.ConfigurationTerm = 2;
+    joint.PreviousVoters = {1, 3};
+    joint.PreviousJointIndex = 2; joint.PreviousJointTerm = 2;
+    joint.ConfigurationTransitions = {{{1, 3}, {1, 2}, 0, 0, 2, 2, 0, 0}};
+    ASSERT_EQ(EncodeSnapshot(joint).substr(0, 8), "MRFTS007");
+    state->InstallSnapshot(joint);
+
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> replies;
+    auto leader = std::make_shared<TEndpoint>();
+    leader->Route = [&](auto message) { replies.push_back(message.template Cast<TInstallSnapshotResponse>()); };
+    TNodeDict peers{{1, leader}, {3, std::make_shared<TEndpoint>()}};
+    auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{2});
+    auto app = std::make_shared<TSnapshotRsm>();
+    TRequestProcessor processor(raft, app, peers);
+    processor.ProcessCommitted();
+
+    TSnapshot stable{5, 3, {1, 2}, "5"};
+    stable.StableConfiguration = true;
+    stable.ConfigurationIndex = 5; stable.ConfigurationTerm = 3;
+    const auto bytes = EncodeSnapshot(stable);
+    ASSERT_EQ(bytes.substr(0, 8), "MRFTS003");
+    auto request = NewHoldedMessage<TInstallSnapshotRequest>(sizeof(TInstallSnapshotRequest) + bytes.size());
+    request->Seqno = 1; request->Src = 1; request->Dst = 2; request->Term = 4;
+    request->SnapshotIndex = 5; request->SnapshotTerm = 3; request->TotalBytes = bytes.size();
+    request->Done = TInstallSnapshotRequest::DoneFlag | TInstallSnapshotRequest::JointElectionFenceLeader;
+    request->LeaderId = 1;
+    memcpy(request->Data, bytes.data(), bytes.size());
+    raft->Process(ITimeSource::Time{}, request);
+    ASSERT_FALSE(replies.empty());
+    ASSERT_TRUE(replies.back()->Installed); ASSERT_TRUE(replies.back()->Success);
+    const auto installed = state->GetSnapshot();
+    ASSERT_EQ(installed->Index, 5);
+    ASSERT_TRUE(installed->StableConfiguration);
+    ASSERT_TRUE(installed->Voters == (std::vector<uint32_t>{1, 2}));
+    ASSERT_TRUE(installed->PreviousVoters == (std::vector<uint32_t>{1, 3}));
+    ASSERT_EQ(installed->PreviousConfigurationIndex, 0);
+    ASSERT_EQ(installed->PreviousJointIndex, 2); ASSERT_EQ(installed->PreviousJointTerm, 2);
+    ASSERT_EQ(installed->ConfigurationTransitions.size(), 1);
+    const auto& transition = installed->ConfigurationTransitions.front();
+    ASSERT_EQ(transition.JointIndex, 2); ASSERT_EQ(transition.JointTerm, 2);
+    ASSERT_EQ(transition.StableIndex, 5); ASSERT_EQ(transition.StableTerm, 3);
+    ASSERT_TRUE(raft->GetVoterIds() == (std::vector<uint32_t>{1, 2}));
+    std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+#endif
+}
+
 TEST(Configuration, committed_joint_snapshot_can_install_its_stable_successor) {
 #ifdef __linux__
     auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-stable-successor-" +
