@@ -127,7 +127,9 @@ exceptions worth knowing:
 - **Pre-vote during a staged snapshot.** `TRaft::StartPreVote` keeps the
   synced cursor of a snapshot being received into durable staging
   (`raft.cpp:3577`), so that a later leader can resume the transfer. No run
-  starts an election while such a transfer is in progress.
+  starts an election while such a transfer is in progress;
+  `Compaction.manifest_snapshot_transfer_resumes_after_pre_vote` now does,
+  and fails if the pre-vote skips its sync or discards the staged transfer.
 - **Snapshot-membership recovery paths.** Parts of
   `SnapshotMatchesPendingConfiguration`, `SnapshotMetadataExtendsKnownStable`,
   `SnapshotMetadataContinuesKnown` and the stale-lineage branches of

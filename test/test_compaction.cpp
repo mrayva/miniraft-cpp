@@ -5953,6 +5953,102 @@ TEST(Compaction, manifest_snapshot_transfer_resumes_after_receiver_restart) {
     ASSERT_FALSE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-resume-test-2.payload"));
 }
 
+// A follower whose election timeout fires while it receives a snapshot into
+// durable staging starts a pre-vote, which drops the transfer from memory
+// but keeps its staged cursor and payload reservation, after publishing the
+// bytes received since the last sync. When the same leader then restarts
+// the transfer, the follower resumes where it stopped. No test, simulation
+// or harness run started an election during such a transfer
+// (tools/coverage.sh).
+TEST(Compaction, manifest_snapshot_transfer_resumes_after_pre_vote) {
+    TFiles files;
+    TKv source;
+    source.Write(source.Prepare(Command("prevote", std::string(60000, 'p'))), 1);
+    source.Write(source.Prepare(Command("second", std::string(60000, 'q'))), 2);
+    const TSnapshot snapshot{2, 1, {1, 2}, source.SaveSnapshot()};
+    const auto manifest = PrepareSnapshotTransferManifest(snapshot);
+    auto diskBudget = std::make_shared<TSnapshotInstallBudget>(2 * manifest.PayloadBytes);
+    auto heapBudget = std::make_shared<TSnapshotInstallBudget>();
+    // The whole payload fits in one sync batch, so only the pre-vote's
+    // forced sync can publish the payload received so far.
+    TRaft::TLogLimits limits{.SnapshotInstallBudget = heapBudget,
+        .SnapshotStagingDirectory = files.Directory.string(), .SnapshotStagingNamespace = "prevote-test",
+        .SnapshotStagingBudget = diskBudget};
+    ASSERT_GT(limits.SnapshotStagingSyncBytes, manifest.PayloadBytes);
+    std::vector<TMessageHolder<TInstallSnapshotResponse>> responses;
+    auto peer = std::make_shared<TEndpoint>([&](auto message) {
+        if (auto response = message.template Maybe<TInstallSnapshotResponse>())
+            responses.push_back(response.Cast());
+    });
+    auto state = std::make_shared<TState>();
+    state->CurrentTerm = 3;
+    TNodeDict peers{{1, peer}};
+    auto raft = std::make_shared<TRaft>(state, 2, peers, std::vector<uint32_t>{}, limits);
+    auto app = std::make_shared<TApplication>();
+    TRequestProcessor processor(raft, app, peers);
+    ASSERT_TRUE(raft->SupportsDurableSnapshotTransferResume());
+
+    const auto payloadStart = uint64_t(manifest.Metadata.size());
+    const auto checksumStart = payloadStart + manifest.PayloadBytes;
+    const auto total = checksumStart + 4;
+    uint64_t sequence = 1;
+    std::string checksum(4, '\0');
+    for (unsigned i = 0; i < 4; ++i) checksum[i] = char(manifest.Checksum >> (8 * i));
+    auto send = [&](uint64_t cursor) {
+        TInstallSnapshotRangeRequest::EPhase phase;
+        uint64_t phaseOffset;
+        std::string_view bytes;
+        if (cursor < payloadStart) {
+            phase = TInstallSnapshotRangeRequest::EPhase::Metadata;
+            phaseOffset = cursor;
+            bytes = std::string_view(manifest.Metadata).substr(size_t(cursor), size_t(std::min<uint64_t>(
+                TInstallSnapshotRangeRequest::MaxChunkBytes, payloadStart - cursor)));
+        } else if (cursor < checksumStart) {
+            phase = TInstallSnapshotRangeRequest::EPhase::Payload;
+            phaseOffset = cursor - payloadStart;
+            bytes = std::string_view(snapshot.Data).substr(size_t(phaseOffset), size_t(std::min<uint64_t>(
+                TInstallSnapshotRangeRequest::MaxChunkBytes, checksumStart - cursor)));
+        } else {
+            phase = TInstallSnapshotRangeRequest::EPhase::Checksum;
+            phaseOffset = 0;
+            bytes = checksum;
+        }
+        const auto expected = responses.size() + 1;
+        raft->Process({}, RangeChunk(snapshot, manifest, phase, phaseOffset, bytes, sequence++));
+        EXPECT_EQ(responses.size(), expected);
+        EXPECT_TRUE(responses.back()->Success);
+        return responses.back()->NextOffset;
+    };
+
+    // The metadata and part of the payload, but not all of it.
+    uint64_t cursor = 0;
+    while (cursor <= payloadStart) cursor = send(cursor);
+    ASSERT_LT(cursor, checksumStart);
+    const auto received = cursor;
+    ASSERT_EQ(diskBudget->UsedBytes(), manifest.PayloadBytes);
+
+    // Past the election deadline (at most two election timeouts after the
+    // last contact), before the transfer counts as idle.
+    ASSERT_LT(2 * TTimeout::Election + std::chrono::seconds(2), TTimeout::SnapshotTransferIdle);
+    raft->ProcessTimeout(ITimeSource::Time{} + 2 * TTimeout::Election + std::chrono::seconds(2));
+    ASSERT_EQ(raft->CurrentStateName(), EState::CANDIDATE);
+    ASSERT_TRUE(raft->GetVolatileState()->PreVoting);
+    ASSERT_TRUE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-prevote-test-2.state"));
+    ASSERT_EQ(diskBudget->UsedBytes(), manifest.PayloadBytes);
+
+    // The leader starts over; the follower resumes from everything it had
+    // received, which the pre-vote synced.
+    cursor = send(0);
+    ASSERT_EQ(raft->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_EQ(cursor, received);
+    while (cursor < total) cursor = send(cursor);
+    ASSERT_TRUE(responses.back()->Installed);
+    ASSERT_EQ(state->SnapshotIndex, snapshot.Index);
+    ASSERT_EQ(app->Loads, 1);
+    ASSERT_TRUE(Read(*app, "prevote") == std::string(60000, 'p'));
+    ASSERT_FALSE(std::filesystem::exists(files.Directory / "miniraft-incoming-v2-prevote-test-2.state"));
+}
+
 TEST(Compaction, manifest_snapshot_restart_rejects_cursor_bound_to_another_leader) {
     TFiles files;
     TKv source;
