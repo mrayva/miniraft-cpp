@@ -3222,6 +3222,50 @@ TEST(Compaction, windowed_snapshot_transfer_survives_loss_duplication_and_reorde
         for (const auto& [key, value] : values) ASSERT_TRUE(Read(*cluster.Apps[2], key) == value);
     }
 }
+// A snapshot chunk or configuration barrier delayed from an earlier leader
+// can reach the node that leads a later term. The leader refuses the chunk,
+// answering with its own term so the old leader steps down, and drops the
+// barrier (only a current-term barrier is valid); it keeps leading either way.
+// No test, simulation or harness run had delivered either to a leader
+// (tools/coverage.sh).
+TEST(Compaction, leader_refuses_snapshot_and_barrier_from_an_earlier_term) {
+    TCluster cluster; cluster.Prepare();
+    auto chunk = cluster.SendChunk();
+    const auto oldTerm = chunk->Term;
+    cluster.Pump(1); // The leader resends; node 3 installs and catches up.
+    ASSERT_EQ(cluster.Apps[2]->Loads, 1);
+    cluster.Isolated = {1};
+    cluster.Elect(2);
+    cluster.Pump(2);
+    const auto newTerm = cluster.Nodes[1]->GetState()->CurrentTerm;
+    ASSERT_TRUE(newTerm > oldTerm);
+    const auto snapshotIndex = cluster.Nodes[1]->GetState()->SnapshotIndex;
+    cluster.Packets.clear();
+
+    chunk->Dst = 2;
+    cluster.Nodes[1]->Process(cluster.Now, chunk);
+    ASSERT_EQ(cluster.Nodes[1]->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(cluster.Nodes[1]->GetState()->CurrentTerm, newTerm);
+    ASSERT_EQ(cluster.Nodes[1]->GetState()->SnapshotIndex, snapshotIndex);
+    auto refused = cluster.Take(2, 1, EMessageType::INSTALL_SNAPSHOT_RESPONSE)
+        .Cast<TInstallSnapshotResponse>();
+    ASSERT_EQ(refused->Term, newTerm);
+    ASSERT_FALSE(refused->Success);
+    ASSERT_FALSE(refused->Installed);
+
+    auto barrier = NewHoldedMessage(
+        TMessageEx{.Src = 1, .Dst = 2, .Term = oldTerm, .Seqno = 999},
+        TConfigurationBarrierRequest{.LeaderId = 1, .ConfigurationIndex = 0, .ConfigurationTerm = 0});
+    cluster.Nodes[1]->Process(cluster.Now, barrier);
+    ASSERT_EQ(cluster.Nodes[1]->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(cluster.Nodes[1]->GetState()->CurrentTerm, newTerm);
+    ASSERT_FALSE(cluster.Has(2, 1, EMessageType::CONFIGURATION_BARRIER_RESPONSE));
+
+    // Node 2 still commits and replicates as leader.
+    cluster.Isolated.clear();
+    cluster.Write(2, "after", "refusals");
+    ASSERT_TRUE(Read(*cluster.Apps[0], "after") == "refusals");
+}
 TEST(Compaction, partial_transfer_restart_and_delayed_ack_are_safe) {
     TCluster cluster; cluster.Prepare();
     auto first = cluster.SendChunk();
