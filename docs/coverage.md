@@ -178,6 +178,14 @@ exceptions worth knowing:
     [pending requests](pending-requests.md) documents.
   - `TVolatileState::SetHearbeatDue` (sic) is never called, but it is part
     of the public `raft.h`, so it stays.
+  - Snapshot transfer and staging: a windowed leader whose follower resumes
+    from its staged cursor continues from the follower's offset. No run had
+    reached that; `Compaction.windowed_leader_continues_from_a_resumed_follower_cursor`
+    covers it (the leader's reset of `SentEnd` there is redundant with
+    sending from `max(SentEnd, Offset)`, so the test checks the bytes sent
+    instead). The rest are refusals of malformed ranges, staging I/O errors,
+    the rollback of a send the transport refused, and replacing the peer
+    target of a node leadership is being transferred to.
 - **Unused overloads.** `TDurableState` and `TDiskState` implement the two-
   and three-argument `InstallRaftSnapshot` overloads, but Raft calls only the
   four-argument one; nothing calls the others.
