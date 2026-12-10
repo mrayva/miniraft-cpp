@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import zlib
+from smoke_ports import free_port as port, log_tail
 
 EMEMBERSHIP, EMEMBERSHIP_STATUS = 16, 32
 EFORWARDED = 8
@@ -18,12 +19,6 @@ UNSUPPORTED = 5
 
 def no_core():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-
-def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def receive(sock, size):
@@ -80,7 +75,7 @@ def main():
                      *initialize_if_new(root, 1), "--membership-admin", *extra], cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 end = time.monotonic() + 8
                 while True:
-                    assert child.poll() is None, "server exited during startup"
+                    assert child.poll() is None, "server exited during startup:\n" + log_tail(log)
                     try:
                         sock = socket.create_connection(("127.0.0.1", endpoint), timeout=2)
                         sock.settimeout(10)
