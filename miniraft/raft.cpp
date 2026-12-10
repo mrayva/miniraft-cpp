@@ -481,18 +481,21 @@ bool SnapshotMetadataContinuesKnown(const TSnapshot* known, bool joint, bool sta
         const std::vector<uint32_t>& newVoters, uint64_t configurationIndex,
         uint64_t configurationTerm) {
     if (!known || !known->HasConfigurationMetadata()) return true;
+    // The caller (ProbeSnapshotMetadata, for an image that names the committed
+    // configuration's voters) passes a local snapshot only if it covers the
+    // committed configuration's entry, so the snapshot holds that
+    // configuration and the image must hold the same one. A joint image after
+    // a stable snapshot, or a stable one after a joint snapshot, is a
+    // different configuration: such branches here accepted it, but no test,
+    // simulation or harness run reached them (tools/coverage.sh).
     if (known->StableConfiguration) {
-        if (joint) return oldVoters == known->Voters && configurationIndex > known->Index &&
-            configurationTerm >= known->Term;
+        if (joint) return false;
         if (stable) return oldVoters == known->Voters &&
             configurationIndex == known->ConfigurationIndex && configurationTerm == known->ConfigurationTerm;
         return oldVoters == known->Voters;
     }
-    if (joint) return oldVoters == known->Voters && newVoters == known->JointVoters &&
+    return joint && oldVoters == known->Voters && newVoters == known->JointVoters &&
         configurationIndex == known->ConfigurationIndex && configurationTerm == known->ConfigurationTerm;
-    if (stable) return oldVoters == known->JointVoters && configurationIndex > known->Index &&
-        configurationTerm >= known->Term;
-    return false;
 }
 
 bool SnapshotMetadataCompletesKnownJoint(const TSnapshot* known,

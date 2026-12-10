@@ -42,40 +42,47 @@ Fuzzing and Maelstrom are not included.
   arm of `Configuration ? &*Configuration : nullptr`). Lines with a count of 0
   are the reliable signal.
 
-## Results (2026-12-09)
+## Results (2026-12-10)
 
 All tests, 200 simulation seeds in each mode and seven 60 s kv harness runs
 (all passing):
 
 | File | Lines | Functions | Branches |
 | --- | ---: | ---: | ---: |
-| `raft.cpp` | 93.6% | 98.6% | 76.3% |
+| `raft.cpp` | 94.4% | 98.6% | 77.2% |
 | `durable.cpp` | 91.6% | 95.5% | 72.3% |
-| `snapshot.cpp` | 90.1% | 94.1% | 72.4% |
+| `snapshot.cpp` | 90.1% | 94.1% | 72.5% |
 | `configuration.cpp` | 92.1% | 100% | 70.0% |
 | `persist.cpp` | 89.3% | 94.7% | 68.0% |
 | `net/server.cpp` | 90.9% | 96.2% | 75.1% |
-| all of `miniraft/` | 92.2% | 95.4% | 74.4% |
+| all of `miniraft/` | 92.5% | 95.4% | 74.8% |
+
+On 2026-12-09, before PRs #77-#82, `raft.cpp` was at 93.6% of lines and
+76.3% of branches, and all of `miniraft/` at 92.2% and 74.4%.
 
 Each source alone, for lines:
 
 | File | ctest | Simulation | kv harness |
 | --- | ---: | ---: | ---: |
-| `raft.cpp` | 93.1% | 61.4% | 67.1% |
-| `durable.cpp` | 91.5% | 51.7% | 57.9% |
-| `snapshot.cpp` | 90.1% | 50.8% | 62.0% |
-| `configuration.cpp` | 92.1% | 59.7% | 59.7% |
+| `raft.cpp` | 93.8% | 61.6% | 67.2% |
+| `durable.cpp` | 91.5% | 55.7% | 57.7% |
+| `snapshot.cpp` | 90.1% | 50.8% | 60.5% |
+| `configuration.cpp` | 92.1% | 59.7% | 51.5% |
 
-The randomized simulation reaches 61% of `raft.cpp`, and more seeds do not
-change that: 150 and 200 seeds in each mode both reach 61.4% of its lines. It explores schedules over a fixed set of code paths; the rest
+The kv harness numbers vary from run to run with the faults each 60 s run
+happens to inject.
+
+The randomized simulation reaches 62% of `raft.cpp`, and more seeds do not
+change that: on 2026-12-09, 150 and 200 seeds in each mode both reached 61.4%
+of its lines. It explores schedules over a fixed set of code paths; the rest
 is reached only by unit tests that build a particular state by hand. A
 simulator whose choices are steered by coverage (libFuzzer driving message
 order, drops, crashes and timers) would aim at what it misses.
 
 ## What is not covered
 
-`raft.cpp` has 426 uncovered lines in 207 places, `durable.cpp` 175 and
-`snapshot.cpp` 141. Most are short rejection paths: a malformed or
+`raft.cpp` has 377 uncovered lines in 209 places (426 on 2026-12-09),
+`durable.cpp` 175 and `snapshot.cpp` 141. Most are short rejection paths: a malformed or
 inconsistent snapshot header, message or stored file that a correct peer
 never sends and a healthy disk never returns (`return {true, false, 0}` in
 `ProbeSnapshotMetadata`, `throw` and `errno` checks in storage). The
@@ -130,10 +137,26 @@ exceptions worth knowing:
   starts an election while such a transfer is in progress;
   `Compaction.manifest_snapshot_transfer_resumes_after_pre_vote` now does,
   and fails if the pre-vote skips its sync or discards the staged transfer.
-- **Snapshot-membership recovery paths.** Parts of
-  `SnapshotMatchesPendingConfiguration`, `SnapshotMetadataExtendsKnownStable`,
-  `SnapshotMetadataContinuesKnown` and the stale-lineage branches of
-  `OnInstallSnapshot` (around `raft.cpp:6150` and `6305`) never run.
+- **Snapshot-membership recovery paths.** What still never runs there was
+  reviewed in PR #83. `OnInstallSnapshot` installs an image only after
+  `ProbeSnapshotMetadata` accepted it (`if (!probe.Supported)`), so the
+  install side's unrun checks can only refuse more, and the probe decides
+  what is accepted:
+  - In the probe, `SnapshotMetadataContinuesKnown` had branches accepting a
+    joint image after a stable local snapshot and the reverse. Its one caller
+    passes a local snapshot only if it covers the committed configuration's
+    entry, and then the snapshot and the image hold that same configuration,
+    so these branches could not run. They now refuse.
+  - The install side fills in the lineage of a stable successor that an
+    older server sends without one (MRFTS003) from the receiver's joint
+    snapshot. `Configuration.stable_successor_without_lineage_inherits_the_joint_lineage`
+    covers it.
+  - `SnapshotMatchesPendingConfiguration` checks the sender's membership only
+    when it does not lead the term (with `SnapshotLeaderConfiguration`, which
+    runs nowhere else); the probe has already refused such a sender unless it
+    is one of the pending entry's voters.
+  - The rest are refusals of inconsistent metadata and per-transition sender
+    checks for a sender that does not lead the term.
 - **Unused overloads.** `TDurableState` and `TDiskState` implement the two-
   and three-argument `InstallRaftSnapshot` overloads, but Raft calls only the
   four-argument one; nothing calls the others.
