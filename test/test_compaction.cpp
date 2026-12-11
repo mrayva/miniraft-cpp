@@ -3600,6 +3600,11 @@ TEST(Compaction, rejected_snapshot_reprobes_peer_capabilities_before_retry) {
     ASSERT_TRUE(readiness.ActiveVotersWithoutSnapshotInstallSupport == (std::vector<uint32_t>{3}));
     ASSERT_TRUE(readiness.ActiveVotersWithoutApplicationSnapshotInstallSupport == (std::vector<uint32_t>{3}));
     ASSERT_FALSE(readiness.Ready());
+    // Until the probe answers, a membership target waits rather than being
+    // refused as unsupported (soak seed 4000378).
+    ASSERT_TRUE(cluster.Nodes[0]->GetVolatileState()->PeerCapabilities.at(3).Refreshing);
+    ASSERT_FALSE(cluster.Nodes[0]->CanAppendMembershipTargets());
+    ASSERT_TRUE(cluster.Nodes[0]->MembershipTargetSupportRefreshing());
 
     // A current capability probe distinguishes an old or restarted peer from
     // a transient snapshot rejection before the leader retries the image.
@@ -3613,6 +3618,9 @@ TEST(Compaction, rejected_snapshot_reprobes_peer_capabilities_before_retry) {
     ASSERT_TRUE(capability.InstallSnapshot);
     ASSERT_TRUE(capability.ApplicationSnapshotInstall);
     ASSERT_EQ(capability.Term, cluster.Nodes[0]->GetState()->CurrentTerm);
+    ASSERT_FALSE(capability.Refreshing);
+    ASSERT_TRUE(cluster.Nodes[0]->CanAppendMembershipTargets());
+    ASSERT_FALSE(cluster.Nodes[0]->MembershipTargetSupportRefreshing());
 
     cluster.Packets.clear();
     cluster.Nodes[0]->ProcessTimeout(cluster.Now + TTimeout::Rpc);
