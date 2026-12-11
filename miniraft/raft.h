@@ -568,6 +568,14 @@ public:
     TLeadershipTransferInProgress() = default;
     const char* what() const noexcept override { return "Leadership transfer in progress"; }
 };
+// A membership target refused only because a member's capabilities are
+// being re-probed after it rejected a snapshot: transient, so request
+// processors answer it as failed and admin clients retry.
+class TMembershipTargetSupportRefreshing : public std::logic_error {
+public:
+    TMembershipTargetSupportRefreshing() : std::logic_error(
+        "Membership target support is being re-probed after a rejected snapshot") {}
+};
 
 struct TVolatileState {
     struct TAppendRpc { uint64_t Seqno, PrevIndex, LastIndex, LeaderCommit, Bytes = 0; };
@@ -643,6 +651,9 @@ struct TVolatileState {
         bool IdempotentLogEntries = false;
         bool IdempotencyControlEntries = false;
         bool MembershipTargets = false;
+        // Reset after a rejected snapshot until the next AppendEntries
+        // response re-advertises the peer's capabilities.
+        bool Refreshing = false;
     };
     std::unordered_map<uint32_t, TPeerCapabilities> PeerCapabilities;
     struct TLeadershipTransfer {
@@ -954,6 +965,8 @@ public:
     bool CanAppendIdempotentLogEntries() const;
     // No current member answered this term without membership target support.
     bool CanAppendMembershipTargets() const;
+    // Refused only by members being re-probed after a rejected snapshot.
+    bool MembershipTargetSupportRefreshing() const;
     // Leader only: append a membership target entry (membership_target.h).
     // Every target voter must be a known peer, this node, or listed in the
     // target's endpoints. Returns the entry's index.
@@ -1238,6 +1251,7 @@ private:
     // stable configuration and its voters and has not expired.
     const TCompactionCertificate* UsableCompactionCertificate() const;
     bool MembersSupportIdempotentEntries(bool control) const;
+    bool MembersSupportMembershipTargets(bool assumeRefreshed) const;
     void RefreshCompactionCertificate() const;
     // Leader, after compacting past its newest certificate: append one from
     // this term's responses, or carry the usable one forward.

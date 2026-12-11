@@ -2532,6 +2532,7 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
             message->Padding & TAppendEntriesResponse::SupportsIdempotencyControlEntries;
         capabilities.MembershipTargets =
             message->Padding & TAppendEntriesResponse::SupportsMembershipTargets;
+        capabilities.Refreshing = false;
     }
     const auto acknowledgedLeaderCommit = request->LeaderCommit;
     const auto requestPrevIndex = request->PrevIndex;
@@ -4196,8 +4197,10 @@ uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
         // Validated against the term it is about to receive.
         (void)DecodeCompactionCertificateLogEntry(entry);
     } else if (entry->Flags == TLogEntry::EMembershipTarget) {
-        if (!CanAppendMembershipTargets())
+        if (!CanAppendMembershipTargets()) {
+            if (MembershipTargetSupportRefreshing()) throw TMembershipTargetSupportRefreshing();
             throw std::logic_error("Membership targets require support from every member");
+        }
         (void)DecodeMembershipTargetLogEntry(entry);
     } else if (entry->Flags != TLogEntry::ENone) {
         throw TMessageError("Proposed log entry has unsupported flags");
@@ -4291,7 +4294,7 @@ bool TRaft::MembersSupportIdempotentEntries(bool control) const {
 // block the request; should it run an older binary, it rejects the unknown
 // entry flag in AppendEntries validation instead of applying the entry, and
 // only it stops making progress (randomized KV harness, seed 1500004).
-bool TRaft::CanAppendMembershipTargets() const {
+bool TRaft::MembersSupportMembershipTargets(bool assumeRefreshed) const {
     if (StateName != EState::LEADER) return false;
     std::vector<uint32_t> members = Voters;
     members.insert(members.end(), Learners.begin(), Learners.end());
@@ -4299,10 +4302,19 @@ bool TRaft::CanAppendMembershipTargets() const {
         if (id == Id) continue;
         const auto capability = VolatileState->PeerCapabilities.find(id);
         if (capability != VolatileState->PeerCapabilities.end() &&
-            capability->second.Term == State->CurrentTerm && !capability->second.MembershipTargets)
+            capability->second.Term == State->CurrentTerm && !capability->second.MembershipTargets &&
+            !(assumeRefreshed && capability->second.Refreshing))
             return false;
     }
     return true;
+}
+
+bool TRaft::CanAppendMembershipTargets() const {
+    return MembersSupportMembershipTargets(false);
+}
+
+bool TRaft::MembershipTargetSupportRefreshing() const {
+    return !MembersSupportMembershipTargets(false) && MembersSupportMembershipTargets(true);
 }
 
 uint64_t TRaft::ProposeMembershipTarget(const TMembershipTarget& target) {
@@ -5625,7 +5637,9 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         // the full capability set before another transfer attempt. Recorded
         // as this term's answer, so that a compaction certificate cannot
         // vouch for the peer until the probe replaces it.
-        VolatileState->PeerCapabilities[response->Src] = {.Term = State->CurrentTerm};
+        // Marked refreshing: a membership target waits for the probe instead
+        // of being refused as unsupported.
+        VolatileState->PeerCapabilities[response->Src] = {.Term = State->CurrentTerm, .Refreshing = true};
     } else if (response->Installed) {
         const auto index = std::max(VolatileState->MatchIndex[response->Src], response->SnapshotIndex);
         VolatileState->Replicating.erase(response->Src);
@@ -7099,6 +7113,9 @@ void TRequestProcessor::OnMembershipRequest(TMessageHolder<TCommandRequest> comm
         index = Raft->ProposeMembershipTarget(target);
     } catch (const TRaftLogCapacityExceeded& error) {
         return refuse(TCommandResponse::Overloaded, error.what());
+    } catch (const TMembershipTargetSupportRefreshing& error) {
+        // Transient: the log is unchanged and the client retries.
+        return refuse(TCommandResponse::Failed, error.what());
     } catch (const std::exception& error) {
         // An invalid target, an unknown voter, or members without support:
         // definite, the log is unchanged.

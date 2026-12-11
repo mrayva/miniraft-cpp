@@ -2620,6 +2620,32 @@ TEST(Configuration, membership_requests_through_request_processor) {
         ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Unsupported);
         Reject([&] { request(leaderProcessor, TCommandRequest::EMembership | TCommandRequest::EWrite, "", 3); });
 
+        // A member re-probed after a rejected snapshot makes the refusal
+        // transient (failed, so kv --admin retries); one that answered without
+        // support keeps it definite. The probe's answer lets a retry through.
+        {
+            auto* volatileState = const_cast<TVolatileState*>(leader->GetVolatileState());
+            const auto term = leader->GetState()->CurrentTerm;
+            ASSERT_TRUE(volatileState->PeerCapabilities.at(3).MembershipTargets);
+            const auto target = EncodeMembershipTarget(TMembershipTarget{{1, 3}, {{3, "10.0.0.3:1"}}, {}});
+            volatileState->PeerCapabilities[3] = {.Term = term, .Refreshing = true};
+            request(leaderProcessor, TCommandRequest::EMembership, target, 4);
+            ASSERT_EQ(replies.size(), 3);
+            ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Failed);
+            ASSERT_TRUE(text(replies.back()).find("re-probed") != std::string::npos);
+            volatileState->PeerCapabilities[3] = {.Term = term};
+            request(leaderProcessor, TCommandRequest::EMembership, target, 5);
+            ASSERT_EQ(replies.size(), 4);
+            ASSERT_EQ(replies.back()->ErrorCode, TCommandResponse::Unsupported);
+            ASSERT_TRUE(text(replies.back()).find("support from every member") != std::string::npos);
+            volatileState->PeerCapabilities[3] = {.Term = term, .Refreshing = true};
+            for (int i = 0; i < 2; ++i) tick();  // The next AppendEntries response re-advertises.
+            ASSERT_FALSE(volatileState->PeerCapabilities.at(3).Refreshing);
+            ASSERT_TRUE(volatileState->PeerCapabilities.at(3).MembershipTargets);
+            ASSERT_TRUE(leader->CanAppendMembershipTargets());
+            replies.resize(2);
+        }
+
         // Compare-and-set: refused unless the committed configuration entry
         // is at the expected index (0: the bootstrap configuration).
         auto stale = TMembershipTarget{{1, 2, 3}, {}, {}};
