@@ -2923,6 +2923,62 @@ TEST(Durable, compacted_legacy_disk_state_migration_preserves_snapshot_and_suffi
     ASSERT_TRUE(readImage(collidingImagePath) == collidingBytes);
     ASSERT_FALSE(fs::exists(collidingImagePath + ".lock"));
 
+    // A migration interrupted after it linked the snapshot and log sidecars,
+    // but before the manifest link that commits it, is run again. The rerun
+    // finds its sidecars already published: identical ones are kept, and a
+    // different one is refused without committing. No test, simulation or
+    // harness run had rerun a migration (tools/coverage.sh).
+    const auto resumedBase = (files.Directory / "resumed-destination").string();
+    const auto resumedImagePath = resumedBase + ".durable.2";
+    const auto resumedSnapshotPath = resumedImagePath + ".snapshot.7.3";
+    MigrateLegacyDiskState(legacy, resumedBase, 2, original, 9);
+    std::vector<std::string> resumedLogs;
+    for (const auto& entry : fs::directory_iterator(files.Directory))
+        if (entry.path().filename().string().starts_with("resumed-destination.durable.2.log."))
+            resumedLogs.push_back(entry.path().string());
+    ASSERT_EQ(resumedLogs.size(), 1u);
+    ASSERT_TRUE(fs::exists(resumedSnapshotPath));
+    ASSERT_FALSE(fs::exists(resumedImagePath + ".lock"));
+    ASSERT_TRUE(fs::remove(resumedImagePath));
+    MigrateLegacyDiskState(legacy, resumedBase, 2, original, 9);
+    {
+        TDurableState resumed(resumedBase, 2);
+        ASSERT_TRUE(resumed.GetSnapshot() && *resumed.GetSnapshot() == snapshot);
+        ASSERT_EQ(resumed.LastLogIndex, 10);
+        ASSERT_EQ(resumed.CommitIndex, 9);
+        ASSERT_EQ(resumed.VotedFor, 5);
+        ASSERT_STREQ(Data(resumed, 10).c_str(), "retained suffix");
+    }
+    for (const auto& conflicting : {resumedLogs.front(), resumedSnapshotPath}) {
+        ASSERT_TRUE(fs::remove(resumedImagePath));
+        fs::remove(resumedImagePath + ".lock");
+        const auto publishedBytes = readImage(conflicting);
+        auto changed = publishedBytes;
+        changed.back() ^= 1;
+        fs::remove(conflicting); // Sidecars are read-only; replace the file.
+        {
+            std::ofstream output(conflicting, std::ios::binary);
+            output << changed;
+            ASSERT_TRUE(bool(output));
+        }
+        bool conflictRejected = false;
+        try { MigrateLegacyDiskState(legacy, resumedBase, 2, original, 9); }
+        catch (const std::runtime_error& error) {
+            conflictRejected = std::string(error.what()).starts_with("Conflicting durable");
+        }
+        ASSERT_TRUE(conflictRejected);
+        ASSERT_FALSE(fs::exists(resumedImagePath));
+        ASSERT_TRUE(readImage(conflicting) == changed);
+        fs::remove(conflicting);
+        {
+            std::ofstream output(conflicting, std::ios::binary);
+            output << publishedBytes;
+            ASSERT_TRUE(bool(output));
+        }
+        MigrateLegacyDiskState(legacy, resumedBase, 2, original, 9);
+        ASSERT_TRUE(fs::exists(resumedImagePath));
+    }
+
     const auto unanchoredLegacy = (files.Directory / "unanchored-legacy").string();
     const auto rejectedDurable = (files.Directory / "unanchored-durable").string();
     const std::vector<uint32_t> unknownOriginal{7, 8, 9};

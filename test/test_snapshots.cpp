@@ -389,6 +389,26 @@ TEST(Snapshots, transition_lineage_snapshot_codecs_and_stable_identity_guard) {
     oldStable.ConfigurationIndex = 1;
     oldStable.ConfigurationTerm = 1;
     Reject([&] { PreserveStableSnapshotIdentity(&oldStable, stable); });
+
+    // An older peer sends a later image of the same stable configuration in
+    // a format that carries its predecessor but not the transition chain.
+    // The receiver keeps its validated chain rather than dropping it. No
+    // test, simulation or harness run had sent that (tools/coverage.sh).
+    auto tailOnly = chained;
+    tailOnly.Index = 9; tailOnly.Data = "later";
+    tailOnly.ConfigurationTransitions.clear();
+    auto received = DecodeSnapshot(EncodeSnapshot(tailOnly));
+    ASSERT_TRUE(received.ConfigurationTransitions.empty());
+    ASSERT_TRUE(received.HasStablePredecessor());
+    PreserveStableSnapshotIdentity(&chained, received);
+    ASSERT_TRUE(received.ConfigurationTransitions == chained.ConfigurationTransitions);
+    ASSERT_EQ(received.Index, 9u);
+    ASSERT_TRUE(received.Data == "later");
+    // A different predecessor is not the same tail: the chain is not
+    // borrowed, and the changed lineage is refused.
+    auto otherTail = tailOnly;
+    otherTail.PreviousJointIndex = 4;
+    Reject([&] { PreserveStableSnapshotIdentity(&chained, otherTail); });
 }
 TEST(Snapshots, joint_snapshot_metadata_rejects_invalid_boundaries_and_voters) {
     for (int mode = 0; mode < 10; ++mode) {
@@ -1162,6 +1182,72 @@ TEST(Snapshots, streamed_snapshot_format_above_complete_image_limit_roundtrips) 
     ASSERT_TRUE(bool(loaded->DataSource));
     ASSERT_EQ(loaded->ReadDataRange(loaded->DataSize() - 1, byte), 1);
     ASSERT_EQ(byte[0], 's');
+}
+// Every membership format has a streamed variant for images above the
+// complete-image limit. Only images without membership metadata had been
+// that large in a test, simulation or harness run (tools/coverage.sh); a
+// cluster that changed membership writes the others.
+TEST(Snapshots, streamed_formats_carry_membership_metadata) {
+    struct TConstantSource final : TSnapshotDataSource {
+        uint64_t Bytes;
+        explicit TConstantSource(uint64_t bytes) : Bytes(bytes) { }
+        uint64_t Size() const override { return Bytes; }
+        size_t Read(uint64_t offset, std::span<char> destination) const override {
+            if (offset >= Bytes || destination.empty()) return 0;
+            const auto count = size_t(std::min<uint64_t>(destination.size(), Bytes - offset));
+            memset(destination.data(), 'm', count);
+            return count;
+        }
+    };
+    std::vector<TSnapshot> samples;
+    samples.push_back(JointSample());
+    {
+        auto stable = Sample();
+        stable.StableConfiguration = true;
+        stable.ConfigurationIndex = 2; stable.ConfigurationTerm = 1;
+        samples.push_back(stable);
+        stable.Voters = {1};
+        stable.PreviousVoters = {1, 2, 3};
+        stable.PreviousJointIndex = 1; stable.PreviousJointTerm = 1;
+        samples.push_back(stable);
+    }
+    {
+        auto chained = Sample();
+        chained.Index = 7; chained.Term = 3; chained.Voters = {4};
+        chained.StableConfiguration = true;
+        chained.ConfigurationIndex = 6; chained.ConfigurationTerm = 3;
+        chained.PreviousVoters = {2, 3, 4};
+        chained.PreviousConfigurationIndex = 3; chained.PreviousConfigurationTerm = 2;
+        chained.PreviousJointIndex = 5; chained.PreviousJointTerm = 3;
+        chained.ConfigurationTransitions = {
+            {{1, 2, 3}, {2, 3, 4}, 0, 0, 2, 2, 3, 2},
+            {{2, 3, 4}, {4}, 3, 2, 5, 3, 6, 3},
+        };
+        samples.push_back(chained);
+    }
+    std::set<std::string> streamedMagics;
+    for (auto snapshot : samples) {
+        const auto complete = EncodeSnapshot(snapshot).substr(0, 8);
+        snapshot.Data.clear();
+        snapshot.DataSource = std::make_shared<TConstantSource>(TSnapshot::MaxBytes + 1);
+        const auto manifest = PrepareSnapshotTransferManifest(snapshot);
+        const auto magic = manifest.Metadata.substr(0, 8);
+        ASSERT_TRUE(magic >= "MRFTS012" && magic <= "MRFTS022");
+        ASSERT_TRUE(magic != complete);
+        streamedMagics.insert(magic);
+        const auto transferred = DecodeSnapshotTransferManifest(manifest, snapshot.DataSource);
+        ASSERT_TRUE(transferred.DataSize() == snapshot.DataSize());
+        ASSERT_TRUE(transferred.Voters == snapshot.Voters);
+        ASSERT_TRUE(transferred.JointVoters == snapshot.JointVoters);
+        ASSERT_EQ(transferred.StableConfiguration, snapshot.StableConfiguration);
+        ASSERT_EQ(transferred.ConfigurationIndex, snapshot.ConfigurationIndex);
+        ASSERT_EQ(transferred.ConfigurationTerm, snapshot.ConfigurationTerm);
+        ASSERT_TRUE(transferred.PreviousVoters == snapshot.PreviousVoters);
+        ASSERT_EQ(transferred.PreviousConfigurationIndex, snapshot.PreviousConfigurationIndex);
+        ASSERT_EQ(transferred.PreviousJointIndex, snapshot.PreviousJointIndex);
+        ASSERT_TRUE(transferred.ConfigurationTransitions == snapshot.ConfigurationTransitions);
+    }
+    ASSERT_EQ(streamedMagics.size(), samples.size());
 }
 TEST(Snapshots, snapshot_checksum_derives_from_payload_checksum) {
     // Crc32Combine matches a CRC over the concatenation, at every split.

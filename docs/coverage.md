@@ -207,6 +207,35 @@ exceptions worth knowing:
       is answered `TimedOut`; only a real clock reaches that window. The
       forwarded-reply wrapper's `TrySend` is never called but completes the
       `INode` interface.
+- **Storage files.** A pass over `durable.cpp`, `persist.cpp` and
+  `snapshot.cpp` (PR #87):
+  - Most unrun lines refuse a corrupt, truncated or inconsistent stored
+    file or argument, or handle an I/O error (`Require`, `Fail`, `errno`
+    checks). The kv harness's `--storage-faults` mode injects those
+    errors into running servers (`tools/faults/storage_fault.c`); the
+    coverage run measures one fault per server lifetime.
+  - Rerunning an interrupted legacy migration had never run. A migration
+    links its snapshot and log files first and its manifest last; a rerun
+    after a crash between the two finds the files published. It keeps
+    identical ones and refuses different ones without committing.
+    `Durable.compacted_legacy_disk_state_migration_preserves_snapshot_and_suffix`
+    now covers both.
+  - Migration decodes idempotent, compaction-certificate and
+    membership-target entries only to validate them; a mistake there
+    rejects a valid log rather than corrupting one, and the decoders are
+    tested directly. Not every path saw every type.
+  - `PreserveStableSnapshotIdentity` keeps the local transition chain when
+    an older peer resends the same stable configuration with its
+    predecessor but without the chain. That had not run;
+    `Snapshots.transition_lineage_snapshot_codecs_and_stable_identity_guard`
+    covers it.
+  - Images above the complete-image limit use a streamed format. Only
+    images without membership metadata had been that large;
+    `Snapshots.streamed_formats_carry_membership_metadata` round-trips the
+    joint, stable, lineage and history variants.
+  - `CaptureSnapshot` copies the previous snapshot's stable identity when
+    the committed configuration has none. A previous stable snapshot gives
+    the committed history its identity, so that never happens.
 - **Unused overloads.** `TDurableState` and `TDiskState` implement the two-
   and three-argument `InstallRaftSnapshot` overloads, but Raft calls only the
   four-argument one; nothing calls the others.
