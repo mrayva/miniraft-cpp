@@ -1370,10 +1370,19 @@ async def sample_memory(memory, cluster):
 
 
 async def nemesis(cluster, stats, deadline, rng, log):
+    halfway = time.monotonic() + (deadline - time.monotonic()) / 2
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(2, 4))
         fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"] +
                            ["storage-fault"] * (3 if cluster.storage_fault_lib else 0))
+        # Every storage-fault run stops at least one server: from halfway
+        # through, until one has, each fault is a storage fault on the
+        # leader's Raft log that fires on its next append (random ones can
+        # all miss: 3 of 150 soak runs, seeds 4000133, 4000270, 4000397).
+        forced = bool(cluster.storage_fault_lib) and time.monotonic() >= halfway and \
+            not stats.faults.get("storage fail-stop")
+        if forced:
+            fault = "storage-fault"
         if cluster.lazyfs:
             fault = {"kill": "power-loss", "kill-two": "power-loss-two"}.get(fault, fault)
             if cluster.torn_writes and "torn-write" not in stats.faults:
@@ -1404,6 +1413,12 @@ async def nemesis(cluster, stats, deadline, rng, log):
                         "PATH": where,
                         # A compaction touches its image files a few times a second.
                         "SKIP": rng.randint(0, 2) if where in (".snapshot.", ".payload.") else rng.randint(0, 30)}
+            leader = cluster.leader() if forced else None
+            if leader in running:
+                # The leader appends every client write to its log (write, and
+                # fdatasync with --sync-storage), so the next one fails.
+                victim = leader
+                settings.update(OPS="write,pwrite,fdatasync,fsync", PATH=".durable.", SKIP=0)
             log(f"storage fault n{victim}: {settings['OPS']} {settings['ERRNO']} on {settings['PATH']} "
                 f"after {settings['SKIP']} calls")
             outcome = await cluster.storage_fault(victim, settings)
