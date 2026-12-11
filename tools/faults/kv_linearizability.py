@@ -1576,7 +1576,9 @@ def linearizable(ops, max_steps=None):
 
 # ---------------------------------------------------------------- main
 async def run(args):
-    workdir = args.workdir or tempfile.mkdtemp(prefix="miniraft-kv-lin-")
+    # Servers run in their own directories, so a relative path would not
+    # reach the files written here.
+    workdir = os.path.abspath(args.workdir) if args.workdir else tempfile.mkdtemp(prefix="miniraft-kv-lin-")
     os.makedirs(workdir, exist_ok=True)
     rng = random.Random(args.seed)
     started = time.monotonic()
@@ -1939,7 +1941,12 @@ async def run(args):
     # doubles them (an unpruned history with hundreds of them searched for
     # tens of minutes: membership, seed 700012). The step budget bounds what
     # remains; running out of it is reported, not counted as a failure.
-    busiest = max(pruned_by_key.values(), key=len)
+    if not ops:
+        # Nothing to check, and nothing for the self-check to corrupt; the
+        # report below still says why (servers that exited, for instance).
+        log("no client operation was recorded")
+        bad.append("<no operations>")
+    busiest = max(pruned_by_key.values(), key=len, default=[])
     reads = [i for i, op in enumerate(busiest) if op.kind == "r" and op.status == "ok"]
     if reads:
         corrupted = list(busiest)
