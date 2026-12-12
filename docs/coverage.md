@@ -212,8 +212,9 @@ exceptions worth knowing:
   - Most unrun lines refuse a corrupt, truncated or inconsistent stored
     file or argument, or handle an I/O error (`Require`, `Fail`, `errno`
     checks). The kv harness's `--storage-faults` mode injects those
-    errors into running servers (`tools/faults/storage_fault.c`); the
-    coverage run measures one fault per server lifetime.
+    errors into running servers (`tools/faults/storage_fault.c`), each
+    arm a new fault since PR #91 (before, a server that survived or missed
+    its first fault ignored every later one).
   - Rerunning an interrupted legacy migration had never run. A migration
     links its snapshot and log files first and its manifest last; a rerun
     after a crash between the two finds the files published. It keeps
@@ -236,6 +237,31 @@ exceptions worth knowing:
   - `CaptureSnapshot` copies the previous snapshot's stable identity when
     the committed configuration has none. A previous stable snapshot gives
     the committed history its identity, so that never happens.
+- **Network layer.** A pass over `net/server.cpp`, `net/server.h`,
+  `net/node_impl.h` and the smaller `net/` headers, 194 unrun lines:
+  - Most refuse invalid input or arguments, check queue and budget
+    accounting invariants, or log an exception and carry on.
+  - Command responses arriving on an inbound connection (plain, extended
+    and sessionized forwarded) had never run. The request processor answers
+    a forwarded request only from the connection it was forwarded on, so
+    they are dropped, even from a connection that authenticates as the
+    leader. `ReadWrite.server_ignores_forwarded_responses_on_inbound_connections`
+    sends all three with a pending forward's cookie and checks that only the
+    leader's own answer reaches the client.
+  - A capability probe from an unauthenticated connection, or with no
+    connection ID or an empty version range, closes the connection;
+    `ReadWrite.server_refuses_unauthenticated_or_malformed_capability_probes`
+    covers each. An invalid capability response ends the outbound
+    connection, and the reconnect skips the probe (legacy fallback):
+    `ReadWrite.invalid_capability_response_reconnects_in_legacy_fallback`.
+  - `DropUnsupportedForwardingMessages` never removes anything. It runs when
+    a probe is answered, but a disconnect already discards queued forwarded
+    requests, and `Forward` uses the plain format until the probe is
+    answered, so no unsupported request is queued by then.
+  - `TOutboundQueueBudget::DefaultProcessBudget`,
+    `TInboundMessageBudget::DefaultProcessBudget`, the address parser's
+    `DebugPrint` and `TRaftServer::GetMembershipStatus` have no callers;
+    they are public API and are kept.
 - **Unused overloads.** `TDurableState` and `TDiskState` implement the two-
   and three-argument `InstallRaftSnapshot` overloads, but Raft calls only the
   four-argument one; nothing calls the others.
