@@ -69,6 +69,32 @@ to a connection's `TNode`. The server now gives every connection node a
 deleter that defers its destruction to the poller thread (`TNodeGraveyard`,
 drained in `DrainNodes`).
 
+## Long soaks
+
+`tools/faults/soak.py` runs the harness for hours on one machine. It runs
+several at a time (`--jobs`, default 5), rotating through modes with
+consecutive seeds from `--seed-base`:
+
+```sh
+tools/faults/soak.py --hours 3                       # the eight modes below
+tools/faults/soak.py --hours 1 --modes storage       # storage-faults, storage-faults-sync
+tools/faults/soak.py --hours 2 --modes clock --seed-base 7000000
+```
+
+The `all` group is default, idempotent, membership, membership-long,
+sync-storage (with idempotent), storage-faults, storage-faults-sync and
+60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime. Results go
+to `build/soak/results.txt`, one line per run. A failing run keeps its log
+and work directory and prints the command that reproduces it; a passing run
+keeps neither. The soak runs a copy of the binary, so rebuilding during a
+soak is safe, but it reads the harness from the checkout.
+
+Soaks on 2026-12-11 and 2026-12-12: 603 runs of `all` found a membership
+admin request refused while a peer's capabilities were re-probed (#89) and a
+fail-stop check that random storage faults could miss (#90); 403 more found
+that the storage fault shim fired once per server process (#91); after
+those, 195 storage runs and 395 clock runs all passed.
+
 ## Results (2026-11-30)
 
 | Seed | Build | Seconds | Operations | ok | info | fail | Faults | Result |
