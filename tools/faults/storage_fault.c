@@ -11,7 +11,10 @@
 //
 // The arm file may override any of these with KEY=VALUE lines (keys without
 // the STORAGE_FAULT_ prefix: OPS=fsync, ERRNO=ENOSPC, ...), so a harness can
-// choose each fault when it arms it.
+// choose each fault when it arms it. Each new arm file (another inode or
+// modification time, as an atomic replace gives) is a new fault: its settings
+// replace the previous arm's, and its skip and count start over, so one
+// process can be armed again after a fault it survived or that never fired.
 //
 // A failed call returns -1 with errno set and does nothing, as a disk that
 // rejected the request; it is reported on stderr as "storage fault: ...".
@@ -35,9 +38,17 @@ static const char* Ops;
 static const char* PathPart;
 static char ArmOps[256], ArmPath[PATH_MAX];
 static atomic_int ArmLoaded;  // 0: not yet, 1: loading, 2: loaded.
+static dev_t ArmDev;          // The loaded arm file's identity.
+static ino_t ArmIno;
+static struct timespec ArmMtime;
 static long Skip;
 static long Count = 1;
 static int Errno = EIO;
+// The environment's settings, which each arm file starts from.
+static const char* EnvOps;
+static const char* EnvPathPart;
+static long EnvSkip, EnvCount = 1;
+static int EnvErrno = EIO;
 static atomic_long Matched;
 static atomic_long Failed;
 static atomic_int Disarmed;
@@ -53,14 +64,25 @@ __attribute__((constructor)) static void Init(void) {
     if (value) Count = atol(value);
     value = getenv("STORAGE_FAULT_ERRNO");
     if (value && strcmp(value, "ENOSPC") == 0) Errno = ENOSPC;
+    EnvOps = Ops; EnvPathPart = PathPart; EnvSkip = Skip; EnvCount = Count; EnvErrno = Errno;
 }
 
-// Read the arm file's overrides once, when it first exists. Callers racing
-// the load do not fail.
-static int LoadArm(void) {
-    int expected = 0;
-    if (atomic_load(&ArmLoaded) == 2) return 1;
-    if (!atomic_compare_exchange_strong(&ArmLoaded, &expected, 1)) return 0;
+static int SameArm(const struct stat* st) {
+    return st->st_dev == ArmDev && st->st_ino == ArmIno &&
+        st->st_mtim.tv_sec == ArmMtime.tv_sec && st->st_mtim.tv_nsec == ArmMtime.tv_nsec;
+}
+
+// Read an arm file's overrides when it first appears, and start its fault
+// afresh. Callers racing the load do not fail.
+static int LoadArm(const struct stat* st) {
+    int expected = atomic_load(&ArmLoaded);
+    if (expected == 2 && SameArm(st)) return 1;
+    if (expected == 1 || !atomic_compare_exchange_strong(&ArmLoaded, &expected, 1)) return 0;
+    Ops = EnvOps; PathPart = EnvPathPart; Skip = EnvSkip; Count = EnvCount; Errno = EnvErrno;
+    atomic_store(&Matched, 0);
+    atomic_store(&Failed, 0);
+    atomic_store(&Disarmed, 0);
+    ArmDev = st->st_dev; ArmIno = st->st_ino; ArmMtime = st->st_mtim;
     FILE* file = fopen(Arm, "r");
     if (file) {
         char line[PATH_MAX + 32];
@@ -96,9 +118,9 @@ static int WantsOp(const char* op) {
 // Whether this call fails: armed, the operation and path match, past the
 // skipped calls and within the failure count.
 static int ShouldFail(const char* op, const char* path) {
-    if (!Arm || atomic_load(&Disarmed) || !path) return 0;
+    if (!Arm || !path) return 0;
     struct stat st;
-    if (stat(Arm, &st) != 0 || !LoadArm()) return 0;
+    if (stat(Arm, &st) != 0 || !LoadArm(&st) || atomic_load(&Disarmed)) return 0;
     if (!WantsOp(op) || !strstr(path, PathPart)) return 0;
     if (atomic_fetch_add(&Matched, 1) < Skip) return 0;
     const long failed = atomic_fetch_add(&Failed, 1);
@@ -118,7 +140,9 @@ static int ShouldFail(const char* op, const char* path) {
 }
 
 static int FdFails(const char* op, int fd) {
-    if (!Arm || atomic_load(&Disarmed) || fd <= 2) return 0;
+    struct stat st;
+    // No arm file, no fault: skip resolving the descriptor's path.
+    if (!Arm || fd <= 2 || stat(Arm, &st) != 0) return 0;
     char link[64], path[PATH_MAX];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     const ssize_t n = readlink(link, path, sizeof path - 1);

@@ -1038,6 +1038,48 @@ class Session:
         return None, float("inf"), None
 
 
+# Runs with the storage fault shim preloaded: arms it twice, as the harness
+# does, and prints each call's outcome. Every arm must fail exactly one call.
+STORAGE_FAULT_SELF_CHECK = r"""
+import errno, os, sys
+arm, target = os.environ["STORAGE_FAULT_ARM"], sys.argv[1]
+def arm_with(text):
+    with open(arm + ".tmp", "w") as handle:
+        handle.write(text)
+    os.replace(arm + ".tmp", arm)
+def outcome(call):
+    try:
+        call()
+        return "ok"
+    except OSError as error:
+        return errno.errorcode[error.errno]
+fd = os.open(target, os.O_WRONLY | os.O_CREAT, 0o644)
+results = []
+arm_with("OPS=write\nERRNO=EIO\n")
+results += [outcome(lambda: os.write(fd, b"a")), outcome(lambda: os.write(fd, b"b"))]
+os.remove(arm)
+arm_with("OPS=fsync\nERRNO=ENOSPC\n")
+results += [outcome(lambda: os.write(fd, b"c")), outcome(lambda: os.fsync(fd)), outcome(lambda: os.fsync(fd))]
+print(" ".join(results))
+"""
+
+
+def check_storage_fault_shim(library, workdir):
+    """A process can be armed again after a fault it survived: each arm file
+    brings its own settings and fails one call (soak seeds 5000093, 5000110,
+    5000157, 5000366: a once-only shim left every later arm inert)."""
+    directory = os.path.join(workdir, "storage-fault-self-check")
+    os.makedirs(directory, exist_ok=True)
+    env = dict(os.environ, LD_PRELOAD=library, STORAGE_FAULT_ARM=os.path.join(directory, "arm"))
+    result = subprocess.run([sys.executable, "-I", "-c", STORAGE_FAULT_SELF_CHECK,
+                             os.path.join(directory, "check.durable.log")],
+                            env=env, capture_output=True, text=True)
+    expected = "EIO ok ok ENOSPC ok"
+    if result.returncode != 0 or result.stdout.strip() != expected:
+        raise SystemExit(f"storage fault shim self-check: expected {expected!r}, got "
+                         f"{result.stdout.strip()!r} (exit {result.returncode}) {result.stderr.strip()}")
+
+
 class PreloadStalled(Exception):
     pass
 
@@ -1615,11 +1657,12 @@ async def run(args):
     cluster.lazyfs_multithreaded = args.lazyfs_multithreaded
     cluster.sync_storage = args.sync_storage
     if args.storage_faults:
-        # The shim fails one storage call when armed (tools/faults/storage_fault.c).
+        # The shim fails one storage call each time it is armed (tools/faults/storage_fault.c).
         library = os.path.join(workdir, "storage_fault.so")
         subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", library,
                         os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage_fault.c"), "-ldl"],
                        check=True)
+        check_storage_fault_shim(library, workdir)
         cluster.storage_fault_lib = library
     cluster.sync_compaction = args.sync_compaction
     cluster.snapshot_window = args.snapshot_transfer_window
