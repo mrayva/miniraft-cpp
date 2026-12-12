@@ -345,6 +345,14 @@ TEST(Idempotency, idempotency_snapshot_roundtrip_preserves_dedup_state) {
     const auto source = MakeSnapshot();
     const auto bytes = EncodeIdempotencySnapshot(source);
     ASSERT_TRUE(DecodeIdempotencySnapshot(bytes) == source);
+    // The streaming writer (disk-staged capture) emits the same bytes,
+    // sessions included: an active one with a cached response and a closed one.
+    struct TStringSink : ISnapshotSink {
+        std::string Data;
+        void Write(std::span<const char> part) override { Data.append(part.data(), part.size()); }
+    } streamed;
+    ASSERT_EQ(WriteIdempotencySnapshot(source, {}, streamed), bytes.size());
+    ASSERT_TRUE(streamed.Data == bytes);
 
     auto corrupted = bytes;
     corrupted.back() ^= 1;

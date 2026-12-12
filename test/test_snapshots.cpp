@@ -3,6 +3,7 @@
 #include <miniraft/raft.h>
 #include <miniraft/durable.h>
 #include <miniraft/persist.h>
+#include <miniraft/membership_target.h>
 #include "durable_snapshot_fixture.h"
 #include "../examples/kv.h"
 #include "../examples/kv_messages.h"
@@ -831,6 +832,100 @@ TEST(Snapshots, restore_checkpoint_across_a_whole_membership_change) {
     RestoreSnapshot(checkpoint, raft, restored);
     ASSERT_EQ(restored.LastAppliedIndex, 7);
     ASSERT_TRUE(Read(restored, "a") == "checkpoint");
+}
+// Migrating legacy disk state with a trusted configuration history (one
+// derived from the log) accepts a snapshot only if its boundary, anchor,
+// membership, lineage and transitions all agree with that history. Only the
+// accepting path had run.
+TEST(Snapshots, trusted_configuration_history_refuses_each_mismatched_snapshot_field) {
+    const std::vector<uint32_t> initial{1, 2, 3}, shrunk{1, 2}, other{1, 2, 4};
+    auto ordinary = [] { auto entry = NewHoldedMessage<TLogEntry>(); entry->Term = 1; return entry; };
+    const auto history = TConfigurationHistory::Stable(initial, 0, 0, 0, 0)
+        .Observe(1, ordinary())
+        .Advance(2, EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, 0, 0, initial, shrunk}))
+        .Advance(3, EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, 2, 1, initial, shrunk}))
+        .Observe(4, ordinary());
+    TKv kv; Apply(kv, "a", "b", 4);
+    const auto snapshot = history.MakeSnapshot(kv.SaveSnapshot());
+    ASSERT_TRUE(snapshot.HasConfigurationLineage());
+    ASSERT_EQ(snapshot.ConfigurationTransitions.size(), 1);
+    ASSERT_NO_THROW(ValidateSnapshotAgainstTrustedConfigurationHistory(snapshot, initial, history));
+
+    auto refusedWith = [&](const TSnapshot& candidate, const std::vector<uint32_t>& voters,
+            const TConfigurationHistory& trusted, std::string_view reason) {
+        try {
+            ValidateSnapshotAgainstTrustedConfigurationHistory(candidate, voters, trusted);
+        } catch (const std::exception& error) {
+            return std::string_view(error.what()).find(reason) != std::string_view::npos;
+        }
+        return false;
+    };
+    // A history that runs past the snapshot.
+    ASSERT_TRUE(refusedWith(snapshot, initial, history.Observe(5, ordinary()),
+        "does not match the snapshot boundary"));
+    // A history without changes must start from the original voters.
+    const auto unchanged = TConfigurationHistory::Stable(initial, 0, 0, 0, 0).Observe(1, ordinary());
+    const auto unchangedSnapshot = unchanged.MakeSnapshot(kv.SaveSnapshot());
+    ASSERT_NO_THROW(ValidateSnapshotAgainstTrustedConfigurationHistory(unchangedSnapshot, initial, unchanged));
+    ASSERT_TRUE(refusedWith(unchangedSnapshot, other, unchanged, "not anchored to the original voter set"));
+    // A legacy snapshot (no membership metadata) must hold the original voters.
+    auto legacy = unchangedSnapshot;
+    legacy.StableConfiguration = false;
+    legacy.ConfigurationIndex = legacy.ConfigurationTerm = 0;
+    ASSERT_NO_THROW(ValidateSnapshotAgainstTrustedConfigurationHistory(legacy, initial, unchanged));
+    legacy.Voters = other;
+    ASSERT_TRUE(refusedWith(legacy, initial, unchanged, "Legacy snapshot does not match"));
+    // Snapshots of other, valid histories with the same boundary: other
+    // voters; the same voters from another predecessor; and the same latest
+    // change after an earlier one whose joint phase began elsewhere.
+    const auto otherVoters = TConfigurationHistory::Stable(initial, 0, 0, 0, 0)
+        .Observe(1, ordinary())
+        .Advance(2, EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, 0, 0, initial, other}))
+        .Advance(3, EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, 2, 1, initial, other}))
+        .Observe(4, ordinary()).MakeSnapshot(kv.SaveSnapshot());
+    ASSERT_TRUE(refusedWith(otherVoters, initial, history, "Snapshot membership does not match"));
+    const auto otherPredecessor = TConfigurationHistory::Stable(other, 0, 0, 0, 0)
+        .Observe(1, ordinary())
+        .Advance(2, EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, 0, 0, other, shrunk}))
+        .Advance(3, EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, 2, 1, other, shrunk}))
+        .Observe(4, ordinary()).MakeSnapshot(kv.SaveSnapshot());
+    ASSERT_TRUE(refusedWith(otherPredecessor, initial, history, "Snapshot lineage does not match"));
+    const std::vector<uint32_t> grown{1, 2, 5};
+    auto twoChanges = [&](uint64_t firstJoint) {
+        auto result = TConfigurationHistory::Stable(initial, 0, 0, 0, 0);
+        for (uint64_t index = 1; index < firstJoint; ++index) result = result.Observe(index, ordinary());
+        result = result.Advance(firstJoint, EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, 0, 0, initial, shrunk}));
+        for (uint64_t index = firstJoint + 1; index < 3; ++index) result = result.Observe(index, ordinary());
+        return result
+            .Advance(3, EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, firstJoint, 1, initial, shrunk}))
+            .Observe(4, ordinary())
+            .Advance(5, EncodeConfigurationEntry({EConfigurationPhase::Joint, 1, 3, 1, shrunk, grown}))
+            .Advance(6, EncodeConfigurationEntry({EConfigurationPhase::Stable, 1, 5, 1, shrunk, grown}));
+    };
+    const auto laterHistory = twoChanges(2);
+    const auto earlierFirstJoint = twoChanges(1).MakeSnapshot(kv.SaveSnapshot());
+    ASSERT_NO_THROW(ValidateSnapshotAgainstTrustedConfigurationHistory(
+        laterHistory.MakeSnapshot(kv.SaveSnapshot()), initial, laterHistory));
+    ASSERT_TRUE(refusedWith(earlierFirstJoint, initial, laterHistory, "Snapshot transitions do not match"));
+}
+// A configuration history scan validates the flagged entries it passes over
+// (idempotent, idempotency control, compaction certificate, membership
+// target): a corrupt one fails the scan. No scan had met a flagged entry.
+TEST(Snapshots, configuration_history_scan_rejects_corrupt_flagged_entries) {
+    const std::vector<uint32_t> voters{1, 2, 3};
+    const auto history = TConfigurationHistory::Stable(voters, 0, 0, 0, 0);
+    const auto target = EncodeMembershipTargetLogEntry(TMembershipTarget{voters, {}, {}}, 1);
+    ASSERT_EQ(history.Observe(1, target).ThroughIndex(), 1u);
+    for (auto flags : {TLogEntry::EIdempotent, TLogEntry::EIdempotencyControl,
+            TLogEntry::ECompactionCertificate, TLogEntry::EMembershipTarget}) {
+        auto corrupt = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + 4);
+        corrupt->Term = 1;
+        corrupt->Flags = flags;
+        memcpy(corrupt->Data, "junk", 4);
+        bool rejected = false;
+        try { (void)history.Observe(1, corrupt); } catch (const std::exception&) { rejected = true; }
+        ASSERT_TRUE(rejected) << "flags " << flags;
+    }
 }
 // A snapshot whose membership history differs from the known one is refused,
 // unless the only difference is that its last change completes the joint
