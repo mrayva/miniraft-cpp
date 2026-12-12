@@ -1599,6 +1599,271 @@ TEST(ReadWrite, client_listener_refuses_peer_messages) {
 }
 #endif
 
+#ifdef __linux__
+namespace {
+
+std::pair<NNet::TSocket, NNet::TAddress> ListenOnLoopback(NNet::TLoop<NNet::TPoll>& loop) {
+    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+    listener.Bind();
+    listener.Listen();
+    sockaddr_in bound{};
+    socklen_t boundSize = sizeof(bound);
+    EXPECT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    return {std::move(listener), NNet::TAddress(reinterpret_cast<sockaddr*>(&bound), boundSize)};
+}
+
+template<typename TCondition>
+bool StepUntil(NNet::TLoop<NNet::TPoll>& loop, TCondition condition,
+        std::chrono::milliseconds limit = std::chrono::milliseconds(3000)) {
+    const auto deadline = NNet::TClock::now() + limit;
+    while (!condition() && NNet::TClock::now() < deadline) loop.Step();
+    return condition();
+}
+
+void StopServer(NNet::TLoop<NNet::TPoll>& loop, TRaftServer<NNet::TSocket>& server) {
+    bool stopped = false;
+    StopServerAndMark(server, stopped);
+    ASSERT_TRUE(StepUntil(loop, [&] { return stopped; }));
+}
+
+} // namespace
+
+// A forwarded request is answered only by the connection it was forwarded on.
+// The same response types arriving on an inbound connection, even one that
+// authenticates as the leader, are ignored: no other connection can answer a
+// client's forwarded request.
+TEST(ReadWrite, server_ignores_forwarded_responses_on_inbound_connections) {
+    using namespace std::chrono_literals;
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    auto timeSource = std::make_shared<TTimeSource>();
+    auto [mainListener, mainAddress] = ListenOnLoopback(loop);
+    auto [leaderListener, leaderAddress] = ListenOnLoopback(loop);
+    auto leader = std::make_shared<TNode<NNet::TSocket>>(
+        [&](const NNet::TAddress& peerAddress) { return NNet::TSocket(peerAddress, loop.Poller()); },
+        "leader", leaderAddress, timeSource);
+    TNodeDict peers{{2, leader}};
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, peers);
+    // Node 1 follows leader 2 in term 1, so it forwards writes there.
+    raft->Process(timeSource->Now(), NewHoldedMessage(
+        TMessageEx{.Src = 2, .Dst = 1, .Term = 1}, TAppendEntriesRequest{.LeaderId = 2}));
+    ASSERT_EQ(raft->GetLeaderId(), 2u);
+    // Every inbound connection authenticates as peer 2, the leader.
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(mainListener), raft,
+        std::make_shared<TDummyRsm>(), peers, timeSource, TRequestProcessor::TAdmissionLimits{},
+        TOutboundQueueLimits{}, TInboundMessageBudgetLimits{},
+        [](const NNet::TSocket&) { return std::optional<uint32_t>{2}; });
+    server.Serve();
+
+    // The fake leader answers the capability probe as an old peer (plain
+    // forwarding), records the forwarded write, and answers it when told.
+    std::optional<uint32_t> forwardedCookie;
+    bool answer = false;
+    auto fakeLeader = [&]() -> NNet::TVoidSuspendedTask {
+        auto connection = co_await leaderListener.Accept();
+        while (true) {
+            auto message = co_await TMessageReader(connection).Read();
+            if (auto probe = message.template Maybe<TPeerCapabilitiesRequest>()) {
+                auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
+                response->Version = 0;
+                response->ConnectionId = probe.Cast()->ConnectionId;
+                co_await TMessageWriter(connection).Write(std::move(response));
+            } else if (auto command = message.template Maybe<TCommandRequest>()) {
+                if (!(command.Cast()->Flags & TCommandRequest::EForwarded)) continue;
+                forwardedCookie = command.Cast()->Cookie;
+                while (!answer) co_await loop.Poller().Sleep(1ms);
+                co_await TMessageWriter(connection).Write(NewHoldedMessage(
+                    TCommandResponse{.Index = 7, .Cookie = *forwardedCookie}));
+            }
+        }
+    };
+    auto leaderTask = fakeLeader();
+
+    NNet::TSocket client(mainAddress, loop.Poller());
+    TMessageHolder<TCommandResponse> reply;
+    auto writeAndWait = [&]() -> NNet::TVoidSuspendedTask {
+        co_await client.Connect(NNet::TClock::now() + 3s);
+        auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(int64_t));
+        request->Flags = TCommandRequest::EWrite;
+        request->Cookie = 77;
+        co_await TMessageWriter(client).Write(std::move(request));
+        reply = (co_await TMessageReader(client).Read()).template Cast<TCommandResponse>();
+    };
+    auto clientTask = writeAndWait();
+    ASSERT_TRUE(StepUntil(loop, [&] { return forwardedCookie.has_value(); }));
+
+    // Every response type that could carry the answer, sent on an inbound
+    // connection with the forwarded request's cookie.
+    auto forge = [&](TMessageHolder<TMessage> message) {
+        NNet::TSocket forger(mainAddress, loop.Poller());
+        bool sent = false;
+        auto send = [&]() -> NNet::TVoidSuspendedTask {
+            co_await forger.Connect(NNet::TClock::now() + 3s);
+            co_await TMessageWriter(forger).Write(std::move(message));
+            sent = true;
+        };
+        auto task = send();
+        EXPECT_TRUE(StepUntil(loop, [&] { return sent; }));
+        // Long enough for the server to read and dispatch it.
+        StepUntil(loop, [] { return false; }, 200ms);
+        task.destroy();
+        forger.Close();
+    };
+    forge(NewHoldedMessage(TCommandResponse{.Index = 99, .Cookie = *forwardedCookie}));
+    auto session = NewHoldedMessage<TSessionForwardedCommandResponse>();
+    session->SessionId = 1;
+    session->ForwardCookie = *forwardedCookie;
+    session->Index = 99;
+    forge(session);
+    auto extended = NewHoldedMessage<TForwardedCommandResponse>();
+    extended->ForwardCookie = (uint64_t{1} << 32) + *forwardedCookie;
+    extended->Index = 99;
+    forge(extended);
+    ASSERT_FALSE(reply);
+
+    // The leader's own answer on the forwarding connection reaches the client.
+    answer = true;
+    ASSERT_TRUE(StepUntil(loop, [&] { return bool(reply); }));
+    ASSERT_EQ(reply->Cookie, 77u);
+    ASSERT_EQ(reply->Index, 7u);
+    ASSERT_EQ(reply->ErrorCode, TCommandResponse::Success);
+
+    clientTask.destroy();
+    leaderTask.destroy();
+    client.Close();
+    StopServer(loop, server);
+}
+
+// A capability probe must come from an authenticated peer and be well formed;
+// either failure closes the connection. Client requests are still answered.
+TEST(ReadWrite, server_refuses_unauthenticated_or_malformed_capability_probes) {
+    using namespace std::chrono_literals;
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    auto timeSource = std::make_shared<TTimeSource>();
+    auto [mainListener, mainAddress] = ListenOnLoopback(loop);
+    auto peer = std::make_shared<TNode<NNet::TSocket>>(
+        [&](const NNet::TAddress& peerAddress) { return NNet::TSocket(peerAddress, loop.Poller()); },
+        "configured-peer", NNet::TAddress{"127.0.0.1", 1}, timeSource);
+    TNodeDict peers{{2, peer}};
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, peers);
+    // The next connection authenticates as peer 2 only when set.
+    bool authenticate = false;
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(mainListener), raft,
+        std::make_shared<TDummyRsm>(), peers, timeSource, TRequestProcessor::TAdmissionLimits{},
+        TOutboundQueueLimits{}, TInboundMessageBudgetLimits{},
+        [&](const NNet::TSocket&) { return authenticate ? std::optional<uint32_t>{2} : std::nullopt; });
+    server.Serve();
+
+    const auto replyType = [&](TMessageHolder<TMessage> message) {
+        NNet::TSocket client(mainAddress, loop.Poller());
+        uint32_t type = 0;
+        bool finished = false;
+        auto exchange = [&]() -> NNet::TVoidSuspendedTask {
+            try {
+                co_await client.Connect(NNet::TClock::now() + 3s);
+                co_await TMessageWriter(client).Write(std::move(message));
+                auto reply = co_await TMessageReader(client).Read();
+                type = reply ? reply->Type : 0;
+            } catch (const std::exception&) {
+                type = 0;
+            }
+            finished = true;
+        };
+        auto task = exchange();
+        const bool done = StepUntil(loop, [&] { return finished; });
+        task.destroy();
+        client.Close();
+        return done ? type : 0u;
+    };
+    const auto probe = [](uint64_t connectionId, uint32_t minVersion, uint32_t maxVersion) {
+        auto request = NewHoldedMessage<TPeerCapabilitiesRequest>();
+        request->ConnectionId = connectionId;
+        request->MinVersion = minVersion;
+        request->MaxVersion = maxVersion;
+        return request;
+    };
+    const auto command = [] {
+        auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(int64_t));
+        request->Flags = TCommandRequest::EStale;
+        request->Cookie = 1;
+        return request;
+    };
+    constexpr auto Version = TPeerCapabilitiesRequest::CurrentVersion;
+    constexpr auto Capabilities = uint32_t(EMessageType::PEER_CAPABILITIES_RESPONSE);
+
+    // Unauthenticated: the probe closes the connection; a client request is answered.
+    ASSERT_EQ(replyType(probe(1, Version, Version)), 0u);
+    ASSERT_EQ(replyType(command()), uint32_t(EMessageType::COMMAND_RESPONSE));
+    // Authenticated: a well-formed probe is answered, a malformed one closes.
+    authenticate = true;
+    ASSERT_EQ(replyType(probe(1, Version, Version)), Capabilities);
+    ASSERT_EQ(replyType(probe(0, Version, Version)), 0u);
+    ASSERT_EQ(replyType(probe(1, 0, Version)), 0u);
+    ASSERT_EQ(replyType(probe(1, Version + 1, Version)), 0u);
+
+    StopServer(loop, server);
+}
+
+// An invalid capability response (here, for another connection) ends the
+// outbound connection. The server reconnects without a probe, in legacy
+// fallback, so the peer gets no forwarding features until a later probe.
+TEST(ReadWrite, invalid_capability_response_reconnects_in_legacy_fallback) {
+    using namespace std::chrono_literals;
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    auto timeSource = std::make_shared<TTimeSource>();
+    auto [mainListener, mainAddress] = ListenOnLoopback(loop);
+    auto [peerListener, peerAddress] = ListenOnLoopback(loop);
+    auto peer = std::make_shared<TNode<NNet::TSocket>>(
+        [&](const NNet::TAddress& address) { return NNet::TSocket(address, loop.Poller()); },
+        "peer", peerAddress, timeSource);
+    TNodeDict peers{{2, peer}};
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, peers);
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(mainListener), raft,
+        std::make_shared<TDummyRsm>(), peers, timeSource);
+    server.Serve();
+
+    // Each probe is answered for another connection; the fake peer records
+    // the probes and each connection the server closes.
+    std::vector<uint64_t> probes;
+    int closed = 0;
+    std::vector<NNet::TVoidSuspendedTask> connections;
+    auto serve = [&](NNet::TSocket socket) -> NNet::TVoidSuspendedTask {
+        try {
+            while (true) {
+                auto message = co_await TMessageReader(socket).Read();
+                if (auto probe = message.template Maybe<TPeerCapabilitiesRequest>()) {
+                    probes.push_back(probe.Cast()->ConnectionId);
+                    auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
+                    response->ConnectionId = probe.Cast()->ConnectionId + 100;
+                    co_await TMessageWriter(socket).Write(std::move(response));
+                }
+            }
+        } catch (const std::exception&) {
+            ++closed;
+        }
+    };
+    auto accept = [&]() -> NNet::TVoidSuspendedTask {
+        while (true) connections.push_back(serve(co_await peerListener.Accept()));
+    };
+    auto acceptTask = accept();
+
+    ASSERT_TRUE(StepUntil(loop, [&] { return closed >= 1 && connections.size() >= 2; }));
+    // The new connection carries no probe, and the peer has no features.
+    StepUntil(loop, [] { return false; }, 300ms);
+    ASSERT_EQ(probes.size(), 1u);
+    ASSERT_TRUE(peer->IsConnected());
+    ASSERT_FALSE(peer->IsCapabilityNegotiating());
+    ASSERT_FALSE(peer->SupportsExtendedForwarding());
+    ASSERT_FALSE(peer->SupportsSessionizedForwarding());
+
+    acceptTask.destroy();
+    for (auto& connection : connections) connection.destroy();
+    StopServer(loop, server);
+}
+#endif
+
 // With peers-only on the main listener, a connection the resolver cannot name is
 // closed on its first message, even a plain client request; the client listener
 // keeps answering clients.
