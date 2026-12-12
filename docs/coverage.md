@@ -262,6 +262,27 @@ exceptions worth knowing:
     `TInboundMessageBudget::DefaultProcessBudget`, the address parser's
     `DebugPrint` and `TRaftServer::GetMembershipStatus` have no callers;
     they are public API and are kept.
+- **Idempotency and configuration.** A pass over `idempotency.cpp` and
+  `configuration.cpp`, 74 unrun lines:
+  - Most refuse a corrupt, truncated or oversized idempotency snapshot,
+    log entry or configuration record, or check a size calculation.
+  - The streaming snapshot writer (`WriteIdempotencySnapshot`, used by
+    disk-staged capture) had never written a session: the kv harness's
+    idempotent mode has no staging directory. It writes the same bytes as
+    `EncodeIdempotencySnapshot`;
+    `Idempotency.idempotency_snapshot_roundtrip_preserves_dedup_state` now
+    compares them for an active session with a cached response and a
+    closed one.
+  - A legacy migration given a trusted configuration history had only
+    accepted snapshots. Each refusal (boundary, anchor, legacy voters,
+    membership, lineage, transitions) now has a case in
+    `Snapshots.trusted_configuration_history_refuses_each_mismatched_snapshot_field`,
+    built from valid alternative histories so that `ValidateSnapshot`'s own
+    consistency checks pass first.
+  - A configuration history scan validates the flagged entries it passes
+    over; no scan had met one.
+    `Snapshots.configuration_history_scan_rejects_corrupt_flagged_entries`
+    covers all four flags.
 - **Unused overloads.** `TDurableState` and `TDiskState` implement the two-
   and three-argument `InstallRaftSnapshot` overloads, but Raft calls only the
   four-argument one; nothing calls the others.
