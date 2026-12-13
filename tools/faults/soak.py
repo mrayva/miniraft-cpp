@@ -42,6 +42,8 @@ MODES = {
     "sync-storage": (["--sync-storage", "--idempotent"], 90),
     "storage-faults": (["--storage-faults"], 90),
     "storage-faults-sync": (["--storage-faults", "--sync-storage"], 90),
+    "slow-disk": (["--slow-disk"], 90),
+    "slow-disk-sync": (["--slow-disk", "--sync-storage"], 90),
     "large-values": (["--value-bytes", "60000"], 90),
     "clock-skew": (["--clock-skew"], 90),
     "clock-drift": (["--clock-drift"], 90),
@@ -53,8 +55,8 @@ MODES = {
 }
 GROUPS = {
     "all": ["default", "idempotent", "membership", "membership-long", "sync-storage",
-            "storage-faults", "storage-faults-sync", "large-values"],
-    "storage": ["storage-faults", "storage-faults-sync"],
+            "storage-faults", "storage-faults-sync", "slow-disk", "slow-disk-sync", "large-values"],
+    "storage": ["storage-faults", "storage-faults-sync", "slow-disk", "slow-disk-sync"],
     "clock": ["clock-skew", "clock-drift"],
     "netem": ["netem", "netem-pipeline", "netem-large-snapshot"],
 }

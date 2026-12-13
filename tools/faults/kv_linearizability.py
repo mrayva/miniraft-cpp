@@ -11,7 +11,7 @@ algorithm Porcupine uses.
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
         [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
-        [--netem] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
+        [--netem] [--storage-faults] [--slow-disk] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
         [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
@@ -48,6 +48,16 @@ asymmetric partition). Links are told apart by their proxies' ports, with u32
 filters into a prio qdisc's bands; the run reports how many packets crossed
 the per-link profiles and fails if they saw none. The episodes come from their own
 random stream, so the other faults keep their schedule.
+
+--slow-disk preloads tools/faults/storage_fault.c into every server and,
+alongside the other faults, slows one running server's disk at a time: every
+2-6 s, for 3-8 s, each of its matching storage calls (the Raft store's syncs,
+all its writes, or everything in its directory) stalls 20-500 ms of real time
+before it runs. Half of the episodes pick the leader. A slow disk is a gray
+failure: the server stays up, so the cluster must stay correct and keep
+serving through a slow leader or follower. The run reports the ok operations
+per second during episodes and otherwise, and fails if no episode stalled a
+call. The episodes come from their own random stream.
 
 --value-bytes N pads each plain write's value to N bytes (at most 60000), so
 snapshot images grow to megabytes; the history keeps only the value tag.
@@ -373,6 +383,10 @@ class Cluster:
         # file exists), and faults that fired without stopping the server.
         self.storage_fault_lib = None
         self.storage_survivals = []
+        # --slow-disk: the same shim, whose delay arm stalls storage calls.
+        self.shim_lib = None
+        self.slow_disk = False
+        self.slow_episodes = []  # (server, on leader, ms, began, ended, stalled)
         self.pending_reload = set()
         self.crashes = []
 
@@ -602,13 +616,16 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             command.append("--initialize")
             self.initialized.add(i)
         preloads = []
-        if self.storage_fault_lib:
-            # A fault armed for the previous process must not fire on restart.
-            arm = self.storage_fault_arm(i)
-            if os.path.exists(arm):
-                os.remove(arm)
-            preloads.append(self.storage_fault_lib)
-            env["STORAGE_FAULT_ARM"] = arm
+        if self.shim_lib:
+            preloads.append(self.shim_lib)
+        # A fault armed for the previous process must not fire on restart: a
+        # restart ends a slow-disk episode too.
+        for wanted, arm, variable in ((self.storage_fault_lib, self.storage_fault_arm(i), "STORAGE_FAULT_ARM"),
+                                      (self.slow_disk, self.storage_delay_arm(i), "STORAGE_DELAY_ARM")):
+            if wanted:
+                if os.path.exists(arm):
+                    os.remove(arm)
+                env[variable] = arm
         if i in self.clock_rates:
             preloads.append(self.faketime)
             env["FAKETIME_NO_CACHE"] = "1"
@@ -637,6 +654,9 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
 
     def storage_fault_arm(self, i):
         return os.path.join(self.workdir, f"n{i}", "storage-fault.arm")
+
+    def storage_delay_arm(self, i):
+        return os.path.join(self.workdir, f"n{i}", "storage-delay.arm")
 
     async def storage_fault(self, i, settings):
         """Arm server i's storage fault and wait for its outcome: "fail-stop"
@@ -1080,6 +1100,41 @@ def check_storage_fault_shim(library, workdir):
                          f"{result.stdout.strip()!r} (exit {result.returncode}) {result.stderr.strip()}")
 
 
+# Runs with the shim preloaded: arms its delay for fsync, then times two
+# fsyncs (every call is delayed while armed) and a write, then an fsync once
+# the arm is gone.
+STORAGE_DELAY_SELF_CHECK = r"""
+import os, sys, time
+arm, target = os.environ["STORAGE_DELAY_ARM"], sys.argv[1]
+def timed(call):
+    began = time.monotonic()
+    call()
+    return "slow" if time.monotonic() - began >= 0.18 else "fast"
+fd = os.open(target, os.O_WRONLY | os.O_CREAT, 0o644)
+with open(arm + ".tmp", "w") as handle:
+    handle.write("OPS=fsync\nMS=200\n")
+os.replace(arm + ".tmp", arm)
+results = [timed(lambda: os.fsync(fd)), timed(lambda: os.fsync(fd)), timed(lambda: os.write(fd, b"a"))]
+os.remove(arm)
+results.append(timed(lambda: os.fsync(fd)))
+print(" ".join(results))
+"""
+
+
+def check_storage_delay_shim(library, workdir):
+    """The shim's delay arm stalls exactly the calls it names, while it exists."""
+    directory = os.path.join(workdir, "storage-delay-self-check")
+    os.makedirs(directory, exist_ok=True)
+    env = dict(os.environ, LD_PRELOAD=library, STORAGE_DELAY_ARM=os.path.join(directory, "arm"))
+    result = subprocess.run([sys.executable, "-I", "-c", STORAGE_DELAY_SELF_CHECK,
+                             os.path.join(directory, "check.durable.log")],
+                            env=env, capture_output=True, text=True)
+    expected = "slow slow fast fast"
+    if result.returncode != 0 or result.stdout.strip() != expected:
+        raise SystemExit(f"storage delay shim self-check: expected {expected!r}, got "
+                         f"{result.stdout.strip()!r} (exit {result.returncode}) {result.stderr.strip()}")
+
+
 class PreloadStalled(Exception):
     pass
 
@@ -1263,6 +1318,45 @@ async def clock_drifter(cluster, stats, deadline, rng, log):
         log(f"clock n{i} x{cluster.clock_rates[i]} -> x{rate}")
         cluster.change_clock_rate(i, rate)
         stats.faults["clock-drift"] = stats.faults.get("clock-drift", 0) + 1
+
+
+async def slow_disks(cluster, stats, deadline, rng, log):
+    """Every 2-6 s, slow one running server's disk for 3-8 s: each matching
+    storage call stalls 20-500 ms, then runs. Half of the episodes slow the
+    leader. The server must stay up and correct; only its speed may suffer."""
+    while time.monotonic() < deadline - 10:
+        await asyncio.sleep(rng.uniform(2, 6))
+        running = [i for i in cluster.active() if i in cluster.procs and cluster.procs[i].poll() is None]
+        if not running:
+            continue
+        leader = cluster.leader()
+        victim = leader if leader in running and rng.random() < 0.5 else rng.choice(running)
+        ms = rng.choice([20, 50, 100, 200, 500])
+        # The Raft store's syncs, all its writes, or everything in the
+        # server's directory (snapshot images, the checkpoint export).
+        ops, where = rng.choice([("fsync,fdatasync", ".durable."),
+                                 ("write,pwrite,fsync,fdatasync", ".durable."),
+                                 ("write,pwrite,fsync,fdatasync,rename", cluster.data_dir(victim))])
+        hold = rng.uniform(3, 8)
+        on_leader = victim == leader
+        log(f"slow disk n{victim}{' (leader)' if on_leader else ''}: {ops} on {where} +{ms} ms "
+            f"for {hold:.1f} s")
+        path = os.path.join(cluster.workdir, f"n{victim}", "server.log")
+        since = os.path.getsize(path)
+        arm = cluster.storage_delay_arm(victim)
+        with open(arm + ".tmp", "w") as handle:
+            handle.write(f"OPS={ops}\nPATH={where}\nMS={ms}\n")
+        os.replace(arm + ".tmp", arm)
+        began = time.monotonic()
+        await asyncio.sleep(hold)
+        if os.path.exists(arm):
+            os.remove(arm)
+        with open(path, errors="replace") as handle:
+            handle.seek(since)
+            stalled = any(line.startswith("storage delay: ") for line in handle)
+        cluster.slow_episodes.append((victim, on_leader, ms, began, time.monotonic(), stalled))
+        for name in ("slow-disk", "slow-disk stalled" if stalled else "slow-disk idle"):
+            stats.faults[name] = stats.faults.get(name, 0) + 1
 
 
 def tc(*args, check=True):
@@ -1656,14 +1750,20 @@ async def run(args):
     cluster.torn_writes = args.torn_writes
     cluster.lazyfs_multithreaded = args.lazyfs_multithreaded
     cluster.sync_storage = args.sync_storage
-    if args.storage_faults:
-        # The shim fails one storage call each time it is armed (tools/faults/storage_fault.c).
+    if args.storage_faults or args.slow_disk:
+        # The shim fails one storage call each time its fault is armed, and
+        # stalls storage calls while its delay is armed (tools/faults/storage_fault.c).
         library = os.path.join(workdir, "storage_fault.so")
         subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", library,
                         os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage_fault.c"), "-ldl"],
                        check=True)
-        check_storage_fault_shim(library, workdir)
-        cluster.storage_fault_lib = library
+        cluster.shim_lib = library
+        if args.storage_faults:
+            check_storage_fault_shim(library, workdir)
+            cluster.storage_fault_lib = library
+        if args.slow_disk:
+            check_storage_delay_shim(library, workdir)
+            cluster.slow_disk = True
     cluster.sync_compaction = args.sync_compaction
     cluster.snapshot_window = args.snapshot_transfer_window
     cluster.large_image = bool(args.large_image)
@@ -1790,6 +1890,8 @@ async def run(args):
             cluster.mounts[victim][0].kill()
             stats.faults["lazyfs killed"] = stats.faults.get("lazyfs killed", 0) + 1
         tasks.append(asyncio.create_task(kill_lazyfs()))
+    if cluster.slow_disk:
+        tasks.append(asyncio.create_task(slow_disks(cluster, stats, deadline, random.Random(args.seed * 37 + 11), log)))
     if cluster.clock_drift:
         tasks.append(asyncio.create_task(clock_drifter(cluster, stats, deadline, random.Random(args.seed * 31 + 7), log)))
     final_voters = None
@@ -2158,6 +2260,22 @@ async def run(args):
         if cluster.storage_survivals:
             log("a server kept running after a failed call on its Raft store")
             modes_ok = False
+    if args.slow_disk:
+        # Slow disks cost speed, never correctness: compare the ok operations
+        # that completed during episodes with the rest of the run.
+        episodes = cluster.slow_episodes
+        slow_time = sum(ended - began for *_, began, ended, _ in episodes)
+        during = sum(1 for op in ops if op.status == "ok" and
+                     any(began <= op.ret <= ended for *_, began, ended, _ in episodes))
+        rest = stats.ok - during
+        other_time = max(args.seconds - slow_time, 1e-9)
+        log(f"slow disk: {len(episodes)} episodes, {sum(1 for e in episodes if e[1])} on the leader, "
+            f"{sum(1 for e in episodes if e[5])} that stalled calls, {slow_time:.0f} s slowed; "
+            f"ok operations {during / max(slow_time, 1e-9):.0f}/s during episodes, "
+            f"{rest / other_time:.0f}/s otherwise")
+        if not any(e[5] for e in episodes):
+            log("no slow-disk episode stalled a storage call")
+            modes_ok = False
     ok = not bad and not cluster.crashes and not sanitizer and not checkpoint_failures and \
         membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
@@ -2310,6 +2428,8 @@ def main():
     parser.add_argument("--storage-faults", action="store_true",
                         help="make one storage call (write, fsync, rename, ...) fail with EIO or "
                              "ENOSPC in a running server; it must stop, and recover on restart")
+    parser.add_argument("--slow-disk", action="store_true",
+                        help="stall one server's storage calls (20-500 ms each) for 3-8 s at a time")
     parser.add_argument("--clock-skew", action="store_true")
     parser.add_argument("--clock-drift", action="store_true")
     parser.add_argument("--netem", action="store_true")
