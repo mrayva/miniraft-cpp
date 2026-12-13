@@ -1390,16 +1390,15 @@ int main(int argc, char** argv) {
             uint64_t savedSnapshot = state->SnapshotIndex;
             if (snapshotInterval) {
                 snapshots = std::make_shared<TSnapshotStore>("state", myHost.Id);
-                // The checkpoint export is only a shortcut, so an unreadable one
-                // (a failed checksum, a read error) is skipped like a checkpoint
-                // that is ahead: Raft storage holds everything it does. The next
-                // checkpoint replaces it.
+                // A damaged checkpoint export stops the node like damaged Raft
+                // storage: detected corruption points at the disk, and the
+                // operator decides (test/smoke_kv_checkpoints.py).
                 std::optional<TSnapshot> exported;
                 try {
                     exported = snapshots->Load();
                 } catch (const std::exception& error) {
-                    std::cerr << "Checkpoint export is unreadable (" << error.what()
-                              << "); recovering from durable state instead\n";
+                    std::cerr << "Cannot open checkpoint export: " << error.what() << "\n";
+                    return 1;
                 }
                 if (auto snapshot = std::move(exported)) {
                     // With background compaction a checkpoint is exported before

@@ -479,43 +479,43 @@ export `state.snapshot.N`), damages it (a flipped bit, a zeroed 512-byte
 block, or a truncation at a random length) and restarts it. Every run damages
 at least one file.
 
-- **refused**: damaged Raft storage must stop the server before it serves:
-  kv exits with status 1 and `Cannot open Raft storage: ...` (a checksum,
-  digest, header or length check). The harness then puts the original bytes
-  back and the server must start and catch up. Restoring the bytes only keeps
-  the cluster at full strength; a real node with damaged storage is replaced
-  under a new ID ([lost storage](durable-state.md#lost-storage)).
-- **recovered**: a damaged checkpoint export must not keep the server down. kv
-  logs `Checkpoint export is unreadable (...); recovering from durable state
-  instead` and replays from the Raft store, as it does for an export that is
-  ahead of the recovered commit index.
+- **refused**: damaged storage must stop the server before it serves: kv
+  exits with status 1 and `Cannot open Raft storage: ...` or `Cannot open
+  checkpoint export: ...` (a checksum, digest, header or length check). The
+  harness then puts the original bytes back and the server must start and
+  catch up. Restoring the bytes only keeps the cluster at full strength; a
+  real node with damaged storage is replaced under a new ID
+  ([lost storage](durable-state.md#lost-storage)).
 - **started**: the server started from a damaged log, sidecar or payload. That
   is allowed only where recovery reads none of the damaged bytes; the history
-  check shows whether it served anything wrong. A damaged manifest that starts
-  fails the run.
+  check shows whether it served anything wrong. A damaged manifest or export
+  that starts fails the run.
 
-A crash (an exit without the message, or a signal), an export that kept the
-server down, or a restored server that does not start fails the run.
+A crash (an exit without the message, or a signal) or a restored server that
+does not start fails the run. Zeroing a block that was already zero changes
+nothing and is not counted.
 
 The mode found that kv aborted on damaged storage: recovery's exception was
-not caught, so every damaged file, the export included, ended in
-`std::terminate` and a core dump, and a damaged export, which kv otherwise
-treats as a shortcut, kept the node down for good. kv now reports damaged
-Raft storage and exits, and skips an unreadable export.
+not caught, so every damaged file ended in `std::terminate` and a core dump.
+kv now names the damaged store and exits with status 1. A damaged export still
+stops the node, as `test/smoke_kv_checkpoints.py` requires, though the Raft
+store holds the same data: detected corruption points at the disk, and the
+operator decides.
 
 Results (2026-12-13, 90 s each, 24 CPUs), all passing:
 
-| Mode | Runs | Episodes | Refused, then restored | Export skipped | Started | Crash |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `--corruption` | 10 | 46 | 34 | 12 | 0 | 0 |
-| `--corruption --sync-storage` | 10 | 40 | 32 | 8 | 0 | 0 |
+| Mode | Runs | Episodes | Refused, then restored | Started | Crash |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--corruption` | 10 | 44 | 44 | 0 | 0 |
+| `--corruption --sync-storage` | 10 | 48 | 48 | 0 | 0 |
 
-The 66 refusals covered the manifest (22), log generations (19) and snapshot
-sidecars (25), by flipped bit, zeroed block and truncation; every one was
-caught. Payload files appear only with `--large-image`; files above 64 MiB are
-not damaged, so the harness can keep their original bytes. Two runs against
-kv before the fix ended all eight of their episodes in a crash. The nightly
-`kv-faults` job runs `corruption` and `corruption-sync`.
+The 92 refusals covered the manifest (19), log generations (30), snapshot
+sidecars (21) and the checkpoint export (22), by flipped bit (30), zeroed
+block (31) and truncation (31); every one was caught. Payload files appear
+only with `--large-image`; files above 64 MiB are not damaged, so the harness
+can keep their original bytes. Two runs against kv before the fix ended all
+eight of their episodes in a crash. The nightly `kv-faults` job runs
+`corruption` and `corruption-sync`.
 
 ## Clock skew
 

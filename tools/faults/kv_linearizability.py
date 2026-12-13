@@ -62,12 +62,11 @@ call. The episodes come from their own random stream.
 --corruption adds a nemesis fault that stops a server, damages one of its
 storage files at rest and restarts it: a flipped bit, a zeroed 512-byte block
 or a truncation, in the Raft store's manifest, a log generation, a snapshot
-sidecar or payload, or kv's checkpoint export. Damaged Raft storage must make
-the server exit with "Cannot open Raft storage" before it serves; the harness
-then puts the original bytes back and the server must start. A damaged export
-must not keep the server down: it recovers from durable state. The run fails
-on a crash, a server that started from a damaged manifest, an export that
-kept a server down, or a run without a damaged file.
+sidecar or payload, or kv's checkpoint export. Damaged storage must make the
+server exit with "Cannot open Raft storage" (or "Cannot open checkpoint
+export") before it serves; the harness then puts the original bytes back and
+the server must start. The run fails on a crash, a server that started from
+a damaged manifest or export, or a run without a damaged file.
 
 --value-bytes N pads each plain write's value to N bytes (at most 60000), so
 snapshot images grow to megabytes; the history keeps only the value tag.
@@ -700,12 +699,12 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
     async def corrupt(self, i, rng, log):
         """Stop server i, damage one of its storage files at rest (a flipped
         bit, a zeroed 512-byte block or a truncation) and restart it. Returns
-        (kind, damage, outcome): "refused" (it exited 1 naming its Raft
-        storage), "recovered" (it started and logged that it skipped the
-        unreadable checkpoint export), "started", or "crash". A refused server
-        gets its original bytes back and must then start; "restore failed" if
-        it does not. The bytes are put back only to keep the cluster at full
-        strength: a real node with damaged storage is replaced under a new ID."""
+        (kind, damage, outcome): "refused" (it exited 1 naming its Raft storage
+        or checkpoint export), "started", "crash", or "unchanged" (the zeroed
+        block was zero already). A refused server gets its original bytes back
+        and must then start; "restore failed" if it does not. The bytes are
+        put back only to keep the cluster at full strength: a real node with
+        damaged storage is replaced under a new ID."""
         self.kill(i)
         kinds = {kind: [path for path in paths if os.path.getsize(path) <= 64 << 20]
                  for kind, paths in self.storage_files(i).items()}
@@ -735,10 +734,11 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
                 handle.truncate(offset)
                 where = f"to {offset} of {size} bytes"
         log(f"corrupt n{i}: {damage} {where} in {os.path.basename(path)} ({kind})")
+        with open(path, "rb") as handle:
+            if handle.read() == original:
+                self.start(i)
+                return kind, damage, "unchanged"
         outcome = await self.restart_outcome(i)
-        if outcome == "started" and kind == "export" and \
-                "Checkpoint export is unreadable" in self.server_log_since_start(i):
-            outcome = "recovered"
         if outcome == "refused":
             with open(path, "wb") as handle:
                 handle.write(original)
@@ -764,7 +764,8 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             return "started"
         await asyncio.sleep(0.2)  # Let the log catch up.
         text = self.server_log_since_start(i)
-        return "refused" if proc.returncode == 1 and "Cannot open Raft storage: " in text else "crash"
+        refused = "Cannot open Raft storage: " in text or "Cannot open checkpoint export: " in text
+        return "refused" if proc.returncode == 1 and refused else "crash"
 
     def server_log_since_start(self, i):
         with open(os.path.join(self.workdir, f"n{i}", "server.log"), errors="replace") as handle:
@@ -2389,11 +2390,10 @@ async def run(args):
             log("a server kept running after a failed call on its Raft store")
             modes_ok = False
     if args.corruption:
-        # Damaged Raft storage must stop the server with a clear error before
-        # it serves; a damaged checkpoint export must not keep it down. A log,
-        # sidecar or payload may also start if the damage missed every byte
-        # recovery reads (an unpublished tail); the history then shows whether
-        # it served anything wrong.
+        # Damaged storage must stop the server with a clear error before it
+        # serves. A log, sidecar or payload may also start if the damage missed
+        # every byte recovery reads (an unpublished tail); the history then
+        # shows whether it served anything wrong.
         tally = {}
         for _, kind, damage, outcome in cluster.corruptions:
             tally[(kind, outcome)] = tally.get((kind, outcome), 0) + 1
@@ -2401,13 +2401,12 @@ async def run(args):
                                          in sorted(tally.items())) or "no episodes"))
         bad_corruption = [(i, kind, damage, outcome) for i, kind, damage, outcome in cluster.corruptions
                           if outcome in ("crash", "restore failed")
-                          or (kind == "manifest" and outcome == "started")
-                          or (kind == "export" and outcome == "refused")]
+                          or (kind in ("manifest", "export") and outcome == "started")]
         for i, kind, damage, outcome in bad_corruption:
             log(f"corruption: n{i} {outcome} after a {damage} in its {kind}")
         if bad_corruption:
             modes_ok = False
-        if not any(kind for _, kind, _, _ in cluster.corruptions):
+        if not any(outcome not in ("no files", "unchanged") for *_, outcome in cluster.corruptions):
             log("no corruption episode damaged a file")
             modes_ok = False
     if args.slow_disk:
