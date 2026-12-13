@@ -749,16 +749,21 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         return kind, damage, outcome
 
     async def restart_outcome(self, i):
-        """Start server i and classify its first seconds: "refused", "crash"
-        or "started". A server that exits stays in expected_down."""
+        """Start server i and classify its startup: "refused", "crash" or
+        "started". It has started once it opens its peer connections, after
+        storage recovery; a loaded disk can delay that by many seconds (seed
+        11000143 refused after 5 s). A server that exits stays in
+        expected_down."""
         path = os.path.join(self.workdir, f"n{i}", "server.log")
         self.start_offsets[i] = os.path.getsize(path)
         self.start(i)
         self.expected_down.add(i)
         proc = self.procs[i]
-        deadline = time.monotonic() + 5
-        while proc.poll() is None and time.monotonic() < deadline:
+        deadline = time.monotonic() + 30
+        while proc.poll() is None and time.monotonic() < deadline and \
+                not re.search(r"^(Connecting \d+|Accepted)$", self.server_log_since_start(i), re.M):
             await asyncio.sleep(0.1)
+        await asyncio.sleep(0.3)  # An exit right after the marker still counts.
         if proc.poll() is None:
             self.expected_down.discard(i)
             return "started"
@@ -785,13 +790,27 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             handle.write("".join(f"{key}={value}\n" for key, value in settings.items()))
         os.replace(arm + ".tmp", arm)
         proc = self.procs[i]
+
+        def logged():
+            with open(path, errors="replace") as handle:
+                handle.seek(since)
+                return handle.read()
         deadline = time.monotonic() + 8
         while proc.poll() is None and time.monotonic() < deadline:
             await asyncio.sleep(0.1)
         await asyncio.sleep(0.2)  # Let the log catch up.
-        with open(path, errors="replace") as handle:
-            handle.seek(since)
-            text = handle.read()
+        text = logged()
+        # A fault that fired late in the wait may not have played out yet: the
+        # server is still on its way to the fatal exit, or kv has not logged
+        # the failed checkpoint export (seed 11000048 on a loaded disk). Give
+        # it a few more seconds before calling it a survival.
+        grace = time.monotonic() + 5
+        while proc.poll() is None and time.monotonic() < grace and "storage fault: " in text and \
+                "Checkpoint failed: " not in text:
+            await asyncio.sleep(0.1)
+            text = logged()
+        await asyncio.sleep(0.2)
+        text = logged()
         if os.path.exists(arm):
             os.remove(arm)
         fired = [line for line in text.splitlines() if line.startswith("storage fault: ")]
@@ -1223,10 +1242,10 @@ arm, target = os.environ["STORAGE_DELAY_ARM"], sys.argv[1]
 def timed(call):
     began = time.monotonic()
     call()
-    return "slow" if time.monotonic() - began >= 0.18 else "fast"
+    return "slow" if time.monotonic() - began >= 0.3 else "fast"
 fd = os.open(target, os.O_WRONLY | os.O_CREAT, 0o644)
 with open(arm + ".tmp", "w") as handle:
-    handle.write("OPS=fsync\nMS=200\n")
+    handle.write("OPS=fsync\nMS=400\n")
 os.replace(arm + ".tmp", arm)
 results = [timed(lambda: os.fsync(fd)), timed(lambda: os.fsync(fd)), timed(lambda: os.write(fd, b"a"))]
 os.remove(arm)
@@ -1236,13 +1255,20 @@ print(" ".join(results))
 
 
 def check_storage_delay_shim(library, workdir):
-    """The shim's delay arm stalls exactly the calls it names, while it exists."""
+    """The shim's delay arm stalls exactly the calls it names, while it exists.
+    The timed file lives on tmpfs where there is one, so an undelayed fsync is
+    fast however busy the disk is (seed 11000140: 0.18 s on a loaded disk)."""
     directory = os.path.join(workdir, "storage-delay-self-check")
     os.makedirs(directory, exist_ok=True)
+    shm = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+    target_dir = tempfile.mkdtemp(prefix="storage-delay-", dir=shm or directory)
     env = dict(os.environ, LD_PRELOAD=library, STORAGE_DELAY_ARM=os.path.join(directory, "arm"))
-    result = subprocess.run([sys.executable, "-I", "-c", STORAGE_DELAY_SELF_CHECK,
-                             os.path.join(directory, "check.durable.log")],
-                            env=env, capture_output=True, text=True)
+    try:
+        result = subprocess.run([sys.executable, "-I", "-c", STORAGE_DELAY_SELF_CHECK,
+                                 os.path.join(target_dir, "check.durable.log")],
+                                env=env, capture_output=True, text=True)
+    finally:
+        shutil.rmtree(target_dir, ignore_errors=True)
     expected = "slow slow fast fast"
     if result.returncode != 0 or result.stdout.strip() != expected:
         raise SystemExit(f"storage delay shim self-check: expected {expected!r}, got "
