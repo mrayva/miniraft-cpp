@@ -76,14 +76,14 @@ several at a time (`--jobs`, default 5), rotating through modes with
 consecutive seeds from `--seed-base`:
 
 ```sh
-tools/faults/soak.py --hours 3                       # the eight modes below
-tools/faults/soak.py --hours 1 --modes storage       # storage-faults, storage-faults-sync
+tools/faults/soak.py --hours 3                       # the ten modes below
+tools/faults/soak.py --hours 1 --modes storage       # storage-faults(-sync), slow-disk(-sync)
 tools/faults/soak.py --hours 2 --modes clock --seed-base 7000000
 ```
 
 The `all` group is default, idempotent, membership, membership-long,
-sync-storage (with idempotent), storage-faults, storage-faults-sync and
-60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime; `netem`
+sync-storage (with idempotent), storage-faults, storage-faults-sync,
+slow-disk, slow-disk-sync and 60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime; `netem`
 (`--netem` alone, with eager pipelining as in CI's netem-pipeline job, and with
 60 KB values) needs `sch_netem` and unprivileged user namespaces, and
 `netem-large-image` (a 300 MiB snapshot install) can be named on its own. Results go
@@ -440,6 +440,35 @@ snapshot images. Not covered: errors on reads, a device that reports success
 and loses the write, and errors during startup recovery, which are already
 exceptions that stop the server. The nightly `kv-faults` job runs
 `storage-faults` and `storage-faults-sync` (with `--sync-storage`).
+
+## Slow disks
+
+`--slow-disk` slows a disk instead of failing it: a gray failure, in which
+the server stays up and only gets slower. It uses the same shim, which has a
+second arm file for delays. Every 2-6 s, alongside the other faults, the
+harness picks a running server (the leader in half of the episodes) and for
+3-8 s makes each matching storage call sleep 20, 50, 100, 200 or 500 ms of
+real time before it runs: the Raft store's syncs (`fsync`, `fdatasync` on
+`.durable.`), all its writes as well, or every write, sync and rename in the
+server's directory (snapshot images and the checkpoint export too). The
+delay bypasses libfaketime, so it stays real under `--clock-skew`. A restart
+ends the episode.
+
+The cluster must stay correct and keep serving. The run reports the ok
+operations per second during episodes and otherwise, and fails if no episode
+stalled a call. A server that exits during an episode is a crash.
+
+Results (2026-12-13, 90 s each, 24 CPUs), all passing:
+
+| Mode | Runs | Episodes | On the leader | Stalled calls | ok/s during episodes | ok/s otherwise |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--slow-disk` | 10 | 93 | 49 | 92 | 235 | 281 |
+| `--slow-disk --sync-storage` | 10 | 87 | 52 | 86 | 191 | 281 |
+
+An episode that stalled nothing had its server killed or restarted first.
+With synchronous storage the Raft worker itself waits for the slow sync, so a
+slow leader costs more. The nightly `kv-faults` job runs `slow-disk` and
+`slow-disk-sync`.
 
 ## Clock skew
 
