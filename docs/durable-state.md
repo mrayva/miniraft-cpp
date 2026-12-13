@@ -192,6 +192,10 @@ Live publication errors terminate the process, since the networking layer catche
 ordinary exceptions and would otherwise keep an unsafe node running. An error
 after rename has an uncertain outcome; clients must not assume it rolled back.
 Startup errors are exceptions and do not fall back to older/temp images.
+The KV example reports them as `Cannot open Raft storage: ...` and exits with
+status 1; a damaged checkpoint export likewise stops it with `Cannot open
+checkpoint export: ...`. `tools/faults/kv_linearizability.py --corruption`
+damages each kind of file at rest and checks this.
 
 This includes background compaction (`TOptions::AsyncCompaction`): when the
 writer thread fails to write, sync or rename a compaction's snapshot or payload

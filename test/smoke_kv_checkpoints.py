@@ -241,11 +241,13 @@ def main():
                 damaged[-1] ^= 1
                 image.write_bytes(damaged)
                 process, _ = launch()
-                assert process.wait(timeout=5) != 0, "corrupt checkpoint must fail startup"
+                # It fails cleanly: status 1 and the reason, not an abort.
+                assert process.wait(timeout=5) == 1, "corrupt checkpoint must fail startup"
                 assert (root / "state.durable.1").read_bytes() == before
                 log.flush()
                 log.seek(0)
                 output = log.read()
+                assert "Cannot open checkpoint export: Snapshot checksum mismatch" in output, output
                 assert "ERROR: AddressSanitizer" not in output and "runtime error:" not in output, output
                 print("KV checkpoint CLI: save, restart/read, configuration and corruption rejection passed")
             except Exception:

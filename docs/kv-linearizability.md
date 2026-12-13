@@ -76,14 +76,14 @@ several at a time (`--jobs`, default 5), rotating through modes with
 consecutive seeds from `--seed-base`:
 
 ```sh
-tools/faults/soak.py --hours 3                       # the ten modes below
-tools/faults/soak.py --hours 1 --modes storage       # storage-faults(-sync), slow-disk(-sync)
+tools/faults/soak.py --hours 3                       # the twelve modes below
+tools/faults/soak.py --hours 1 --modes storage       # storage-faults, slow-disk, corruption (each also -sync)
 tools/faults/soak.py --hours 2 --modes clock --seed-base 7000000
 ```
 
 The `all` group is default, idempotent, membership, membership-long,
 sync-storage (with idempotent), storage-faults, storage-faults-sync,
-slow-disk, slow-disk-sync and 60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime; `netem`
+slow-disk, slow-disk-sync, corruption, corruption-sync and 60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime; `netem`
 (`--netem` alone, with eager pipelining as in CI's netem-pipeline job, and with
 60 KB values) needs `sch_netem` and unprivileged user namespaces, and
 `netem-large-image` (a 300 MiB snapshot install) can be named on its own. Results go
@@ -469,6 +469,53 @@ An episode that stalled nothing had its server killed or restarted first.
 With synchronous storage the Raft worker itself waits for the slow sync, so a
 slow leader costs more. The nightly `kv-faults` job runs `slow-disk` and
 `slow-disk-sync`.
+
+## At-rest corruption
+
+`--corruption` damages storage while a server is stopped. A nemesis fault
+kills a running server, picks one of its storage files (the Raft store's
+manifest, a log generation, a snapshot sidecar or payload, or kv's checkpoint
+export `state.snapshot.N`), damages it (a flipped bit, a zeroed 512-byte
+block, or a truncation at a random length) and restarts it. Every run damages
+at least one file.
+
+- **refused**: damaged storage must stop the server before it serves: kv
+  exits with status 1 and `Cannot open Raft storage: ...` or `Cannot open
+  checkpoint export: ...` (a checksum, digest, header or length check). The
+  harness then puts the original bytes back and the server must start and
+  catch up. Restoring the bytes only keeps the cluster at full strength; a
+  real node with damaged storage is replaced under a new ID
+  ([lost storage](durable-state.md#lost-storage)).
+- **started**: the server started from a damaged log, sidecar or payload. That
+  is allowed only where recovery reads none of the damaged bytes; the history
+  check shows whether it served anything wrong. A damaged manifest or export
+  that starts fails the run.
+
+A crash (an exit without the message, or a signal) or a restored server that
+does not start fails the run. Zeroing a block that was already zero changes
+nothing and is not counted.
+
+The mode found that kv aborted on damaged storage: recovery's exception was
+not caught, so every damaged file ended in `std::terminate` and a core dump.
+kv now names the damaged store and exits with status 1. A damaged export still
+stops the node, as `test/smoke_kv_checkpoints.py` requires, though the Raft
+store holds the same data: detected corruption points at the disk, and the
+operator decides.
+
+Results (2026-12-13, 90 s each, 24 CPUs), all passing:
+
+| Mode | Runs | Episodes | Refused, then restored | Started | Crash |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--corruption` | 10 | 44 | 44 | 0 | 0 |
+| `--corruption --sync-storage` | 10 | 48 | 48 | 0 | 0 |
+
+The 92 refusals covered the manifest (19), log generations (30), snapshot
+sidecars (21) and the checkpoint export (22), by flipped bit (30), zeroed
+block (31) and truncation (31); every one was caught. Payload files appear
+only with `--large-image`; files above 64 MiB are not damaged, so the harness
+can keep their original bytes. Two runs against kv before the fix ended all
+eight of their episodes in a crash. The nightly `kv-faults` job runs
+`corruption` and `corruption-sync`.
 
 ## Clock skew
 
