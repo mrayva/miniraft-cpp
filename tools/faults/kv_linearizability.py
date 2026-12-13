@@ -11,7 +11,7 @@ algorithm Porcupine uses.
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
         [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
-        [--netem] [--storage-faults] [--slow-disk] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
+        [--netem] [--storage-faults] [--slow-disk] [--corruption] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
         [--workdir DIR] [--keep]
 
 --reads leader sends reads without quorum confirmation (flags 0), which the
@@ -58,6 +58,16 @@ failure: the server stays up, so the cluster must stay correct and keep
 serving through a slow leader or follower. The run reports the ok operations
 per second during episodes and otherwise, and fails if no episode stalled a
 call. The episodes come from their own random stream.
+
+--corruption adds a nemesis fault that stops a server, damages one of its
+storage files at rest and restarts it: a flipped bit, a zeroed 512-byte block
+or a truncation, in the Raft store's manifest, a log generation, a snapshot
+sidecar or payload, or kv's checkpoint export. Damaged Raft storage must make
+the server exit with "Cannot open Raft storage" before it serves; the harness
+then puts the original bytes back and the server must start. A damaged export
+must not keep the server down: it recovers from durable state. The run fails
+on a crash, a server that started from a damaged manifest, an export that
+kept a server down, or a run without a damaged file.
 
 --value-bytes N pads each plain write's value to N bytes (at most 60000), so
 snapshot images grow to megabytes; the history keeps only the value tag.
@@ -387,6 +397,10 @@ class Cluster:
         self.shim_lib = None
         self.slow_disk = False
         self.slow_episodes = []  # (server, on leader, ms, began, ended, stalled)
+        # --corruption: (server, kind, damage, outcome) per episode.
+        self.corruption = False
+        self.corruptions = []
+        self.start_offsets = {}
         self.pending_reload = set()
         self.crashes = []
 
@@ -657,6 +671,105 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
 
     def storage_delay_arm(self, i):
         return os.path.join(self.workdir, f"n{i}", "storage-delay.arm")
+
+    def storage_files(self, i):
+        """Server i's storage files by kind: the Raft store's manifest, its log
+        generations, snapshot sidecars and payloads, and kv's checkpoint
+        export. Temporary images, locks and empty files are left out."""
+        directory = self.data_dir(i)
+        kinds = {}
+        for name in sorted(os.listdir(directory)):
+            path = os.path.join(directory, name)
+            if name.endswith((".tmp", ".lock")) or not os.path.isfile(path) or not os.path.getsize(path):
+                continue
+            if name == f"state.durable.{i}":
+                kind = "manifest"
+            elif name.startswith(f"state.durable.{i}.log."):
+                kind = "log"
+            elif ".payload." in name:
+                kind = "payload"
+            elif name.startswith(f"state.durable.{i}.snapshot."):
+                kind = "sidecar"
+            elif name == f"state.snapshot.{i}":
+                kind = "export"
+            else:
+                continue
+            kinds.setdefault(kind, []).append(path)
+        return kinds
+
+    async def corrupt(self, i, rng, log):
+        """Stop server i, damage one of its storage files at rest (a flipped
+        bit, a zeroed 512-byte block or a truncation) and restart it. Returns
+        (kind, damage, outcome): "refused" (it exited 1 naming its Raft
+        storage), "recovered" (it started and logged that it skipped the
+        unreadable checkpoint export), "started", or "crash". A refused server
+        gets its original bytes back and must then start; "restore failed" if
+        it does not. The bytes are put back only to keep the cluster at full
+        strength: a real node with damaged storage is replaced under a new ID."""
+        self.kill(i)
+        kinds = {kind: [path for path in paths if os.path.getsize(path) <= 64 << 20]
+                 for kind, paths in self.storage_files(i).items()}
+        kinds = {kind: paths for kind, paths in kinds.items() if paths}
+        if not kinds:
+            self.start(i)
+            return None, None, "no files"
+        kind = rng.choice(sorted(kinds))
+        path = rng.choice(kinds[kind])
+        size = os.path.getsize(path)
+        damage = rng.choice(["flip", "zero", "truncate"])
+        with open(path, "r+b") as handle:
+            original = handle.read()
+            if damage == "flip":
+                offset = rng.randrange(size)
+                handle.seek(offset)
+                handle.write(bytes([original[offset] ^ (1 << rng.randrange(8))]))
+                where = f"bit at {offset}"
+            elif damage == "zero":
+                offset = rng.randrange(size) // 512 * 512
+                length = min(512, size - offset)
+                handle.seek(offset)
+                handle.write(bytes(length))
+                where = f"{length} bytes at {offset}"
+            else:
+                offset = rng.randrange(size)
+                handle.truncate(offset)
+                where = f"to {offset} of {size} bytes"
+        log(f"corrupt n{i}: {damage} {where} in {os.path.basename(path)} ({kind})")
+        outcome = await self.restart_outcome(i)
+        if outcome == "started" and kind == "export" and \
+                "Checkpoint export is unreadable" in self.server_log_since_start(i):
+            outcome = "recovered"
+        if outcome == "refused":
+            with open(path, "wb") as handle:
+                handle.write(original)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if await self.restart_outcome(i) != "started":
+                return kind, damage, "restore failed"
+        return kind, damage, outcome
+
+    async def restart_outcome(self, i):
+        """Start server i and classify its first seconds: "refused", "crash"
+        or "started". A server that exits stays in expected_down."""
+        path = os.path.join(self.workdir, f"n{i}", "server.log")
+        self.start_offsets[i] = os.path.getsize(path)
+        self.start(i)
+        self.expected_down.add(i)
+        proc = self.procs[i]
+        deadline = time.monotonic() + 5
+        while proc.poll() is None and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        if proc.poll() is None:
+            self.expected_down.discard(i)
+            return "started"
+        await asyncio.sleep(0.2)  # Let the log catch up.
+        text = self.server_log_since_start(i)
+        return "refused" if proc.returncode == 1 and "Cannot open Raft storage: " in text else "crash"
+
+    def server_log_since_start(self, i):
+        with open(os.path.join(self.workdir, f"n{i}", "server.log"), errors="replace") as handle:
+            handle.seek(self.start_offsets.get(i, 0))
+            return handle.read()
 
     async def storage_fault(self, i, settings):
         """Arm server i's storage fault and wait for its outcome: "fail-stop"
@@ -1510,7 +1623,8 @@ async def nemesis(cluster, stats, deadline, rng, log):
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(2, 4))
         fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"] +
-                           ["storage-fault"] * (3 if cluster.storage_fault_lib else 0))
+                           ["storage-fault"] * (3 if cluster.storage_fault_lib else 0) +
+                           ["corrupt"] * (3 if cluster.corruption else 0))
         # Every storage-fault run stops at least one server: from halfway
         # through, until one has, each fault is a storage fault on the
         # leader's Raft log that fires on its next append (random ones can
@@ -1519,6 +1633,9 @@ async def nemesis(cluster, stats, deadline, rng, log):
             not stats.faults.get("storage fail-stop")
         if forced:
             fault = "storage-fault"
+        # Likewise every corruption run damages at least one file.
+        if cluster.corruption and time.monotonic() >= halfway and not cluster.corruptions:
+            fault = "corrupt"
         if cluster.lazyfs:
             fault = {"kill": "power-loss", "kill-two": "power-loss-two"}.get(fault, fault)
             if cluster.torn_writes and "torn-write" not in stats.faults:
@@ -1527,7 +1644,17 @@ async def nemesis(cluster, stats, deadline, rng, log):
                 fault = "torn-write"
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
         nodes = cluster.active()
-        if fault == "storage-fault":
+        if fault == "corrupt":
+            running = [i for i in nodes if i not in cluster.paused and i not in cluster.held and
+                       cluster.procs[i].poll() is None]
+            if not running:
+                continue
+            victim = rng.choice(running)
+            kind, damage, outcome = await cluster.corrupt(victim, rng, log)
+            log(f"corrupt n{victim}: {outcome}")
+            cluster.corruptions.append((victim, kind, damage, outcome))
+            stats.faults[f"corrupt {kind} {outcome}"] = stats.faults.get(f"corrupt {kind} {outcome}", 0) + 1
+        elif fault == "storage-fault":
             running = [i for i in nodes if i not in cluster.paused and cluster.procs[i].poll() is None]
             if not running:
                 continue
@@ -1750,6 +1877,7 @@ async def run(args):
     cluster.torn_writes = args.torn_writes
     cluster.lazyfs_multithreaded = args.lazyfs_multithreaded
     cluster.sync_storage = args.sync_storage
+    cluster.corruption = args.corruption
     if args.storage_faults or args.slow_disk:
         # The shim fails one storage call each time its fault is armed, and
         # stalls storage calls while its delay is armed (tools/faults/storage_fault.c).
@@ -2260,6 +2388,28 @@ async def run(args):
         if cluster.storage_survivals:
             log("a server kept running after a failed call on its Raft store")
             modes_ok = False
+    if args.corruption:
+        # Damaged Raft storage must stop the server with a clear error before
+        # it serves; a damaged checkpoint export must not keep it down. A log,
+        # sidecar or payload may also start if the damage missed every byte
+        # recovery reads (an unpublished tail); the history then shows whether
+        # it served anything wrong.
+        tally = {}
+        for _, kind, damage, outcome in cluster.corruptions:
+            tally[(kind, outcome)] = tally.get((kind, outcome), 0) + 1
+        log("corruption: " + (", ".join(f"{kind} {outcome} {count}" for (kind, outcome), count
+                                         in sorted(tally.items())) or "no episodes"))
+        bad_corruption = [(i, kind, damage, outcome) for i, kind, damage, outcome in cluster.corruptions
+                          if outcome in ("crash", "restore failed")
+                          or (kind == "manifest" and outcome == "started")
+                          or (kind == "export" and outcome == "refused")]
+        for i, kind, damage, outcome in bad_corruption:
+            log(f"corruption: n{i} {outcome} after a {damage} in its {kind}")
+        if bad_corruption:
+            modes_ok = False
+        if not any(kind for _, kind, _, _ in cluster.corruptions):
+            log("no corruption episode damaged a file")
+            modes_ok = False
     if args.slow_disk:
         # Slow disks cost speed, never correctness: compare the ok operations
         # that completed during episodes with the rest of the run.
@@ -2430,6 +2580,8 @@ def main():
                              "ENOSPC in a running server; it must stop, and recover on restart")
     parser.add_argument("--slow-disk", action="store_true",
                         help="stall one server's storage calls (20-500 ms each) for 3-8 s at a time")
+    parser.add_argument("--corruption", action="store_true",
+                        help="stop a server, damage one of its storage files and restart it")
     parser.add_argument("--clock-skew", action="store_true")
     parser.add_argument("--clock-drift", action="store_true")
     parser.add_argument("--netem", action="store_true")

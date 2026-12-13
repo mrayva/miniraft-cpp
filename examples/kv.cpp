@@ -1349,12 +1349,21 @@ int main(int argc, char** argv) {
             if (persist) {
                 // With a staging directory, captured snapshot payloads are
                 // linked into the state directory rather than copied and hashed.
-                if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
-                    TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
-                        .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
-                        .AsyncCompaction = asyncCompactionOn,
-                        .Open = initialize ? TDurableState::EOpen::CreateNew : TDurableState::EOpen::OpenExisting});
-                else state = std::make_shared<TDiskState>("state", myHost.Id);
+                // Recovery refuses damaged storage (checksums, digests and
+                // bounds). Say so and exit, rather than abort through an
+                // uncaught exception: the node must not serve, and an operator
+                // replaces it (docs/durable-state.md, "Lost storage").
+                try {
+                    if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
+                        TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
+                            .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
+                            .AsyncCompaction = asyncCompactionOn,
+                            .Open = initialize ? TDurableState::EOpen::CreateNew : TDurableState::EOpen::OpenExisting});
+                    else state = std::make_shared<TDiskState>("state", myHost.Id);
+                } catch (const std::exception& error) {
+                    std::cerr << "Cannot open Raft storage: " << error.what() << "\n";
+                    return 1;
+                }
             }
             // A server that was down while a voter was removed may restart with a
             // peer config that no longer lists it while its own log still has the
@@ -1381,7 +1390,18 @@ int main(int argc, char** argv) {
             uint64_t savedSnapshot = state->SnapshotIndex;
             if (snapshotInterval) {
                 snapshots = std::make_shared<TSnapshotStore>("state", myHost.Id);
-                if (auto snapshot = snapshots->Load()) {
+                // The checkpoint export is only a shortcut, so an unreadable one
+                // (a failed checksum, a read error) is skipped like a checkpoint
+                // that is ahead: Raft storage holds everything it does. The next
+                // checkpoint replaces it.
+                std::optional<TSnapshot> exported;
+                try {
+                    exported = snapshots->Load();
+                } catch (const std::exception& error) {
+                    std::cerr << "Checkpoint export is unreadable (" << error.what()
+                              << "); recovering from durable state instead\n";
+                }
+                if (auto snapshot = std::move(exported)) {
                     // With background compaction a checkpoint is exported before
                     // durable storage switches to it, so after a crash it can be
                     // ahead of the commit index durable storage recovered. It is

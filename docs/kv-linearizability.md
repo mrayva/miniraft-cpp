@@ -76,14 +76,14 @@ several at a time (`--jobs`, default 5), rotating through modes with
 consecutive seeds from `--seed-base`:
 
 ```sh
-tools/faults/soak.py --hours 3                       # the ten modes below
-tools/faults/soak.py --hours 1 --modes storage       # storage-faults(-sync), slow-disk(-sync)
+tools/faults/soak.py --hours 3                       # the twelve modes below
+tools/faults/soak.py --hours 1 --modes storage       # storage-faults, slow-disk, corruption (each also -sync)
 tools/faults/soak.py --hours 2 --modes clock --seed-base 7000000
 ```
 
 The `all` group is default, idempotent, membership, membership-long,
 sync-storage (with idempotent), storage-faults, storage-faults-sync,
-slow-disk, slow-disk-sync and 60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime; `netem`
+slow-disk, slow-disk-sync, corruption, corruption-sync and 60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime; `netem`
 (`--netem` alone, with eager pipelining as in CI's netem-pipeline job, and with
 60 KB values) needs `sch_netem` and unprivileged user namespaces, and
 `netem-large-image` (a 300 MiB snapshot install) can be named on its own. Results go
@@ -469,6 +469,53 @@ An episode that stalled nothing had its server killed or restarted first.
 With synchronous storage the Raft worker itself waits for the slow sync, so a
 slow leader costs more. The nightly `kv-faults` job runs `slow-disk` and
 `slow-disk-sync`.
+
+## At-rest corruption
+
+`--corruption` damages storage while a server is stopped. A nemesis fault
+kills a running server, picks one of its storage files (the Raft store's
+manifest, a log generation, a snapshot sidecar or payload, or kv's checkpoint
+export `state.snapshot.N`), damages it (a flipped bit, a zeroed 512-byte
+block, or a truncation at a random length) and restarts it. Every run damages
+at least one file.
+
+- **refused**: damaged Raft storage must stop the server before it serves:
+  kv exits with status 1 and `Cannot open Raft storage: ...` (a checksum,
+  digest, header or length check). The harness then puts the original bytes
+  back and the server must start and catch up. Restoring the bytes only keeps
+  the cluster at full strength; a real node with damaged storage is replaced
+  under a new ID ([lost storage](durable-state.md#lost-storage)).
+- **recovered**: a damaged checkpoint export must not keep the server down. kv
+  logs `Checkpoint export is unreadable (...); recovering from durable state
+  instead` and replays from the Raft store, as it does for an export that is
+  ahead of the recovered commit index.
+- **started**: the server started from a damaged log, sidecar or payload. That
+  is allowed only where recovery reads none of the damaged bytes; the history
+  check shows whether it served anything wrong. A damaged manifest that starts
+  fails the run.
+
+A crash (an exit without the message, or a signal), an export that kept the
+server down, or a restored server that does not start fails the run.
+
+The mode found that kv aborted on damaged storage: recovery's exception was
+not caught, so every damaged file, the export included, ended in
+`std::terminate` and a core dump, and a damaged export, which kv otherwise
+treats as a shortcut, kept the node down for good. kv now reports damaged
+Raft storage and exits, and skips an unreadable export.
+
+Results (2026-12-13, 90 s each, 24 CPUs), all passing:
+
+| Mode | Runs | Episodes | Refused, then restored | Export skipped | Started | Crash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--corruption` | 10 | 46 | 34 | 12 | 0 | 0 |
+| `--corruption --sync-storage` | 10 | 40 | 32 | 8 | 0 | 0 |
+
+The 66 refusals covered the manifest (22), log generations (19) and snapshot
+sidecars (25), by flipped bit, zeroed block and truncation; every one was
+caught. Payload files appear only with `--large-image`; files above 64 MiB are
+not damaged, so the harness can keep their original bytes. Two runs against
+kv before the fix ended all eight of their episodes in a crash. The nightly
+`kv-faults` job runs `corruption` and `corruption-sync`.
 
 ## Clock skew
 
