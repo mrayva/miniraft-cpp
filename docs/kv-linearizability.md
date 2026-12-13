@@ -96,7 +96,9 @@ Soaks on 2026-12-11 and 2026-12-12: 603 runs of `all` found a membership
 admin request refused while a peer's capabilities were re-probed (#89) and a
 fail-stop check that random storage faults could miss (#90); 403 more found
 that the storage fault shim fired once per server process (#91); after
-those, 195 storage runs and 395 clock runs all passed.
+those, 195 storage runs and 395 clock runs all passed. On 2026-12-12, 390
+netem runs passed, and an 8-hour soak of `all,clock,netem` (seeds from
+9000000) passed all 1587 runs, about 122 per mode.
 
 ## Results (2026-11-30)
 
