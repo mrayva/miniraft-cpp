@@ -6,6 +6,7 @@ seeds, for a fixed number of hours.
     tools/faults/soak.py --hours 3                    # every local mode
     tools/faults/soak.py --hours 1 --modes storage    # a named group
     tools/faults/soak.py --hours 2 --modes membership,clock-skew --seed-base 7000000
+    tools/faults/soak.py --hours 2 --modes netem
 
 Each run's line (time, seed, mode, exit status, duration) is appended to
 OUT/results.txt. A passing run's log and work directory are deleted; a failing
@@ -30,7 +31,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 HARNESS = os.path.join(ROOT, "tools", "faults", "kv_linearizability.py")
 
 # Name, harness flags, run seconds. The modes that need nothing beyond the
-# build, plus libfaketime for the clock modes.
+# build, plus libfaketime for the clock modes and sch_netem with unprivileged
+# user namespaces for the netem modes (the harness shapes the loopback of its
+# own network namespace).
 MODES = {
     "default": ([], 90),
     "idempotent": (["--idempotent"], 90),
@@ -42,12 +45,18 @@ MODES = {
     "large-values": (["--value-bytes", "60000"], 90),
     "clock-skew": (["--clock-skew"], 90),
     "clock-drift": (["--clock-drift"], 90),
+    "netem": (["--netem"], 90),
+    "netem-pipeline": (["--netem", "--max-inflight-appends", "4", "--pipeline-hold-ms", "0"], 90),
+    "netem-large-snapshot": (["--netem", "--value-bytes", "60000"], 90),
+    # A 300 MiB snapshot install under netem: heavy, so in no group.
+    "netem-large-image": (["--netem", "--large-image", "300"], 90),
 }
 GROUPS = {
     "all": ["default", "idempotent", "membership", "membership-long", "sync-storage",
             "storage-faults", "storage-faults-sync", "large-values"],
     "storage": ["storage-faults", "storage-faults-sync"],
     "clock": ["clock-skew", "clock-drift"],
+    "netem": ["netem", "netem-pipeline", "netem-large-snapshot"],
 }
 FAKETIME = "/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1"
 
@@ -69,7 +78,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--hours", type=float, required=True)
     parser.add_argument("--modes", default="all",
-                        help="comma-separated modes or groups (all, storage, clock)")
+                        help="comma-separated modes or groups (all, storage, clock, netem)")
     parser.add_argument("--seed-base", type=int, default=4_000_000,
                         help="the first run's seed; each run adds one")
     parser.add_argument("--jobs", type=int, default=5, help="runs at a time")
@@ -82,6 +91,11 @@ def main():
     modes = parse_modes(args.modes)
     if any(mode.startswith("clock-") for mode in modes) and not os.path.exists(FAKETIME):
         raise SystemExit(f"the clock modes need libfaketime ({FAKETIME})")
+    if any(mode.startswith("netem") for mode in modes) and subprocess.run(
+            ["unshare", "-rn", "tc", "qdisc", "add", "dev", "lo", "root", "netem", "delay", "1ms"],
+            capture_output=True).returncode != 0:
+        raise SystemExit("the netem modes need sch_netem (sudo modprobe sch_netem) and "
+                         "unprivileged user namespaces")
     out = os.path.abspath(args.out)
     if os.path.isdir(out) and os.listdir(out):
         raise SystemExit(f"{out} is not empty: move or delete the previous soak first")

@@ -83,7 +83,10 @@ tools/faults/soak.py --hours 2 --modes clock --seed-base 7000000
 
 The `all` group is default, idempotent, membership, membership-long,
 sync-storage (with idempotent), storage-faults, storage-faults-sync and
-60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime. Results go
+60 KB values; `clock` (clock-skew, clock-drift) needs libfaketime; `netem`
+(`--netem` alone, with eager pipelining as in CI's netem-pipeline job, and with
+60 KB values) needs `sch_netem` and unprivileged user namespaces, and
+`netem-large-image` (a 300 MiB snapshot install) can be named on its own. Results go
 to `build/soak/results.txt`, one line per run. A failing run keeps its log
 and work directory and prints the command that reproduces it; a passing run
 keeps neither. The soak runs a copy of the binary, so rebuilding during a
