@@ -6,12 +6,12 @@ This fork and `resetius/miniraft-cpp` diverged at `a2848b8` ("Index starts from
 This page records the last review of both, so the next one starts where it
 stopped.
 
-Last reviewed (2026-11-30, updated later that day):
+Last reviewed 2026-12-13 (before that, 2026-11-30 at `7505d75` and `b1daec1`):
 
 | Repository | Upstream head | Upstream commits since the fork point | Fork commits |
 |---|---|---|---|
-| miniraft-cpp | `7505d75` | 44 | 485 |
-| coroio | `b1daec1` | 262 | 16 |
+| miniraft-cpp | `6d3e69c` | 47 | 826 |
+| coroio | `ced347e` | 300 | 19 |
 
 Neither fork should be rebased. Upstream miniraft carries this fork's early
 work squashed into single commits, then its own snapshot design and a move to
@@ -26,6 +26,7 @@ miniraft does not use. Fixes are ported one at a time instead.
 |---|---|---|
 | `46874e2` | `38ec997` | A follower that lost its log catches up while the leader lives. Here a follower also refuses requests whose log matches, so those refusals now name the matching prefix and only a log mismatch resets the follower's progress. |
 | `4d29ae3` | `8977c99` | A reply that cannot be sent becomes a `Failed` reply with the same index and cookie, so the client is answered. Done in `TRequestProcessor::ProcessWaiting` rather than in `TNode::Send`. |
+| `6d3e69c` | this change | Seqno restarts with a node, so a rejection of an older term now carries only the term: answering a late request of a leader's previous run with its Seqno could match an RPC of its new run, take that RPC's place and back the follower off (upstream issue #75). Here the same holds for InstallSnapshot and the configuration barrier, which also no longer accepts a request of an older term. A failed log check at or below a follower's MatchIndex is a reply reordered behind that acknowledgement and is ignored (issue #76); it used to reset the follower's progress. This reverts `38ec997`: a follower that lost its storage no longer catches up while the leader lives, and must not rejoin under its ID anyway ([lost storage](durable-state.md#lost-storage)). |
 
 ### Already covered here
 
@@ -36,6 +37,8 @@ miniraft does not use. Fixes are ported one at a time instead.
 | `a51d280` Deterministic SQL errors such as `SQLITE_TOOBIG` | the error switch in `TSql::Write`; `SQLITE_RANGE` cannot occur because writes bind no parameters |
 | `1355afc` Retire connections without destroying suspended coroutines | `TNode::Disconnect` destroys the socket, and coroio `RemoveEvent` (`f326e02`) clears the descriptor's queued wakeups, so a destroyed drain frame is never resumed |
 | `96da392` Drop the queue to a peer that fails | `TNode::DoDrain` drops the rest of its batch on a write error, and `Disconnect` discards forwarded commands |
+| `53b337f` Stop the node after a failed write of Raft state | a live storage failure ends the process here (see below) |
+| `bfbd546` Fsync Raft state and publish the metadata atomically | `TDiskState` already syncs its files and renames its metadata into place |
 
 ### This fork's work, merged upstream
 
@@ -87,6 +90,7 @@ applied. Storage failures (`e537bc9`, `cb80b17`) still terminate here.
 |---|---|---|
 | `4b2302e` | `98e759c` | Sockets are closed on exec (`SOCK_CLOEXEC` at creation, `FD_CLOEXEC` in `TSocketOps::Setup` for every socket). |
 | `0e8e084` | `ac358ba` | A closed socket's descriptor is closed by the poller after its registration is removed (`TPollerBase::Close`, applied in `Reset()`), not before. Reimplemented on the fork's poller, which lacks upstream's cancellation changes. ThreadSanitizer found the race in miniraft: the Raft worker reopened the number for a durable-state file while the poller still removed the old registration. |
+| `c0a0459` | `6befaea` | TLS handshake waiters are resumed from a suspended frame, so a waiter that destroys the socket no longer destroys the running handshake frame (ASan: heap-use-after-free when a handshake resumed by `ReadSome` and `WriteSome` fails), and a destroyed waiter unregisters itself. The fork already rethrew a failed handshake (`6693b73`). |
 
 ### Already covered here
 
@@ -95,10 +99,21 @@ applied. Storage failures (`e537bc9`, `cb80b17`) still terminate here.
 | `e1ca530` Stale handles in poller | `f326e02`: `RemoveEvent` drops queued changes and ready handles for the descriptor |
 | `45c931a` Report connect errors | `41767ad` and the `SO_ERROR` check in `TSocket::Connect` |
 | `5ad2ad3` Keep accepting after transient errors | the accept loop in `TRaftServer` logs and continues |
+| `814f15c`, `775d927` Close-on-exec in one place | `98e759c` |
+
+Not taken yet: upstream's epoll and poll backends wake every waiter of a
+descriptor on `EPOLLERR`/`POLLERR` as well as on a hang-up (`b952164`, folded
+into `ReadyAll` by `ba87c4b`); the fork's backends do so only on a hang-up. An
+error reported without a hang-up or readiness, which TCP sockets rarely
+produce, would wake nobody and be reported again on every poll. `86c1384`
+(a timer added while timers run waits for the next poll) matters to loops
+that yield repeatedly; miniraft's servers do not.
 
 ### Not applicable
 
 The actor framework, HTTP server, threaded transport, pipes, IOCP and DNS
 changes, documentation and benchmark updates, and the moves of sources and
 tests (including GoogleTest, `b41f82d`). miniraft uses only the pollers,
-sockets and TLS.
+sockets and TLS. Since `b1daec1` also: `ced347e` (io_uring, unused here),
+`3800a5d` (`TPollerDrivenSocket::Reassign`, absent here), and the refactors
+`f736ee2`, `bb34f35` and `706a5c5`.
