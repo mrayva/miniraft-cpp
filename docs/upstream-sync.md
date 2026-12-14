@@ -91,6 +91,8 @@ applied. Storage failures (`e537bc9`, `cb80b17`) still terminate here.
 | `4b2302e` | `98e759c` | Sockets are closed on exec (`SOCK_CLOEXEC` at creation, `FD_CLOEXEC` in `TSocketOps::Setup` for every socket). |
 | `0e8e084` | `ac358ba` | A closed socket's descriptor is closed by the poller after its registration is removed (`TPollerBase::Close`, applied in `Reset()`), not before. Reimplemented on the fork's poller, which lacks upstream's cancellation changes. ThreadSanitizer found the race in miniraft: the Raft worker reopened the number for a durable-state file while the poller still removed the old registration. |
 | `c0a0459` | `6befaea` | TLS handshake waiters are resumed from a suspended frame, so a waiter that destroys the socket no longer destroys the running handshake frame (ASan: heap-use-after-free when a handshake resumed by `ReadSome` and `WriteSome` fails), and a destroyed waiter unregisters itself. The fork already rethrew a failed handshake (`6693b73`). |
+| `b952164`, `ba87c4b` | `add80e7` | epoll and poll wake every waiter of a descriptor once (`TPollerBase::ReadyAll`) on an error as well as on a hang-up. An error with no readiness, such as a connected datagram socket after a port-unreachable reply, used to wake nobody: the reader waited for its deadline and epoll reported the error again on every poll. A hang-up reported with both `EPOLLHUP` and `EPOLLRDHUP` no longer queues the same waiter twice. |
+| `b952164`, `daa9cfc` | `454f66a` | epoll registers a waiter with the mask of all of the descriptor's waiters. `EPOLL_CTL_MOD` with only the new waiter's event dropped the others: a reader stopped getting `EPOLLIN` while a writer of the same socket waited, so two peers that both filled their send buffers could wait on each other for good. Also a removed hang-up waiter is cleared, and poll no longer stores a hang-up waiter in the writer's slot. |
 
 ### Already covered here
 
@@ -101,13 +103,11 @@ applied. Storage failures (`e537bc9`, `cb80b17`) still terminate here.
 | `5ad2ad3` Keep accepting after transient errors | the accept loop in `TRaftServer` logs and continues |
 | `814f15c`, `775d927` Close-on-exec in one place | `98e759c` |
 
-Not taken yet: upstream's epoll and poll backends wake every waiter of a
-descriptor on `EPOLLERR`/`POLLERR` as well as on a hang-up (`b952164`, folded
-into `ReadyAll` by `ba87c4b`); the fork's backends do so only on a hang-up. An
-error reported without a hang-up or readiness, which TCP sockets rarely
-produce, would wake nobody and be reported again on every poll. `86c1384`
-(a timer added while timers run waits for the next poll) matters to loops
-that yield repeatedly; miniraft's servers do not.
+Not taken yet: `b952164` also makes `Socket.Monitor()` wait for the remote
+hang-up (here it returns at once, because its `await_ready` succeeds) and
+throw on backends that do not report one; miniraft does not use `Monitor`.
+`86c1384` (a timer added while timers run waits for the next poll) matters to
+loops that yield repeatedly; miniraft's servers do not.
 
 ### Not applicable
 
