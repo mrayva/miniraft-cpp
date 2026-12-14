@@ -109,6 +109,11 @@ its window closed, and a slow-disk self-check that met a slow real fsync
 and before Raft's voter binding was durable could never restart (#100). With
 both fixed, the same soak (seeds from 12000000) passed all 195 runs.
 
+On 2026-12-14 a 2-hour soak of `all` (seeds from 13000000) passed all 399
+runs. coroio was then changed to wake a descriptor's waiters on errors and to
+keep its other waiters when one registers (#104); after that a 3-hour soak
+of `all,netem` (seeds from 13200000) passed all 594 runs, about 40 per mode.
+
 ## Results (2026-11-30)
 
 | Seed | Build | Seconds | Operations | ok | info | fail | Faults | Result |
