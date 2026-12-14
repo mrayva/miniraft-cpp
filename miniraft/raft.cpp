@@ -2317,12 +2317,14 @@ bool TRaft::ManifestRouteTo(uint32_t leader) {
 
 void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntriesRequest> message) {
     if (message->Term < State->CurrentTerm) {
+        // Seqno restarts with the sender, so the answer to an older term
+        // carries only the term: its Seqno could match an RPC of the sender's
+        // next run, in this node's term (upstream 6d3e69c).
         auto reply = NewHoldedMessage(
             TMessageEx {
                 .Src = Id,
                 .Dst = message->Src,
                 .Term = State->CurrentTerm,
-                .Seqno = message->Seqno,
             },
             TAppendEntriesResponse {
                 .MatchIndex = 0,
@@ -2536,6 +2538,13 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
     }
     const auto acknowledgedLeaderCommit = request->LeaderCommit;
     const auto requestPrevIndex = request->PrevIndex;
+    // A follower keeps what it acknowledged (stable storage), so a failed log
+    // check at or below MatchIndex answers its log from before that
+    // acknowledgement, reordered behind it: it changes nothing (upstream
+    // 6d3e69c). A node that lost its storage must not rejoin under its ID
+    // (docs/durable-state.md, "Lost storage").
+    if (!message->Success && !message->MatchIndex && VolatileState->MatchIndex[nodeId] &&
+        requestPrevIndex <= VolatileState->MatchIndex[nodeId]) return;
     // A newer response supersedes older RPCs. Reordered/duplicate failures
     // must not undo progress or repeatedly increase backoff.
     requests.erase(requests.begin(), std::next(request));
@@ -2585,14 +2594,6 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
         // window still in flight.
         if (VolatileState->Replicating.erase(nodeId))
             VolatileState->NextIndex[nodeId] = std::min(VolatileState->NextIndex[nodeId], requestPrevIndex + 1);
-        if (VolatileState->MatchIndex[nodeId] && requestPrevIndex <= VolatileState->MatchIndex[nodeId]) {
-            // The follower no longer has an entry it acknowledged in this
-            // term: it restarted without stable storage. Forget its progress,
-            // and its claim to hold the committed configuration, so the backoff
-            // can reach its log. CommitIndex never moves back.
-            VolatileState->MatchIndex[nodeId] = 0;
-            VolatileState->CommitAckIndex.erase(nodeId);
-        }
         auto backOff = std::max(VolatileState->BackOff[nodeId], 1);
         auto nextIndex = VolatileState->NextIndex[nodeId] > backOff
             ? VolatileState->NextIndex[nodeId] - backOff
@@ -4825,7 +4826,10 @@ void TRaft::OnConfigurationBarrier(TMessageHolder<TConfigurationBarrierRequest> 
     const auto certifiedSnapshotLimit = encodedSnapshotLimit
         ? uint64_t(encodedSnapshotLimit) * TAppendEntriesResponse::SnapshotSizeUnitBytes
         : uint64_t(TSnapshot::LegacyMaxBytes);
-    const bool accepted =
+    // A request of an older term certifies nothing for this one; its answer
+    // carries only the term, as for AppendEntries.
+    const bool currentTerm = request->Term == State->CurrentTerm;
+    const bool accepted = currentTerm &&
         (request->Padding & TAppendEntriesResponse::SupportsApplicationSnapshotInstall) &&
         LocalApplicationSnapshotInstallSupport && certifiedSnapshotLimit <= LocalSnapshotSizeLimit() &&
         StateName == EState::FOLLOWER && IsVoter(request->LeaderId) &&
@@ -4844,7 +4848,8 @@ void TRaft::OnConfigurationBarrier(TMessageHolder<TConfigurationBarrierRequest> 
         }
     }
     auto reply = NewHoldedMessage(
-        TMessageEx{.Src = Id, .Dst = request->Src, .Term = State->CurrentTerm, .Seqno = request->Seqno},
+        TMessageEx{.Src = Id, .Dst = request->Src, .Term = State->CurrentTerm,
+            .Seqno = currentTerm ? request->Seqno : 0},
         TConfigurationBarrierResponse{
             .ConfigurationIndex = request->ConfigurationIndex,
             .ConfigurationTerm = request->ConfigurationTerm,
@@ -5695,7 +5700,13 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         if (installed) SendWhenDurable(request->Src, std::move(response));
         else (void)Nodes.at(request->Src)->TrySend(std::move(response));
     };
-    if (request->Term < State->CurrentTerm) { reply(false, false, 0); return; }
+    if (request->Term < State->CurrentTerm) {
+        // Only the term, as for AppendEntries.
+        (void)Nodes.at(request->Src)->TrySend(NewHoldedMessage(
+            TMessageEx{.Src = Id, .Dst = request->Src, .Term = State->CurrentTerm},
+            TInstallSnapshotResponse{.SnapshotIndex = request->SnapshotIndex}));
+        return;
+    }
     const bool jointElectionFenceLeader = request->Done &
         TInstallSnapshotRequest::JointElectionFenceLeader;
     // Partial or unsupported image headers are not evidence of leader contact.

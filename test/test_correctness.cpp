@@ -104,6 +104,18 @@ struct TCluster {
         }
         AssertCommittedPrefix();
     }
+    TMessageHolder<TMessage> Take(uint32_t src, uint32_t dst) {
+        for (auto it = Packets.begin(); it != Packets.end(); ++it) {
+            auto ex = it->Cast<TMessageEx>();
+            if (ex->Src == src && ex->Dst == dst) {
+                auto message = *it;
+                Packets.erase(it);
+                return message;
+            }
+        }
+        ADD_FAILURE() << FormatFailure("Expected a queued packet from %u to %u", src, dst);
+        return {};
+    }
     TMessageHolder<TMessage> DeliverOne(uint32_t src, uint32_t dst) {
         for (auto it = Packets.begin(); it != Packets.end(); ++it) {
             auto ex = it->Cast<TMessageEx>();
@@ -1648,26 +1660,94 @@ TEST(Correctness, stale_isolated_candidate_cannot_raise_live_voter_terms) {
 
 // A follower that restarts with an empty in-memory log while the leader lives
 // still catches up (upstream 46874e2).
-TEST(Correctness, follower_restarted_without_storage_catches_up) {
+// Upstream issue #75: Seqno restarts with the leader, so an AppendEntries of
+// its previous run, delivered late, can carry the Seqno of an RPC of its new
+// run. The rejection of that old-term request must not match the new RPC.
+TEST(Correctness, answer_to_an_older_term_does_not_match_a_new_rpc) {
     TCluster cluster(3);
     cluster.Elect(1);
-    for (int i = 0; i < 3; ++i) (void)cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
+    (void)cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
     cluster.Replicate(1);
-    const auto last = cluster.Nodes[0]->GetState()->LastLogIndex;
-    const auto committed = cluster.Nodes[0]->GetVolatileState()->CommitIndex;
-    ASSERT_EQ(cluster.Nodes[2]->GetState()->LastLogIndex, last);
-    TNodeDict peers;
-    for (uint32_t dst : {1u, 2u})
-        peers[dst] = std::make_shared<TEndpoint>([&cluster](auto m) { cluster.Packets.push_back(std::move(m)); });
-    cluster.Nodes[2] = std::make_shared<TRaft>(std::make_shared<TState>(), 3, peers,
-        std::vector<uint32_t>{}, cluster.Limits);
-    cluster.Replicate(1);
-    ASSERT_EQ(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
-    ASSERT_EQ(cluster.Nodes[2]->GetState()->LastLogIndex, last);
-    ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3), last);
-    ASSERT_TRUE(cluster.Nodes[0]->GetVolatileState()->CommitIndex >= committed);
-    cluster.AssertCommittedPrefix();
+    (void)cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
+    cluster.Now += std::chrono::milliseconds(500);
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+    auto stale = cluster.Take(1, 2);   // an RPC of the old run, delayed
+    ASSERT_TRUE(stale);
+    cluster.Drain();
+    cluster.Restart(1);
+    cluster.Elect(1);
+    (void)cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
+    cluster.Now += std::chrono::milliseconds(500);
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+    auto probe = cluster.Take(1, 2);
+    ASSERT_TRUE(probe);
+    ASSERT_TRUE(probe.Cast<TMessageEx>()->Term > stale.Cast<TMessageEx>()->Term);
+    stale.Cast<TMessageEx>()->Seqno = probe.Cast<TMessageEx>()->Seqno;   // the collision
+    const auto* leader = cluster.Nodes[0]->GetVolatileState();
+    cluster.Nodes[1]->Process(cluster.Now, stale);
+    auto rejection = cluster.Take(2, 1);
+    ASSERT_TRUE(rejection);
+    ASSERT_EQ(rejection.Cast<TMessageEx>()->Seqno, 0u);
+    cluster.Nodes[0]->Process(cluster.Now, rejection);
+    cluster.Nodes[1]->Process(cluster.Now, probe);
+    cluster.DeliverOne(2, 1);
+    // The probe's answer counts: the old-term rejection did not take its place.
+    const auto followerLast = cluster.Nodes[1]->GetState()->LastLogIndex;
+    ASSERT_TRUE(followerLast > 0);
+    ASSERT_EQ(leader->MatchIndex.at(2), followerLast);
+    ASSERT_EQ(leader->NextIndex.at(2), followerLast + 1);
+    ASSERT_EQ(leader->BackOff.at(2), 1);
 }
+
+// Upstream issue #76: node 3 fails r before it takes entry 1 and
+// acknowledges s after it, and the answers arrive in the other order.
+TEST(Correctness, reordered_failure_keeps_match_index) {
+    TCluster cluster(3);
+    for (uint32_t id : {1u, 2u}) {
+        auto entry = NewHoldedMessage<TLogEntry>();
+        entry->Term = 1;
+        cluster.Nodes[id - 1]->GetState()->Append(entry);
+    }
+    cluster.Isolated = {3};
+    cluster.Elect(1);
+    cluster.Isolated.clear();
+    auto& leader = cluster.Nodes[0];
+    auto& follower = cluster.Nodes[2];
+    // Probes a, s and r to node 3 on three heartbeats, held back.
+    std::vector<TMessageHolder<TMessage>> probes;
+    for (int i = 0; i < 40 && probes.size() < 3; ++i) {
+        cluster.Now += std::chrono::milliseconds(500);
+        leader->ProcessTimeout(cluster.Now);
+        for (auto it = cluster.Packets.begin(); it != cluster.Packets.end();) {
+            auto ex = it->Cast<TMessageEx>();
+            if (ex->Src == 1 && ex->Dst == 3 && it->Maybe<TAppendEntriesRequest>()) {
+                probes.push_back(*it); it = cluster.Packets.erase(it);
+            } else ++it;
+        }
+        cluster.Drain();
+    }
+    ASSERT_EQ(probes.size(), 3u);
+    follower->Process(cluster.Now, probes[0]);
+    cluster.DeliverOne(3, 1); // fail(a)
+    follower->Process(cluster.Now, probes[2]);
+    auto failure = cluster.Take(3, 1); // fail(r) is delayed
+    ASSERT_FALSE(failure.Cast<TAppendEntriesResponse>()->Success);
+    cluster.Now += std::chrono::milliseconds(500);
+    leader->ProcessTimeout(cluster.Now); // g: PrevLogIndex 0 with entry 1
+    auto g = cluster.Take(1, 3);
+    follower->Process(cluster.Now, g);
+    cluster.Take(3, 1); // ack(g) is delayed too
+    follower->Process(cluster.Now, probes[1]);
+    ASSERT_TRUE(cluster.DeliverOne(3, 1).Cast<TAppendEntriesResponse>()->Success); // ack(s)
+    const auto* progress = leader->GetVolatileState();
+    const auto match = progress->MatchIndex.at(3);
+    ASSERT_TRUE(match > 0);
+    leader->Process(cluster.Now, failure);
+    ASSERT_EQ(progress->MatchIndex.at(3), match);
+    ASSERT_EQ(progress->NextIndex.at(3), match + 1);
+    ASSERT_EQ(progress->BackOff.at(3), 1);
+}
+
 // A follower that refuses entries it cannot store, though its log matches,
 // names the matching prefix; the leader keeps its progress rather than taking
 // the refusal for a lost log.

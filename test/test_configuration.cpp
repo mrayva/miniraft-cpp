@@ -3845,7 +3845,9 @@ void run_live_membership_failure_scenario(uint32_t scenario,
                 if (awaitingOutOfOrderSnapshotReply && from == 6 && to == snapshotSenderId &&
                     message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RESPONSE)) {
                     const auto response = message.template Cast<TInstallSnapshotResponse>();
-                    if (response->Seqno == outOfOrderSnapshotSeqno) {
+                    // A chunk of an older term is answered with only the term
+                    // (Seqno 0), so it cannot match an RPC of a later run.
+                    if (response->Seqno == outOfOrderSnapshotSeqno || response->Seqno == 0) {
                         sawOutOfOrderSnapshotRejection = !response->Success && response->NextOffset == 0;
                         awaitingOutOfOrderSnapshotReply = false;
                         expectSnapshotRestartRetry = false;
