@@ -136,6 +136,14 @@ public:
         // generation reference, and received snapshots, stay synchronous.
         bool AsyncCompaction = false;
         EOpen Open = EOpen::CreateIfMissing;
+        // Bind these voters (the node's initial voter set, sorted) in a new
+        // store's first publication, so the store is never on disk without its
+        // binding. Raft binds a fresh store itself, but with AsyncPublication
+        // that write can trail by seconds on a loaded disk, and a node stopped
+        // in between could not restart without voter proof
+        // (docs/legacy-voter-proof-startup.md). An existing store ignores them;
+        // Raft checks any binding against its configured voters.
+        std::vector<uint32_t> InitialVoters;
     };
     TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook = {},
         TApplicationSnapshotGenerationResolver generationResolver = {});
@@ -237,7 +245,8 @@ public:
         uint64_t commitIndex, const TConfigurationHistory& history);
 private:
     TDurableState(const std::string& name, uint32_t id, EOpen openMode, THook hook,
-        TApplicationSnapshotGenerationResolver generationResolver);
+        TApplicationSnapshotGenerationResolver generationResolver,
+        const std::vector<uint32_t>& initialVoters = {});
     friend TLegacyDiskStateMigrationInfo MigrateLegacyDiskState(
         const std::string&, const std::string&, uint32_t,
         const std::vector<uint32_t>&, uint64_t, TApplicationSnapshotGenerationResolver);

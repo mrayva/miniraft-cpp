@@ -3165,6 +3165,43 @@ TEST(Durable, get_and_append_do_not_share_mutable_entries) {
     TDurableState state(files.Name, 1);
     ASSERT_EQ(state.Get(1)->Term, 1);
 }
+TEST(Durable, initial_voters_bind_a_new_store_in_its_first_publication) {
+    // A node stopped after its store was created and before Raft's own
+    // binding was durable (asynchronous publication on a loaded disk; kv soak
+    // seed 11000158) left an unbound store, which Raft rejects without voter
+    // proof. With InitialVoters the binding is in the store from the start.
+    TFiles files;
+    {
+        TDurableState created(files.Name, 1, TDurableState::TOptions{
+            .AsyncPublication = true, .Open = TDurableState::EOpen::CreateNew, .InitialVoters = {1}});
+        ASSERT_TRUE(created.GetBoundVoters() == std::vector<uint32_t>{1});
+    }   // Stopped before Raft ran.
+    {
+        auto state = std::make_shared<TDurableState>(files.Name, 1, TDurableState::TOptions{
+            .AsyncPublication = true, .Open = TDurableState::EOpen::OpenExisting});
+        ASSERT_FALSE(state->HasUnboundRecoveredState());
+        ASSERT_TRUE(state->GetBoundVoters() == std::vector<uint32_t>{1});
+        auto raft = std::make_shared<TRaft>(state, 1, TNodeDict{});
+        ASSERT_TRUE(raft->GetVoterIds() == std::vector<uint32_t>{1});
+    }
+    // An existing store keeps its binding; Raft checks it against its peers.
+    {
+        auto state = std::make_shared<TDurableState>(files.Name, 1, TDurableState::TOptions{
+            .InitialVoters = {1, 2, 3}});
+        ASSERT_TRUE(state->GetBoundVoters() == std::vector<uint32_t>{1});
+    }
+    // Without them the same stop leaves an unbound store that needs proof.
+    TFiles unbound;
+    { TDurableState created(unbound.Name, 1, TDurableState::TOptions{.Open = TDurableState::EOpen::CreateNew}); }
+    auto state = std::make_shared<TDurableState>(unbound.Name, 1);
+    ASSERT_TRUE(state->HasUnboundRecoveredState());
+    ASSERT_THROW(std::make_shared<TRaft>(state, 1, TNodeDict{}), std::invalid_argument);
+    // Invalid voters are refused before the store is published.
+    TFiles invalid;
+    ASSERT_THROW(TDurableState(invalid.Name, 1, TDurableState::TOptions{.InitialVoters = {2, 1}}),
+        std::invalid_argument);
+}
+
 TEST(Durable, raft_election_and_application_replay_after_restart) {
     TFiles files;
     uint64_t term = 0, index = 0;

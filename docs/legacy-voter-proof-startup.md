@@ -14,6 +14,15 @@ snapshot voter list matches the configured peers before persisting the
 binding. Newly initialized stores still bind their initial peer set during
 startup.
 
+Raft's startup binding is one publication after the store's creation. With
+asynchronous publication it can trail the creation by seconds on a loaded
+disk, and a node stopped in between left an unbound idle store that this rule
+then rejected for good (kv fault-harness soak, seed 11000158). A store created
+with `TDurableState::TOptions::InitialVoters` carries the binding in its first
+publication instead, so it is never on disk unbound; `kv --initialize` passes
+the voter set Raft derives (the node and its peers, less learners). The rule
+above is unchanged.
+
 Startup tooling may call `CanBindVotersFromTrustedBaseline(voters, &reason)`
 before the migration to display a non-mutating consistency diagnostic. It runs
 the same vote, snapshot, and retained-log checks as the binding operation. A
