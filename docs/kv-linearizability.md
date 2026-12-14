@@ -100,6 +100,15 @@ those, 195 storage runs and 395 clock runs all passed. On 2026-12-12, 390
 netem runs passed, and an 8-hour soak of `all,clock,netem` (seeds from
 9000000) passed all 1587 runs, about 122 per mode.
 
+On 2026-12-13, after slow disks and at-rest corruption were added, a 1-hour
+storage soak (seeds from 11000000) ran 196 runs, and 4 failed while the disk
+sat at up to 53% I/O wait. Three were harness timing: a damaged server that
+took more than 5 s to refuse startup, a storage fault that fired just before
+its window closed, and a slow-disk self-check that met a slow real fsync
+(#99). The fourth was a real bug: a node stopped after its store was created
+and before Raft's voter binding was durable could never restart (#100). With
+both fixed, the same soak (seeds from 12000000) passed all 195 runs.
+
 ## Results (2026-11-30)
 
 | Seed | Build | Seconds | Operations | ok | info | fail | Faults | Result |
