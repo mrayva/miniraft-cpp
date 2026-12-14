@@ -1347,6 +1347,20 @@ int main(int argc, char** argv) {
             }
             if (persist && !CheckStorageIntent("state", myHost.Id, initialize)) return 1;
             if (persist) {
+                // A new store carries its voter binding from its first write
+                // (the voters Raft derives: this node and its peers, less
+                // learners), so a node stopped before Raft's own binding was
+                // durable can still restart (kv soak seed 11000158).
+                std::vector<uint32_t> initialVoters;
+                if (initialize) {
+                    const auto learner = [&](uint32_t id) {
+                        return std::find(learners.begin(), learners.end(), id) != learners.end();
+                    };
+                    if (!learner(myHost.Id)) initialVoters.push_back(myHost.Id);
+                    for (const auto& [id, _] : nodes)
+                        if (!learner(id)) initialVoters.push_back(id);
+                    std::sort(initialVoters.begin(), initialVoters.end());
+                }
                 // With a staging directory, captured snapshot payloads are
                 // linked into the state directory rather than copied and hashed.
                 // Recovery refuses damaged storage (checksums, digests and
@@ -1358,7 +1372,8 @@ int main(int argc, char** argv) {
                         TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
                             .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
                             .AsyncCompaction = asyncCompactionOn,
-                            .Open = initialize ? TDurableState::EOpen::CreateNew : TDurableState::EOpen::OpenExisting});
+                            .Open = initialize ? TDurableState::EOpen::CreateNew : TDurableState::EOpen::OpenExisting,
+                            .InitialVoters = initialVoters});
                     else state = std::make_shared<TDiskState>("state", myHost.Id);
                 } catch (const std::exception& error) {
                     std::cerr << "Cannot open Raft storage: " << error.what() << "\n";
@@ -1370,21 +1385,28 @@ int main(int argc, char** argv) {
             // removal pending. Give such voters an unreachable placeholder so the
             // server starts and learns the newer configuration by replication.
             std::shared_ptr<TRaft> raft;
-            for (;;) {
-                try {
-                    raft = std::make_shared<TRaft>(state, myHost.Id, nodes, learners, logLimits);
-                    break;
-                } catch (const TMissingReplicationTargets& missing) {
-                    bool added = false;
-                    for (const auto voter : missing.Ids) {
-                        if (nodes.contains(voter)) continue;
-                        nodes[voter] = std::make_shared<TUnreachableNode>();
-                        added = true;
-                        std::cerr << "Peer config has no endpoint for voter " << voter
-                                  << " of the local configuration; it stays unreachable\n";
+            // Raft validates the recovered state against the configuration;
+            // a mismatch stops the node with the reason, not an abort.
+            try {
+                for (;;) {
+                    try {
+                        raft = std::make_shared<TRaft>(state, myHost.Id, nodes, learners, logLimits);
+                        break;
+                    } catch (const TMissingReplicationTargets& missing) {
+                        bool added = false;
+                        for (const auto voter : missing.Ids) {
+                            if (nodes.contains(voter)) continue;
+                            nodes[voter] = std::make_shared<TUnreachableNode>();
+                            added = true;
+                            std::cerr << "Peer config has no endpoint for voter " << voter
+                                      << " of the local configuration; it stays unreachable\n";
+                        }
+                        if (!added) throw;
                     }
-                    if (!added) throw;
                 }
+            } catch (const std::exception& error) {
+                std::cerr << "Cannot start Raft from the recovered state: " << error.what() << "\n";
+                return 1;
             }
             std::shared_ptr<TSnapshotStore> snapshots;
             uint64_t savedSnapshot = state->SnapshotIndex;

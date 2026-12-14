@@ -528,11 +528,12 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, THook hook,
 { }
 
 TDurableState::TDurableState(const std::string& name, uint32_t id, EOpen openMode, THook hook,
-        TApplicationSnapshotGenerationResolver generationResolver)
+        TApplicationSnapshotGenerationResolver generationResolver, const std::vector<uint32_t>& initialVoters)
     : Impl(std::make_unique<TImpl>())
 {
 #ifndef __linux__
     (void)openMode;
+    (void)initialVoters;
     throw std::runtime_error("TDurableState currently requires Linux");
 #else
     if (openMode != EOpen::CreateIfMissing) {
@@ -577,6 +578,10 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, EOpen openMod
             throw std::runtime_error("Snapshot sidecar exists without a durable manifest");
         if (HasLogSidecarWithoutManifest(Impl->Directory.Value, Impl->File))
             throw std::runtime_error("Log sidecar exists without a durable manifest");
+        if (!initialVoters.empty()) {
+            ValidateVoterBinding(*this, Impl->Voters, initialVoters);
+            Impl->Voters = initialVoters;
+        }
         Publish();
         return;
     }
@@ -899,7 +904,7 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, EOpen openMod
 
 TDurableState::TDurableState(const std::string& name, uint32_t id, TOptions options, THook hook,
         TApplicationSnapshotGenerationResolver generationResolver)
-    : TDurableState(name, id, options.Open, std::move(hook), std::move(generationResolver))
+    : TDurableState(name, id, options.Open, std::move(hook), std::move(generationResolver), options.InitialVoters)
 {
 #ifdef __linux__
     Impl->AdoptPayload = options.AdoptSnapshotPayload;
