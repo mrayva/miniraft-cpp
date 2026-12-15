@@ -1278,7 +1278,12 @@ int main(int argc, char** argv) {
         }
     }
     if (tls) tlsOptions.ReportCertificateExpiry();
+#ifdef MINIRAFT_KV_POLLER
+    // Another coroio poller for comparisons, e.g. -DMINIRAFT_KV_POLLER=TUring.
+    using TPoller = NNet::MINIRAFT_KV_POLLER;
+#else
     using TPoller = NNet::TDefaultPoller;
+#endif
     std::shared_ptr<ITimeSource> timeSource = std::make_shared<TTimeSource>();
     NNet::TLoop<TPoller> loop;
 

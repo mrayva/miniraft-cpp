@@ -30,6 +30,20 @@ the variants see the same disk conditions; a Variant column names them:
   tools/bench/kv_write_bench.py --modes async --open-loop 50,400 --repeats 2 \\
       --variant "w1=--max-inflight-appends 1" --variant "h10=--pipeline-hold-ms 10"
 
+--tls runs the cluster and the clients with mutual TLS: certificates for a
+cluster named "bench" and a client are made with openssl in WORKDIR/tls.
+--client-procs N spreads the closed-loop clients over N processes, so a
+single Python process does not cap the rate. --cpu adds what each thread of
+the leader used during the measured interval (threads are named, e.g.
+raft-worker), the busiest follower thread, and the client processes, in
+percent of one core. --variant-binary NAME=PATH runs variant NAME (made if
+--variant did not) with another kv build, such as one using another poller:
+
+  tools/bench/kv_write_bench.py --workdir /dev/shm/kvbench --modes async --cpu --tls \\
+      --client-procs 4 --shapes 256x4 --variant epoll= --variant-binary uring=build-uring/examples/kv
+
+docs/kv-throughput-limits.md has results from these options.
+
 --first-write N instead starts a single-node cluster N times per mode, with a
 300 ms election timeout, and reports how long the first write takes to be
 acknowledged after the server starts: mostly the election timeout, plus the
@@ -37,12 +51,14 @@ time the sole voter needs to become leader and commit.
 """
 import argparse
 import asyncio
+import multiprocessing
 import os
 import random
 import re
 import shlex
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -65,8 +81,47 @@ def free_ports(count):
     return ports
 
 
+CLUSTER = "bench"
+
+
+def make_certificates(root):
+    """A CA, node certificates for cluster CLUSTER and a client certificate in root."""
+    marker = os.path.join(root, "client.crt")
+    if os.path.exists(marker):
+        return root
+    os.makedirs(root, exist_ok=True)
+
+    def openssl(*args):
+        subprocess.run(["openssl", *args], check=True, capture_output=True)
+
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-keyout", f"{root}/ca.key", "-out", f"{root}/ca.crt", "-subj", "/CN=bench-ca", "-days", "30",
+            "-addext", "basicConstraints=critical,CA:TRUE")
+    names = {f"node{i}": f"URI:miniraft://{CLUSTER}/node/{i}" for i in range(1, NODES + 1)}
+    names["client"] = "DNS:client.example.com"
+    for name, alt in names.items():
+        with open(f"{root}/{name}.ext", "w") as out:
+            out.write(f"subjectAltName={alt}\n")
+        openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                "-keyout", f"{root}/{name}.key", "-out", f"{root}/{name}.csr", "-subj", f"/CN=bench-{name}")
+        openssl("x509", "-req", "-in", f"{root}/{name}.csr", "-CA", f"{root}/ca.crt", "-CAkey", f"{root}/ca.key",
+                "-CAcreateserial", "-out", f"{root}/{name}.crt", "-days", "30", "-extfile", f"{root}/{name}.ext")
+    return root
+
+
+def client_tls(tls):
+    """The client's SSL context for the certificates in directory tls, or None."""
+    if not tls:
+        return None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.load_verify_locations(f"{tls}/ca.crt")
+    context.load_cert_chain(f"{tls}/client.crt", f"{tls}/client.key")
+    return context
+
+
 class Servers:
-    def __init__(self, binary, workdir, extra, nodes=NODES):
+    def __init__(self, binary, workdir, extra, nodes=NODES, tls=None):
         self.ports = dict(zip(range(1, nodes + 1), free_ports(nodes)))
         self.workdir = workdir
         self.procs = {}
@@ -77,8 +132,12 @@ class Servers:
             directory = os.path.join(workdir, f"n{i}")
             os.makedirs(directory)
             log = open(os.path.join(directory, "server.log"), "ab")
+            tls_args = ["--tls-cert", f"{tls}/node{i}.crt", "--tls-key", f"{tls}/node{i}.key",
+                        "--tls-ca", f"{tls}/ca.crt", "--tls-cluster-id", CLUSTER] if tls else []
+            # stdbuf execs kv, so the process ID is the server's.
             self.procs[i] = subprocess.Popen(
-                ["stdbuf", "-oL", "-eL", binary, "--server", "--id", str(i), *nodes, "--durable", "--initialize", *extra],
+                ["stdbuf", "-oL", "-eL", binary, "--server", "--id", str(i), *nodes, "--durable", "--initialize",
+                 *tls_args, *extra],
                 cwd=directory, stdout=log, stderr=log)
 
     def leader(self):
@@ -105,8 +164,8 @@ class Servers:
         return all(proc.poll() is None for proc in self.procs.values())
 
 
-async def connection(port, number, in_flight, start_at, stop_at, latencies, errors):
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+async def connection(port, number, in_flight, start_at, stop_at, latencies, errors, context=None):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=context)
     pending = {}
     slots = asyncio.Semaphore(in_flight)
     done = False
@@ -147,13 +206,77 @@ async def connection(port, number, in_flight, start_at, stop_at, latencies, erro
         writer.close()
 
 
-async def measure(port, clients, in_flight, warmup, seconds):
+async def measure(port, numbers, in_flight, start_at, stop_at, tls=None):
     latencies, errors = [], []
-    start_at = time.monotonic() + warmup
-    stop_at = start_at + seconds
-    await asyncio.gather(*(connection(port, n, in_flight, start_at, stop_at, latencies, errors)
-                           for n in range(clients)))
+    context = client_tls(tls)
+    await asyncio.gather(*(connection(port, n, in_flight, start_at, stop_at, latencies, errors, context)
+                           for n in numbers))
     return latencies, errors
+
+
+def measure_in_process(pipe, port, numbers, in_flight, start_at, stop_at, tls):
+    try:
+        pipe.send(asyncio.run(measure(port, numbers, in_flight, start_at, stop_at, tls)))
+    except BaseException as error:
+        pipe.send(error)
+        raise
+
+
+CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+
+
+def thread_times(pid):
+    """{(tid, name): CPU seconds} for the threads of pid."""
+    times = {}
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except FileNotFoundError:
+        return times
+    for tid in tids:
+        try:
+            text = open(f"/proc/{pid}/task/{tid}/stat").read()
+        except FileNotFoundError:
+            continue
+        name = text[text.index("(") + 1:text.rindex(")")]
+        fields = text[text.rindex(")") + 2:].split()
+        times[(int(tid), name)] = (int(fields[11]) + int(fields[12])) / CLOCK_TICKS
+    return times
+
+
+def process_time(pid):
+    try:
+        fields = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return 0.0
+    return (int(fields[11]) + int(fields[12])) / CLOCK_TICKS
+
+
+class CpuSample:
+    """CPU used between two samples by the servers' threads and the client processes."""
+
+    def __init__(self, servers, client_pids):
+        self.servers, self.client_pids = servers, client_pids
+        self.threads = {i: thread_times(proc.pid) for i, proc in servers.procs.items()}
+        self.clients = sum(process_time(pid) for pid in client_pids)
+        self.at = time.monotonic()
+
+    def until(self, later):
+        """Percent of a core: ({server: [(name, percent)]} busiest first, clients)."""
+        elapsed = later.at - self.at
+        usage = {}
+        for i, after in later.threads.items():
+            before = self.threads.get(i, {})
+            rows = [(key[1] if key[0] != self.servers.procs[i].pid else "main",
+                     100 * (seconds - before.get(key, 0.0)) / elapsed) for key, seconds in after.items()]
+            usage[i] = sorted((row for row in rows if row[1] >= 0.5), key=lambda row: -row[1])
+        return usage, 100 * (later.clients - self.clients) / elapsed
+
+
+def cpu_text(usage, clients, leader):
+    lead = ", ".join(f"{name} {percent:.0f}" for name, percent in usage[leader])
+    follower = max((row for i, rows in usage.items() if i != leader for row in rows[:1]),
+                   key=lambda row: row[1], default=("-", 0.0))
+    return f"{lead} | {follower[0]} {follower[1]:.0f} | {clients:.0f}"
 
 
 async def measure_open(port, rate, connections, warmup, seconds, max_outstanding, seed):
@@ -247,11 +370,13 @@ def percentile(values, fraction):
     return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
 
 
-def run(binary, workdir, mode, clients, in_flight, warmup, seconds, server_args=(), name=""):
+def run(binary, workdir, mode, clients, in_flight, warmup, seconds, server_args=(), name="",
+        tls=None, client_procs=1, cpu=False):
     directory = os.path.join(workdir, f"{mode}-{clients}x{in_flight}{'-' + name if name else ''}")
     shutil.rmtree(directory, ignore_errors=True)
     os.makedirs(directory)
-    servers = Servers(binary, directory, [*(["--sync-storage"] if mode == "sync" else []), *server_args])
+    servers = Servers(binary, directory, [*(["--sync-storage"] if mode == "sync" else []), *server_args],
+                      tls=tls)
     try:
         deadline = time.monotonic() + 20
         leader = None
@@ -260,12 +385,44 @@ def run(binary, workdir, mode, clients, in_flight, warmup, seconds, server_args=
             leader = servers.leader()
         if leader is None:
             raise RuntimeError("no leader within 20 s")
-        latencies, errors = asyncio.run(measure(servers.ports[leader], clients, in_flight, warmup, seconds))
+        # CLOCK_MONOTONIC is shared by the client processes.
+        start_at = time.monotonic() + warmup
+        stop_at = start_at + seconds
+        context = multiprocessing.get_context("fork")
+        workers = []
+        for k in range(min(client_procs, clients)):
+            receiver, sender = context.Pipe(duplex=False)
+            process = context.Process(target=measure_in_process, args=(
+                sender, servers.ports[leader], range(clients)[k::client_procs], in_flight, start_at, stop_at, tls))
+            process.start()
+            sender.close()
+            workers.append((process, receiver))
+        try:
+            cpu_result = None
+            if cpu:
+                client_pids = [process.pid for process, _ in workers]
+                time.sleep(max(0.0, start_at - time.monotonic()))
+                first = CpuSample(servers, client_pids)
+                time.sleep(max(0.0, stop_at - time.monotonic()))
+                cpu_result = cpu_text(*first.until(CpuSample(servers, client_pids)), leader)
+            latencies, errors = [], []
+            for process, receiver in workers:
+                result = receiver.recv()
+                if isinstance(result, BaseException):
+                    raise RuntimeError("a client process failed") from result
+                latencies += result[0]
+                errors += result[1]
+        finally:
+            for process, _ in workers:
+                process.join(timeout=30)
+                if process.is_alive():
+                    process.kill()
         if not servers.alive():
             raise RuntimeError("a server exited during the run")
     finally:
         servers.stop()
-    return len(latencies) / seconds, percentile(latencies, 0.5), percentile(latencies, 0.99), len(errors)
+    return (len(latencies) / seconds, percentile(latencies, 0.5), percentile(latencies, 0.99), len(errors),
+            cpu_result)
 
 
 def write_frame(cookie):
@@ -338,6 +495,12 @@ def main():
     parser.add_argument("--variant", action="append", default=[], metavar="NAME=ARGS",
                         help="server arguments to compare, e.g. w1='--max-inflight-appends 1'; "
                              "repeatable; variants run alternately within each repeat")
+    parser.add_argument("--variant-binary", action="append", default=[], metavar="NAME=PATH",
+                        help="the kv binary of variant NAME (made if --variant did not)")
+    parser.add_argument("--tls", action="store_true", help="mutual TLS between servers and clients")
+    parser.add_argument("--client-procs", type=int, default=1, help="processes for the closed-loop clients")
+    parser.add_argument("--cpu", action="store_true",
+                        help="report the CPU of the leader's threads, a follower and the clients")
     args = parser.parse_args()
     binary = os.path.abspath(args.binary)
     variants = []
@@ -345,10 +508,24 @@ def main():
         name, sep, server_args = spec.partition("=")
         if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
             parser.error(f"--variant needs NAME=ARGS with a plain name: {spec!r}")
-        variants.append((name, shlex.split(server_args)))
+        variants.append((name, shlex.split(server_args), binary))
+    for spec in args.variant_binary:
+        name, sep, path = spec.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or not os.path.exists(path):
+            parser.error(f"--variant-binary needs NAME=PATH with a plain name and an existing file: {spec!r}")
+        known = [i for i, variant in enumerate(variants) if variant[0] == name]
+        if known:
+            variants[known[0]] = (name, variants[known[0]][1], os.path.abspath(path))
+        else:
+            variants.append((name, [], os.path.abspath(path)))
     if not variants:
-        variants = [("", [])]
-    named = bool(args.variant)
+        variants = [("", [], binary)]
+    named = bool(args.variant or args.variant_binary)
+    if args.client_procs < 1:
+        parser.error("--client-procs must be at least 1")
+    if (args.tls or args.cpu or args.client_procs > 1) and (args.open_loop or args.first_write):
+        parser.error("--tls, --cpu and --client-procs apply to the closed-loop shapes only")
+    tls = make_certificates(os.path.join(os.path.abspath(args.workdir), "tls")) if args.tls else None
     column = "| Variant " if named else ""
     rule = "| --- " if named else ""
     if args.first_write:
@@ -366,26 +543,29 @@ def main():
         for rate in (float(part) for part in args.open_loop.split(",")):
             for repeat in range(args.repeats):
                 for mode in args.modes.split(","):
-                    for name, server_args in variants:
+                    for name, server_args, variant_binary in variants:
                         offered, done, p50, p99, errors, lost = run_open(
-                            binary, args.workdir, mode, rate, args.connections, args.warmup, args.seconds,
+                            variant_binary, args.workdir, mode, rate, args.connections, args.warmup, args.seconds,
                             args.max_outstanding, args.seed + repeat, server_args, name)
                         label = f"| {name} " if named else ""
                         print(f"{label}| {mode} | {offered:,.0f} | {done:,.0f} | {p50 * 1000:.1f} | "
                               f"{p99 * 1000:.1f} | {errors} | {lost} |", flush=True)
         return 0
-    print(f"{column}| Storage | Clients x in flight | Writes/s | p50 ms | p99 ms | Errors |")
-    print(f"{rule}| --- | --- | ---: | ---: | ---: | ---: |")
+    cpu_columns = " Leader threads, % of a core | Busiest follower thread | Clients % |" if args.cpu else ""
+    cpu_rule = " --- | --- | ---: |" if args.cpu else ""
+    print(f"{column}| Storage | Clients x in flight | Writes/s | p50 ms | p99 ms | Errors |{cpu_columns}")
+    print(f"{rule}| --- | --- | ---: | ---: | ---: | ---: |{cpu_rule}")
     for shape in args.shapes.split(","):
         clients, in_flight = (int(part) for part in shape.split("x"))
         for repeat in range(args.repeats):
             for mode in args.modes.split(","):
-                for name, server_args in variants:
-                    rate, p50, p99, errors = run(binary, args.workdir, mode, clients, in_flight,
-                                                 args.warmup, args.seconds, server_args, name)
+                for name, server_args, variant_binary in variants:
+                    rate, p50, p99, errors, cpu = run(variant_binary, args.workdir, mode, clients, in_flight,
+                                                      args.warmup, args.seconds, server_args, name,
+                                                      tls, args.client_procs, args.cpu)
                     label = f"| {name} " if named else ""
                     print(f"{label}| {mode} | {clients}x{in_flight} | {rate:,.0f} | {p50 * 1000:.1f} | "
-                          f"{p99 * 1000:.1f} | {errors} |", flush=True)
+                          f"{p99 * 1000:.1f} | {errors} |{' ' + cpu + ' |' if cpu else ''}", flush=True)
     return 0
 
 

@@ -18,6 +18,13 @@ if (NOT WIN32)
 target(maelstrom maelstrom.cpp)
 endif()
 target_sources(kv PRIVATE kv_rsm.cpp idempotent_kv_rsm.cpp)
+# A coroio poller class for kv instead of the platform default (benchmarks).
+set(MINIRAFT_KV_POLLER "" CACHE STRING "coroio poller class for kv, e.g. TUring; empty for the default")
+if (MINIRAFT_KV_POLLER)
+  target_compile_definitions(kv PRIVATE MINIRAFT_KV_POLLER=${MINIRAFT_KV_POLLER})
+  # TRaftServer is explicitly instantiated in server.cpp; add the poller's sockets there.
+  target_compile_definitions(miniraft.net PRIVATE MINIRAFT_KV_POLLER=${MINIRAFT_KV_POLLER})
+endif()
 
 if (SQLite3_FOUND)
 target(sql sql.cpp)
