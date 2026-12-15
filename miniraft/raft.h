@@ -6,6 +6,7 @@
 #include <optional>
 #include <utility>
 #include <queue>
+#include <set>
 #include <deque>
 #include <functional>
 #include <span>
@@ -1503,6 +1504,9 @@ private:
     std::shared_ptr<ITimeSource> TimeSource;
     struct TAdmission { uint64_t Bytes; ITimeSource::Time Deadline; };
     std::unordered_map<uint64_t, TAdmission> Admissions;
+    // The same admissions ordered by deadline, so that expiry need not scan
+    // every pending request each time requests are pruned.
+    std::set<std::pair<ITimeSource::Time, uint64_t>> AdmissionDeadlines;
     uint64_t PendingRequestBytes = 0;
     uint64_t PendingReplyBytes = 0;
     uint64_t NextAdmissionId = 1;

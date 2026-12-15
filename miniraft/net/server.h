@@ -1110,6 +1110,10 @@ private:
     std::coroutine_handle<> Connector;
 
     std::vector<TMessageHolder<TMessage>> Messages;
+    // Set whenever Messages becomes non-empty, cleared only when it is emptied
+    // under QueueMutex: Drain skips idle nodes without locking. A stale true
+    // costs one empty DoDrain.
+    std::atomic<bool> HasQueuedMessages = false;
     // Raft may enqueue replies from a worker while the poller drains sockets.
     // Queue accounting and its shared budget are changed under this lock; it is
     // never held across socket I/O.
@@ -1485,6 +1489,16 @@ private:
         FlushStagedEntries();
     }
     NNet::TVoidTask FlushStagedEntries();
+    // Pipelined jobs finish in bursts; draining every node after each one
+    // made the poller thread visit each connection once per job. One drain
+    // per loop step sends the replies of the whole burst.
+    void ScheduleDrain() {
+        if (DrainScheduled) return;
+        DrainScheduled = true;
+        DeferredDrain();
+    }
+    NNet::TVoidTask DeferredDrain();
+    bool DrainScheduled = false;
     // Asynchronous storage: the store's I/O thread counts completions and
     // wakes this task, which releases messages and commits on the worker.
     NNet::TVoidTask FollowDurability();

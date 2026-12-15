@@ -656,7 +656,7 @@ NNet::TVoidTask TRaftServer<TSocket>::FinishPipelinedJob(std::future<bool> resul
     try {
         if (co_await AwaitRaftWorker(std::move(result))) ScheduleFlush();
         ReconcilePeerReaders();
-        DrainNodes();
+        ScheduleDrain();
     } catch (const std::exception& ex) {
         std::cerr << "Exception: " << ex.what() << "\n";
         // Ends the pending read; the connection's task then cleans up.
@@ -800,6 +800,20 @@ NNet::TVoidTask TRaftServer<TSocket>::FlushStagedEntries() {
         std::cerr << "Log flush: " << ex.what() << "\n";
     }
     Flushing = false;
+    co_return;
+}
+
+template<typename TSocket>
+NNet::TVoidTask TRaftServer<TSocket>::DeferredDrain() {
+    TTaskGuard taskGuard(*this);
+    // Resumed on the next loop step, after every job that completed in this one.
+    co_await Poller.Yield();
+    DrainScheduled = false;
+    try {
+        DrainNodes();
+    } catch (const std::exception& ex) {
+        std::cerr << "Drain: " << ex.what() << "\n";
+    }
     co_return;
 }
 
