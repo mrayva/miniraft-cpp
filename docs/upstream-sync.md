@@ -121,3 +121,9 @@ tests (including GoogleTest, `b41f82d`). miniraft uses only the pollers,
 sockets and TLS. Since `b1daec1` also: `ced347e` (io_uring, unused here),
 `3800a5d` (`TPollerDrivenSocket::Reassign`, absent here), and the refactors
 `f736ee2`, `bb34f35` and `706a5c5`.
+
+[kv-throughput-limits.md](kv-throughput-limits.md) measures whether the
+threaded execution or io_uring would help (2026-12-14). Neither would now:
+on a disk, fsync limits throughput unless about 1,000 writes are
+outstanding, and the fork's io_uring poller was slower than epoll and cannot
+carry TLS.

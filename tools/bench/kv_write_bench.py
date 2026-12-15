@@ -42,6 +42,8 @@ percent of one core. --variant-binary NAME=PATH runs variant NAME (made if
   tools/bench/kv_write_bench.py --workdir /dev/shm/kvbench --modes async --cpu --tls \\
       --client-procs 4 --shapes 256x4 --variant epoll= --variant-binary uring=build-uring/examples/kv
 
+docs/kv-throughput-limits.md has results from these options.
+
 --first-write N instead starts a single-node cluster N times per mode, with a
 300 ms election timeout, and reports how long the first write takes to be
 acknowledged after the server starts: mostly the election timeout, plus the
