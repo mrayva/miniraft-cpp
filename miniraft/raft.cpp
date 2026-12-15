@@ -6642,8 +6642,15 @@ bool TRequestProcessor::TryAdmit(uint64_t bytes, const std::shared_ptr<INode>& r
     const auto now = TimeSource->Now();
     const auto deadline = now > ITimeSource::Max - AdmissionLimits.RequestTimeout
         ? ITimeSource::Max : now + AdmissionLimits.RequestTimeout;
-    const bool inserted = Admissions.emplace(id, TAdmission{bytes, deadline}).second;
-    if (!inserted) throw std::logic_error("Duplicate pending request admission ID");
+    if (!AdmissionDeadlines.emplace(deadline, id).second)
+        throw std::logic_error("Duplicate pending request admission ID");
+    try {
+        const bool inserted = Admissions.emplace(id, TAdmission{bytes, deadline}).second;
+        if (!inserted) throw std::logic_error("Duplicate pending request admission ID");
+    } catch (...) {
+        AdmissionDeadlines.erase({deadline, id});
+        throw;
+    }
     PendingRequestBytes += bytes;
     NextAdmissionId = id + 1;
     admissionId = id;
@@ -6662,6 +6669,7 @@ void TRequestProcessor::ReleaseAdmission(uint64_t admissionId) noexcept {
     if (it == Admissions.end()) return;
     if (it->second.Bytes > PendingRequestBytes) std::terminate();
     PendingRequestBytes -= it->second.Bytes;
+    AdmissionDeadlines.erase({it->second.Deadline, admissionId});
     Admissions.erase(it);
 }
 
@@ -7015,10 +7023,10 @@ void TRequestProcessor::PruneRequests(const std::shared_ptr<INode>& disconnected
 
 void TRequestProcessor::ExpireRequests(ITimeSource::Time now,
         const std::shared_ptr<INode>& disconnected) {
+    if (AdmissionDeadlines.empty() || now < AdmissionDeadlines.begin()->first) return;
     std::unordered_set<uint64_t> expired;
-    for (const auto& [id, admission] : Admissions)
-        if (now >= admission.Deadline) expired.insert(id);
-    if (expired.empty()) return;
+    for (auto it = AdmissionDeadlines.begin(); it != AdmissionDeadlines.end() && now >= it->first; ++it)
+        expired.insert(it->second);
 
     std::vector<std::pair<std::shared_ptr<INode>, uint32_t>> rejected;
     struct TExpiredIdempotent {

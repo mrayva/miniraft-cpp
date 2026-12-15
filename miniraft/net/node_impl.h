@@ -168,6 +168,7 @@ bool TNode<TSocket>::TrySend(TMessageHolder<TMessage> message) {
 
     // Append first so allocation failure leaves the previously queued retry intact.
     Messages.emplace_back(std::move(message));
+    HasQueuedMessages.store(true, std::memory_order_release);
     if (const auto& budget = QueueBudget) {
         try {
             if (!budget->TryReplace(oldTotalMessages, oldTotalBytes,
@@ -218,9 +219,15 @@ void TNode<TSocket>::Drain() {
         return;
     }
     if (!Drainer || Drainer.done()) {
-        if (Drainer && Drainer.done()) {
+        if (Drainer) {
             Drainer.destroy();
+            Drainer = {};
         }
+        // The server drains every node after each worker job; most have
+        // nothing queued, and a coroutine (or a lock) per idle node per job
+        // dominated the poller thread. A message queued after this check is
+        // drained by the next call, as it would be after an empty DoDrain.
+        if (!HasQueuedMessages.load(std::memory_order_acquire)) return;
         Drainer = DoDrain();
     }
 }
@@ -237,6 +244,7 @@ void TNode<TSocket>::Retire() {
             throw std::logic_error("Failed to release retired node's aggregate outbound queue usage");
     Retired = true;
     Messages.clear();
+    HasQueuedMessages.store(false, std::memory_order_relaxed);
     PendingDataMessages = PendingRaftMessages = PendingWindowMessages = 0;
     PendingDataBytes = PendingRaftBytes = 0;
     ShutdownSocket();
@@ -268,6 +276,7 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoDrain() {
                 if (Messages.empty()) break;
                 tosend = std::move(Messages);
                 Messages.clear();
+                HasQueuedMessages.store(false, std::memory_order_relaxed);
             }
             for (auto&& m : tosend) {
                 const auto queueClass = QueueClassFor(m);
