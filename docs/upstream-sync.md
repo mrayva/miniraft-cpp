@@ -3,6 +3,10 @@
 This fork and `resetius/miniraft-cpp` diverged at `a2848b8` ("Index starts from
 1", 2026-08-29). The submodule fork `mrayva/coroio` diverged from
 `resetius/coroio` at `a1679fa` ("Split CMakeLists.txt (#69)", 2024-12-27).
+Its work is on branch `miniraft`, the fork's default branch (named
+`codex/fix-thostport-endpoint-parser` until 2026-12-14); the submodule
+points at that branch's commits, and its `master` only mirrors an older
+upstream `master`.
 This page records the last review of both, so the next one starts where it
 stopped.
 
