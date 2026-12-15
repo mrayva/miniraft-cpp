@@ -4,6 +4,9 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#ifdef __linux__
+#include <pthread.h>
+#endif
 #include "durable.h"
 #include "persist.h"
 #include "configuration.h"
@@ -921,7 +924,12 @@ TDurableState::TDurableState(const std::string& name, uint32_t id, TOptions opti
     Impl->MaxQueuedPublications = options.MaxQueuedPublications;
     Impl->Async = true;
     Impl->Manual = options.ManualExecution;
-    if (!Impl->Manual) Impl->Publisher = std::thread([this] { PublisherLoop(); });
+    if (!Impl->Manual) Impl->Publisher = std::thread([this] {
+#ifdef __linux__
+        pthread_setname_np(pthread_self(), "raft-publish");
+#endif
+        PublisherLoop();
+    });
 #endif
 }
 
@@ -1984,6 +1992,9 @@ void TDurableState::InstallLocalCompaction(std::shared_ptr<const TSnapshot> save
     if (!Impl->Manual) {
         auto* job = Impl->Pending.get();
         job->Writer = std::thread([this, job] {
+#ifdef __linux__
+            pthread_setname_np(pthread_self(), "raft-snapshot");
+#endif
             try { WriteSnapshotFiles(job->Files); }
             catch (...) { job->Error = std::current_exception(); }
             job->Ready = true;

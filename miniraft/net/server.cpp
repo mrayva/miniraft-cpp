@@ -979,3 +979,8 @@ NNet::TValueTask<void> TRaftServer<TSocket>::FollowMembershipTarget(ITimeSource:
 template class TRaftServer<NNet::TSocket>;
 template class TRaftServer<NNet::TSslSocket<NNet::TSocket>>;
 template class TRaftServer<NNet::TRetirableSslSocket<NNet::TSocket>>;
+#ifdef MINIRAFT_KV_POLLER
+// A non-default poller selected for kv (benchmarks); see examples/CMakeLists.txt.
+template class TRaftServer<NNet::MINIRAFT_KV_POLLER::TSocket>;
+template class TRaftServer<NNet::TRetirableSslSocket<NNet::MINIRAFT_KV_POLLER::TSocket>>;
+#endif

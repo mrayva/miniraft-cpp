@@ -1,6 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#ifdef __linux__
+#include <pthread.h>
+#endif
 #include <exception>
 #include <atomic>
 #include <cstddef>
@@ -147,7 +150,13 @@ public:
         : AccessMutex(accessMutex)
         , MaxQueuedJobs(ValidateQueueLimit(maxQueuedJobs))
         , AfterJob(std::move(afterJob))
-        , Thread([this] { Run(); }) { }
+        , Thread([this] {
+#ifdef __linux__
+            // Named for profilers and per-thread CPU (tools/bench/kv_write_bench.py --cpu).
+            pthread_setname_np(pthread_self(), "raft-worker");
+#endif
+            Run();
+        }) { }
 
     TSerializedRaftWorker(const TSerializedRaftWorker&) = delete;
     TSerializedRaftWorker& operator=(const TSerializedRaftWorker&) = delete;
