@@ -86,3 +86,60 @@ execution) could raise the roughly 35,000 writes/s ceiling without fsync.
 On a disk that ceiling is reached only with about 1,000 writes outstanding,
 and even then the servers are not saturated. Revisit if a workload needs more
 than about 20,000 durable writes/s from one leader.
+
+## Profile and fixes (2026-12-15)
+
+A perf profile of the leader at 256x4 on tmpfs showed that both threads
+spent most of their time on bookkeeping. Perf ran with `-e task-clock
+--user-callchains --call-graph dwarf`, the servers started under it: at
+`perf_event_paranoid=2` it cannot attach to a running process or record
+kernel call chains.
+
+- Poller thread: `DrainNodes` took 78% of it. Every finished pipelined job
+  (`FinishPipelinedJob`) drained every node, about 258 here, nearly all client
+  connections. Each idle node destroyed its finished drain coroutine and
+  started a new one that found the queue empty. Socket writes were about 12%.
+- Raft worker: `TRequestProcessor::ExpireRequests` took 60% of it.
+  `PruneRequests` runs on nearly every request path and scanned all pending
+  admissions (about 1,000) for a passed deadline.
+
+The fixes:
+
+1. Admissions are also kept in a set ordered by deadline
+   (`AdmissionDeadlines`), so expiry returns at once when the earliest
+   deadline is in the future and otherwise visits only expired admissions.
+2. `TNode::Drain` starts a drain coroutine only when `HasQueuedMessages` is
+   set. The flag is set when `Send` queues a message and cleared only where
+   the queue is emptied under its mutex, so a stale value costs at most one
+   empty drain.
+3. `FinishPipelinedJob` schedules one drain for the next loop step
+   (`ScheduleDrain`, via `Poller.Yield()`) instead of draining after each
+   job. A burst of jobs completed in one step is answered by one pass over
+   the nodes.
+
+Afterwards the scan is about 3% of the poller thread. The rest is per-message
+work: a `send` or `recv` per message, framing, allocation and handing
+requests to the worker. `ExpireRequests` no longer shows in the worker's
+profile.
+
+Same commands as above, alternating master (`0df8a31`, before) and the fixed
+build (after) within each of 3 repeats:
+
+| Storage | Shape | TLS | Before, writes/s | After, writes/s | Raft worker, % of a core |
+| --- | --- | --- | ---: | ---: | --- |
+| tmpfs | 128x1 | no | 26,106–27,260 | 27,469–28,417 | 20–21 → 21–22 |
+| tmpfs | 256x4 | no | 28,135–29,521 | 32,688–34,986 | 26–34 → 22 |
+| tmpfs | 32x100 | no | 5,059–12,489 | 37,646–39,441 | 94–100 → 22 |
+| tmpfs | 256x4 | yes | 27,670–30,312 | 31,119–32,555 | 26–34 → 20–21 |
+| ext4 | 128x1 | no | 3,264–3,326 | 3,040–3,299 | 4 → 3–4 |
+| ext4 | 256x4 | no | 20,970–23,174 | 20,374–23,154 | 43–46 → 14 |
+
+The poller thread is still at 93–100% on tmpfs, so the ceiling moved only as
+far as per-message I/O allows: 15–20% at 256x4. The overloaded shape changed
+most. Before, the worker saturated and throughput collapsed. After, 32x100
+runs at the poller's ceiling, with 11,000–49,000 error replies instead of
+236,000–302,000. On ext4 throughput is unchanged, as fsync still sets it, and
+the worker uses a third of the CPU it did. In the first ext4 run the fixed
+build's p99 at 128x1 was higher (50–63 ms against 43–46). A rerun with the
+variant order reversed gave 42–45 ms for both builds, apart from one 52 ms
+run of the fixed build: disk jitter.
