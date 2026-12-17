@@ -10,7 +10,8 @@ upstream `master`.
 This page records the last review of both, so the next one starts where it
 stopped.
 
-Last reviewed 2026-12-13 (before that, 2026-11-30 at `7505d75` and `b1daec1`):
+Last reviewed 2026-12-17; neither upstream had changed since 2026-12-13 (before
+that, 2026-11-30 at `7505d75` and `b1daec1`):
 
 | Repository | Upstream head | Upstream commits since the fork point | Fork commits |
 |---|---|---|---|
@@ -61,19 +62,30 @@ as `563fcc1`, `419fe24`, `01c1ffd`, `e9cfb89`, `e9e2fd5`, `d2258b2`, `ec5f849`,
   [snapshot streaming](snapshot-streaming-design.md)).
 - `fe677e6`: tests moved to GoogleTest. The fork moved too (2026-12-08), by
   its own conversion of its 816 cmocka tests, not by taking this commit.
+- Open pull requests #67 to #70 (`upstream/membership-votes`,
+  `membership-learners`, `membership-log`, `membership-snapshot`, unchanged
+  since 2026-11-23): one-server-at-a-time membership with learners and the
+  configuration in snapshots. This fork has joint consensus with learners and
+  keeps the configuration in its snapshots ([configuration entries](configuration-entries.md),
+  [learners](learners.md), [configuration snapshots](durable-configuration-snapshots.md)). #67
+  ignores vote requests while a leader is heard from and steps down a leader
+  that hears no majority; pre-vote and [leadership
+  expiration](leadership-expiration.md) do both here, and dropping such vote
+  requests would also drop those of a leadership transfer.
 - `619d810`: a CI job that checks text and commit messages. Worth adding only
   before sending more pull requests upstream.
 
 ### Found here, not in upstream
 
-The [KV fault harness](kv-linearizability.md) found two problems that upstream
-has not addressed in the same form; upstream should take them if it has the
-same code:
+Problems fixed here that upstream has not addressed in the same form, most
+found by the [KV fault harness](kv-linearizability.md); upstream should take
+them if it has the same code:
 
 | Local | What |
 |---|---|
 | `4d13b18` | `TSerializedRaftWorker` destroyed finished jobs on the worker thread. A job that held the last reference to a closed connection's `TNode` ran its destructor there, which closed the socket and changed the poller's event lists from the wrong thread; servers crashed about once in 15-20 idempotent runs (SIGSEGV in `WakeupReadyHandles`). Finished jobs are now released on the poller thread (`ReleaseFinishedJobs`). |
 | `fdd5ea9` | A failed capability negotiation made the next peer connection skip its probe and keep the legacy forwarding format for its whole life, so followers refused forwarded idempotent writes with `Unsupported` for as long as it lasted. Such a connection is now shut down and re-probed after the negotiation timeout. |
+| `5177e8b` | A committed SQL write had no work budget: an endless statement, such as an unbounded recursive CTE inside an `INSERT`, ran in `ProcessCommitted` on every replica and stalled their event loops, again after each restart (upstream issue #57, still open). Each write now runs under a fixed budget of 50 million VM steps (`TSql::MaxWriteVmSteps`), the same on every replica, and one that exceeds it is rejected and rolled back everywhere. |
 | `048cddc` | After a leader change, idempotent writes were refused until every voter had answered the new leader. The compaction certificate now records idempotent support, so a certified voter that is down no longer blocks them. Upstream has neither certificates nor this check in the same form. |
 
 ### Reporting application failures
