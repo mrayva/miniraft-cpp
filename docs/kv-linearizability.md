@@ -114,6 +114,18 @@ runs. coroio was then changed to wake a descriptor's waiters on errors and to
 keep its other waiters when one registers (#104); after that a 3-hour soak
 of `all,netem` (seeds from 13200000) passed all 594 runs, about 40 per mode.
 
+On 2026-12-16 the default leadership expiration was halved to two election
+timeouts (#110), which shortens the outage when a leader is heard but gets no
+replies from 26 s to 16 s. To check that it does not depose healthy leaders,
+the harness ran the same seeds (from 4100001) on builds before and after the
+change, 90 s each and each run in its own network namespace: slow-disk and
+slow-disk-sync 6 runs each, netem and netem-pipeline 4 each. All 40 runs
+passed on both builds. The terms led per mode (47 and 42 for slow-disk, 66
+and 66 for slow-disk-sync, 29 and 32 for netem, 34 and 28 for
+netem-pipeline) and the ok operations per second during slow-disk episodes
+stayed within seed-to-seed noise. The nightly workflow passed all 34 jobs on
+the change.
+
 ## Results (2026-11-30)
 
 | Seed | Build | Seconds | Operations | ok | info | fail | Faults | Result |
