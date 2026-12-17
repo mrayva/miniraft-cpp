@@ -44,6 +44,8 @@ MODES = {
     "storage-faults-sync": (["--storage-faults", "--sync-storage"], 90),
     "slow-disk": (["--slow-disk"], 90),
     "slow-disk-sync": (["--slow-disk", "--sync-storage"], 90),
+    # Leadership expiration at 1.2 election timeouts (360 ms) instead of 2.
+    "slow-disk-tight-expiration": (["--slow-disk", "--leadership-expiration-ms", "360"], 90),
     "corruption": (["--corruption"], 90),
     "corruption-sync": (["--corruption", "--sync-storage"], 90),
     "large-values": (["--value-bytes", "60000"], 90),
@@ -60,7 +62,7 @@ GROUPS = {
             "storage-faults", "storage-faults-sync", "slow-disk", "slow-disk-sync",
             "corruption", "corruption-sync", "large-values"],
     "storage": ["storage-faults", "storage-faults-sync", "slow-disk", "slow-disk-sync",
-                "corruption", "corruption-sync"],
+                "slow-disk-tight-expiration", "corruption", "corruption-sync"],
     "clock": ["clock-skew", "clock-drift"],
     "netem": ["netem", "netem-pipeline", "netem-large-snapshot"],
 }

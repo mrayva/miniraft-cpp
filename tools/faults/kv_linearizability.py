@@ -357,6 +357,7 @@ class Cluster:
         self.election_timeout_ms = 300
         self.max_inflight_appends = None  # --max-inflight-appends for every server.
         self.pipeline_hold_ms = None  # --pipeline-hold-ms for every server.
+        self.leadership_expiration_ms = None  # --leadership-expiration-ms for every server.
         self.faketime = None
         self.clock_rates = {}  # Server id -> libfaketime rate.
         self.faketime_checked = set()
@@ -429,6 +430,8 @@ class Cluster:
                   if self.max_inflight_appends is not None else []),
                 *(["--pipeline-hold-ms", str(self.pipeline_hold_ms)]
                   if self.pipeline_hold_ms is not None else []),
+                *(["--leadership-expiration-ms", str(self.leadership_expiration_ms)]
+                  if self.leadership_expiration_ms is not None else []),
                 *(["--idempotent"] if self.idempotent else [])]
 
     def leader_snapshot_bytes(self):
@@ -1925,6 +1928,7 @@ async def run(args):
     cluster.snapshot_heap_mib = args.snapshot_heap_mib
     cluster.max_inflight_appends = args.max_inflight_appends
     cluster.pipeline_hold_ms = args.pipeline_hold_ms
+    cluster.leadership_expiration_ms = args.leadership_expiration_ms
     # Compaction holds the Raft worker while it captures: seconds for a
     # 300 MiB image. At 300 ms every large compaction could cost an election,
     # and each election ages the compaction certificate that lets the leader
@@ -2598,6 +2602,8 @@ def main():
                         help="servers' AppendEntries window per peer (default kv's, 16)")
     parser.add_argument("--pipeline-hold-ms", type=int, metavar="MS",
                         help="servers' pipeline hold (default kv's, 10)")
+    parser.add_argument("--leadership-expiration-ms", type=int, metavar="MS",
+                        help="servers' leadership expiration (default kv's, twice the election timeout)")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--storage-faults", action="store_true",
