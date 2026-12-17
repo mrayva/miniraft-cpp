@@ -28,6 +28,8 @@ struct TCluster {
     std::deque<TMessageHolder<TMessage>> Packets;
     std::set<uint32_t> Isolated;
     std::set<std::pair<uint32_t, uint32_t>> Blocked; // One-way links (src, dst) that lose every packet.
+    std::set<uint32_t> HoldTo; // Packets to these nodes wait in Held until released.
+    std::deque<TMessageHolder<TMessage>> Held;
     explicit TCluster(uint32_t count, TRaft::TLogLimits limits = {},
             std::function<std::shared_ptr<IState>()> makeState = [] { return std::make_shared<TState>(); })
         : Limits(std::move(limits)) {
@@ -63,6 +65,7 @@ struct TCluster {
             auto ex = m.Cast<TMessageEx>();
             if (Isolated.count(ex->Src) || Isolated.count(ex->Dst)) continue;
             if (Blocked.count({ex->Src, ex->Dst})) continue;
+            if (HoldTo.count(ex->Dst)) { Held.push_back(m); continue; }
             Nodes.at(ex->Dst - 1)->Process(Now, m);
             if (duplicate) Nodes.at(ex->Dst - 1)->Process(Now, m);
         }
@@ -741,6 +744,75 @@ TEST(Correctness, leader_that_hears_no_majority_yields_under_asymmetric_partitio
     }
     ASSERT_GE(leader->GetVolatileState()->CommitIndex, index);
     cluster.AssertSafety();
+}
+
+// Replies to a healthy leader stall (a slow fsync, a paused process, a
+// congested link) and then arrive together. Heartbeats still reach the
+// followers, so nobody campaigns; only expiration could end the leadership.
+// A stall shorter than LeadershipExpiration, counted from the last quorum
+// response, must leave the leader and every term unchanged. The control, a
+// stall past the expiration, shows the scenario does reach expiry.
+TEST(Correctness, leader_survives_reply_stall_shorter_than_expiration) {
+    struct TOutcome { bool Yielded; ITimeSource::Time::duration YieldedAfter; bool TermsChanged; };
+    auto stall = [](std::chrono::milliseconds length) -> TOutcome {
+        TCluster cluster(3);
+        cluster.Elect(1);
+        cluster.Replicate(1);
+        auto& leader = cluster.Nodes[0];
+        const auto step = std::chrono::milliseconds(50);
+        auto tick = [&] {
+            cluster.Now += step;
+            for (auto& node : cluster.Nodes) {
+                node->ProcessTimeout(cluster.Now);
+                cluster.Drain();
+            }
+        };
+        // Start the stall right after a fresh quorum response, so the
+        // expiration counts from the stall's start.
+        auto fresh = [&] {
+            for (const auto& [id, at] : leader->GetVolatileState()->QuorumResponseTime)
+                if (at == cluster.Now) return true;
+            return false;
+        };
+        for (int i = 0; i < 200 && !fresh(); ++i) tick();
+        EXPECT_TRUE(fresh());
+        std::vector<uint64_t> terms;
+        for (auto& node : cluster.Nodes) terms.push_back(node->GetState()->CurrentTerm);
+
+        const auto start = cluster.Now;
+        TOutcome outcome{false, {}, false};
+        cluster.HoldTo = {1};
+        while (cluster.Now < start + length) {
+            tick();
+            if (!outcome.Yielded && leader->CurrentStateName() != EState::LEADER) {
+                outcome.Yielded = true;
+                outcome.YieldedAfter = cluster.Now - start;
+            }
+        }
+        cluster.HoldTo.clear();
+        for (auto& m : cluster.Held) cluster.Packets.push_back(std::move(m));
+        cluster.Held.clear();
+        for (int i = 0; i < 100; ++i) {
+            tick(); // Five more seconds with every reply delivered.
+            if (!outcome.Yielded && leader->CurrentStateName() != EState::LEADER) {
+                outcome.Yielded = true;
+                outcome.YieldedAfter = cluster.Now - start;
+            }
+        }
+        for (size_t i = 0; i < cluster.Nodes.size(); ++i)
+            outcome.TermsChanged |= cluster.Nodes[i]->GetState()->CurrentTerm != terms[i];
+        cluster.AssertSafety();
+        return outcome;
+    };
+
+    static_assert(TTimeout::LeadershipExpiration > std::chrono::seconds(8));
+    const auto shortStall = stall(std::chrono::seconds(8));
+    ASSERT_FALSE(shortStall.Yielded) << "the leader yielded during an 8 s reply stall";
+    ASSERT_FALSE(shortStall.TermsChanged);
+
+    const auto longStall = stall(TTimeout::LeadershipExpiration + std::chrono::milliseconds(500));
+    ASSERT_TRUE(longStall.Yielded) << "a stall past the expiration did not end the leadership";
+    ASSERT_TRUE(longStall.YieldedAfter == TTimeout::LeadershipExpiration);
 }
 
 TRaft::TLogLimits FastTiming() {
