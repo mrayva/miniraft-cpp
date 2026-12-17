@@ -154,8 +154,10 @@ def main():
                      "node 4 to record the snapshot it installed")
 
             def settled(voters):
+                # A mismatch raises, so a timeout reports the last status.
                 text = admin("status").stdout
-                return "->" not in text and text.rstrip().endswith(voters)
+                assert "->" not in text and text.rstrip().endswith(voters), text
+                return True
             wait_for(lambda: settled("1,2,3,4"), 60, "the four-voter configuration to settle")
 
             # SIGHUP rereads node 4's catalog: a new learner is registered, and a change
@@ -221,6 +223,11 @@ def main():
             result = subprocess.run([sql, "--server", "--id", "1", "--node", "127.0.0.1:1:1", "--membership-admin"],
                                     capture_output=True, text=True, timeout=10, preexec_fn=no_core)
             assert result.returncode == 1 and "requires --durable" in result.stderr, result
+        except BaseException:
+            for path in sorted(root.glob("node*/output.log")):
+                print(f"--- {path.relative_to(root)} (last 200 lines)")
+                print("\n".join(path.read_text(errors="replace").splitlines()[-200:]))
+            raise
         finally:
             for child in children.values():
                 child.send_signal(signal.SIGTERM)
