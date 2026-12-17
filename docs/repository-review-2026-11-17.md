@@ -141,6 +141,9 @@ capacity changes before proposing.
   that defaults to 20 seconds. This is not a lease and does not guarantee there
   is no overlap with a newly elected leader. Default leader reads are weaker
   than consistent reads.
+  Update (2026-12-16): the default is now 10 seconds, twice the election
+  timeout (#110), which shortens the outage when a leader is heard but gets
+  no replies from 26 s to 16 s; see [leadership expiration](leadership-expiration.md).
 - MRFTD007 now stores TDurableState log records in a checksummed external
   generation. Tail appends sync only new records before publishing the small
   manifest; suffix replacement and compaction use copy-on-write generations.
