@@ -34,3 +34,12 @@ expiry window, then isolate it and check that it yields at the last known quorum
 response deadline. Tests also verify the configured timeout after quorum contact
 and immediately after election with no replication replies. Values at or below
 the heartbeat interval are rejected.
+
+`Correctness.leader_that_hears_no_majority_yields_under_asymmetric_partition`
+covers a leader that is still heard but gets no replies: in a 3-node cluster
+the links 2->1 and 1->3 lose every packet. Node 2 keeps hearing heartbeats, so
+it refuses node 3's pre-votes, and only expiration ends the old leadership.
+With the default timing the leader yields 19 s after the partition (20 s after
+its last quorum response) and node 2 is elected at 26 s, once its own
+leader-contact deadline has passed. The cluster has no working leader for that
+whole window; a shorter `LeadershipExpiration` shortens it.

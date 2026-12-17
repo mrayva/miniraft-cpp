@@ -27,6 +27,7 @@ struct TCluster {
     std::vector<std::shared_ptr<TRaft>> Nodes;
     std::deque<TMessageHolder<TMessage>> Packets;
     std::set<uint32_t> Isolated;
+    std::set<std::pair<uint32_t, uint32_t>> Blocked; // One-way links (src, dst) that lose every packet.
     explicit TCluster(uint32_t count, TRaft::TLogLimits limits = {},
             std::function<std::shared_ptr<IState>()> makeState = [] { return std::make_shared<TState>(); })
         : Limits(std::move(limits)) {
@@ -61,6 +62,7 @@ struct TCluster {
             if (reverse) Packets.pop_back(); else Packets.pop_front();
             auto ex = m.Cast<TMessageEx>();
             if (Isolated.count(ex->Src) || Isolated.count(ex->Dst)) continue;
+            if (Blocked.count({ex->Src, ex->Dst})) continue;
             Nodes.at(ex->Dst - 1)->Process(Now, m);
             if (duplicate) Nodes.at(ex->Dst - 1)->Process(Now, m);
         }
@@ -691,6 +693,54 @@ TEST(Correctness, leader_expiration_uses_configured_timeout) {
     leader->ProcessTimeout(cluster.Now);
     ASSERT_EQ(leader->CurrentStateName(), EState::FOLLOWER);
     ASSERT_EQ(leader->GetLeaderId(), 0);
+}
+
+// Asymmetric partition: the leader still reaches node 2, so node 2 refuses
+// node 3's pre-votes, but no reply reaches the leader. The leader must yield
+// once LeadershipExpiration passes without quorum contact, and node 2 or 3
+// must then win an election and commit in its term. The bound is the
+// expiration, one election timeout for node 2's leader contact to lapse, and
+// one more for the election itself.
+TEST(Correctness, leader_that_hears_no_majority_yields_under_asymmetric_partition) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    const auto oldTerm = cluster.Nodes[0]->GetState()->CurrentTerm;
+
+    cluster.Blocked = {{2, 1}, {1, 3}};
+    const auto start = cluster.Now;
+    const auto deadline = start + TTimeout::LeadershipExpiration + 2 * 2 * TTimeout::Election;
+    std::optional<ITimeSource::Time> yielded;
+    uint32_t newLeader = 0;
+    while (cluster.Now < deadline && !newLeader) {
+        cluster.Now += std::chrono::milliseconds(50);
+        for (auto& node : cluster.Nodes) {
+            node->ProcessTimeout(cluster.Now);
+            cluster.Drain();
+        }
+        if (!yielded && cluster.Nodes[0]->CurrentStateName() != EState::LEADER) yielded = cluster.Now;
+        for (uint32_t id = 2; id <= 3; ++id) {
+            if (cluster.Nodes[id - 1]->CurrentStateName() == EState::LEADER) newLeader = id;
+        }
+        cluster.AssertSafety();
+    }
+    ASSERT_TRUE(yielded.has_value()) << "the leader never yielded";
+    // Expiry is anchored to the last quorum response, at most one heartbeat before the partition.
+    ASSERT_TRUE(*yielded <= start + TTimeout::LeadershipExpiration + std::chrono::milliseconds(50));
+    ASSERT_NE(newLeader, 0u) << "no other node was elected before the deadline";
+
+    auto& leader = cluster.Nodes[newLeader - 1];
+    ASSERT_GT(leader->GetState()->CurrentTerm, oldTerm);
+    const auto index = leader->Append(LogValue("after-partition"));
+    for (int round = 0; round < 40 && leader->GetVolatileState()->CommitIndex < index; ++round) {
+        cluster.Now += std::chrono::milliseconds(50);
+        for (auto& node : cluster.Nodes) {
+            node->ProcessTimeout(cluster.Now);
+            cluster.Drain();
+        }
+    }
+    ASSERT_GE(leader->GetVolatileState()->CommitIndex, index);
+    cluster.AssertSafety();
 }
 
 TRaft::TLogLimits FastTiming() {
