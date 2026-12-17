@@ -2140,7 +2140,8 @@ TEST(Correctness, failed_application_write_is_reported_and_retried) {
 // nor a stale failure for it may lower the follower's MatchIndex or drop its
 // commit acknowledgement.
 TEST(Correctness, reordered_append_replies_keep_follower_progress) {
-    TCluster cluster(3);
+    // An RPC-timeout retry with no replies in between: keep the leader past it.
+    TCluster cluster(3, TRaft::TLogLimits{.LeadershipExpiration = 4 * TTimeout::Election});
     cluster.Elect(1);
     for (int i = 0; i < 3; ++i) (void)cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
     cluster.Replicate(1);

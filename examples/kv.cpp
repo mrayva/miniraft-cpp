@@ -1192,7 +1192,7 @@ int main(int argc, char** argv) {
             logLimits.ElectionTimeout = milliseconds(electionMs);
             logLimits.HeartbeatInterval = milliseconds(electionMs) / 2;
             logLimits.RpcTimeout = milliseconds(electionMs) * 2;
-            logLimits.LeadershipExpiration = milliseconds(electionMs) * 4;
+            logLimits.LeadershipExpiration = milliseconds(electionMs) * 2;
         }
         if (heartbeatMs) logLimits.HeartbeatInterval = milliseconds(heartbeatMs);
         if (rpcMs) logLimits.RpcTimeout = milliseconds(rpcMs);

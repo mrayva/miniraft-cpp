@@ -1,7 +1,7 @@
 # Quorum-contact leadership expiration
 
 A leader that stops hearing from a voting quorum yields leadership after
-`TRaft::TLogLimits::LeadershipExpiration` (20 seconds by default). Configure
+`TRaft::TLogLimits::LeadershipExpiration` (10 seconds, twice the election timeout, by default). Configure
 it on each `TRaft` instance before processing network traffic. The timer uses
 the same monotonic timestamps supplied to `TRaft::Process` and
 `TRaft::ProcessTimeout`. The initial deadline starts when the node becomes
@@ -39,7 +39,17 @@ the heartbeat interval are rejected.
 covers a leader that is still heard but gets no replies: in a 3-node cluster
 the links 2->1 and 1->3 lose every packet. Node 2 keeps hearing heartbeats, so
 it refuses node 3's pre-votes, and only expiration ends the old leadership.
-With the default timing the leader yields 19 s after the partition (20 s after
-its last quorum response) and node 2 is elected at 26 s, once its own
-leader-contact deadline has passed. The cluster has no working leader for that
-whole window; a shorter `LeadershipExpiration` shortens it.
+The cluster has no working leader until node 2's own leader-contact deadline
+passes after that, so the outage is about the expiration plus 6-7 s:
+
+| `LeadershipExpiration` | Old leader yields | New leader elected |
+| --- | --- | --- |
+| 1.5 x election (7.5 s) | 6.5 s | 14.0 s |
+| 2 x election (10 s, default) | 9.0 s | 16.0 s |
+| 4 x election (20 s, the default before) | 19.0 s | 26.25 s |
+
+The yield comes up to one heartbeat before the full expiration, which counts
+from the last quorum response. A shorter expiration also makes a healthy leader
+step down whenever a quorum's replies stall for that long (slow fsyncs, pauses,
+delayed links), and each such step-down costs an election. The default keeps
+four heartbeat rounds of 2.5 s, as many as `RpcTimeout`.

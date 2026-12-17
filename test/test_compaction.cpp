@@ -2191,6 +2191,9 @@ struct TCluster {
         TRaft::TLogLimits limits;
         limits.MaxSnapshotImageBytes = MaxSnapshotImageBytes;
         limits.CompactionCertificateMaxTermAge = CompactionCertificateMaxTermAge;
+        // Scenarios step the clock 10-30 s between rounds of replies; keep a
+        // stable leader past the default expiration (twice the election timeout).
+        limits.LeadershipExpiration = 4 * TTimeout::Election;
         limits.SnapshotStagingDirectory = SnapshotStagingDirectory;
         if (!SnapshotStagingDirectory.empty()) limits.SnapshotStagingNamespace = "test-cluster";
         if (SnapshotTransferWindowRanges) limits.SnapshotTransferWindow = SnapshotTransferWindowRanges;

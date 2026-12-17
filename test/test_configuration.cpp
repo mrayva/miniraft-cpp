@@ -81,6 +81,15 @@ TRaft::TLogLimits WithoutCompactionCertificates() {
     return limits;
 }
 
+// For fixtures that tick the leader every 10 s or more with replies only at
+// those ticks, standing in for a stable leader: the default expiration (twice
+// the election timeout) would end its leadership between ticks.
+TRaft::TLogLimits CoarseClockLimits() {
+    TRaft::TLogLimits limits;
+    limits.LeadershipExpiration = 4 * TTimeout::Election;
+    return limits;
+}
+
 TEST(Configuration, raft_accepts_full_width_voter_ids) {
     constexpr uint32_t highId = 0x80000001u;
     auto state = std::make_shared<TState>();
@@ -2088,9 +2097,9 @@ TEST(Configuration, learner_promotion_ready_under_steady_writes) {
         auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         auto followerState = std::make_shared<TDurableState>((dir / "raft").string(), 3);
         auto joiningState = std::make_shared<TDurableState>((dir / "raft").string(), 2);
-        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2});
-        TRaft follower(followerState, 3, {{1, endpoint(1)}});
-        TRaft joining(joiningState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2});
+        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2}, CoarseClockLimits());
+        TRaft follower(followerState, 3, {{1, endpoint(1)}}, {}, CoarseClockLimits());
+        TRaft joining(joiningState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2}, CoarseClockLimits());
         leader.SetLocalApplicationSnapshotInstallSupport(true);
         follower.SetLocalApplicationSnapshotInstallSupport(true);
         joining.SetLocalApplicationSnapshotInstallSupport(true);
@@ -2159,9 +2168,9 @@ TEST(Configuration, transfer_drains_writes_until_target_catches_up) {
         auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         auto followerState = std::make_shared<TDurableState>((dir / "raft").string(), 3);
         auto targetState = std::make_shared<TDurableState>((dir / "raft").string(), 2);
-        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2});
-        TRaft follower(followerState, 3, {{1, endpoint(1)}});
-        TRaft target(targetState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2});
+        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2}, CoarseClockLimits());
+        TRaft follower(followerState, 3, {{1, endpoint(1)}}, {}, CoarseClockLimits());
+        TRaft target(targetState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2}, CoarseClockLimits());
         for (auto* raft : {&leader, &follower, &target}) raft->SetLocalApplicationSnapshotInstallSupport(true);
         follower.RegisterPeerTarget(2, endpoint(2));
 
@@ -2263,9 +2272,9 @@ TEST(Configuration, transfer_between_voters_of_stable_configuration) {
         auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         auto voterState = std::make_shared<TDurableState>((dir / "raft").string(), 3);
         auto learnerState = std::make_shared<TDurableState>((dir / "raft").string(), 2);
-        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2});
-        TRaft voter(voterState, 3, {{1, endpoint(1)}, {2, endpoint(2)}}, {2});
-        TRaft learner(learnerState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2});
+        TRaft leader(leaderState, 1, {{2, endpoint(2)}, {3, endpoint(3)}}, {2}, CoarseClockLimits());
+        TRaft voter(voterState, 3, {{1, endpoint(1)}, {2, endpoint(2)}}, {2}, CoarseClockLimits());
+        TRaft learner(learnerState, 2, {{1, endpoint(1)}, {3, endpoint(3)}}, {2}, CoarseClockLimits());
         for (auto* raft : {&leader, &voter, &learner}) raft->SetLocalApplicationSnapshotInstallSupport(true);
 
         ITimeSource::Time now{};
@@ -2351,7 +2360,7 @@ TEST(Configuration, leader_yields_to_higher_priority_voter) {
             };
             return result;
         };
-        TRaft::TLogLimits limits;
+        auto limits = CoarseClockLimits(); // The voter stays unreachable longer than the default expiration.
         limits.ElectionPriority = {{3, 5}, {2, 9}};  // 2 is a learner.
         auto leaderState = std::make_shared<TDurableState>((dir / "raft").string(), 1);
         auto voterState = std::make_shared<TDurableState>((dir / "raft").string(), 3);

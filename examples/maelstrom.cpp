@@ -509,7 +509,7 @@ int main(int argc, char** argv) {
     limits.ElectionTimeout = election;
     limits.HeartbeatInterval = election / 2;
     limits.RpcTimeout = election * 2;
-    limits.LeadershipExpiration = election * 4;
+    limits.LeadershipExpiration = election * 2;
     limits.ValidateTiming();
     std::ios::sync_with_stdio(false);
     TNodeRunner node(reads, limits);

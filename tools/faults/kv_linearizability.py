@@ -1761,7 +1761,7 @@ async def nemesis(cluster, stats, deadline, rng, log):
                 log("pause-leader: no leader found")
                 continue
             # Shorter than the clients' timeout, so their requests are still
-            # queued, and often shorter than the leadership expiration (four
+            # queued, and often shorter than the leadership expiration (two
             # election timeouts), so the old leader may not yet have stepped down.
             pause = rng.uniform(0.4, 2.0)
             log(f"SIGSTOP leader n{victim} for {pause:.1f}s")
