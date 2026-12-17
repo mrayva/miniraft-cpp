@@ -124,7 +124,8 @@ passed on both builds. The terms led per mode (47 and 42 for slow-disk, 66
 and 66 for slow-disk-sync, 29 and 32 for netem, 34 and 28 for
 netem-pipeline) and the ok operations per second during slow-disk episodes
 stayed within seed-to-seed noise. The nightly workflow passed all 34 jobs on
-the change.
+the change, and a 3-hour soak of `all,netem` on it (seeds from 13500000)
+passed all 594 runs, 39 or 40 per mode.
 
 ## Results (2026-11-30)
 
