@@ -477,8 +477,8 @@ struct TTimeout {
     static constexpr std::chrono::milliseconds Election = std::chrono::milliseconds(5000);
     static constexpr std::chrono::milliseconds Heartbeat = Election / 2;
     // Yield stale leaders after this long without a fresh quorum of voter
-    // responses.
-    static constexpr std::chrono::milliseconds LeadershipExpiration = Election * 4;
+    // responses: four heartbeat rounds (docs/leadership-expiration.md).
+    static constexpr std::chrono::milliseconds LeadershipExpiration = Election * 2;
     static constexpr std::chrono::milliseconds LeadershipTransferRetry = std::chrono::milliseconds(1000);
     static constexpr std::chrono::milliseconds Rpc = std::chrono::milliseconds(10000);
     // Keep snapshot transfers across normal RPC retries, but expire sender pins

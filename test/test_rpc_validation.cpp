@@ -12,7 +12,9 @@ struct TFixture {
     std::shared_ptr<TState> State = std::make_shared<TState>();
     std::shared_ptr<TEndpoint> Peer = std::make_shared<TEndpoint>();
     std::shared_ptr<TEndpoint> Other = std::make_shared<TEndpoint>();
-    TRaft Raft{State, 1, {{2, Peer}, {3, Other}}};
+    // Tests drive the leader in RPC-timeout steps without replies; keep it
+    // leading past the default expiration.
+    TRaft Raft{State, 1, {{2, Peer}, {3, Other}}, {}, TRaft::TLogLimits{.LeadershipExpiration = 4 * TTimeout::Election}};
     ITimeSource::Time Now{};
     TFixture() { State->CurrentTerm = 3; State->VotedFor = 1; }
     void Append(uint64_t term) {
