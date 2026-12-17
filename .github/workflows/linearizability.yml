@@ -8,7 +8,7 @@ on:
         description: Seconds of client operations per run
         default: "60"
       seed:
-        description: Base fault schedule seed for kv-faults (default the run number; membership-replay always runs seed 700651; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000, sync-storage 1700000, netem-pipeline 2300000, storage-faults 2500000, storage-faults-sync 2700000, slow-disk 2900000, slow-disk-sync 3100000, corruption 3300000, corruption-sync 3500000; repeat N adds (N-1)*50000)
+        description: Base fault schedule seed for kv-faults (default the run number; membership-replay always runs seed 700651; idempotent adds 500000, membership 700000, clock-skew 900000, clock-drift 1100000, netem 1300000, membership-long 1500000, sync-storage 1700000, netem-pipeline 2300000, storage-faults 2500000, storage-faults-sync 2700000, slow-disk 2900000, slow-disk-sync 3100000, slow-disk-tight-expiration 3700000, corruption 3300000, corruption-sync 3500000; repeat N adds (N-1)*50000)
         default: ""
       repeats:
         description: Runs of each kv-faults and power-loss configuration, with different seeds (1-3; the nightly schedule runs 3)
@@ -74,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [default, idempotent, membership, membership-replay, clock-skew, clock-drift, netem, netem-pipeline, netem-large-snapshot, netem-large-image, membership-long, sync-storage, storage-faults, storage-faults-sync, slow-disk, slow-disk-sync, corruption, corruption-sync]
+        mode: [default, idempotent, membership, membership-replay, clock-skew, clock-drift, netem, netem-pipeline, netem-large-snapshot, netem-large-image, membership-long, sync-storage, storage-faults, storage-faults-sync, slow-disk, slow-disk-sync, slow-disk-tight-expiration, corruption, corruption-sync]
         # Repeat each mode with a different seed to find rare failures.
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
         # Each entry matches a mode and adds its flags and seed offset to
@@ -154,6 +154,12 @@ jobs:
           - mode: slow-disk-sync
             flags: --slow-disk --sync-storage
             offset: 3100000
+          # The same with leadership expiration at 1.2 election timeouts
+          # instead of 2: stalled leaders yield sooner and more often, and
+          # every step-down must stay safe.
+          - mode: slow-disk-tight-expiration
+            flags: --slow-disk --leadership-expiration-ms 360
+            offset: 3700000
           # A stopped server's storage file is damaged at rest: Raft storage
           # must refuse to start, a checkpoint export must be skipped.
           - mode: corruption

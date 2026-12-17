@@ -77,7 +77,7 @@ consecutive seeds from `--seed-base`:
 
 ```sh
 tools/faults/soak.py --hours 3                       # the twelve modes below
-tools/faults/soak.py --hours 1 --modes storage       # storage-faults, slow-disk, corruption (each also -sync)
+tools/faults/soak.py --hours 1 --modes storage       # storage-faults, slow-disk, corruption (each also -sync), slow-disk-tight-expiration
 tools/faults/soak.py --hours 2 --modes clock --seed-base 7000000
 ```
 
@@ -494,8 +494,13 @@ Results (2026-12-13, 90 s each, 24 CPUs), all passing:
 
 An episode that stalled nothing had its server killed or restarted first.
 With synchronous storage the Raft worker itself waits for the slow sync, so a
-slow leader costs more. The nightly `kv-faults` job runs `slow-disk` and
-`slow-disk-sync`.
+slow leader costs more. The nightly `kv-faults` job runs `slow-disk`,
+`slow-disk-sync` and `slow-disk-tight-expiration`, which adds
+`--leadership-expiration-ms 360`: 1.2 election timeouts instead of the default
+2, so a stalled leader yields sooner and more often. On 2026-12-17 seeds
+2900101-2900103 passed at both settings; ok operations per second during
+episodes were 185, 242 and 244 at the default and 257, 248 and 266 at 360 ms,
+and the highest term reached was 10, 3 and 8 against 10, 4 and 6.
 
 ## At-rest corruption
 
