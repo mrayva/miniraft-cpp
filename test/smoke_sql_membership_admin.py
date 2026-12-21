@@ -224,9 +224,34 @@ def main():
                                     capture_output=True, text=True, timeout=10, preexec_fn=no_core)
             assert result.returncode == 1 and "requires --durable" in result.stderr, result
         except BaseException:
+            # Each node's view of membership: node 3 answers at its new port once moved.
+            dialed = set()
+            for n, port in ((1, ports[1]), (2, ports[2]), (3, ports[3]), (3, new_port), (4, ports[4])):
+                if n not in children or children[n].poll() is not None or dial(port) in dialed:
+                    continue
+                dialed.add(dial(port))
+                try:
+                    status = subprocess.run([kv, "--admin", f"127.0.0.1:{dial(port)}", "status",
+                                             *identity_flags(admin_identity if use_tls else None)],
+                                            capture_output=True, text=True, timeout=20, cwd=root, preexec_fn=no_core)
+                    print(f"--- status of node {n} at port {port}: " + " | ".join(status.stdout.splitlines()) +
+                          (f" (exit {status.returncode}: {status.stderr.strip()[-200:]})" if status.returncode else ""))
+                except subprocess.TimeoutExpired:
+                    print(f"--- status of node {n} at port {port}: timed out")
+            # The tails without TLS handshake chatter, which the test's own admin and client
+            # connections produce, and with repeated lines counted once.
+            noise = re.compile(r"^(SSL-STATE: |SSL Handshake established$|Accepted$|Exception: Connection closed$|$)")
             for path in sorted(root.glob("node*/output.log")):
-                print(f"--- {path.relative_to(root)} (last 200 lines)")
-                print("\n".join(path.read_text(errors="replace").splitlines()[-200:]))
+                lines = []
+                for line in path.read_text(errors="replace").splitlines():
+                    if noise.match(line):
+                        continue
+                    if lines and lines[-1][0] == line:
+                        lines[-1][1] += 1
+                    else:
+                        lines.append([line, 1])
+                print(f"--- {path.relative_to(root)} (last 200 distinct lines, TLS chatter left out)")
+                print("\n".join(text + (f"  [x{count}]" if count > 1 else "") for text, count in lines[-200:]))
             raise
         finally:
             for child in children.values():
