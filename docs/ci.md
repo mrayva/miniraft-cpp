@@ -16,7 +16,9 @@ Four GitHub Actions workflows run here:
 A failure that a rerun of the same commit passes is recorded here with what
 was learned, so a repeat can be compared with it.
 
-### `test_sql_membership_admin_mutual_tls` under ASan (2026-12-17)
+### SQL membership admin smoke test under ASan (2026-12-17, 2026-12-21)
+
+#### 2026-12-17: `test_sql_membership_admin_mutual_tls`
 
 The `sanitizers` job of Consensus correctness on `master` failed once (run
 50129030166, after #115, which changed only a doc). After a fourth SQL node
@@ -34,6 +36,36 @@ configuration settled within 60 seconds. The test took 93 seconds.
   a slow runner.
 - Since #116 a failure prints the last admin status and the last 200 lines of
   each node's log. A repeat should start from those.
+
+#### 2026-12-21: `test_sql_membership_admin_hardened`
+
+The `sanitizers` job of PR #119, which changed only a unit test and a doc,
+failed at the same wait (run 50856726208), and the rerun passed. This time
+the diagnostics show more than a slow runner:
+
+- Node 2 led term 2 when node 4 joined as a learner. About 9.7 seconds after
+  node 4 connected, node 3 won term 3; the logs do not show why node 2 lost
+  leadership.
+- Node 3 completed the change (`Membership: voters 1,2,3,4 active`), and nodes
+  2, 3 and 4 reached index 108.
+- Node 1 stayed at index 106 in node 3's view (`MatchIndex 1:106`, `NextIndex
+  1:107`; entry 107 is the joint configuration). For the whole 60-second wait,
+  node 1 reported `leader 0`, the initial configuration and the target from
+  before node 4 was added, and logged no Raft activity. The test reads the
+  status through node 1, so it timed out.
+- Any AppendEntries that node 1 handles in the current term sets its leader
+  ID, even a refused one. Node 1 therefore most likely never received node 3's
+  requests after index 106. That points at node 3's connection to node 1, not
+  at a refusal. Node 3 started term 3 with CommitIndex 103, its value as a
+  follower, and node 1 committed exactly 103: node 1 received node 3's first
+  requests and answered them, and nothing after.
+- Pausing the leader for 8 to 14 seconds right after `add 4` (SIGSTOP, regular
+  build, TLS and hardened variants) did not reproduce it in 38 runs, 16 of
+  them with node 1 as a follower as here.
+- The logs were cut short: TLS handshakes from the test's own admin calls
+  filled node 1's last 200 lines, and a repeated compaction message filled
+  node 2's. A failure now prints each node's `kv --admin status` and log
+  tails without TLS chatter, with repeated lines counted once.
 
 Other failures of the same kind:
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
