@@ -175,7 +175,7 @@ grouped by topic.
 - SQL: [application](docs/sql-application.md), [read-only policy](docs/sql-readonly.md), [read budgets](docs/sql-read-budgets.md), [snapshots](docs/sql-snapshots.md)
 
 **Testing**
-- [Simulation](docs/simulation.md), [fuzzing](docs/fuzzing.md), [KV linearizability harness](docs/kv-linearizability.md), [Maelstrom](docs/maelstrom.md), [coverage](docs/coverage.md)
+- [Simulation](docs/simulation.md), [fuzzing](docs/fuzzing.md), [KV linearizability harness](docs/kv-linearizability.md), [Maelstrom](docs/maelstrom.md), [coverage](docs/coverage.md), [CI and known intermittent failures](docs/ci.md)
 
 ## Media
 
