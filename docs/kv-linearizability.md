@@ -502,6 +502,12 @@ slow leader costs more. The nightly `kv-faults` job runs `slow-disk`,
 episodes were 185, 242 and 244 at the default and 257, 248 and 266 at 360 ms,
 and the highest term reached was 10, 3 and 8 against 10, 4 and 6.
 
+The first nightly runs of `slow-disk-tight-expiration` were on 2026-12-18
+(run 50269036114, seeds 3700951, 3750951 and 3800951), 2026-12-19 (run
+50470099974, seeds 3700961, 3750961 and 3800961) and 2026-12-20 (run
+50607669305, seeds 3700971, 3750971 and 3800971). All nine jobs passed and
+none failed.
+
 ## At-rest corruption
 
 `--corruption` damages storage while a server is stopped. A nemesis fault
