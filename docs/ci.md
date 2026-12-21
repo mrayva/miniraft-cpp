@@ -66,6 +66,14 @@ the diagnostics show more than a slow runner:
   filled node 1's last 200 lines, and a repeated compaction message filled
   node 2's. A failure now prints each node's `kv --admin status` and log
   tails without TLS chatter, with repeated lines counted once.
+- With those diagnostics in place, 8 jobs on GitHub runners repeated all
+  three variants under ASan and UBSan 80 times each (run 50891639453): all 240
+  passed, in 33 to 68 seconds each.
+
+Both failures came in full `ctest` runs, where these tests start after about
+860 others on a busy runner; no isolated repeat has failed, on CI or locally.
+Together that is 2 failures in about 340 runs on CI, so a repeat is more
+likely to come from an ordinary sanitizer job than from a targeted hunt.
 
 Other failures of the same kind:
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
