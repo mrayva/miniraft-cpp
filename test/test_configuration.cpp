@@ -3750,6 +3750,120 @@ TEST(Configuration, live_joint_transition_waits_for_both_nontrivial_majorities) 
     run(true, true);
 #endif
 }
+// Leadership expiration counts only voters, and in joint consensus needs a
+// fresh majority of each voter set (docs/leadership-expiration.md). The quorum
+// arithmetic is tested in test_quorum.cpp; this checks it on a live leader.
+TEST(Configuration, leadership_expiration_counts_voters_of_both_joint_sets) {
+#ifdef __linux__
+    enum class EReplies { LearnersOnly, OldSetOnly, BothSets };
+    auto run = [](bool disjoint, EReplies replies) {
+        auto dir = std::filesystem::temp_directory_path() / ("miniraft-joint-expiration-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+            (disjoint ? "-disjoint-" : "-overlap-") + std::to_string(int(replies)));
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
+        {
+            auto state = std::make_shared<TDurableState>((dir / "raft").string(), 1);
+            std::unordered_map<uint32_t, std::shared_ptr<TEndpoint>> endpoints;
+            TNodeDict peers;
+            const std::vector<uint32_t> learners{4, 5, 6};
+            for (uint32_t id : {2u, 3u, 4u, 5u, 6u}) {
+                auto endpoint = std::make_shared<TEndpoint>();
+                endpoints.emplace(id, endpoint);
+                peers.emplace(id, endpoint);
+            }
+            TRaft leader(state, 1, peers, learners);
+            const auto start = ITimeSource::Time{};
+            using std::chrono::milliseconds;
+
+            leader.ProcessTimeout(start);
+            const auto prospectiveTerm = state->CurrentTerm + 1;
+            leader.Process(start + milliseconds(1),
+                NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm,
+                        .Seqno = leader.GetVolatileState()->PreVoteSeqno},
+                    TPreVoteResponse{.ProspectiveTerm = prospectiveTerm, .VoteGranted = 1}));
+            leader.ProcessTimeout(start + milliseconds(2));
+            leader.Process(start + milliseconds(3),
+                NewHoldedMessage(TMessageEx{.Src = 2, .Dst = 1, .Term = state->CurrentTerm},
+                    TRequestVoteResponse{.VoteGranted = 1}));
+            leader.ProcessTimeout(start + milliseconds(4));
+            ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
+            const auto term = state->CurrentTerm;
+
+            // Answer the newest AppendEntries sent to `source`, if any is outstanding.
+            std::unordered_map<uint32_t, uint64_t> answered;
+            auto ack = [&](uint32_t source, ITimeSource::Time now) {
+                auto& messages = endpoints.at(source)->Messages;
+                const auto request = std::find_if(messages.rbegin(), messages.rend(), [](const auto& message) {
+                    return message->Type == uint32_t(EMessageType::APPEND_ENTRIES_REQUEST);
+                });
+                if (request == messages.rend()) return;
+                auto append = request->Cast<TAppendEntriesRequest>();
+                if (answered[source] == append->Seqno) return;
+                answered[source] = append->Seqno;
+                leader.Process(now,
+                    NewHoldedMessage(TMessageEx{.Src = source, .Dst = 1, .Term = append->Term,
+                            .Seqno = append->Seqno},
+                        TAppendEntriesResponse{.MatchIndex = append->PrevLogIndex + append->Nentries, .Success = 1,
+                            .Padding = TAppendEntriesResponse::SupportsInstallSnapshot |
+                                TAppendEntriesResponse::SupportsApplicationSnapshotInstall |
+                                TAppendEntriesResponse::SupportsJointConsensus |
+                                TAppendEntriesResponse::SupportsJointElectionFence}));
+            };
+            ack(2, start + milliseconds(5));
+            ASSERT_EQ(leader.GetVolatileState()->CommitIndex, 1);
+            leader.ApproveRead(); // Send the learners a fresh committed watermark.
+            for (uint32_t id : {3u, 4u, 5u, 6u}) ack(id, start + milliseconds(5));
+            for (auto id : learners) ASSERT_TRUE(leader.IsLearnerCommitAcknowledged(id));
+            // The last reply of an old-set majority: the expiration counts from here
+            // whenever no later voter quorum answers.
+            const auto lastOldQuorum = start + milliseconds(5);
+
+            std::vector<uint32_t> answering;
+            if (replies == EReplies::LearnersOnly) {
+                answering = learners;
+            } else {
+                const auto newVoters = disjoint
+                    ? std::vector<uint32_t>{4, 5, 6} : std::vector<uint32_t>{3, 4, 5};
+                ASSERT_EQ(leader.ProposeJointConfiguration(newVoters), 2);
+                ASSERT_TRUE(leader.IsVoter(4));
+                // An old-set majority {1, 2} keeps answering; with BothSets so
+                // does a new-set majority that excludes node 1.
+                answering = {2};
+                if (replies == EReplies::BothSets) answering.insert(answering.end(), {4, 5});
+            }
+
+            const auto expiration = TTimeout::LeadershipExpiration;
+            const auto tick = milliseconds(100);
+            std::optional<ITimeSource::Time> yieldedAt;
+            for (auto now = start + tick; now <= start + expiration + 5 * tick + std::chrono::seconds(3);
+                    now += tick) {
+                leader.ProcessTimeout(now);
+                if (leader.CurrentStateName() != EState::LEADER) { yieldedAt = now; break; }
+                for (auto id : answering) ack(id, now);
+            }
+            ASSERT_EQ(state->CurrentTerm, term); // Expiration never starts a term.
+            if (replies == EReplies::BothSets) {
+                ASSERT_FALSE(yieldedAt.has_value()) << "a leader with fresh majorities of both sets yielded ("
+                    << (disjoint ? "disjoint" : "overlapping") << ")";
+                ASSERT_EQ(leader.GetVolatileState()->CommitIndex, 2);
+            } else {
+                ASSERT_TRUE(yieldedAt.has_value()) << "a leader without a fresh voter quorum kept leading ("
+                    << (replies == EReplies::LearnersOnly ? "learners only" : disjoint ? "old set only, disjoint" : "old set only, overlapping") << ")";
+                ASSERT_GE(*yieldedAt, lastOldQuorum + expiration);
+                ASSERT_LE(*yieldedAt, lastOldQuorum + expiration + tick);
+                ASSERT_EQ(leader.GetVolatileState()->LeaderId, 0u);
+            }
+        }
+        std::error_code ignored; std::filesystem::remove_all(dir, ignored);
+    };
+    run(false, EReplies::LearnersOnly);
+    for (bool disjoint : {false, true}) {
+        run(disjoint, EReplies::OldSetOnly);
+        run(disjoint, EReplies::BothSets);
+    }
+#endif
+}
+
 #ifdef __linux__
 
 void run_live_membership_failure_scenario(uint32_t scenario,

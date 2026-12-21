@@ -13,6 +13,10 @@ InstallSnapshot and configuration-barrier responses also count. The expiry
 point is the latest timestamp at which the active configuration's quorum could
 have responded. During joint consensus, that requires a strict majority from
 both voter sets. Learner responses do not count.
+`leadership_expiration_counts_voters_of_both_joint_sets` (in
+`test/test_configuration.cpp`) checks both on a live leader: one that hears
+only from learners, or in joint consensus only from the old set, yields at the
+expiration, and one that hears from majorities of both sets keeps leading.
 
 On expiry, the node becomes a follower, clears its claimed leader ID, releases
 volatile replication-transfer state, and starts an ordinary randomized
