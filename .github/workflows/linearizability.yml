@@ -17,7 +17,7 @@ on:
         description: Seconds of fuzzing per libFuzzer target (fuzz-long job)
         default: "900"
       power_loss_only:
-        description: Run only this kv-faults-power-loss storage variant (async, sync, large-snapshot, large-image, large-image-sync-compaction or large-image-staged) and skip every other job
+        description: Run only this kv-faults-power-loss storage variant (async, sync, reorder, large-snapshot, large-image, large-image-sync-compaction or large-image-staged) and skip every other job
         default: ""
       power_loss_seed:
         description: Exact seed for every kv-faults-power-loss job, with no storage or repeat offset (default derived from seed as usual)
@@ -274,7 +274,7 @@ jobs:
           COPIES: ${{ inputs.power_loss_copies || '1' }}
           REPEATS: ${{ github.event_name == 'schedule' && '3' || inputs.repeats || '1' }}
         run: |
-          all="async sync large-snapshot large-image large-image-sync-compaction large-image-staged"
+          all="async sync reorder large-snapshot large-image large-image-sync-compaction large-image-staged"
           json() { printf '['; sep=; for x in "$@"; do printf '%s%s' "$sep" "$x"; sep=,; done; printf ']'; }
           # The lists below are split into json's arguments on purpose.
           # shellcheck disable=SC2046
@@ -303,6 +303,8 @@ jobs:
         copy: ${{ fromJSON(needs.power-loss-matrix.outputs.copy) }}
         # Asynchronous publication is the default; synchronous publication
         # (--sync-storage) runs once per night, with its own seed offset.
+        # reorder (once per night) tears appends with --reorder-writes: the
+        # later parts of a write reach the disk without the earlier ones.
         # large-snapshot (once per night) skips torn writes, which compact
         # only every 2000 entries, and pads values to 60 KB so that power
         # losses hit snapshot transfers of about 2 MiB. large-image (once per
@@ -323,6 +325,10 @@ jobs:
           - storage: sync
             repeat: 2
           - storage: sync
+            repeat: 3
+          - storage: reorder
+            repeat: 2
+          - storage: reorder
             repeat: 3
           - storage: large-snapshot
             repeat: 2
@@ -377,6 +383,7 @@ jobs:
           case "$STORAGE" in
             async) FLAGS="--torn-writes"; OFFSET=0 ;;
             sync) FLAGS="--sync-storage --torn-writes"; OFFSET=25000 ;;
+            reorder) FLAGS="--reorder-writes"; OFFSET=75000 ;;
             large-snapshot) FLAGS="--value-bytes 60000"; OFFSET=35000 ;;
             large-image) FLAGS="--large-image 300 --latency"; OFFSET=45000 ;;
             large-image-sync-compaction) FLAGS="--large-image 300 --sync-compaction --latency"; OFFSET=55000 ;;
