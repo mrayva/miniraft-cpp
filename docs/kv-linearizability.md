@@ -391,15 +391,29 @@ truncation disabled, the idempotent seed failed: servers restarted on the
 torn log crashed on their next append ("Durable log length changed before
 append").
 
-This still runs on one machine and one filesystem. It does not reorder writes
-inside a file or model a device that lies about flushes, and tears only the
-log sidecar, not snapshot or manifest files, whose replacement is atomic by
-rename.
+`--reorder-writes` (with `--power-loss`, implying `--torn-writes`) tears the
+same appends, but the later bytes of the write reach the disk without the
+earlier ones, as a disk that reorders an unsynced write's pages would: LazyFS
+splits the write into thirds and persists a random set that is not a prefix
+(only the second, only the third, the first and third, or the second and
+third). Each append is one `write` followed by `fdatasync`, and every
+manifest is synced before its rename, so no file ever has two unsynced writes
+for LazyFS's `torn-seq` fault to reorder; reordering within one write is what
+this storage can see. Results (2026-12-21, 60 s each, local LazyFS at
+`3edad01`): seeds 6100011-6100013 with asynchronous storage and
+6100111-6100113 with `--sync-storage` passed, with 13 reordered tears between
+them covering all four part sets. Every torn server recovered, discarding
+unpublished tails of 19 to 52 bytes, and rejoined.
+
+This still runs on one machine and one filesystem. It does not model a device
+that lies about flushes, and tears only the log sidecar, not snapshot or
+manifest files, whose replacement is atomic by rename.
 
 The `Linearizability` workflow's `kv-faults-power-loss` job builds LazyFS from
 a pinned commit (`3edad01`) with `fuse3` and `libfuse3-dev` and runs this mode
 with `--torn-writes` for 60 s nightly and on demand, uploading server and
-LazyFS logs on failure. Its `large-snapshot` entry runs once a night without
+LazyFS logs on failure. Its `reorder` entry runs once a night with
+`--reorder-writes`. Its `large-snapshot` entry runs once a night without
 torn writes and with `--value-bytes 60000` (see "Large snapshots and the
 transfer window").
 

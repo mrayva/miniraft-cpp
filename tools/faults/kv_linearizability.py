@@ -10,7 +10,7 @@ algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
-        [--power-loss --lazyfs PATH [--torn-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
+        [--power-loss --lazyfs PATH [--torn-writes|--reorder-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
         [--netem] [--storage-faults] [--slow-disk] [--corruption] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
         [--workdir DIR] [--keep]
 
@@ -134,6 +134,13 @@ server restarted. Servers then compact every 2000 entries instead of 50, so the
 targeted log file is not replaced before the next write reaches it. It must recover, discarding the torn tail, without losing
 acknowledged entries; refusing to start counts as a crash.
 
+--reorder-writes (with --power-loss) is --torn-writes with the write's later
+bytes reaching the disk before its earlier ones: LazyFS splits the write into
+thirds and persists a random set that is not a prefix (only the second, only
+the third, the first and third, or the second and third), as a disk that
+reorders an unsynced write's pages would. Each append is one write followed by
+fdatasync, so there is no second unsynced write to the same file to reorder.
+
 Exit status 0 means every key was linearizable and no server crashed.
 Exit status 3 means the run failed because a server's LazyFS exited or its
 mount disconnected, and nothing else was wrong: the history checked
@@ -178,6 +185,10 @@ VALUE_BYTES = 0
 
 
 EXIT_INFRASTRUCTURE = 3
+
+
+# --reorder-writes: (parts, persisted parts) of a torn write, never a prefix.
+REORDERED_PARTS = [(3, "2"), (3, "3"), (3, "1,3"), (3, "2,3")]
 
 
 class LazyFSFailure(RuntimeError):
@@ -349,6 +360,7 @@ class Cluster:
         self.lazyfs = lazyfs
         self.lazyfs_multithreaded = False  # --lazyfs-multithreaded; FUSE -s otherwise.
         self.torn_writes = False
+        self.reorder_writes = False  # Torn writes persist a non-prefix part set.
         self.sync_storage = False  # Servers publish synchronously (--sync-storage).
         self.sync_compaction = False  # Checkpoints publish synchronously (--sync-compaction).
         self.snapshot_window = None  # --snapshot-transfer-window for every server.
@@ -562,10 +574,11 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         self.send_fault(i, "lazyfs::clear-cache\n")
         time.sleep(0.2)
 
-    async def torn_write(self, i, log):
-        """Tear the next write to server i's durable log, then crash its LazyFS
-        mount and restart everything on the same root. Returns False if no
-        write arrived in time (an ordinary power loss is applied instead)."""
+    async def torn_write(self, i, log, parts=2, persist="1"):
+        """Tear the next write to server i's durable log into `parts` equal
+        parts, persist those listed in `persist`, then crash its LazyFS mount
+        and restart everything on the same root. Returns False if no write
+        arrived in time (an ordinary power loss is applied instead)."""
         process, mount, fifo = self.mounts[i]
         root = os.path.join(self.workdir, f"n{i}", "lazyfs-root")
         logs = sorted(glob.glob(os.path.join(root, f"state.durable.{i}.log.*")),
@@ -573,8 +586,10 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         self.expected_down.add(i)
         torn = False
         if logs:
-            log(f"  tearing the next write to {os.path.basename(logs[-1])}")
-            self.send_fault(i, f"lazyfs::torn-op::file={logs[-1]}::persist=1::parts=2::occurrence=1\n")
+            log(f"  tearing the next write to {os.path.basename(logs[-1])} "
+                f"into {parts} parts, persisting {persist}")
+            self.send_fault(i, f"lazyfs::torn-op::file={logs[-1]}::persist={persist}::parts={parts}"
+                               f"::occurrence=1\n")
             # LazyFS kills itself after the torn write. Wait without blocking
             # the event loop: the clients' writes are what reach the log.
             for _ in range(50):
@@ -1723,7 +1738,8 @@ async def nemesis(cluster, stats, deadline, rng, log):
         elif fault == "torn-write":
             victim = rng.choice(nodes)
             log(f"torn write n{victim}")
-            if await cluster.torn_write(victim, log):
+            parts, persist = rng.choice(REORDERED_PARTS) if cluster.reorder_writes else (2, "1")
+            if await cluster.torn_write(victim, log, parts, persist):
                 stats.faults["torn-write applied"] = stats.faults.get("torn-write applied", 0) + 1
             await asyncio.sleep(rng.uniform(1, 4))
             cluster.start(victim)
@@ -1898,13 +1914,16 @@ async def run(args):
         raise SystemExit("--kill-lazyfs needs --power-loss")
     if args.power_loss and not args.lazyfs:
         raise SystemExit("--power-loss needs --lazyfs PATH")
+    if args.reorder_writes:
+        args.torn_writes = True
     if args.torn_writes and not args.power_loss:
-        raise SystemExit("--torn-writes needs --power-loss")
+        raise SystemExit("--torn-writes and --reorder-writes need --power-loss")
     if args.membership_long:
         args.membership = True
     cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
                       os.path.abspath(args.lazyfs) if args.power_loss else None)
     cluster.torn_writes = args.torn_writes
+    cluster.reorder_writes = args.reorder_writes
     cluster.lazyfs_multithreaded = args.lazyfs_multithreaded
     cluster.sync_storage = args.sync_storage
     cluster.corruption = args.corruption
@@ -2606,6 +2625,8 @@ def main():
                         help="servers' leadership expiration (default kv's, twice the election timeout)")
     parser.add_argument("--power-loss", action="store_true")
     parser.add_argument("--torn-writes", action="store_true")
+    parser.add_argument("--reorder-writes", action="store_true",
+                        help="torn writes persist later parts of the write without earlier ones")
     parser.add_argument("--storage-faults", action="store_true",
                         help="make one storage call (write, fsync, rename, ...) fail with EIO or "
                              "ENOSPC in a running server; it must stop, and recover on restart")

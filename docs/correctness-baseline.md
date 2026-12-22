@@ -127,9 +127,12 @@ is separate from hosted GitHub Actions results.
 
 * Filesystem faults beyond unsynced data and torn log appends. The KV fault
   harness's `--power-loss` mode drops each server's unsynced data with LazyFS
-  (and fails without `fsync`), and `--torn-writes` tears durable log appends
-  (and fails without tail truncation on recovery); reordered writes, devices
-  that lie about flushes, and other filesystems are untested.
+  (and fails without `fsync`), `--torn-writes` tears durable log appends
+  (and fails without tail truncation on recovery), and `--reorder-writes`
+  persists a torn append's later parts without its earlier ones (each append
+  is a single write before `fdatasync`, so there are no separate unsynced
+  writes to reorder); devices that lie about flushes and other filesystems are
+  untested.
 * Clocks beyond rate changes, and time-based read paths. The KV fault
   harness's `--clock-skew` and `--clock-drift` modes run each server at a
   fixed or changing clock rate between 0.5 and 2 with libfaketime and pass;
