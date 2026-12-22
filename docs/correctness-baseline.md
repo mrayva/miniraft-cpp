@@ -131,8 +131,12 @@ is separate from hosted GitHub Actions results.
   (and fails without tail truncation on recovery), and `--reorder-writes`
   persists a torn append's later parts without its earlier ones (each append
   is a single write before `fdatasync`, so there are no separate unsynced
-  writes to reorder); devices that lie about flushes and other filesystems are
-  untested.
+  writes to reorder). `--lying-fsync` acknowledges syncs without performing
+  them: every lied-to server so far refused its storage at restart rather
+  than serving from it. `--disk-rollback` loses a disk's recent writes,
+  syncs and renames together, which recovery cannot detect and Raft does not
+  claim to survive; its `--forced-rollback` control shows that the checker
+  catches the lost writes (4 of 5 seeds). Other filesystems are untested.
 * Clocks beyond rate changes, and time-based read paths. The KV fault
   harness's `--clock-skew` and `--clock-drift` modes run each server at a
   fixed or changing clock rate between 0.5 and 2 with libfaketime and pass;

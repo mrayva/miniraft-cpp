@@ -405,9 +405,53 @@ this storage can see. Results (2026-12-21, 60 s each, local LazyFS at
 them covering all four part sets. Every torn server recovered, discarding
 unpublished tails of 19 to 52 bytes, and rejoined.
 
-This still runs on one machine and one filesystem. It does not model a device
-that lies about flushes, and tears only the log sidecar, not snapshot or
-manifest files, whose replacement is atomic by rename.
+### Devices that lie about flushes
+
+`--lying-fsync N` (with `--power-loss`, N of 1 or 2) makes N servers' `fsync`
+and `fdatasync` calls in their data directories return success without
+syncing, for 1-4 s, and then cuts their power. The storage shim
+(`tools/faults/storage_fault.c`, `ERRNO=LIE`) answers the syncs, so LazyFS
+drops everything they covered. Renames are metadata, which LazyFS passes
+through, so they survive. This is a disk with a volatile cache that ignores
+flush requests. A restarted server must refuse its storage ("Cannot open
+Raft storage: ...") and stay down, or recover. Any other exit is a crash, and
+lying faults stop once refusals would leave fewer than three servers.
+
+Results (2026-12-22, 60 s each, local LazyFS at `3edad01`): seeds
+6300101-6300103 (one server at a time) and 6300201-6300203 (two) with
+asynchronous storage, and 6300111 with `--sync-storage`, passed. All 13
+lied-to servers refused with "Invalid durable state file size/type": the
+manifest is renamed into place after its lied-about sync, so the rename
+survives the power loss and its contents do not. In an earlier experiment
+that lied only to log syncs (the manifest synced honestly), every lied-to
+server refused with "External durable log size does not match its manifest".
+No server served from a disk that had lost synced data: recovery checks the
+manifest's size and the log length it publishes, so such a loss stops the
+server instead of rolling it back.
+
+`--disk-rollback N` (N of 1-3) models the loss that recovery cannot see. It
+saves N servers' disks (their LazyFS roots, which hold synced data only, with
+each server stopped during the copy), then 1-4 s later cuts their power and
+restores the copies. Every write, sync and rename since then is lost, so each
+disk looks consistent but has forgotten votes and log entries it had
+acknowledged. Raft is not specified to survive this, so a failure here is not
+by itself a bug. Seeds 6300301-6300303 (one server) and 6300401-6300403
+(three, a majority) passed with 2-4 rollbacks each. Unless the two servers
+that kept their disks are down too, one of them wins the next election, since
+the others' logs are behind, and repairs the rest.
+
+`--forced-rollback` is the positive control. Every fault rolls back the leader
+and two others while the remaining two stay down for 10 s, so the stale
+majority elects a leader and takes writes. The run passes only if the checker
+reports the lost writes (NOT linearizable). It did in 4 of 5 seeds
+(6300501-6300505), with 2-3 keys each. In seed 6300504, stale leaders were
+elected in terms 4-6 but no read observed a lost write before later writes
+replaced it, a history that is still linearizable. A control run that fails
+is therefore not a harness bug unless it repeats across seeds.
+
+This still runs on one machine and one filesystem. It tears only the log
+sidecar, not snapshot or manifest files, whose replacement is atomic by
+rename.
 
 The `Linearizability` workflow's `kv-faults-power-loss` job builds LazyFS from
 a pinned commit (`3edad01`) with `fuse3` and `libfuse3-dev` and runs this mode

@@ -10,7 +10,9 @@ algorithm Porcupine uses.
 
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
-        [--power-loss --lazyfs PATH [--torn-writes|--reorder-writes]] [--clock-skew|--clock-drift [--faketime LIB]]
+        [--power-loss --lazyfs PATH [--torn-writes|--reorder-writes]
+                                    [--lying-fsync N|--disk-rollback N|--forced-rollback]]
+        [--clock-skew|--clock-drift [--faketime LIB]]
         [--netem] [--storage-faults] [--slow-disk] [--corruption] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
         [--workdir DIR] [--keep]
 
@@ -140,6 +142,27 @@ thirds and persists a random set that is not a prefix (only the second, only
 the third, the first and third, or the second and third), as a disk that
 reorders an unsynced write's pages would. Each append is one write followed by
 fdatasync, so there is no second unsynced write to the same file to reorder.
+
+--lying-fsync N (with --power-loss, N of 1 or 2) models a device that
+acknowledges flushes it never performs: the first fault, and later half the
+power losses, make N servers' fsync and fdatasync calls in their data
+directories return success without syncing (the storage shim's ERRNO=LIE), for
+1-4 s, and then cut their power, so LazyFS drops everything those syncs
+covered. Renames are metadata, which LazyFS passes through, so they survive. A
+restarted server must either refuse its storage ("Cannot open Raft storage:
+..."), and then stays down, or recover; any other exit is a crash. Lying
+faults stop once refusals would leave fewer than three servers.
+
+--disk-rollback N (N of 1-3) instead saves N servers' disks (their LazyFS
+roots, synced data only) and 1-4 s later cuts their power and restores the
+copies: every write, sync and rename since is lost, so each disk looks
+consistent but has forgotten votes and log entries it acknowledged. Raft is
+not specified to survive this; with the servers that kept their disks still
+up, they normally win the next election and repair the others.
+--forced-rollback is the positive control: every fault rolls back the leader
+and two others while the remaining two stay down for 10 s, so the stale
+majority elects a leader and takes writes; the run passes only if the checker
+finds the lost writes (NOT linearizable).
 
 Exit status 0 means every key was linearizable and no server crashed.
 Exit status 3 means the run failed because a server's LazyFS exited or its
@@ -404,6 +427,11 @@ class Cluster:
         # --storage-faults: the shim every server preloads (inert until its arm
         # file exists), and faults that fired without stopping the server.
         self.storage_fault_lib = None
+        self.lying_fsync = 0     # --lying-fsync N
+        self.disk_rollback = 0   # --disk-rollback N
+        self.forced_rollback = False
+        self.refused = set()     # Lied-to servers that refused their storage.
+        self.lie_outcomes = []   # (server, "refused: <reason>" or "recovered")
         self.storage_survivals = []
         # --slow-disk: the same shim, whose delay arm stalls storage calls.
         self.shim_lib = None
@@ -574,6 +602,74 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         self.send_fault(i, "lazyfs::clear-cache\n")
         time.sleep(0.2)
 
+    def lie_about_syncs(self, i):
+        """Make server i's fsync and fdatasync calls on its data directory
+        succeed without syncing, until it restarts: LazyFS keeps what they
+        covered unsynced, so the next power loss drops it."""
+        arm = self.storage_fault_arm(i)
+        with open(arm + ".tmp", "w") as handle:
+            handle.write(f"OPS=fsync,fdatasync\nERRNO=LIE\nCOUNT=0\nPATH={self.data_dir(i)}/\n")
+        os.replace(arm + ".tmp", arm)
+
+    def save_disk(self, i):
+        """Copy what server i's disk holds now (its LazyFS root: synced data
+        only), with the server stopped so no rename lands mid-copy."""
+        root = os.path.join(self.workdir, f"n{i}", "lazyfs-root")
+        saved = root + ".saved"
+        shutil.rmtree(saved, ignore_errors=True)
+        self.pause(i)
+        try:
+            # LazyFS may still finish a rename the server had sent: retry.
+            for attempt in range(5):
+                try:
+                    shutil.copytree(root, saved, symlinks=True)
+                    break
+                except shutil.Error:
+                    shutil.rmtree(saved, ignore_errors=True)
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05)
+        finally:
+            self.resume(i)
+
+    def roll_back_disk(self, i):
+        """Power loss that also loses every write, sync and rename since
+        save_disk: unmount, restore the copy; start() mounts it again."""
+        self.kill(i)
+        process, mount, _ = self.mounts.pop(i)
+        subprocess.run(["fusermount3", "-uz", mount], capture_output=True)
+        process.kill()
+        process.wait()
+        root = os.path.join(self.workdir, f"n{i}", "lazyfs-root")
+        shutil.rmtree(root)
+        os.rename(root + ".saved", root)
+
+    async def await_lied_restart(self, i, since, log):
+        """After a lying power loss and restart: a server that lost synced
+        data must refuse its storage ("Cannot open Raft storage: ...") or
+        recover; any other exit is a crash. A refusal keeps it down."""
+        self.expected_down.add(i)  # check_alive must not race this check.
+        proc = self.procs[i]
+        for _ in range(80):
+            if proc.poll() is not None:
+                break
+            await asyncio.sleep(0.1)
+        path = os.path.join(self.workdir, f"n{i}", "server.log")
+        with open(path, errors="replace") as handle:
+            handle.seek(since)
+            refusal = re.search(r"^Cannot open Raft storage: (.*)$", handle.read(), re.M)
+        if proc.poll() is None:
+            self.expected_down.discard(i)
+            outcome = "recovered"
+        elif refusal:
+            self.refused.add(i)
+            outcome = f"refused: {refusal.group(1).strip()}"
+        else:
+            self.crashes.append((i, proc.returncode, "restart after lying fsync"))
+            outcome = f"exited with status {proc.returncode}"
+        log(f"  n{i} {outcome}")
+        self.lie_outcomes.append((i, outcome))
+
     async def torn_write(self, i, log, parts=2, persist="1"):
         """Tear the next write to server i's durable log into `parts` equal
         parts, persist those listed in `persist`, then crash its LazyFS mount
@@ -626,8 +722,8 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         self.mounts.clear()
 
     def start(self, i):
-        if i in self.retired or i in self.held:
-            return  # Removed, or held down by the membership schedule.
+        if i in self.retired or i in self.held or i in self.refused:
+            return  # Removed, held down by the membership schedule, or refused its storage.
         if i in self.procs and self.procs[i].poll() is None:
             # Already running: the membership schedule restarted it before a
             # nemesis restart that was scheduled when it was killed. A second
@@ -651,7 +747,8 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
             preloads.append(self.shim_lib)
         # A fault armed for the previous process must not fire on restart: a
         # restart ends a slow-disk episode too.
-        for wanted, arm, variable in ((self.storage_fault_lib, self.storage_fault_arm(i), "STORAGE_FAULT_ARM"),
+        for wanted, arm, variable in ((self.storage_fault_lib or self.lying_fsync, self.storage_fault_arm(i),
+                                       "STORAGE_FAULT_ARM"),
                                       (self.slow_disk, self.storage_delay_arm(i), "STORAGE_DELAY_ARM")):
             if wanted:
                 if os.path.exists(arm):
@@ -1687,6 +1784,15 @@ async def nemesis(cluster, stats, deadline, rng, log):
                 fault = "torn-write"  # Every run tears at least one append.
             elif fault == "power-loss" and cluster.torn_writes and rng.random() < 0.5:
                 fault = "torn-write"
+            # Every run has at least one; later, half the power losses. A
+            # lying fault stays out once refusals would leave fewer than 3.
+            first = not stats.faults.get("lying-fsync") and not stats.faults.get("disk-rollback")
+            if cluster.lying_fsync and len(cluster.refused) + cluster.lying_fsync <= 2 and \
+                    (first or (fault.startswith("power-loss") and rng.random() < 0.5)):
+                fault = "lying-fsync"
+            if cluster.disk_rollback and (cluster.forced_rollback or first or
+                                          (fault.startswith("power-loss") and rng.random() < 0.5)):
+                fault = "disk-rollback"
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
         nodes = cluster.active()
         if fault == "corrupt":
@@ -1743,6 +1849,58 @@ async def nemesis(cluster, stats, deadline, rng, log):
                 stats.faults["torn-write applied"] = stats.faults.get("torn-write applied", 0) + 1
             await asyncio.sleep(rng.uniform(1, 4))
             cluster.start(victim)
+        elif fault == "lying-fsync":
+            running = [i for i in nodes if cluster.procs[i].poll() is None]
+            victims = rng.sample(running, min(cluster.lying_fsync, len(running)))
+            if not victims:
+                continue
+            seconds = rng.uniform(1, 4)
+            log(f"lying fsync n{' n'.join(map(str, victims))} for {seconds:.1f}s, then power loss")
+            for v in victims:
+                cluster.lie_about_syncs(v)
+            await asyncio.sleep(seconds)
+            for v in victims:
+                cluster.lose_power(v)
+            await asyncio.sleep(rng.uniform(1, 3))
+            since = cluster.log_sizes()
+            for v in victims:
+                cluster.start(v)
+                cluster.expected_down.add(v)  # Until await_lied_restart has looked.
+            for v in victims:
+                await cluster.await_lied_restart(v, since[v], log)
+        elif fault == "disk-rollback":
+            running = [i for i in nodes if cluster.procs[i].poll() is None]
+            if len(running) < cluster.disk_rollback:
+                continue
+            victims = rng.sample(running, cluster.disk_rollback)
+            others = []
+            if cluster.forced_rollback:
+                # The control: the leader and two others roll back, and the
+                # two servers with the full log stay down while the stale
+                # majority elects a leader and takes writes.
+                leader = cluster.leader()
+                if leader in running and leader not in victims:
+                    victims[0] = leader
+                others = [i for i in running if i not in victims]
+            seconds = rng.uniform(1, 4)
+            log(f"disk rollback n{' n'.join(map(str, victims))}: saved, power loss in {seconds:.1f}s "
+                f"loses every write, sync and rename since")
+            for v in victims:
+                cluster.save_disk(v)
+            await asyncio.sleep(seconds)
+            for v in victims:
+                cluster.roll_back_disk(v)
+            stats.faults["disk-rollback applied"] = stats.faults.get("disk-rollback applied", 0) + 1
+            for o in others:
+                cluster.kill(o)
+            await asyncio.sleep(rng.uniform(1, 3))
+            for v in victims:
+                cluster.start(v)
+            if others:
+                log(f"  holding n{' n'.join(map(str, others))} down for 10s")
+                await asyncio.sleep(10)
+                for o in others:
+                    cluster.start(o)
         elif fault == "power-loss":
             victim = rng.choice(nodes)
             log(f"power loss n{victim}")
@@ -1918,6 +2076,16 @@ async def run(args):
         args.torn_writes = True
     if args.torn_writes and not args.power_loss:
         raise SystemExit("--torn-writes and --reorder-writes need --power-loss")
+    if args.forced_rollback:
+        args.disk_rollback = 3
+    if (args.lying_fsync or args.disk_rollback) and not args.power_loss:
+        raise SystemExit("--lying-fsync, --disk-rollback and --forced-rollback need --power-loss")
+    if (args.lying_fsync or args.disk_rollback) and (args.membership or args.membership_long):
+        raise SystemExit("--lying-fsync, --disk-rollback and --forced-rollback do not combine with --membership")
+    if args.lying_fsync and args.storage_faults:
+        raise SystemExit("--lying-fsync and --storage-faults share the storage shim's fault arm")
+    if args.lying_fsync and args.disk_rollback:
+        raise SystemExit("choose one of --lying-fsync and --disk-rollback")
     if args.membership_long:
         args.membership = True
     cluster = Cluster(os.path.abspath(args.binary), workdir, args.idempotent, args.seed, args.membership,
@@ -1927,7 +2095,10 @@ async def run(args):
     cluster.lazyfs_multithreaded = args.lazyfs_multithreaded
     cluster.sync_storage = args.sync_storage
     cluster.corruption = args.corruption
-    if args.storage_faults or args.slow_disk:
+    cluster.lying_fsync = args.lying_fsync
+    cluster.disk_rollback = args.disk_rollback
+    cluster.forced_rollback = args.forced_rollback
+    if args.storage_faults or args.slow_disk or args.lying_fsync:
         # The shim fails one storage call each time its fault is armed, and
         # stalls storage calls while its delay is armed (tools/faults/storage_fault.c).
         library = os.path.join(workdir, "storage_fault.so")
@@ -2474,9 +2645,27 @@ async def run(args):
         if not any(e[5] for e in episodes):
             log("no slow-disk episode stalled a storage call")
             modes_ok = False
+    if args.lying_fsync:
+        # Each server whose syncs lied must refuse its storage at restart or
+        # recover (nothing it lost was published); await_lied_restart records
+        # any other exit as a crash.
+        log("lying fsync: " + (", ".join(f"n{i} {outcome}" for i, outcome in cluster.lie_outcomes)
+                               or "no fault applied"))
+        if not cluster.lie_outcomes:
+            modes_ok = False
+    if args.disk_rollback:
+        log(f"disk rollbacks applied: {stats.faults.get('disk-rollback applied', 0)}")
+        if not stats.faults.get("disk-rollback applied"):
+            modes_ok = False
     ok = not bad and not cluster.crashes and not sanitizer and not checkpoint_failures and \
         membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
+    if args.forced_rollback:
+        # The control inverts the verdict on the history: a majority that
+        # forgot acknowledged writes and elected a leader must show up.
+        log("forced rollback control: " + (f"the checker found the lost writes in {len(bad)} keys"
+                                           if bad else "the checker found NO lost write"))
+        ok = bool(bad) and not cluster.crashes and not sanitizer and not checkpoint_failures and modes_ok
     # A failed run is LazyFS's fault only if the history checked out, nothing
     # but crashes went wrong, and every crashed server had lost its mount.
     lazyfs_failures = cluster.lazyfs_failures() if cluster.lazyfs else {}
@@ -2569,7 +2758,8 @@ async def run(args):
     if infrastructure:
         log("INFRASTRUCTURE: the history checked linearizable, and the run failed only where LazyFS failed "
             f"under {', '.join(f'n{i}' for i in sorted(lazyfs_failures))}")
-    log("PASS: every key linearizable, no crashes" if ok else "FAIL")
+    log(("PASS: the control's lost writes were detected" if args.forced_rollback
+         else "PASS: every key linearizable, no crashes") if ok else "FAIL")
     if ok and not args.keep and not args.workdir:
         shutil.rmtree(workdir, ignore_errors=True)
     return 0 if ok else EXIT_INFRASTRUCTURE if infrastructure else 1
@@ -2627,6 +2817,15 @@ def main():
     parser.add_argument("--torn-writes", action="store_true")
     parser.add_argument("--reorder-writes", action="store_true",
                         help="torn writes persist later parts of the write without earlier ones")
+    parser.add_argument("--lying-fsync", type=int, default=0, choices=range(0, 3), metavar="N",
+                        help="N (1-2) servers' fsync and fdatasync succeed without syncing for 1-4 s, "
+                             "then they lose power; each must refuse its storage or recover")
+    parser.add_argument("--disk-rollback", type=int, default=0, choices=range(0, 4), metavar="N",
+                        help="N (1-3) servers lose power and every write, sync and rename of the "
+                             "last 1-4 s (not a failure Raft is specified to survive)")
+    parser.add_argument("--forced-rollback", action="store_true",
+                        help="control: every fault rolls back the leader and two others while the "
+                             "other two stay down; passes only if the checker finds the lost writes")
     parser.add_argument("--storage-faults", action="store_true",
                         help="make one storage call (write, fsync, rename, ...) fail with EIO or "
                              "ENOSPC in a running server; it must stop, and recover on restart")

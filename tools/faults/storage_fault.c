@@ -8,7 +8,10 @@
 //                        fdatasync, rename, ftruncate (default: all of them)
 //   STORAGE_FAULT_PATH   substring of the file's path (default ".durable.")
 //   STORAGE_FAULT_SKIP   matching calls to let through after arming (default 0)
-//   STORAGE_FAULT_ERRNO  EIO (default) or ENOSPC
+//   STORAGE_FAULT_ERRNO  EIO (default), ENOSPC, or LIE: a matching fsync or
+//                        fdatasync returns 0 without syncing, as a device
+//                        that acknowledges flushes it never performs (other
+//                        calls go through; --lying-fsync)
 //   STORAGE_FAULT_COUNT  calls to fail, then succeed again (default 1; 0 = all)
 //
 // Delays, armed independently of failures:
@@ -45,6 +48,15 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+
+// Not an errno: matching syncs succeed without reaching the disk.
+#define LIE (-1)
+
+static int ParseErrno(const char* value) {
+    if (value && strcmp(value, "ENOSPC") == 0) return ENOSPC;
+    if (value && strcmp(value, "LIE") == 0) return LIE;
+    return EIO;
+}
 
 struct TArm {
     const char* Prefix;  // Of its environment variables.
@@ -88,7 +100,7 @@ static void InitArm(struct TArm* arm, long count) {
     value = Setting(arm, "COUNT");
     arm->EnvCount = value ? atol(value) : count;
     value = Setting(arm, "ERRNO");
-    arm->EnvErrno = value && strcmp(value, "ENOSPC") == 0 ? ENOSPC : EIO;
+    arm->EnvErrno = ParseErrno(value);
     value = Setting(arm, "MS");
     arm->EnvMs = value ? atol(value) : 100;
     arm->Errno = arm->EnvErrno;
@@ -132,7 +144,7 @@ static int LoadArm(struct TArm* arm, const struct stat* st) {
                 arm->PathPart = arm->PathBuffer;
             } else if (strcmp(line, "SKIP") == 0) arm->Skip = atol(value);
             else if (strcmp(line, "COUNT") == 0) arm->Count = atol(value);
-            else if (strcmp(line, "ERRNO") == 0) arm->Errno = strcmp(value, "ENOSPC") == 0 ? ENOSPC : EIO;
+            else if (strcmp(line, "ERRNO") == 0) arm->Errno = ParseErrno(value);
             else if (strcmp(line, "MS") == 0) arm->Ms = atol(value);
         }
         fclose(file);
@@ -193,14 +205,22 @@ static void Stall(const char* op, const char* path) {
     while (syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &left, &left) != 0 && errno == EINTR) {}
 }
 
-// Whether this call fails, after any stall.
+// Whether this call fails, after any stall. A lying arm fails only syncs,
+// which then report success, and reports its first lie only; its other
+// matching calls go through (so give it OPS=fsync,fdatasync).
 static int Check(const char* op, const char* path) {
     const int saved = errno;
     Stall(op, path);
-    const int fails = Hits(&Fault, op, path) != 0;
+    const int hit = Hits(&Fault, op, path);  // Loads a new arm's settings.
     errno = saved;
-    if (!fails) return 0;
+    if (!hit) return 0;
+    const int lie = Fault.Errno == LIE;
+    if (lie && strcmp(op, "fsync") != 0 && strcmp(op, "fdatasync") != 0) return 0;
     char message[PATH_MAX + 64];
+    if (lie) {
+        if (hit == 2) Report(message, snprintf(message, sizeof message, "storage lie: %s %s\n", op, path));
+        return 1;
+    }
     Report(message, snprintf(message, sizeof message, "storage fault: %s %s -> %s\n", op, path,
         Fault.Errno == ENOSPC ? "ENOSPC" : "EIO"));
     return 1;
@@ -239,13 +259,13 @@ ssize_t pwrite64(int fd, const void* buffer, size_t size, off_t offset) {
 
 int fsync(int fd) {
     REAL(fsync);
-    if (FdCheck("fsync", fd)) { errno = Fault.Errno; return -1; }
+    if (FdCheck("fsync", fd)) { if (Fault.Errno == LIE) return 0; errno = Fault.Errno; return -1; }
     return real(fd);
 }
 
 int fdatasync(int fd) {
     REAL(fdatasync);
-    if (FdCheck("fdatasync", fd)) { errno = Fault.Errno; return -1; }
+    if (FdCheck("fdatasync", fd)) { if (Fault.Errno == LIE) return 0; errno = Fault.Errno; return -1; }
     return real(fd);
 }
 
