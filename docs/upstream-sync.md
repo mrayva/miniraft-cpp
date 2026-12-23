@@ -10,8 +10,9 @@ upstream `master`.
 This page records the last review of both, so the next one starts where it
 stopped.
 
-Last reviewed 2026-12-17; neither upstream had changed since 2026-12-13 (before
-that, 2026-11-30 at `7505d75` and `b1daec1`):
+Last reviewed 2026-12-23; neither upstream's default branch had changed since
+2026-12-13 (earlier reviews 2026-12-17, and 2026-11-30 at `7505d75` and
+`b1daec1`):
 
 | Repository | Upstream head | Upstream commits since the fork point | Fork commits |
 |---|---|---|---|
@@ -132,7 +133,8 @@ changes, documentation and benchmark updates, and the moves of sources and
 tests (including GoogleTest, `b41f82d`). miniraft uses only the pollers,
 sockets and TLS. Since `b1daec1` also: `ced347e` (io_uring, unused here),
 `3800a5d` (`TPollerDrivenSocket::Reassign`, absent here), and the refactors
-`f736ee2`, `bb34f35` and `706a5c5`.
+`f736ee2`, `bb34f35` and `706a5c5`. Open pull request #332 (2026-12-17)
+makes `TLoopPool::Submit` thread-safe; the fork has no `TLoopPool`.
 
 [kv-throughput-limits.md](kv-throughput-limits.md) measures whether the
 threaded execution or io_uring would help (2026-12-14). Neither would now:
