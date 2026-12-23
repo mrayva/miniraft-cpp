@@ -75,6 +75,11 @@ Both failures came in full `ctest` runs, where these tests start after about
 Together that is 2 failures in about 340 runs on CI, so a repeat is more
 likely to come from an ordinary sanitizer job than from a targeted hunt.
 
+Since the diagnostics merged (#120, 2026-12-21 20:12 UTC), and through
+2026-12-23, the three variants passed in 15 `sanitizers` jobs of the
+correctness workflow and in 10 C/C++ CI runs, with no failure and no rerun.
+The cause is still unknown; the next failure's output should show it.
+
 Other failures of the same kind:
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package
