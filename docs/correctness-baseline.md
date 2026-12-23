@@ -136,7 +136,16 @@ is separate from hosted GitHub Actions results.
   than serving from it. `--disk-rollback` loses a disk's recent writes,
   syncs and renames together, which recovery cannot detect and Raft does not
   claim to survive; its `--forced-rollback` control shows that the checker
-  catches the lost writes (4 of 5 seeds). Other filesystems are untested.
+  catches the lost writes (4 of 5 seeds). Other filesystems are untested,
+  and LazyFS cannot test them: it holds unsynced data in its own cache and
+  drops that cache at a power loss, so the filesystem under its root sees
+  only synced writes and never crashes itself. The nightly power-loss jobs
+  run on ext4 (`$RUNNER_TEMP` on GitHub's Ubuntu runners), and the local
+  `--reorder-writes`, `--lying-fsync` and `--disk-rollback` runs recorded in
+  `docs/kv-linearizability.md` (2026-12-21/22) on a tmpfs root; neither
+  exercises that filesystem's own crash recovery. Testing ext4, XFS or Btrfs crash
+  behaviour needs a crashed block device, such as `dm-log-writes` replayed
+  to chosen crash points or `dm-flakey`, which need root or a VM.
 * Clocks beyond rate changes, and time-based read paths. The KV fault
   harness's `--clock-skew` and `--clock-drift` modes run each server at a
   fixed or changing clock rate between 0.5 and 2 with libfaketime and pass;
