@@ -1060,6 +1060,31 @@ TEST(Correctness, leader_initial_expiration_uses_configured_timeout) {
     }
 }
 
+TEST(Correctness, leadership_expiration_deadline_saturates_at_the_clock_maximum) {
+    // The longest expiration the options accept is the clock's whole range
+    // in milliseconds, which leaves under a millisecond of headroom: every
+    // deadline after the first millisecond would overflow the time point.
+    const auto longest = std::chrono::duration_cast<std::chrono::milliseconds>(
+        ITimeSource::Time::duration::max());
+    TCluster cluster(3, TRaft::TLogLimits{.LeadershipExpiration = longest});
+    auto& leader = cluster.Nodes[0];
+    cluster.Elect(1); // Elected 30 s after the epoch.
+    ASSERT_EQ(leader->CurrentStateName(), EState::LEADER);
+    ASSERT_TRUE(leader->GetVolatileState()->LeadershipExpiryDue == ITimeSource::Max);
+
+    cluster.Replicate(1); // Followers' acknowledgements move the deadline.
+    ASSERT_FALSE(leader->GetVolatileState()->QuorumResponseTime.empty());
+    ASSERT_TRUE(leader->GetVolatileState()->LeadershipExpiryDue == ITimeSource::Max);
+
+    // Cut off from every follower, it keeps leading far past any election.
+    cluster.Isolated.insert(1);
+    cluster.Now += std::chrono::hours(24 * 365);
+    leader->ProcessTimeout(cluster.Now);
+    cluster.Drain();
+    ASSERT_EQ(leader->CurrentStateName(), EState::LEADER);
+    ASSERT_TRUE(leader->GetVolatileState()->LeadershipExpiryDue == ITimeSource::Max);
+}
+
 TEST(Correctness, invalid_leadership_expiration_is_rejected) {
     for (auto timeout : {std::chrono::milliseconds::zero(), std::chrono::milliseconds(-1),
                          TTimeout::Election / 2}) {

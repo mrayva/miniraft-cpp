@@ -37,7 +37,12 @@ Deterministic regressions keep a healthy leader active beyond the default
 expiry window, then isolate it and check that it yields at the last known quorum
 response deadline. Tests also verify the configured timeout after quorum contact
 and immediately after election with no replication replies. Values at or below
-the heartbeat interval are rejected.
+the heartbeat interval are rejected, and so are values longer than the clock's
+range. At the longest accepted value, the clock's whole range in milliseconds,
+a deadline would overflow the time point, so it saturates at the clock's
+maximum instead: `Correctness.leadership_expiration_deadline_saturates_at_the_clock_maximum`
+checks that the leader is elected and keeps that deadline after replies and a
+year without them.
 
 `Correctness.leader_that_hears_no_majority_yields_under_asymmetric_partition`
 covers a leader that is still heard but gets no replies: in a 3-node cluster
