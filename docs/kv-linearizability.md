@@ -445,6 +445,13 @@ not reach it. `Durable.durable_manifest_rejects_full_length_snapshot_with_zeroed
 first 4 KiB zeroed is refused with "External durable snapshot digest does not
 match its manifest", and no file changes. With the digest check disabled, the
 snapshot codec's own checksum still refuses it ("Snapshot checksum mismatch").
+The kv checkpoint export (`state.snapshot.<i>`) was also empty in these runs,
+though Raft storage refused first. `Snapshots.snapshot_store_rejects_empty_and_zeroed_page_exports`
+(`test/test_snapshots.cpp`) checks that its loader refuses an empty export
+("Invalid snapshot file type/size") and one with zeroed pages ("Snapshot
+checksum mismatch") without changing it; `test/smoke_kv_checkpoints.py`
+shows that kv then exits with "Cannot open checkpoint export" rather than
+restoring partial state.
 No server served from a disk that had lost synced data: recovery checks the
 manifest's size and the log length it publishes, so such a loss stops the
 server instead of rolling it back.
