@@ -136,7 +136,7 @@ is separate from hosted GitHub Actions results.
   than serving from it. `--disk-rollback` loses a disk's recent writes,
   syncs and renames together, which recovery cannot detect and Raft does not
   claim to survive; its `--forced-rollback` control shows that the checker
-  catches the lost writes (4 of 5 seeds). Other filesystems are untested,
+  catches the lost writes (10 of 10 seeds). Other filesystems are untested,
   and LazyFS cannot test them: it holds unsynced data in its own cache and
   drops that cache at a power loss, so the filesystem under its root sees
   only synced writes and never crashes itself. The nightly power-loss jobs
