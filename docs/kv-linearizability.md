@@ -465,7 +465,10 @@ copies of one seed. On 2026-12-23, three copies of `lying-fsync` seed 86021
 passed (run 51481398250), each with n4 and n1 refusing their storage. On
 2026-12-24, five copies of seed 86031 passed (run 51603186532): in each, n2
 (lied to for 1.3 s) and n5 (3.7 s) refused with "Invalid durable state file
-size/type", the lost manifest, and no lied-to server served from its storage. Of three
+size/type", the lost manifest, and no lied-to server served from its storage.
+Three copies of `lying-fsync-log` seed 106071 passed the same day (run
+51614594258): in each, n5 and n2 refused with "External durable log size does
+not match its manifest". Of three
 copies of `forced-rollback` seed 96031 (run 51481414997), two found the lost
 writes (one key each) and one found none, the limit of seed 6300504 above,
 before the verifier reads. With them, all three copies of seed 96031 found the
