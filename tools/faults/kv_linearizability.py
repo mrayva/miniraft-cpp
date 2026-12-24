@@ -2663,7 +2663,7 @@ async def run(args):
     if args.forced_rollback:
         # The control inverts the verdict on the history: a majority that
         # forgot acknowledged writes and elected a leader must show up.
-        log("forced rollback control: " + (f"the checker found the lost writes in {len(bad)} keys"
+        log("forced rollback control: " + (f"the checker found the lost writes in {len(bad)} key{'s' if len(bad) != 1 else ''}"
                                            if bad else "the checker found NO lost write"))
         ok = bool(bad) and not cluster.crashes and not sanitizer and not checkpoint_failures and modes_ok
     # A failed run is LazyFS's fault only if the history checked out, nothing
