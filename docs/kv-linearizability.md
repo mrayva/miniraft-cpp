@@ -440,7 +440,11 @@ snapshot were both empty (0 bytes), and the open's size check stopped the
 server. The ninth (n5 in seed 6300803) compacted nothing in its window and
 recovered. A sidecar that keeps part of its contents would meet the digest
 check instead; LazyFS's power loss empties an unsynced file, so this run does
-not reach it.
+not reach it. `Durable.durable_manifest_rejects_full_length_snapshot_with_zeroed_pages`
+(`test/test_durable.cpp`) covers it: a sidecar at full length with all but its
+first 4 KiB zeroed is refused with "External durable snapshot digest does not
+match its manifest", and no file changes. With the digest check disabled, the
+snapshot codec's own checksum still refuses it ("Snapshot checksum mismatch").
 No server served from a disk that had lost synced data: recovery checks the
 manifest's size and the log length it publishes, so such a loss stops the
 server instead of rolling it back.
