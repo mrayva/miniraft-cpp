@@ -422,9 +422,13 @@ Results (2026-12-22, 60 s each, local LazyFS at `3edad01`): seeds
 asynchronous storage, and 6300111 with `--sync-storage`, passed. All 13
 lied-to servers refused with "Invalid durable state file size/type": the
 manifest is renamed into place after its lied-about sync, so the rename
-survives the power loss and its contents do not. In an earlier experiment
-that lied only to log syncs (the manifest synced honestly), every lied-to
-server refused with "External durable log size does not match its manifest".
+survives the power loss and its contents do not. `--lying-fsync-log-only`
+fakes only the log sidecar's syncs (`state.durable.<i>.log.<n>`), so the
+manifest, which names the log and its size, is synced and survives. Seeds
+6300701-6300705 (2026-12-24, `--lying-fsync 1`, asynchronous storage) passed:
+the shim lied to 10 `fdatasync` calls, all on log sidecars, and all 10
+lied-to servers refused with "External durable log size does not match its
+manifest".
 No server served from a disk that had lost synced data: recovery checks the
 manifest's size and the log length it publishes, so such a loss stops the
 server instead of rolling it back.
