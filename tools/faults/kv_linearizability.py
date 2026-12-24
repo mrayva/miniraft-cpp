@@ -11,7 +11,7 @@ algorithm Porcupine uses.
     tools/faults/kv_linearizability.py [--binary build/examples/kv] [--seconds 60]
         [--seed N] [--reads consistent|leader|stale] [--idempotent] [--membership]
         [--power-loss --lazyfs PATH [--torn-writes|--reorder-writes]
-                                    [--lying-fsync N [--lying-fsync-log-only]|
+                                    [--lying-fsync N [--lying-fsync-target all|log|snapshot]|
                                      --disk-rollback N|--forced-rollback]]
         [--clock-skew|--clock-drift [--faketime LIB]]
         [--netem] [--storage-faults] [--slow-disk] [--corruption] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
@@ -153,9 +153,12 @@ covered. Renames are metadata, which LazyFS passes through, so they survive. A
 restarted server must either refuse its storage ("Cannot open Raft storage:
 ..."), and then stays down, or recover; any other exit is a crash. Lying
 faults stop once refusals would leave fewer than three servers.
---lying-fsync-log-only fakes only the Raft log sidecar's syncs
+--lying-fsync-target log fakes only the Raft log sidecar's syncs
 (state.durable.<i>.log.<n>): the manifest, which names the log and its size,
 is still synced, so recovery meets a log shorter than its manifest says.
+--lying-fsync-target snapshot fakes only snapshot files' syncs (any path
+with ".snapshot.": the Raft store's snapshot sidecars and the kv state
+snapshot). The default, all, fakes every sync in the data directory.
 
 --disk-rollback N (N of 1-3) instead saves N servers' disks (their LazyFS
 roots, synced data only) and 1-4 s later cuts their power and restores the
@@ -434,7 +437,7 @@ class Cluster:
         # file exists), and faults that fired without stopping the server.
         self.storage_fault_lib = None
         self.lying_fsync = 0     # --lying-fsync N
-        self.lying_fsync_log_only = False
+        self.lying_fsync_target = "all"  # --lying-fsync-target
         self.disk_rollback = 0   # --disk-rollback N
         self.forced_rollback = False
         self.refused = set()     # Lied-to servers that refused their storage.
@@ -615,7 +618,8 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
         covered unsynced, so the next power loss drops it."""
         arm = self.storage_fault_arm(i)
         with open(arm + ".tmp", "w") as handle:
-            path = f"{self.data_dir(i)}/" + (f"state.durable.{i}.log." if self.lying_fsync_log_only else "")
+            path = {"all": f"{self.data_dir(i)}/", "log": f"{self.data_dir(i)}/state.durable.{i}.log.",
+                    "snapshot": ".snapshot."}[self.lying_fsync_target]
             handle.write(f"OPS=fsync,fdatasync\nERRNO=LIE\nCOUNT=0\nPATH={path}\n")
         os.replace(arm + ".tmp", arm)
 
@@ -2139,8 +2143,8 @@ async def run(args):
         raise SystemExit("--lying-fsync, --disk-rollback and --forced-rollback do not combine with --membership")
     if args.lying_fsync and args.storage_faults:
         raise SystemExit("--lying-fsync and --storage-faults share the storage shim's fault arm")
-    if args.lying_fsync_log_only and not args.lying_fsync:
-        raise SystemExit("--lying-fsync-log-only needs --lying-fsync")
+    if args.lying_fsync_target != "all" and not args.lying_fsync:
+        raise SystemExit("--lying-fsync-target needs --lying-fsync")
     if args.lying_fsync and args.disk_rollback:
         raise SystemExit("choose one of --lying-fsync and --disk-rollback")
     if args.membership_long:
@@ -2153,7 +2157,7 @@ async def run(args):
     cluster.sync_storage = args.sync_storage
     cluster.corruption = args.corruption
     cluster.lying_fsync = args.lying_fsync
-    cluster.lying_fsync_log_only = args.lying_fsync_log_only
+    cluster.lying_fsync_target = args.lying_fsync_target
     cluster.disk_rollback = args.disk_rollback
     cluster.forced_rollback = args.forced_rollback
     if args.storage_faults or args.slow_disk or args.lying_fsync:
@@ -2879,8 +2883,9 @@ def main():
     parser.add_argument("--lying-fsync", type=int, default=0, choices=range(0, 3), metavar="N",
                         help="N (1-2) servers' fsync and fdatasync succeed without syncing for 1-4 s, "
                              "then they lose power; each must refuse its storage or recover")
-    parser.add_argument("--lying-fsync-log-only", action="store_true",
-                        help="with --lying-fsync, fake only the Raft log sidecar's syncs; the manifest stays synced")
+    parser.add_argument("--lying-fsync-target", choices=("all", "log", "snapshot"), default="all",
+                        help="with --lying-fsync, which syncs to fake: every one in the data directory (all), "
+                             "the Raft log sidecar's (log; the manifest stays synced) or snapshot files' (snapshot)")
     parser.add_argument("--disk-rollback", type=int, default=0, choices=range(0, 4), metavar="N",
                         help="N (1-3) servers lose power and every write, sync and rename of the "
                              "last 1-4 s (not a failure Raft is specified to survive)")

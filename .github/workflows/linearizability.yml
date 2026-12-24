@@ -390,7 +390,7 @@ jobs:
             sync) FLAGS="--sync-storage --torn-writes"; OFFSET=25000 ;;
             reorder) FLAGS="--reorder-writes"; OFFSET=75000 ;;
             lying-fsync) FLAGS="--lying-fsync 1"; OFFSET=85000 ;;
-            lying-fsync-log) FLAGS="--lying-fsync 1 --lying-fsync-log-only"; OFFSET=105000 ;;
+            lying-fsync-log) FLAGS="--lying-fsync 1 --lying-fsync-target log"; OFFSET=105000 ;;
             forced-rollback) FLAGS="--forced-rollback"; OFFSET=95000 ;;
             large-snapshot) FLAGS="--value-bytes 60000"; OFFSET=35000 ;;
             large-image) FLAGS="--large-image 300 --latency"; OFFSET=45000 ;;

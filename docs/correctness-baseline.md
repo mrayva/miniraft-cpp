@@ -132,8 +132,9 @@ is separate from hosted GitHub Actions results.
   persists a torn append's later parts without its earlier ones (each append
   is a single write before `fdatasync`, so there are no separate unsynced
   writes to reorder). `--lying-fsync` acknowledges syncs without performing
-  them: every lied-to server so far refused its storage at restart rather
-  than serving from it. `--disk-rollback` loses a disk's recent writes,
+  them, on every file or (`--lying-fsync-target`) only the log or snapshot
+  files: every lied-to server that lost data so far refused its storage at
+  restart rather than serving from it. `--disk-rollback` loses a disk's recent writes,
   syncs and renames together, which recovery cannot detect and Raft does not
   claim to survive; its `--forced-rollback` control shows that the checker
   catches the lost writes (10 of 10 seeds). Other filesystems are untested,

@@ -422,13 +422,25 @@ Results (2026-12-22, 60 s each, local LazyFS at `3edad01`): seeds
 asynchronous storage, and 6300111 with `--sync-storage`, passed. All 13
 lied-to servers refused with "Invalid durable state file size/type": the
 manifest is renamed into place after its lied-about sync, so the rename
-survives the power loss and its contents do not. `--lying-fsync-log-only`
+survives the power loss and its contents do not. `--lying-fsync-target log`
 fakes only the log sidecar's syncs (`state.durable.<i>.log.<n>`), so the
 manifest, which names the log and its size, is synced and survives. Seeds
 6300701-6300705 (2026-12-24, `--lying-fsync 1`, asynchronous storage) passed:
 the shim lied to 10 `fdatasync` calls, all on log sidecars, and all 10
 lied-to servers refused with "External durable log size does not match its
-manifest".
+manifest". `--lying-fsync-target snapshot` fakes only the syncs of paths
+containing `.snapshot.`: the Raft snapshot sidecars
+(`state.durable.<i>.snapshot.<index>.<term>`) and the kv state snapshot
+(`state.snapshot.<i>`), each written to a `.tmp` name, synced and renamed.
+Seeds 6300801-6300805 (2026-12-24, `--lying-fsync 1 --value-bytes 60000`)
+passed. Of 9 lied-to servers, 8 compacted while lied to and refused with
+"Invalid durable state file size/type": the renames survived the power loss
+and the contents did not, so the sidecar the synced manifest names and the kv
+snapshot were both empty (0 bytes), and the open's size check stopped the
+server. The ninth (n5 in seed 6300803) compacted nothing in its window and
+recovered. A sidecar that keeps part of its contents would meet the digest
+check instead; LazyFS's power loss empties an unsynced file, so this run does
+not reach it.
 No server served from a disk that had lost synced data: recovery checks the
 manifest's size and the log length it publishes, so such a loss stops the
 server instead of rolling it back.
@@ -460,7 +472,7 @@ that the rollback did not take.
 Both run on GitHub's runners on demand, never nightly: dispatch the
 linearizability workflow with `power_loss_only` set to `lying-fsync`
 (`--lying-fsync 1`), `lying-fsync-log` (`--lying-fsync 1
---lying-fsync-log-only`) or `forced-rollback`, and `power_loss_copies` for parallel
+--lying-fsync-target log`) or `forced-rollback`, and `power_loss_copies` for parallel
 copies of one seed. On 2026-12-23, three copies of `lying-fsync` seed 86021
 passed (run 51481398250), each with n4 and n1 refusing their storage. On
 2026-12-24, five copies of seed 86031 passed (run 51603186532): in each, n2
