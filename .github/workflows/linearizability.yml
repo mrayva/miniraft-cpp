@@ -17,7 +17,7 @@ on:
         description: Seconds of fuzzing per libFuzzer target (fuzz-long job)
         default: "900"
       power_loss_only:
-        description: Run only this kv-faults-power-loss storage variant (async, sync, reorder, large-snapshot, large-image, large-image-sync-compaction or large-image-staged; on demand only, lying-fsync, lying-fsync-log or forced-rollback) and skip every other job
+        description: Run only this kv-faults-power-loss storage variant (async, sync, reorder, large-snapshot, large-image, large-image-sync-compaction or large-image-staged; on demand only, lying-fsync, lying-fsync-log, lying-fsync-snapshot or forced-rollback) and skip every other job
         default: ""
       power_loss_seed:
         description: Exact seed for every kv-faults-power-loss job, with no storage or repeat offset (default derived from seed as usual)
@@ -275,11 +275,11 @@ jobs:
           REPEATS: ${{ github.event_name == 'schedule' && '3' || inputs.repeats || '1' }}
         run: |
           all="async sync reorder large-snapshot large-image large-image-sync-compaction large-image-staged"
-          # Not in the nightly matrix: a lying-fsync run (lying-fsync-log
-          # fakes only the log sidecar's syncs) leaves refused servers down,
-          # and the forced-rollback control is expected to find lost writes
-          # (docs/kv-linearizability.md).
-          on_demand="lying-fsync lying-fsync-log forced-rollback"
+          # Not in the nightly matrix: a lying-fsync run (lying-fsync-log and
+          # lying-fsync-snapshot fake only the log's or the snapshot files'
+          # syncs) leaves refused servers down, and the forced-rollback
+          # control is expected to find lost writes (docs/kv-linearizability.md).
+          on_demand="lying-fsync lying-fsync-log lying-fsync-snapshot forced-rollback"
           json() { printf '['; sep=; for x in "$@"; do printf '%s%s' "$sep" "$x"; sep=,; done; printf ']'; }
           # The lists below are split into json's arguments on purpose.
           # shellcheck disable=SC2046
@@ -391,6 +391,7 @@ jobs:
             reorder) FLAGS="--reorder-writes"; OFFSET=75000 ;;
             lying-fsync) FLAGS="--lying-fsync 1"; OFFSET=85000 ;;
             lying-fsync-log) FLAGS="--lying-fsync 1 --lying-fsync-target log"; OFFSET=105000 ;;
+            lying-fsync-snapshot) FLAGS="--lying-fsync 1 --lying-fsync-target snapshot --value-bytes 60000"; OFFSET=115000 ;;
             forced-rollback) FLAGS="--forced-rollback"; OFFSET=95000 ;;
             large-snapshot) FLAGS="--value-bytes 60000"; OFFSET=35000 ;;
             large-image) FLAGS="--large-image 300 --latency"; OFFSET=45000 ;;
