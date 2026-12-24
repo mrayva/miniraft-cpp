@@ -449,6 +449,15 @@ elected in terms 4-6 but no read observed a lost write before later writes
 replaced it, a history that is still linearizable. A control run that fails
 is therefore not a harness bug unless it repeats across seeds.
 
+Both run on GitHub's runners on demand, never nightly: dispatch the
+linearizability workflow with `power_loss_only` set to `lying-fsync`
+(`--lying-fsync 1`) or `forced-rollback`, and `power_loss_copies` for parallel
+copies of one seed. On 2026-12-23, three copies of `lying-fsync` seed 86021
+passed (run 51481398250), each with n4 and n1 refusing their storage. Of three
+copies of `forced-rollback` seed 96031 (run 51481414997), two found the lost
+writes (one key each) and one found none, the same limit as seed 6300504
+above.
+
 This still runs on one machine and one filesystem. It tears only the log
 sidecar, not snapshot or manifest files, whose replacement is atomic by
 rename.
