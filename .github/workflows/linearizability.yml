@@ -17,7 +17,7 @@ on:
         description: Seconds of fuzzing per libFuzzer target (fuzz-long job)
         default: "900"
       power_loss_only:
-        description: Run only this kv-faults-power-loss storage variant (async, sync, reorder, large-snapshot, large-image, large-image-sync-compaction or large-image-staged) and skip every other job
+        description: Run only this kv-faults-power-loss storage variant (async, sync, reorder, large-snapshot, large-image, large-image-sync-compaction or large-image-staged; on demand only, lying-fsync or forced-rollback) and skip every other job
         default: ""
       power_loss_seed:
         description: Exact seed for every kv-faults-power-loss job, with no storage or repeat offset (default derived from seed as usual)
@@ -275,11 +275,15 @@ jobs:
           REPEATS: ${{ github.event_name == 'schedule' && '3' || inputs.repeats || '1' }}
         run: |
           all="async sync reorder large-snapshot large-image large-image-sync-compaction large-image-staged"
+          # Not in the nightly matrix: a lying-fsync run leaves refused
+          # servers down, and the forced-rollback control is expected to find
+          # lost writes (docs/kv-linearizability.md).
+          on_demand="lying-fsync forced-rollback"
           json() { printf '['; sep=; for x in "$@"; do printf '%s%s' "$sep" "$x"; sep=,; done; printf ']'; }
           # The lists below are split into json's arguments on purpose.
           # shellcheck disable=SC2046
           if [ -n "$ONLY" ]; then
-            case " $all " in *" $ONLY "*) ;; *) echo "::error::unknown power_loss_only variant: $ONLY"; exit 1 ;; esac
+            case " $all $on_demand " in *" $ONLY "*) ;; *) echo "::error::unknown power_loss_only variant: $ONLY"; exit 1 ;; esac
             case "$COPIES" in [1-9]|10) ;; *) echo "::error::power_loss_copies must be 1-10: $COPIES"; exit 1 ;; esac
             storage=$(json "\"$ONLY\""); repeat='[1]'; copy=$(json $(seq 1 "$COPIES"))
           else
@@ -384,6 +388,8 @@ jobs:
             async) FLAGS="--torn-writes"; OFFSET=0 ;;
             sync) FLAGS="--sync-storage --torn-writes"; OFFSET=25000 ;;
             reorder) FLAGS="--reorder-writes"; OFFSET=75000 ;;
+            lying-fsync) FLAGS="--lying-fsync 1"; OFFSET=85000 ;;
+            forced-rollback) FLAGS="--forced-rollback"; OFFSET=95000 ;;
             large-snapshot) FLAGS="--value-bytes 60000"; OFFSET=35000 ;;
             large-image) FLAGS="--large-image 300 --latency"; OFFSET=45000 ;;
             large-image-sync-compaction) FLAGS="--large-image 300 --sync-compaction --latency"; OFFSET=55000 ;;
