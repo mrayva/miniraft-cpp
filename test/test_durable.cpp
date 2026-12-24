@@ -426,6 +426,49 @@ TEST(Durable, durable_manifest_rejects_valid_snapshot_with_wrong_payload) {
     TDurableState recovered(files.Name, 1);
     ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
 }
+// A device that drops some of a renamed sidecar's unsynced pages leaves it at
+// full length with zeroes where data was (LazyFS empties the whole file
+// instead, see docs/kv-linearizability.md). Recovery must refuse it on the
+// manifest's digest and leave every file as it was.
+TEST(Durable, durable_manifest_rejects_full_length_snapshot_with_zeroed_pages) {
+    TFiles files;
+    const TSnapshot snapshot{3, 2, {1}, std::string(16384, 'x')};
+    {
+        TDurableState state(files.Name, 1);
+        state.BindVoters({1});
+        state.CurrentTerm = 2;
+        state.InstallSnapshot(snapshot);
+    }
+    const auto sidecar = files.Image().string() + ".snapshot.3.2";
+    const auto read = [](const fs::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    const auto contents = [&] {
+        std::map<std::string, std::string> result;
+        for (const auto& entry : fs::directory_iterator(files.Directory))
+            result[entry.path().filename().string()] = read(entry.path());
+        return result;
+    };
+    const auto original = read(sidecar);
+    ASSERT_GT(original.size(), 8192u);
+    auto damaged = original;
+    // Keep the first page (header and boundary); zero the rest, as if only
+    // the first page had reached the disk.
+    std::fill(damaged.begin() + 4096, damaged.end(), '\0');
+    { std::ofstream output(sidecar, std::ios::binary | std::ios::trunc); output << damaged; }
+    ASSERT_EQ(fs::file_size(sidecar), original.size());
+    const auto before = contents();
+    std::string error;
+    try { TDurableState state(files.Name, 1); }
+    catch (const std::exception& e) { error = e.what(); }
+    ASSERT_TRUE(error.find("External durable snapshot digest does not match its manifest") != std::string::npos)
+        << error;
+    ASSERT_TRUE(contents() == before);
+    { std::ofstream output(sidecar, std::ios::binary | std::ios::trunc); output << original; }
+    TDurableState recovered(files.Name, 1);
+    ASSERT_TRUE(recovered.GetSnapshot() && *recovered.GetSnapshot() == snapshot);
+}
 
 TEST(Durable, legacy_configuration_snapshot_migration_requires_complete_trusted_history) {
     const std::vector<uint32_t> originalVoters{1, 2, 3};
