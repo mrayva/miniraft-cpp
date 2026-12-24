@@ -460,7 +460,8 @@ copies of one seed. On 2026-12-23, three copies of `lying-fsync` seed 86021
 passed (run 51481398250), each with n4 and n1 refusing their storage. Of three
 copies of `forced-rollback` seed 96031 (run 51481414997), two found the lost
 writes (one key each) and one found none, the limit of seed 6300504 above,
-before the verifier reads.
+before the verifier reads. With them, all three copies of seed 96031 found the
+lost writes (run 51502504463, 10-11 keys each).
 
 This still runs on one machine and one filesystem. It tears only the log
 sidecar, not snapshot or manifest files, whose replacement is atomic by
