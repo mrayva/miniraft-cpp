@@ -459,7 +459,8 @@ that the rollback did not take.
 
 Both run on GitHub's runners on demand, never nightly: dispatch the
 linearizability workflow with `power_loss_only` set to `lying-fsync`
-(`--lying-fsync 1`) or `forced-rollback`, and `power_loss_copies` for parallel
+(`--lying-fsync 1`), `lying-fsync-log` (`--lying-fsync 1
+--lying-fsync-log-only`) or `forced-rollback`, and `power_loss_copies` for parallel
 copies of one seed. On 2026-12-23, three copies of `lying-fsync` seed 86021
 passed (run 51481398250), each with n4 and n1 refusing their storage. On
 2026-12-24, five copies of seed 86031 passed (run 51603186532): in each, n2
