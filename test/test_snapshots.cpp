@@ -1532,6 +1532,36 @@ TEST(Snapshots, snapshot_store_roundtrip_lock_and_corrupt_recovery) {
     std::ifstream after(files.Image(), std::ios::binary);
     ASSERT_TRUE(std::string(std::istreambuf_iterator<char>(after), {}) == bytes);
 }
+// A checkpoint export renamed into place after a sync that did not happen:
+// LazyFS's power loss leaves it empty (docs/kv-linearizability.md), and a
+// device that drops some pages leaves it at full length with zeroes. Load
+// must refuse both, so kv stops ("Cannot open checkpoint export") instead of
+// restoring partial state, and must leave the file as it found it.
+TEST(Snapshots, snapshot_store_rejects_empty_and_zeroed_page_exports) {
+    TFiles files;
+    const TSnapshot snapshot{5, 2, {1, 2, 3}, std::string(16384, 'k')};
+    { TSnapshotStore store(files.Name, 1); store.Save(snapshot); }
+    const auto read = [&] {
+        std::ifstream input(files.Image(), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    const auto original = read();
+    ASSERT_GT(original.size(), size_t(8192));
+    auto zeroed = original;
+    std::fill(zeroed.begin() + 4096, zeroed.end(), '\0'); // Only the first page reached the disk.
+    for (const auto& [damaged, expected] : {std::pair{std::string(), "Invalid snapshot file type/size"},
+                                            std::pair{zeroed, "Snapshot checksum mismatch"}}) {
+        { std::ofstream output(files.Image(), std::ios::binary | std::ios::trunc); output << damaged; }
+        TSnapshotStore store(files.Name, 1);
+        std::string error;
+        try { store.Load(); } catch (const std::exception& e) { error = e.what(); }
+        ASSERT_TRUE(error.find(expected) != std::string::npos) << error;
+        ASSERT_TRUE(read() == damaged);
+    }
+    { std::ofstream output(files.Image(), std::ios::binary | std::ios::trunc); output << original; }
+    TSnapshotStore store(files.Name, 1);
+    ASSERT_TRUE(store.Load().value() == snapshot);
+}
 TEST(Snapshots, snapshot_crash_at_each_publication_boundary) {
     using TStage = TSnapshotStore::EStage;
     for (bool initial : {false, true}) for (auto stage : {TStage::TempCreated, TStage::Written,
