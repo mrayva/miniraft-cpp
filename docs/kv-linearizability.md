@@ -443,11 +443,15 @@ the others' logs are behind, and repairs the rest.
 `--forced-rollback` is the positive control. Every fault rolls back the leader
 and two others while the remaining two stay down for 10 s, so the stale
 majority elects a leader and takes writes. The run passes only if the checker
-reports the lost writes (NOT linearizable). It did in 4 of 5 seeds
-(6300501-6300505), with 2-3 keys each. In seed 6300504, stale leaders were
-elected in terms 4-6 but no read observed a lost write before later writes
-replaced it, a history that is still linearizable. A control run that fails
-is therefore not a harness bug unless it repeats across seeds.
+reports the lost writes (NOT linearizable). At first it did in 4 of 5 seeds
+(6300501-6300505), with 2-3 keys each: in seed 6300504, stale leaders were
+elected in terms 4-6 but no client read a lost write before a later write
+replaced it, and keys of earlier epochs are never read again. So while the two
+up-to-date servers are down, a verifier now reads every key of each epoch since
+the disks were saved (6-9 keys), retrying until the stale majority answers.
+With it, all 10 seeds 6300501-6300510 found the lost writes, in 9-15 keys
+each, 6300504 included. A control run that fails is a harness bug, or a sign
+that the rollback did not take.
 
 Both run on GitHub's runners on demand, never nightly: dispatch the
 linearizability workflow with `power_loss_only` set to `lying-fsync`
@@ -455,8 +459,9 @@ linearizability workflow with `power_loss_only` set to `lying-fsync`
 copies of one seed. On 2026-12-23, three copies of `lying-fsync` seed 86021
 passed (run 51481398250), each with n4 and n1 refusing their storage. Of three
 copies of `forced-rollback` seed 96031 (run 51481414997), two found the lost
-writes (one key each) and one found none, the same limit as seed 6300504
-above.
+writes (one key each) and one found none, the limit of seed 6300504 above,
+before the verifier reads. With them, all three copies of seed 96031 found the
+lost writes (run 51502504463, 10-11 keys each).
 
 This still runs on one machine and one filesystem. It tears only the log
 sidecar, not snapshot or manifest files, whose replacement is atomic by

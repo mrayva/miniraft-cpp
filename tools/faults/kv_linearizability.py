@@ -161,8 +161,10 @@ not specified to survive this; with the servers that kept their disks still
 up, they normally win the next election and repair the others.
 --forced-rollback is the positive control: every fault rolls back the leader
 and two others while the remaining two stay down for 10 s, so the stale
-majority elects a leader and takes writes; the run passes only if the checker
-finds the lost writes (NOT linearizable).
+majority elects a leader and takes writes. Meanwhile a verifier reads every
+key written since the disks were saved, so the stale majority's answers enter
+the history before a later write replaces a lost one. The run passes only if
+the checker finds the lost writes (NOT linearizable).
 
 Exit status 0 means every key was linearizable and no server crashed.
 Exit status 3 means the run failed because a server's LazyFS exited or its
@@ -1562,6 +1564,42 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags, idemp
         connection[1].close()
 
 
+async def verify_reads(cluster, keys, until, log):
+    """Read each key once, retrying across servers until one answers or
+    until passes, and record the reads in the history. The forced-rollback
+    control uses it while only the stale majority is up, so a write the
+    rollback lost is observed before a client's later write replaces it."""
+    pending = list(keys)
+    rng = random.Random(len(cluster.history))
+    cookie = 0
+    while pending and time.monotonic() < until:
+        key = pending[0]
+        kb = key.encode()
+        cookie = (cookie + 1) & 0xffffffff
+        node = rng.choice(cluster.active())
+        frame = struct.pack("<IIIIH", 8, 24 + len(kb), cluster.read_flags, cookie, len(kb)) + kb + bytes(6)
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", cluster.ports[node]), 1)
+            call = time.monotonic()
+            got, error, data = await asyncio.wait_for(exchange(reader, writer, frame), OP_TIMEOUT)
+            ret = time.monotonic()
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+            got, error = None, True
+        finally:
+            if writer:
+                writer.close()
+        if got != cookie or error:
+            await asyncio.sleep(0.1)
+            continue
+        value = unpad_value(data.decode()) if data else None
+        cluster.history.append(Op(key, "r", value, call, ret, "ok"))
+        pending.pop(0)
+    log(f"  verifier read {len(keys) - len(pending)} of {len(keys)} keys")
+    return len(keys) - len(pending)
+
+
 # ---------------------------------------------------------------- nemesis
 async def clock_drifter(cluster, stats, deadline, rng, log):
     """Every 3-8 s, give one server a different clock rate. A server that is
@@ -1885,6 +1923,7 @@ async def nemesis(cluster, stats, deadline, rng, log):
             seconds = rng.uniform(1, 4)
             log(f"disk rollback n{' n'.join(map(str, victims))}: saved, power loss in {seconds:.1f}s "
                 f"loses every write, sync and rename since")
+            saved_at = time.monotonic()
             for v in victims:
                 cluster.save_disk(v)
             await asyncio.sleep(seconds)
@@ -1898,7 +1937,17 @@ async def nemesis(cluster, stats, deadline, rng, log):
                 cluster.start(v)
             if others:
                 log(f"  holding n{' n'.join(map(str, others))} down for 10s")
-                await asyncio.sleep(10)
+                held_until = time.monotonic() + 10
+                # Read every key written since the save, in the epochs that
+                # no client writes any more and in the current one, while
+                # only the stale majority can answer.
+                first_epoch = int((saved_at - cluster.started) / EPOCH_SECONDS)
+                last_epoch = int((time.monotonic() - cluster.started) / EPOCH_SECONDS)
+                keys = [f"e{e}k{k}" for e in range(first_epoch, last_epoch + 1)
+                        for k in range(KEYS_PER_EPOCH)]
+                read = await verify_reads(cluster, keys, held_until, log)
+                stats.faults["verifier reads"] = stats.faults.get("verifier reads", 0) + read
+                await asyncio.sleep(max(0, held_until - time.monotonic()))
                 for o in others:
                     cluster.start(o)
         elif fault == "power-loss":
@@ -2225,6 +2274,7 @@ async def run(args):
     start = time.monotonic()
     deadline = start + args.seconds
     read_flags = {"consistent": 4, "leader": 0, "stale": 2}[args.reads]
+    cluster.history, cluster.started, cluster.read_flags = ops, start, read_flags
     tasks = [asyncio.create_task(client(n, cluster, ops, stats, deadline, start, read_flags,
                                         args.idempotent))
              for n in range(CLIENTS)]
