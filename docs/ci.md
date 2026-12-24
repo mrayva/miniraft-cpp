@@ -76,8 +76,9 @@ Together that is 2 failures in about 340 runs on CI, so a repeat is more
 likely to come from an ordinary sanitizer job than from a targeted hunt.
 
 Since the diagnostics merged (#120, 2026-12-21 20:12 UTC), and through
-2026-12-23, the three variants passed in 15 `sanitizers` jobs of the
-correctness workflow and in 10 C/C++ CI runs, with no failure and no rerun.
+2026-12-24, the three variants passed in 31 `sanitizers` jobs of the
+correctness workflow and in 20 C/C++ CI runs, with no failure and no rerun
+(one more correctness run, on a flake-hunt branch, was cancelled).
 The cause is still unknown; the next failure's output should show it.
 
 Other failures of the same kind:

@@ -471,7 +471,9 @@ The `Linearizability` workflow's `kv-faults-power-loss` job builds LazyFS from
 a pinned commit (`3edad01`) with `fuse3` and `libfuse3-dev` and runs this mode
 with `--torn-writes` for 60 s nightly and on demand, uploading server and
 LazyFS logs on failure. Its `reorder` entry runs once a night with
-`--reorder-writes`. Its `large-snapshot` entry runs once a night without
+`--reorder-writes`; its first three nights passed (2026-12-22 seed 76001, run
+51033055955, 3 reordered tears; 2026-12-23 seed 76011, run 51307011292, 2;
+2026-12-24 seed 76051, run 51566259993, 2, persisting parts 2-3 and 2). Its `large-snapshot` entry runs once a night without
 torn writes and with `--value-bytes 60000` (see "Large snapshots and the
 transfer window").
 
