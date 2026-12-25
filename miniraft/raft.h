@@ -169,6 +169,24 @@ struct IRsm {
     uint64_t LastAppliedIndex = 0;
 };
 
+// Optional: an application that also derives from this is told when its node
+// starts and stops leading. OnLeadershipStarted(term) comes once the node
+// leads term and has applied an entry of that term, its first, so the
+// application has applied every entry committed before the term began.
+// OnLeadershipStopped(term) comes once the node no longer leads that term: it
+// stepped down, saw a later term, or lost leadership to expiration. A node
+// can lead several terms; each start is followed by its stop before the next
+// start. Both are called by TRequestProcessor on the thread that applies
+// entries (ProcessCommitted and CheckStateChange), never during a Write.
+// Leadership is a belief: another node may lead a later term before this one
+// hears of it, so an application acting on it must still go through the log
+// or confirm with a quorum.
+struct ILeadershipObserver {
+    virtual ~ILeadershipObserver() = default;
+    virtual void OnLeadershipStarted(uint64_t term) = 0;
+    virtual void OnLeadershipStopped(uint64_t term) = 0;
+};
+
 // Keeps a validated source-backed image alive when an RSM does not provide a
 // staged installer. The retained lease prevents a second allocation and
 // budget reservation after Raft has published the snapshot.
@@ -1417,6 +1435,10 @@ public:
                       std::shared_ptr<ITimeSource> timeSource);
 
     void CheckStateChange();
+    // Tells an ILeadershipObserver application of a start or stop of
+    // leadership since the last call. CheckStateChange and ProcessCommitted
+    // call it; a caller that changes Raft state otherwise can call it too.
+    void NotifyLeadership();
     void OnCommandRequest(TMessageHolder<TCommandRequest> message, const std::shared_ptr<INode>& replyTo);
     // Idempotent writes are forwarded from followers only over a negotiated
     // sessionized route; the leader also gates on RSM and replica support.
@@ -1562,6 +1584,11 @@ private:
     // Never reuse a wire correlation ID within this processor, including after
     // failure. IDs above uint32 use the extended forwarded-command envelope.
     uint64_t NextForwardId = 1;
+    // The application, if it observes leadership; the term it was told it
+    // leads (0: none); the term of the last entry ProcessCommitted visited.
+    ILeadershipObserver* LeadershipObserver = nullptr;
+    uint64_t ObservedLeaderTerm = 0;
+    uint64_t LastAppliedTerm = 0;
     uint64_t ForwardingSession = 0;
     std::unordered_map<uint64_t, TForwarded> Forwarded;
 };

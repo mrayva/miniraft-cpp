@@ -2653,3 +2653,115 @@ TEST(Correctness, strong_read_burst_does_not_starve_acknowledgements) {
         ASSERT_TRUE(leader->CommitSeqno() >= barriers.back());
     }
 }
+
+namespace {
+// Records leadership notifications, and what the application had applied when
+// each start arrived.
+struct TObservingRsm : TDummyRsm, ILeadershipObserver {
+    std::vector<std::string> Events;
+    void OnLeadershipStarted(uint64_t term) override {
+        Events.push_back("start " + std::to_string(term) + " at " + std::to_string(LastAppliedIndex));
+    }
+    void OnLeadershipStopped(uint64_t term) override { Events.push_back("stop " + std::to_string(term)); }
+};
+
+struct TObservedCluster {
+    TCluster Cluster;
+    std::vector<std::shared_ptr<TObservingRsm>> Rsms;
+    std::vector<std::unique_ptr<TRequestProcessor>> Processors;
+    explicit TObservedCluster(uint32_t count, TRaft::TLogLimits limits = {}) : Cluster(count, std::move(limits)) {
+        for (auto& node : Cluster.Nodes) {
+            Rsms.push_back(std::make_shared<TObservingRsm>());
+            Processors.push_back(std::make_unique<TRequestProcessor>(node, Rsms.back(), TNodeDict{}));
+        }
+    }
+    // What a server does after each Raft step, on every node.
+    void Settle() {
+        for (auto& processor : Processors) {
+            processor->CheckStateChange();
+            processor->ProcessCommitted();
+        }
+    }
+    std::vector<std::string>& Events(uint32_t id) { return Rsms.at(id - 1)->Events; }
+};
+}
+
+TEST(Correctness, leadership_starts_once_the_leader_applies_its_first_entry_of_the_term) {
+    TObservedCluster observed(3);
+    auto& cluster = observed.Cluster;
+    // Win the election while the followers' replies to AppendEntries are
+    // held back, so the leader's first entry of the term cannot commit.
+    const auto deliverHoldingAppendReplies = [&] {
+        while (!cluster.Packets.empty()) {
+            auto message = cluster.Packets.front();
+            cluster.Packets.pop_front();
+            if (message->Type == uint32_t(EMessageType::APPEND_ENTRIES_RESPONSE)) continue;
+            cluster.Nodes.at(message.Cast<TMessageEx>()->Dst - 1)->Process(cluster.Now, message);
+        }
+    };
+    cluster.Now += std::chrono::seconds(30);
+    for (int step = 0; step < 4; ++step) {
+        cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+        deliverHoldingAppendReplies();
+        cluster.Now += std::chrono::milliseconds(100);
+    }
+    observed.Settle();
+    // Leading, but its term's first entry has not committed: not yet.
+    ASSERT_EQ(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    ASSERT_LT(cluster.Nodes[0]->GetVolatileState()->CommitIndex, cluster.Nodes[0]->GetState()->LastLogIndex);
+    ASSERT_TRUE(observed.Events(1).empty());
+    cluster.Isolated.clear();
+    cluster.Replicate(1);
+    observed.Settle();
+    const auto term = cluster.Nodes[0]->GetState()->CurrentTerm;
+    const auto first = cluster.Nodes[0]->GetVolatileState()->CommitIndex;
+    ASSERT_EQ(observed.Events(1), std::vector<std::string>{"start " + std::to_string(term) + " at " +
+                                                         std::to_string(first)});
+    // Followers are never told anything, and a second settle repeats nothing.
+    observed.Settle();
+    ASSERT_EQ(observed.Events(1).size(), 1u);
+    ASSERT_TRUE(observed.Events(2).empty());
+    ASSERT_TRUE(observed.Events(3).empty());
+}
+
+TEST(Correctness, leadership_stops_when_another_node_wins_a_later_term) {
+    TObservedCluster observed(3);
+    auto& cluster = observed.Cluster;
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    observed.Settle();
+    const auto first = cluster.Nodes[0]->GetState()->CurrentTerm;
+    cluster.Elect(2);
+    observed.Settle();
+    ASSERT_EQ(observed.Events(1).back(), "stop " + std::to_string(first));
+    cluster.Replicate(2);
+    observed.Settle();
+    const auto second = cluster.Nodes[1]->GetState()->CurrentTerm;
+    ASSERT_GT(second, first);
+    ASSERT_EQ(observed.Events(2).size(), 1u);
+    ASSERT_EQ(observed.Events(2)[0].rfind("start " + std::to_string(second) + " ", 0), 0u);
+    // Node 1 leads again in a third term: its stop came before this start.
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    observed.Settle();
+    const auto third = cluster.Nodes[0]->GetState()->CurrentTerm;
+    ASSERT_EQ(observed.Events(1).size(), 3u);
+    ASSERT_EQ(observed.Events(1)[2].rfind("start " + std::to_string(third) + " ", 0), 0u);
+    ASSERT_EQ(observed.Events(2).back(), "stop " + std::to_string(second));
+}
+
+TEST(Correctness, leadership_stops_when_it_expires_without_a_quorum) {
+    TObservedCluster observed(3);
+    auto& cluster = observed.Cluster;
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    observed.Settle();
+    const auto term = cluster.Nodes[0]->GetState()->CurrentTerm;
+    cluster.Isolated.insert(1);
+    cluster.Now += TTimeout::LeadershipExpiration + std::chrono::milliseconds(1);
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+    ASSERT_NE(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
+    observed.Settle();
+    ASSERT_EQ(observed.Events(1).back(), "stop " + std::to_string(term));
+    ASSERT_EQ(observed.Events(1).size(), 2u);
+}
