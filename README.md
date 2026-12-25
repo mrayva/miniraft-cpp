@@ -108,8 +108,8 @@ including learners, peer config files and snapshot staging.
 
 For a supervisor (systemd, a container runtime or a parent process): once its
 listeners accept connections, a server prints `ready node <id> listening on
-<address>:<port>` on stdout. The library also logs to stdout, so match that line
-rather than take the first one. On SIGTERM or SIGINT it stops accepting
+<address>:<port>` on stdout, the only line it writes there; its logs go to
+stderr. On SIGTERM or SIGINT it stops accepting
 requests, closes its peer and client connections, flushes storage, prints
 `Stopped` on stderr and exits with status 0. If the stop takes more than 10 s,
 or a second signal arrives while it runs, the server exits at once with status 1.
