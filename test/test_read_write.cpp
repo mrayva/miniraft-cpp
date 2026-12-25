@@ -908,12 +908,12 @@ std::vector<uint32_t> Cookies(uint32_t count) {
 namespace {
 // Keeps the streams it is asked to open, and the ones whose connection closed.
 struct TStreamingServerRsm final : TDummyRsm, IStreamingRsm {
-    std::vector<std::shared_ptr<TStream>> Streams, Closed;
-    void OnStreamRequest(TMessageHolder<TCommandRequest>, const std::shared_ptr<TStream>& stream, bool opened) override {
+    std::vector<std::shared_ptr<TPushStream>> Streams, Closed;
+    void OnStreamRequest(TMessageHolder<TCommandRequest>, const std::shared_ptr<TPushStream>& stream, bool opened) override {
         if (opened) Streams.push_back(stream);
         stream->Push("opened");
     }
-    void OnStreamClosed(const std::shared_ptr<TStream>& stream) override { Closed.push_back(stream); }
+    void OnStreamClosed(const std::shared_ptr<TPushStream>& stream) override { Closed.push_back(stream); }
 };
 
 NNet::TVoidTask ReadStream(NNet::TSocket& socket, uint32_t cookie, std::vector<std::string>& frames,

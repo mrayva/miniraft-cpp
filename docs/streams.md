@@ -38,13 +38,13 @@ streams. `TRequestProcessor` calls it on the thread that applies entries:
 
 - **`OnStreamRequest(request, stream, opened)`.** Called for every `EStream`
   request. `opened` is true when the request opened the stream. The
-  application keeps the `TStream` to push frames from its later `Write`
+  application keeps the `TPushStream` to push frames from its later `Write`
   calls, or from anything else that runs on that thread.
 - **`OnStreamClosed(stream)`.** The stream's connection closed while the
   stream was open. It is not called for a stream the application ended, or
   for one a failed `Push` closed.
 
-`TStream` sends the frames:
+`TPushStream` sends the frames:
 
 - **`Push(data, index)`.** Sends a `Success` frame. It returns false once the
   stream is closed.

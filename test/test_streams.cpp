@@ -27,10 +27,10 @@ struct TConnection : INode {
 // Keeps every stream; "hello" answers with a frame, "bye" ends the stream,
 // "bad" is rejected.
 struct TStreamingRsm : TDummyRsm, IStreamingRsm {
-    std::vector<std::shared_ptr<TStream>> Streams;
-    std::vector<std::shared_ptr<TStream>> Closed;
+    std::vector<std::shared_ptr<TPushStream>> Streams;
+    std::vector<std::shared_ptr<TPushStream>> Closed;
     std::vector<std::pair<uint32_t, bool>> Requests;  // Cookie, opened.
-    void OnStreamRequest(TMessageHolder<TCommandRequest> request, const std::shared_ptr<TStream>& stream,
+    void OnStreamRequest(TMessageHolder<TCommandRequest> request, const std::shared_ptr<TPushStream>& stream,
                          bool opened) override {
         const std::string body(request->Data, request->Len - sizeof(TCommandRequest));
         Requests.emplace_back(request->Cookie, opened);
@@ -39,7 +39,7 @@ struct TStreamingRsm : TDummyRsm, IStreamingRsm {
         if (body == "hello") stream->Push("hi", 7);
         if (body == "bye") stream->End(TCommandResponse::StreamEnded, "done");
     }
-    void OnStreamClosed(const std::shared_ptr<TStream>& stream) override { Closed.push_back(stream); }
+    void OnStreamClosed(const std::shared_ptr<TPushStream>& stream) override { Closed.push_back(stream); }
 };
 
 TMessageHolder<TCommandRequest> StreamRequest(uint32_t cookie, std::string_view body, uint32_t flags = TCommandRequest::EStream) {
@@ -165,7 +165,7 @@ TEST(Streams, rejected_unsupported_and_excess_streams_are_answered) {
 }
 
 TEST(Streams, streams_held_past_the_processor_stay_closed) {
-    std::shared_ptr<TStream> kept;
+    std::shared_ptr<TPushStream> kept;
     {
         TFixture fixture;
         fixture.Request(1, "open");

@@ -7612,7 +7612,7 @@ void TRequestProcessor::CleanUp(const std::shared_ptr<INode>& replyTo) {
     CloseStreams(replyTo.get(), true);
 }
 
-bool TStream::Push(std::string_view data, uint64_t index) {
+bool TPushStream::Push(std::string_view data, uint64_t index) {
     if (!Open) return false;
     auto frame = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + data.size());
     frame->Cookie = StreamCookie;
@@ -7623,7 +7623,7 @@ bool TStream::Push(std::string_view data, uint64_t index) {
     return false;
 }
 
-void TStream::End(uint32_t errorCode, std::string_view data, uint64_t index) {
+void TPushStream::End(uint32_t errorCode, std::string_view data, uint64_t index) {
     if (!Open) return;
     auto frame = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + data.size());
     frame->Cookie = StreamCookie;
@@ -7637,7 +7637,7 @@ void TStream::End(uint32_t errorCode, std::string_view data, uint64_t index) {
     try { client->Send(std::move(frame)); } catch (const std::exception&) { }
 }
 
-void TStream::Close() {
+void TPushStream::Close() {
     if (!Open) return;
     Open = false;
     if (auto detach = std::move(Detach)) detach(*this);
@@ -7674,7 +7674,7 @@ void TRequestProcessor::OnStreamRequest(TMessageHolder<TCommandRequest> command,
         replyTo->Send(NewHoldedMessage(TCommandResponse{.Cookie = cookie, .ErrorCode = TCommandResponse::Unsupported}));
         return;
     }
-    std::shared_ptr<TStream> stream;
+    std::shared_ptr<TPushStream> stream;
     bool opened = false;
     if (auto connection = Streams.find(replyTo.get()); connection != Streams.end()) {
         if (auto open = connection->second.find(cookie); open != connection->second.end()) stream = open->second;
@@ -7685,7 +7685,7 @@ void TRequestProcessor::OnStreamRequest(TMessageHolder<TCommandRequest> command,
             return;
         }
         const INode* client = replyTo.get();
-        stream.reset(new TStream(replyTo, cookie, [this, client, cookie](TStream&) {
+        stream.reset(new TPushStream(replyTo, cookie, [this, client, cookie](TPushStream&) {
             auto connection = Streams.find(client);
             if (connection == Streams.end() || !connection->second.erase(cookie)) return;
             --StreamCount;

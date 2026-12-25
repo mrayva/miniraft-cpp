@@ -172,7 +172,7 @@ struct IRsm {
 // One server-pushed stream: frames sent to the connection that opened it,
 // each a TCommandResponse with the opening request's cookie
 // (docs/streams.md). Use it on the thread that applies entries.
-class TStream {
+class TPushStream {
 public:
     uint32_t Cookie() const { return StreamCookie; }
     bool IsOpen() const { return Open; }
@@ -186,14 +186,14 @@ public:
 
 private:
     friend class TRequestProcessor;
-    TStream(std::shared_ptr<INode> client, uint32_t cookie, std::function<void(TStream&)> detach)
+    TPushStream(std::shared_ptr<INode> client, uint32_t cookie, std::function<void(TPushStream&)> detach)
         : Client(std::move(client)), StreamCookie(cookie), Detach(std::move(detach)) { }
     void Close();
 
     std::shared_ptr<INode> Client;
     uint32_t StreamCookie = 0;
     bool Open = true;
-    std::function<void(TStream&)> Detach;
+    std::function<void(TPushStream&)> Detach;
 };
 
 // Optional: an application that also derives from this serves streams.
@@ -206,10 +206,10 @@ struct IStreamingRsm {
     // the stream now or later; End it when done. A TMessageError ends it
     // with ApplicationRejected and the error text.
     virtual void OnStreamRequest(TMessageHolder<TCommandRequest> request,
-                                 const std::shared_ptr<TStream>& stream, bool opened) = 0;
+                                 const std::shared_ptr<TPushStream>& stream, bool opened) = 0;
     // The stream's connection closed while it was open. Not called for a
     // stream closed by End or by a failed Push.
-    virtual void OnStreamClosed(const std::shared_ptr<TStream>& stream) = 0;
+    virtual void OnStreamClosed(const std::shared_ptr<TPushStream>& stream) = 0;
 };
 
 // Optional: an application that also derives from this is told when its node
@@ -1641,7 +1641,7 @@ private:
     ILeadershipObserver* LeadershipObserver = nullptr;
     // Open streams by connection and cookie.
     IStreamingRsm* StreamingRsm = nullptr;
-    std::map<const INode*, std::map<uint32_t, std::shared_ptr<TStream>>> Streams;
+    std::map<const INode*, std::map<uint32_t, std::shared_ptr<TPushStream>>> Streams;
     size_t StreamCount = 0;
     void OnStreamRequest(TMessageHolder<TCommandRequest> command, const std::shared_ptr<INode>& replyTo);
     void CloseStreams(const INode* client, bool notify);
