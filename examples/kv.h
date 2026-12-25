@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -10,7 +11,7 @@
 
 #include "kv_ops.h"
 
-class TKv: public IRsm, public IStreamingSnapshotWriterRsm, public ILeadershipObserver {
+class TKv: public IRsm, public IStreamingSnapshotWriterRsm, public ILeadershipObserver, public IStreamingRsm {
 public:
     TKv();
     void Validate(TMessageHolder<TCommandRequest> message) const override;
@@ -79,12 +80,44 @@ public:
 
     const TLeases& Leases() const { return L; }
 
+    // Watches (docs/kv-watches.md). Each node serves its own from what it
+    // applies, keeping a bounded history of recent changes so a watch can
+    // start at a past revision.
+    void OnStreamRequest(TMessageHolder<TCommandRequest> request, const std::shared_ptr<TPushStream>& stream,
+                         bool opened) override;
+    void OnStreamClosed(const std::shared_ptr<TPushStream>& stream) override;
+    // Sends a progress frame to each watch that asked for them and had no
+    // frame since the last call.
+    void NotifyWatchProgress();
+    void SetWatchHistoryLimits(size_t maxEvents, uint64_t maxBytes);
+    // Every change after this revision is in the history.
+    uint64_t WatchCompactRevision() const { return CompactRevision; }
+    size_t WatchCount() const { return Watches.size(); }
+
 protected:
     void InstallSnapshotImage(TImage&& image, uint64_t index);
     const TEntries& Entries() const { return H; }
 
 private:
     void ResetLeaseDeadlines(ITimeSource::Time::duration extra);
+
+    struct TEvent {
+        uint64_t Revision = 0;
+        std::string Key;
+        std::optional<TRecord> Record;  // None: deleted.
+        std::optional<TRecord> Prev;
+    };
+    struct TWatch {
+        NKvOps::TWatchRequest Request;
+        std::shared_ptr<TPushStream> Stream;
+        bool Sent = false;  // A frame went out since the last progress round.
+    };
+    // Adds the events of the entry at index to the history and sends them.
+    void PublishEvents(uint64_t index, std::vector<TEvent> events);
+    // Sends events of one revision to a watch; false if its stream failed.
+    using THistoryIterator = std::deque<TEvent>::const_iterator;
+    bool Deliver(TWatch& watch, uint64_t revision, THistoryIterator first, THistoryIterator last);
+    void ResetHistory(uint64_t index, const std::string& reason);
 
     TEntries H;
     TLeases L;
@@ -94,6 +127,13 @@ private:
     bool Leading = false;
     std::map<int64_t, ITimeSource::Time> Deadlines;
     std::map<int64_t, ITimeSource::Time> Revoking;  // Offered for revocation at.
+    // Watch history and the open watches.
+    std::deque<TEvent> History;
+    uint64_t HistoryBytes = 0;
+    uint64_t CompactRevision = 0;
+    size_t MaxHistoryEvents = 10000;
+    uint64_t MaxHistoryBytes = 16 << 20;
+    std::map<const TPushStream*, TWatch> Watches;
 };
 
 // Range-based installer variant for deployments that enable disk-staged

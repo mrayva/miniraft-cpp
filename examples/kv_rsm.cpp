@@ -472,6 +472,14 @@ NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::s
             attach.emplace_back(int64_t(after), one.extract(one.begin()));
         }
     }
+    // The watch events, in key order.
+    std::vector<TEvent> events;
+    events.reserve(view.GetChanges().size());
+    for (const auto& [key, change] : view.GetChanges()) {
+        const auto it = H.find(key);
+        if (!change && it == H.end()) continue;
+        events.push_back({index, key, change, it == H.end() ? std::nullopt : std::optional<TRecord>(it->second)});
+    }
     for (const auto& [key, change] : view.GetChanges()) {
         const auto it = H.find(key);
         const uint64_t before = it == H.end() ? 0 : it->second.Lease, after = change ? change->Lease : 0;
@@ -487,6 +495,7 @@ NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::s
             H.insert(added.extract(key));
         }
     }
+    PublishEvents(index, std::move(events));
     if (encoded) *encoded = std::move(data);
     return result;
 }
@@ -520,6 +529,11 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
     std::string_view k(data, entry.KeySize);
     // Changes nothing if it throws, which TIdempotentKvRsm relies on. The
     // record is built before the map is touched.
+    std::vector<TEvent> events;
+    if (auto it = H.find(k); entry.ValSize || it != H.end()) {
+        events.push_back({index, std::string(k), std::nullopt,
+                          it == H.end() ? std::nullopt : std::optional<TRecord>(it->second)});
+    }
     if (entry.ValSize) {
         auto it = H.find(k);
         TRecord record;
@@ -529,10 +543,12 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
             record.CreateRevision = it->second.CreateRevision;
             record.Version = it->second.Version + 1;
             record.Lease = it->second.Lease;
+            events.back().Record = record;
             it->second = std::move(record);
         } else {
             record.CreateRevision = index;
             record.Version = 1;
+            events.back().Record = record;
             H.emplace(std::string(k), std::move(record));
         }
     } else if (auto it = H.find(k); it != H.end()) {
@@ -540,6 +556,7 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
         H.erase(it);
     }
     LastAppliedIndex = index;
+    PublishEvents(index, std::move(events));
     return {};
 }
 
@@ -700,6 +717,8 @@ void TKv::InstallSnapshotImage(TImage&& image, uint64_t index) {
     LastAppliedIndex = index;
     Revoking.clear();
     ResetLeaseDeadlines(Extension);
+    // The changes the image skips are unknown: watches must start over.
+    ResetHistory(index, "etcdserver: mvcc: required revision has been compacted");
 }
 
 struct TStreamingKv::TInstallation final : IStagedSnapshotInstallation {
@@ -785,12 +804,18 @@ NKvOps::TLeaseResult TKv::ApplyLease(const NKvOps::TLeaseRequest& request, uint6
     auto lease = L.find(request.Id);
     if (lease == L.end()) throw TMessageError("etcdserver: requested lease not found");
     // Its keys are deleted at this index, with the lease.
+    std::vector<TEvent> events;
+    events.reserve(lease->second.Keys.size());
+    for (const auto& key : lease->second.Keys) {
+        if (auto it = H.find(key); it != H.end()) events.push_back({index, key, std::nullopt, it->second});
+    }
     for (const auto& key : lease->second.Keys) {
         if (auto it = H.find(key); it != H.end()) H.erase(it);
     }
     L.erase(lease);
     Deadlines.erase(request.Id);
     Revoking.erase(request.Id);
+    PublishEvents(index, std::move(events));
     result.Id = request.Id;
     return result;
 }
@@ -864,4 +889,160 @@ void TKv::OnLeadershipStarted(uint64_t) {
 void TKv::OnLeadershipStopped(uint64_t) {
     Leading = false;
     Revoking.clear();
+}
+
+namespace {
+constexpr std::string_view CompactedReason = "etcdserver: mvcc: required revision has been compacted";
+// Events per frame stop growing past this many encoded bytes; a frame holds
+// at least one event.
+constexpr size_t WatchFrameBytes = 1 << 20;
+
+NKvOps::TKeyValue EventKv(const std::string& key, const TKv::TRecord& record) {
+    return NKvOps::TKeyValue{key, *record.Value, record.CreateRevision, record.ModRevision, record.Version,
+                             record.Lease};
+}
+
+size_t EventBytes(const std::string& key, const std::optional<TKv::TRecord>& record,
+                  const std::optional<TKv::TRecord>& prev) {
+    return 64 + 2 * key.size() + (record ? record->Value->size() : 0) + (prev ? prev->Value->size() : 0);
+}
+}
+
+void TKv::SetWatchHistoryLimits(size_t maxEvents, uint64_t maxBytes) {
+    if (!maxEvents) throw std::invalid_argument("KV watch history needs room for an event");
+    MaxHistoryEvents = maxEvents;
+    MaxHistoryBytes = maxBytes;
+}
+
+bool TKv::Deliver(TWatch& watch, uint64_t revision, THistoryIterator first, THistoryIterator last) {
+    const auto& request = watch.Request;
+    NKvOps::TWatchResponse response{.Revision = revision};
+    size_t bytes = 0;
+    const auto flush = [&] {
+        if (response.Events.empty()) return true;
+        watch.Sent = true;
+        const auto data = NKvOps::EncodeWatchResponse(response);
+        response.Events.clear();
+        bytes = 0;
+        return watch.Stream->Push(data, revision);
+    };
+    for (auto event = first; event != last; ++event) {
+        if (event->Revision < request.StartRevision) continue;  // A start in the future.
+        if (!NKvOps::InRange(event->Key, request.Key, request.RangeEnd)) continue;
+        if (event->Record ? request.NoPut : request.NoDelete) continue;
+        NKvOps::TWatchEvent item;
+        if (event->Record) {
+            item.Kv = EventKv(event->Key, *event->Record);
+        } else {
+            item.Type = NKvOps::TWatchEvent::EType::Delete;
+            item.Kv.Key = event->Key;
+            item.Kv.ModRevision = event->Revision;
+        }
+        if (request.PrevKv && event->Prev) item.PrevKv = EventKv(event->Key, *event->Prev);
+        const auto size = NKvOps::EncodedEventBytes(item);
+        if (bytes && bytes + size > WatchFrameBytes && !flush()) return false;
+        bytes += size;
+        response.Events.push_back(std::move(item));
+    }
+    return flush();
+}
+
+void TKv::PublishEvents(uint64_t index, std::vector<TEvent> events) {
+    if (events.empty()) return;
+    try {
+        for (auto& event : events) {
+            HistoryBytes += EventBytes(event.Key, event.Record, event.Prev);
+            History.push_back(std::move(event));
+        }
+    } catch (const std::bad_alloc&) {
+        ResetHistory(index, std::string(CompactedReason));
+        return;
+    }
+    const auto fresh = History.cend() - THistoryIterator::difference_type(events.size());
+    std::vector<const TPushStream*> failed;
+    for (auto& [stream, watch] : Watches) {
+        if (!Deliver(watch, index, fresh, History.cend())) failed.push_back(stream);
+    }
+    for (auto* stream : failed) Watches.erase(stream);
+    // Whole revisions leave the history, oldest first.
+    while (!History.empty() && (History.size() > MaxHistoryEvents || HistoryBytes > MaxHistoryBytes)) {
+        const auto revision = History.front().Revision;
+        while (!History.empty() && History.front().Revision == revision) {
+            const auto& event = History.front();
+            HistoryBytes -= EventBytes(event.Key, event.Record, event.Prev);
+            History.pop_front();
+        }
+        CompactRevision = revision;
+    }
+}
+
+void TKv::ResetHistory(uint64_t index, const std::string& reason) {
+    History.clear();
+    HistoryBytes = 0;
+    CompactRevision = index;
+    auto watches = std::move(Watches);
+    Watches.clear();
+    for (auto& [stream, watch] : watches) {
+        watch.Stream->End(TCommandResponse::StreamEnded, NKvOps::EncodeWatchResponse({
+            .Revision = index, .Canceled = true, .CompactRevision = index, .CancelReason = reason}), index);
+    }
+}
+
+void TKv::OnStreamRequest(TMessageHolder<TCommandRequest> request, const std::shared_ptr<TPushStream>& stream,
+        bool opened) {
+    const std::string_view payload(request->Data, request->Len - sizeof(TCommandRequest));
+    if (NKvOps::ExtendedReadKind(payload) != NKvOps::EKind::Watch) throw TMessageError("Not a watch request");
+    auto watchRequest = NKvOps::DecodeWatchPayload(payload);
+    using EAction = NKvOps::TWatchRequest::EAction;
+    const auto current = LastAppliedIndex;
+    auto watch = Watches.find(stream.get());
+    if (watchRequest.Action != EAction::Create) {
+        if (watch == Watches.end()) throw TMessageError("watch: no such watch");
+        if (watchRequest.Action == EAction::Progress) {
+            watch->second.Sent = true;
+            stream->Push(NKvOps::EncodeWatchResponse({.Revision = current}), current);
+        } else {
+            Watches.erase(watch);
+            stream->End(TCommandResponse::StreamEnded,
+                NKvOps::EncodeWatchResponse({.Revision = current, .Canceled = true}), current);
+        }
+        return;
+    }
+    if (!opened) throw TMessageError("watch: the watch already exists");
+    const auto start = watchRequest.StartRevision;
+    if (start && start <= CompactRevision) {
+        stream->End(TCommandResponse::StreamEnded, NKvOps::EncodeWatchResponse({
+            .Revision = current, .Created = true, .Canceled = true, .CompactRevision = CompactRevision,
+            .CancelReason = std::string(CompactedReason)}), current);
+        return;
+    }
+    if (!stream->Push(NKvOps::EncodeWatchResponse({.Revision = current, .Created = true}), current)) return;
+    TWatch fresh{std::move(watchRequest), stream};
+    // Catch up from history, one revision at a time.
+    if (start && start <= current) {
+        auto it = std::lower_bound(History.cbegin(), History.cend(), start,
+            [](const TEvent& event, uint64_t revision) { return event.Revision < revision; });
+        while (it != History.cend()) {
+            auto end = it;
+            while (end != History.cend() && end->Revision == it->Revision) ++end;
+            if (!Deliver(fresh, current, it, end)) return;
+            it = end;
+        }
+    }
+    Watches.insert_or_assign(stream.get(), std::move(fresh));
+}
+
+void TKv::OnStreamClosed(const std::shared_ptr<TPushStream>& stream) {
+    Watches.erase(stream.get());
+}
+
+void TKv::NotifyWatchProgress() {
+    std::vector<const TPushStream*> failed;
+    for (auto& [stream, watch] : Watches) {
+        if (watch.Request.ProgressNotify && !watch.Sent &&
+                !watch.Stream->Push(NKvOps::EncodeWatchResponse({.Revision = LastAppliedIndex}), LastAppliedIndex))
+            failed.push_back(stream);
+        watch.Sent = false;
+    }
+    for (auto* stream : failed) Watches.erase(stream);
 }
