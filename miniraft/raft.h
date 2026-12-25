@@ -169,6 +169,49 @@ struct IRsm {
     uint64_t LastAppliedIndex = 0;
 };
 
+// One server-pushed stream: frames sent to the connection that opened it,
+// each a TCommandResponse with the opening request's cookie
+// (docs/streams.md). Use it on the thread that applies entries.
+class TPushStream {
+public:
+    uint32_t Cookie() const { return StreamCookie; }
+    bool IsOpen() const { return Open; }
+    // Sends a frame with ErrorCode Success. False once the stream is closed.
+    // A frame the connection cannot queue ends the stream with Overloaded
+    // (or, past the connection's reply bound, closes the connection) and
+    // returns false. data must fit a frame.
+    bool Push(std::string_view data, uint64_t index = 0);
+    // Sends the last frame and closes the stream. Does nothing once closed.
+    void End(uint32_t errorCode = TCommandResponse::StreamEnded, std::string_view data = {}, uint64_t index = 0);
+
+private:
+    friend class TRequestProcessor;
+    TPushStream(std::shared_ptr<INode> client, uint32_t cookie, std::function<void(TPushStream&)> detach)
+        : Client(std::move(client)), StreamCookie(cookie), Detach(std::move(detach)) { }
+    void Close();
+
+    std::shared_ptr<INode> Client;
+    uint32_t StreamCookie = 0;
+    bool Open = true;
+    std::function<void(TPushStream&)> Detach;
+};
+
+// Optional: an application that also derives from this serves streams.
+// TRequestProcessor gives it every EStream request; other applications
+// answer them Unsupported.
+struct IStreamingRsm {
+    virtual ~IStreamingRsm() = default;
+    // opened: the request's cookie opened this stream. Otherwise the cookie
+    // names a stream still open on the connection (a cancel, say). Push to
+    // the stream now or later; End it when done. A TMessageError ends it
+    // with ApplicationRejected and the error text.
+    virtual void OnStreamRequest(TMessageHolder<TCommandRequest> request,
+                                 const std::shared_ptr<TPushStream>& stream, bool opened) = 0;
+    // The stream's connection closed while it was open. Not called for a
+    // stream closed by End or by a failed Push.
+    virtual void OnStreamClosed(const std::shared_ptr<TPushStream>& stream) = 0;
+};
+
 // Optional: an application that also derives from this is told when its node
 // starts and stops leading. OnLeadershipStarted(term) comes once the node
 // leads term and has applied an entry of that term, its first, so the
@@ -1424,6 +1467,9 @@ public:
         uint64_t MaxPendingReplyBytes = 64 * 1024 * 1024;
         // End-to-end lifetime from admission, including leader discovery and forwarding.
         ITimeSource::Time::duration RequestTimeout = std::chrono::seconds(30);
+        // Streams open at once, over every connection; another is refused
+        // with Overloaded. Streams do not count as pending requests.
+        size_t MaxStreams = 4096;
     };
 
     // Construct after restoring the RSM and before accepting network traffic.
@@ -1434,7 +1480,13 @@ public:
                       const TNodeDict& nodes, TAdmissionLimits admissionLimits,
                       std::shared_ptr<ITimeSource> timeSource);
 
+    ~TRequestProcessor();
+    TRequestProcessor(const TRequestProcessor&) = delete;
+    TRequestProcessor& operator=(const TRequestProcessor&) = delete;
+
     void CheckStateChange();
+    // Streams open now, over every connection.
+    size_t OpenStreams() const { return StreamCount; }
     // Tells an ILeadershipObserver application of a start or stop of
     // leadership since the last call. CheckStateChange and ProcessCommitted
     // call it; a caller that changes Raft state otherwise can call it too.
@@ -1587,6 +1639,12 @@ private:
     // The application, if it observes leadership; the term it was told it
     // leads (0: none); the term of the last entry ProcessCommitted visited.
     ILeadershipObserver* LeadershipObserver = nullptr;
+    // Open streams by connection and cookie.
+    IStreamingRsm* StreamingRsm = nullptr;
+    std::map<const INode*, std::map<uint32_t, std::shared_ptr<TPushStream>>> Streams;
+    size_t StreamCount = 0;
+    void OnStreamRequest(TMessageHolder<TCommandRequest> command, const std::shared_ptr<INode>& replyTo);
+    void CloseStreams(const INode* client, bool notify);
     uint64_t ObservedLeaderTerm = 0;
     uint64_t LastAppliedTerm = 0;
     uint64_t ForwardingSession = 0;

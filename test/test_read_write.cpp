@@ -905,6 +905,103 @@ std::vector<uint32_t> Cookies(uint32_t count) {
 
 } // namespace
 
+namespace {
+// Keeps the streams it is asked to open, and the ones whose connection closed.
+struct TStreamingServerRsm final : TDummyRsm, IStreamingRsm {
+    std::vector<std::shared_ptr<TPushStream>> Streams, Closed;
+    void OnStreamRequest(TMessageHolder<TCommandRequest>, const std::shared_ptr<TPushStream>& stream, bool opened) override {
+        if (opened) Streams.push_back(stream);
+        stream->Push("opened");
+    }
+    void OnStreamClosed(const std::shared_ptr<TPushStream>& stream) override { Closed.push_back(stream); }
+};
+
+NNet::TVoidTask ReadStream(NNet::TSocket& socket, uint32_t cookie, std::vector<std::string>& frames,
+        uint32_t& lastError, bool& done) {
+    try {
+        co_await socket.Connect();
+        auto request = NewHoldedMessage<TCommandRequest>();
+        request->Flags = TCommandRequest::EStream;
+        request->Cookie = cookie;
+        co_await TMessageWriter(socket).Write(std::move(request));
+        while (true) {
+            auto frame = (co_await TMessageReader(socket).Read()).Cast<TCommandResponse>();
+            if (frame->Cookie != cookie) break;
+            if (frame->ErrorCode != TCommandResponse::Success) { lastError = frame->ErrorCode; break; }
+            frames.emplace_back(frame->Data, frame->Len - sizeof(TCommandResponse));
+        }
+    } catch (const std::exception&) { }
+    done = true;
+}
+} // namespace
+
+// A stream over a real connection: the server pushes frames from the Raft
+// worker until it ends the stream, and a client that disconnects closes its
+// streams on the server.
+TEST(ReadWrite, server_pushes_stream_frames_and_closes_streams_with_their_connection) {
+    using namespace std::chrono_literals;
+    NNet::TLoop<NNet::TPoll> loop;
+    loop.Poller().SetMaxDuration(1ms);
+    NNet::TSocket listener(NNet::TAddress{"127.0.0.1", 0}, loop.Poller());
+    listener.Bind();
+    listener.Listen();
+    sockaddr_in bound{};
+    socklen_t boundSize = sizeof(bound);
+    ASSERT_EQ(::getsockname(listener.Fd(), reinterpret_cast<sockaddr*>(&bound), &boundSize), 0);
+    NNet::TAddress address(reinterpret_cast<sockaddr*>(&bound), boundSize);
+    auto rsm = std::make_shared<TStreamingServerRsm>();
+    auto raft = std::make_shared<TRaft>(std::make_shared<TState>(), 1, TNodeDict{});
+    TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(listener), raft, rsm, TNodeDict{},
+        std::make_shared<TTimeSource>());
+    server.Serve();
+    const auto runUntil = [&](auto done) {
+        const auto deadline = NNet::TClock::now() + 5s;
+        while (!done() && NNet::TClock::now() < deadline) loop.Step();
+        return done();
+    };
+
+    std::vector<std::string> frames;
+    uint32_t lastError = 0;
+    bool done = false;
+    NNet::TSocket client(address, loop.Poller());
+    ReadStream(client, 41, frames, lastError, done);
+    ASSERT_TRUE(runUntil([&] { return frames.size() == 1; }));
+    bool pushed = false;
+    auto push = [&]() -> NNet::TVoidTask {
+        co_await server.RunSerializedRaftTask([&](TRaft&) {
+            for (int i = 0; i < 100; ++i) rsm->Streams.at(0)->Push("event " + std::to_string(i), i);
+            rsm->Streams.at(0)->End(TCommandResponse::StreamEnded, "bye");
+        });
+        pushed = true;
+    };
+    push();
+    ASSERT_TRUE(runUntil([&] { return done; }));
+    ASSERT_TRUE(pushed);
+    ASSERT_EQ(frames.size(), 101u);
+    ASSERT_EQ(frames[0], "opened");
+    ASSERT_EQ(frames[100], "event 99");
+    ASSERT_EQ(lastError, TCommandResponse::StreamEnded);
+
+    // A stream on a second connection, which then goes away.
+    std::vector<std::string> otherFrames;
+    bool otherDone = false;
+    auto other = std::make_unique<NNet::TSocket>(address, loop.Poller());
+    ReadStream(*other, 7, otherFrames, lastError, otherDone);
+    ASSERT_TRUE(runUntil([&] { return otherFrames.size() == 1; }));
+    ASSERT_EQ(server.WithSerializedRaft([&](TRaft&) { return rsm->Streams.size(); }), 2u);
+    // Shut down rather than destroyed, so the reading coroutine ends.
+    ::shutdown(other->Fd(), SHUT_RDWR);
+    ASSERT_TRUE(runUntil([&] { return otherDone; }));
+    other.reset();
+    ASSERT_TRUE(runUntil([&] { return server.WithSerializedRaft([&](TRaft&) { return rsm->Closed.size(); }) == 1; }));
+    ASSERT_EQ(rsm->Closed.at(0), rsm->Streams.at(1));
+    ASSERT_FALSE(rsm->Streams.at(1)->IsOpen());
+
+    bool stopped = false;
+    StopServerAndMark(server, stopped);
+    ASSERT_TRUE(runUntil([&] { return stopped; }));
+}
+
 // Writes queued behind one another must share a log publication, and each still
 // gets its reply only after it is committed.
 TEST(ReadWrite, server_groups_concurrent_writes_into_one_publication) {

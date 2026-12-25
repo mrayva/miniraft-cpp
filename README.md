@@ -185,7 +185,7 @@ grouped by topic.
 
 **Networking and clients**
 - [Network frames](docs/network-frames.md), [message extents](docs/message-extents.md), [outbound queue bounds](docs/outbound-queue-bounds.md)
-- [Forwarding](docs/forwarding.md), [pending requests](docs/pending-requests.md), [client idempotency](docs/client-idempotency-design.md)
+- [Forwarding](docs/forwarding.md), [pending requests](docs/pending-requests.md), [client idempotency](docs/client-idempotency-design.md), [server-pushed streams](docs/streams.md)
 - [KV revisions and transactions](docs/kv-revisions.md), [KV leases](docs/kv-leases.md)
 
 **Storage and recovery**
