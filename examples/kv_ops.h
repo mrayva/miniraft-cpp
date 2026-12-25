@@ -32,7 +32,13 @@ inline constexpr size_t MaxValueBytes = 1 << 20;
 // Per branch, and for the compares; etcd's default --max-txn-ops.
 inline constexpr size_t MaxTxnOps = 128;
 
-enum class EKind : uint8_t { Txn = 1, Range = 2 };
+// Writes: Txn, LeaseGrant, LeaseRevoke. Reads: Range and the lease reads,
+// which the leader answers from its own lease deadlines.
+enum class EKind : uint8_t {
+    Txn = 1, Range = 2, LeaseGrant = 3, LeaseRevoke = 4, LeaseKeepAlive = 5, LeaseTimeToLive = 6, LeaseLeases = 7,
+};
+// etcd's limit on a lease's time to live, in seconds.
+inline constexpr int64_t MaxLeaseTtl = 9'000'000'000;
 
 enum class ECompareTarget : uint8_t { Value = 0, Version = 1, Create = 2, Mod = 3, Lease = 4 };
 enum class ECompareResult : uint8_t { Equal = 0, Greater = 1, Less = 2, NotEqual = 3 };
@@ -115,6 +121,32 @@ struct TTxnResult {
     std::vector<TOpResult> Results;
 };
 
+// A lease request. Grant: Id (0: the leader picks one) and Ttl in seconds.
+// Revoke, KeepAlive: Id. TimeToLive: Id, and Keys to list the lease's keys.
+// Leases: nothing.
+struct TLeaseRequest {
+    EKind Kind = EKind::LeaseGrant;
+    int64_t Id = 0;
+    int64_t Ttl = 0;
+    bool Keys = false;
+};
+
+// Grant: Id and Ttl granted. KeepAlive: Id and Ttl, the time to live it was
+// renewed for. TimeToLive: Id, Ttl the seconds left (-1 when there is no
+// such lease), GrantedTtl and, if asked, Keys. Leases: the lease ids.
+struct TLeaseResult {
+    int64_t Id = 0;
+    int64_t Ttl = 0;
+    int64_t GrantedTtl = 0;
+    std::vector<std::string> Keys;
+    std::vector<int64_t> Leases;
+    bool operator==(const TLeaseResult&) const = default;
+};
+
+// The kind of an extended write or read payload, or nullopt for a legacy one.
+std::optional<EKind> ExtendedWriteKind(std::string_view payload);
+std::optional<EKind> ExtendedReadKind(std::string_view payload);
+
 // True when a command payload (the bytes after TCommandRequest, or after
 // TLogEntry) is an extended one of this kind.
 bool IsExtendedWrite(std::string_view payload);
@@ -143,8 +175,19 @@ TTxnResult DecodeTxnResult(std::string_view data);
 std::string EncodeRangeResult(const TRangeResult& result);
 TRangeResult DecodeRangeResult(std::string_view data);
 
+std::string EncodeLeasePayload(const TLeaseRequest& request);
+// Checks the kind against the payload's and the fields: an id of 0 only for a
+// grant, a positive Ttl of at most MaxLeaseTtl.
+TLeaseRequest DecodeLeasePayload(std::string_view payload);
+void ValidateLease(const TLeaseRequest& request);
+std::string EncodeLeaseResult(const TLeaseResult& result);
+TLeaseResult DecodeLeaseResult(std::string_view data);
+
 // Requests ready to send.
 TMessageHolder<TCommandRequest> MakeTxnRequest(const TTxn& txn);
 TMessageHolder<TCommandRequest> MakeRangeRequest(const TRangeOp& range, uint32_t flags = 0);
+// Grant and Revoke are writes; the others are reads, sent with flags
+// (keep-alives and time-to-live queries are answered by the leader).
+TMessageHolder<TCommandRequest> MakeLeaseRequest(const TLeaseRequest& request, uint32_t flags = 0);
 
 } // namespace NKvOps

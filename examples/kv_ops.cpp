@@ -190,7 +190,7 @@ void CheckBranch(const std::vector<TOp>& ops) {
                 throw TMessageError("etcdserver: value is provided");
             if (put->IgnoreLease && put->Lease)
                 throw TMessageError("etcdserver: lease is provided");
-            if (put->Lease) throw TMessageError("leases are not supported yet");
+            if (int64_t(put->Lease) < 0) throw TMessageError("etcdserver: lease ID is invalid");
             puts.push_back(put->Key);
         } else {
             const auto& remove = std::get<TDeleteOp>(op);
@@ -241,10 +241,88 @@ TMessageHolder<TCommandRequest> MakeRequest(std::string_view payload, uint32_t f
     return request;
 }
 
+bool IsWriteKind(EKind kind) {
+    return kind == EKind::Txn || kind == EKind::LeaseGrant || kind == EKind::LeaseRevoke;
+}
+
+bool IsLeaseKind(EKind kind) {
+    return kind >= EKind::LeaseGrant && kind <= EKind::LeaseLeases;
+}
+
 } // namespace
 
 bool IsExtendedWrite(std::string_view payload) { return HasHeader(payload, WritePrefix); }
 bool IsExtendedRead(std::string_view payload) { return HasHeader(payload, ReadPrefix); }
+
+std::optional<EKind> ExtendedWriteKind(std::string_view payload) {
+    if (!IsExtendedWrite(payload)) return std::nullopt;
+    return EKind(uint8_t(payload[WritePrefix.size() + Magic.size()]));
+}
+
+std::optional<EKind> ExtendedReadKind(std::string_view payload) {
+    if (!IsExtendedRead(payload)) return std::nullopt;
+    return EKind(uint8_t(payload[ReadPrefix.size() + Magic.size()]));
+}
+
+void ValidateLease(const TLeaseRequest& request) {
+    if (!IsLeaseKind(request.Kind)) throw TMessageError("Not a lease request");
+    if (request.Kind == EKind::LeaseLeases) return;
+    if (request.Id < 0 || (!request.Id && request.Kind != EKind::LeaseGrant))
+        throw TMessageError("etcdserver: lease ID is invalid");
+    if (request.Kind == EKind::LeaseGrant) {
+        if (request.Ttl > MaxLeaseTtl) throw TMessageError("etcdserver: too large lease TTL");
+        if (request.Ttl <= 0) throw TMessageError("etcdserver: lease TTL must be positive");
+    }
+}
+
+std::string EncodeLeasePayload(const TLeaseRequest& request) {
+    TWriter out;
+    out.Number(uint64_t(request.Id));
+    out.Number(uint64_t(request.Ttl));
+    out.Byte(request.Keys);
+    return Prefixed(IsWriteKind(request.Kind) ? WritePrefix : ReadPrefix, request.Kind, std::move(out.Out));
+}
+
+TLeaseRequest DecodeLeasePayload(std::string_view payload) {
+    const auto kind = IsExtendedWrite(payload) ? ExtendedWriteKind(payload) : ExtendedReadKind(payload);
+    if (!kind || !IsLeaseKind(*kind) || IsWriteKind(*kind) != IsExtendedWrite(payload))
+        throw TMessageError("Not a lease request");
+    TReader in(Body(payload, IsWriteKind(*kind) ? WritePrefix : ReadPrefix, *kind));
+    TLeaseRequest request;
+    request.Kind = *kind;
+    request.Id = int64_t(in.Number());
+    request.Ttl = int64_t(in.Number());
+    request.Keys = in.Flag();
+    in.Finish();
+    ValidateLease(request);
+    return request;
+}
+
+std::string EncodeLeaseResult(const TLeaseResult& result) {
+    TWriter out;
+    out.Number(uint64_t(result.Id));
+    out.Number(uint64_t(result.Ttl));
+    out.Number(uint64_t(result.GrantedTtl));
+    out.Number(result.Keys.size(), 4);
+    for (const auto& key : result.Keys) out.String(key);
+    out.Number(result.Leases.size(), 4);
+    for (const auto id : result.Leases) out.Number(uint64_t(id));
+    return std::move(out.Out);
+}
+
+TLeaseResult DecodeLeaseResult(std::string_view data) {
+    TReader in(data);
+    TLeaseResult result;
+    result.Id = int64_t(in.Number());
+    result.Ttl = int64_t(in.Number());
+    result.GrantedTtl = int64_t(in.Number());
+    const auto keys = in.Count(4);
+    for (uint64_t i = 0; i < keys; ++i) result.Keys.push_back(in.String());
+    const auto leases = in.Count(8);
+    for (uint64_t i = 0; i < leases; ++i) result.Leases.push_back(int64_t(in.Number()));
+    in.Finish();
+    return result;
+}
 
 bool InRange(std::string_view key, std::string_view begin, std::string_view end) {
     if (end.empty()) return key == begin;
@@ -401,6 +479,12 @@ TRangeResult DecodeRangeResult(std::string_view data) {
 TMessageHolder<TCommandRequest> MakeTxnRequest(const TTxn& txn) {
     ValidateTxn(txn);
     return MakeRequest(EncodeTxnPayload(txn), TCommandRequest::EWrite);
+}
+
+TMessageHolder<TCommandRequest> MakeLeaseRequest(const TLeaseRequest& request, uint32_t flags) {
+    ValidateLease(request);
+    return MakeRequest(EncodeLeasePayload(request), IsWriteKind(request.Kind)
+        ? uint32_t(TCommandRequest::EWrite) : flags & ~uint32_t(TCommandRequest::EWrite));
 }
 
 TMessageHolder<TCommandRequest> MakeRangeRequest(const TRangeOp& range, uint32_t flags) {

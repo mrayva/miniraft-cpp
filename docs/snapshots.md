@@ -92,7 +92,9 @@ Older binaries cannot reopen a snapshot larger than 64 MiB, so do not downgrade
 while any node's authoritative snapshot exceeds that legacy limit.
 The KV payload has its own version, count and length-prefixed entries: `MRKV0002`
 records carry each key's revisions, version and lease
-([KV revisions](kv-revisions.md)); `MRKV0001` images still load.
+([KV revisions](kv-revisions.md)); `MRKV0003`, written only while leases
+exist, adds the lease table after the records ([KV leases](kv-leases.md));
+`MRKV0001` images still load.
 
 TSnapshotStore takes an exclusive advisory writer lock and publishes through temp
 creation, complete write, file fsync, atomic rename and directory fsync. Startup

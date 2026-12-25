@@ -100,9 +100,12 @@ build/examples/kv --client --node 127.0.0.1:8001:1
 | `del <key>` | Delete a key |
 | `rev <key>`, `range <from> <to>`, `prefix <p>` | Read keys with their revisions |
 | `cas <key> <mod revision> <value>`, `cad <key> <mod revision>` | Set or delete a key only if it has not changed |
+| `grant <ttl> [id]`, `revoke <id>`, `keepalive <id>`, `ttl <id>`, `leases` | Manage leases |
+| `lput <key> <lease id> <value>` | Put a key attached to a lease |
 
 Keys carry etcd style revisions, and the server also answers range reads and
 compare-then-write transactions ([KV revisions and transactions](docs/kv-revisions.md)).
+Leases expire keys when nobody keeps them alive ([KV leases](docs/kv-leases.md)).
 
 Add `--durable` to keep state across restarts and `--snapshots N` to compact
 every N entries. A durable server creates its storage only when started with
@@ -183,7 +186,7 @@ grouped by topic.
 **Networking and clients**
 - [Network frames](docs/network-frames.md), [message extents](docs/message-extents.md), [outbound queue bounds](docs/outbound-queue-bounds.md)
 - [Forwarding](docs/forwarding.md), [pending requests](docs/pending-requests.md), [client idempotency](docs/client-idempotency-design.md)
-- [KV revisions and transactions](docs/kv-revisions.md)
+- [KV revisions and transactions](docs/kv-revisions.md), [KV leases](docs/kv-leases.md)
 
 **Storage and recovery**
 - [Durable state](docs/durable-state.md), [storage off the event loop](docs/storage-off-event-loop-design.md), [persistence recovery](docs/persistence-recovery.md)

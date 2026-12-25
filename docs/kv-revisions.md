@@ -14,7 +14,7 @@ Each key carries:
 | create revision | the log index of the entry that created the key |
 | mod revision | the log index of the entry that last changed it |
 | version | 1 at creation, plus one for every change since; deletion resets it |
-| lease | the lease the key is attached to, 0 for none (leases are not implemented yet) |
+| lease | the lease the key is attached to, 0 for none ([KV leases](kv-leases.md)) |
 
 A revision is the Raft log index of the entry that made the change, so every
 replica computes the same metadata, and all changes of one transaction share
@@ -70,7 +70,6 @@ Not yet supported:
 - Extended operations under `--idempotent`: the idempotent wrapper accepts
   only legacy writes. A compare-then-write transaction already tolerates
   retries, because its compare fails the second time.
-- Puts with a lease: they are refused until leases exist.
 - Nested transactions, and ranges at past revisions.
 
 ## Compatibility
@@ -122,14 +121,7 @@ Not yet supported:
 
 The rest of the etcd-style store, in order; each step is useful on its own:
 
-1. **Leases.** A core hook that tells the state machine when this node becomes
-   leader (with the term) and when it stops. Then lease grant, keepalive
-   (answered by the leader, forwarded from followers), revoke, time-to-live
-   and attaching keys. The leader decides expiry and proposes it as an entry,
-   never each replica by its own clock, and only while its
-   [leadership expiration](leadership-expiration.md) says it still leads. A
-   new leader extends every lease by at least the election timeout. Tests
-   cover expiry across leader changes, partitions and clock jumps.
+1. **Leases.** Done: [KV leases](kv-leases.md).
 2. **Watches.** Server-pushed streams in the network layer, then watches of
    one key or a range, with progress notifications. Each node keeps a bounded
    history of recent changes and serves its own watches from what it applied,

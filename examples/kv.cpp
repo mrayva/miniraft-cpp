@@ -182,7 +182,8 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
             bool isWrite = false;
             std::string idempotentPayload;
             // How to print the reply of an extended operation.
-            enum class EReply { Plain, Range, Swap } replyKind = EReply::Plain;
+            enum class EReply { Plain, Range, Swap, Lease, Put } replyKind = EReply::Plain;
+            NKvOps::EKind leaseKind{};
             const auto extended = [&]() {
                 if (!idempotentClient) return true;
                 std::cout << "Revision commands are not available with --idempotent\n> " << std::flush;
@@ -300,6 +301,66 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                     continue;
                 }
                 replyKind = EReply::Swap;
+            } else if (!strcmp(prefix, "grant") || !strcmp(prefix, "revoke") || !strcmp(prefix, "keepalive") ||
+                       !strcmp(prefix, "ttl") || !strcmp(prefix, "leases")) {
+                // grant <ttl seconds> [id], revoke <id>, keepalive <id>,
+                // ttl <id>: the time left and the keys, leases: every lease.
+                using NKvOps::EKind;
+                NKvOps::TLeaseRequest lease;
+                lease.Kind = !strcmp(prefix, "grant") ? EKind::LeaseGrant
+                    : !strcmp(prefix, "revoke") ? EKind::LeaseRevoke
+                    : !strcmp(prefix, "keepalive") ? EKind::LeaseKeepAlive
+                    : !strcmp(prefix, "ttl") ? EKind::LeaseTimeToLive : EKind::LeaseLeases;
+                const auto number = [&](int64_t& out) {
+                    const auto* text = strtok(nullptr, sep);
+                    if (!text) return false;
+                    const auto parsed = std::from_chars(text, text + strlen(text), out);
+                    return parsed.ec == std::errc{} && !*parsed.ptr;
+                };
+                bool ok = true;
+                if (lease.Kind == EKind::LeaseGrant) {
+                    ok = number(lease.Ttl);
+                    int64_t id = 0;
+                    if (ok && number(id)) lease.Id = id;
+                } else if (lease.Kind != EKind::LeaseLeases) {
+                    ok = number(lease.Id);
+                }
+                lease.Keys = lease.Kind == EKind::LeaseTimeToLive;
+                if (!ok) {
+                    std::cout << "Expected grant <ttl> [id], revoke <id>, keepalive <id>, ttl <id> or leases\n> "
+                              << std::flush;
+                    continue;
+                }
+                if (!extended()) continue;
+                try {
+                    req = NKvOps::MakeLeaseRequest(lease, flags);
+                } catch (const std::exception& error) {
+                    std::cout << error.what() << "\n> " << std::flush;
+                    continue;
+                }
+                replyKind = EReply::Lease;
+                leaseKind = lease.Kind;
+            } else if (!strcmp(prefix, "lput")) {
+                // lput <key> <lease id> <value>: a put attached to a lease.
+                auto key = strtok(nullptr, sep);
+                auto id = strtok(nullptr, sep);
+                auto val = strtok(nullptr, sep);
+                uint64_t lease = 0;
+                const auto parsed = id ? std::from_chars(id, id + strlen(id), lease)
+                                       : std::from_chars_result{nullptr, std::errc::invalid_argument};
+                if (!key || !val || parsed.ec != std::errc{} || *parsed.ptr) {
+                    std::cout << "Expected lput <key> <lease id> <value>\n> " << std::flush;
+                    continue;
+                }
+                if (!extended()) continue;
+                NKvOps::TTxn txn{.Success = {NKvOps::TPutOp{.Key = key, .Value = val, .Lease = lease}}};
+                try {
+                    req = NKvOps::MakeTxnRequest(txn);
+                } catch (const std::exception& error) {
+                    std::cout << error.what() << "\n> " << std::flush;
+                    continue;
+                }
+                replyKind = EReply::Put;
             } else {
                 std::cout << "Cannot parse command: " << strLine << "\n";
                 continue;
@@ -352,6 +413,30 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                     const auto result = NKvOps::DecodeRangeResult(data);
                     std::cout << "Ok, revision " << res->Index << ", " << result.Count << " key(s)\n";
                     for (const auto& kv : result.Kvs) PrintKeyValue(kv);
+                } else if (replyKind == EReply::Put) {
+                    std::cout << "Ok, revision " << res->Index << "\n";
+                } else if (replyKind == EReply::Lease) {
+                    const auto result = NKvOps::DecodeLeaseResult(data);
+                    using NKvOps::EKind;
+                    if (leaseKind == EKind::LeaseGrant) {
+                        std::cout << "Granted lease " << result.Id << ", ttl " << result.Ttl << "\n";
+                    } else if (leaseKind == EKind::LeaseRevoke) {
+                        std::cout << "Revoked lease " << result.Id << " at revision " << res->Index << "\n";
+                    } else if (leaseKind == EKind::LeaseKeepAlive) {
+                        if (result.Ttl) std::cout << "Lease " << result.Id << " renewed, ttl " << result.Ttl << "\n";
+                        else std::cout << "Lease " << result.Id << " not found\n";
+                    } else if (leaseKind == EKind::LeaseTimeToLive) {
+                        if (result.Ttl < 0) {
+                            std::cout << "Lease " << result.Id << " not found\n";
+                        } else {
+                            std::cout << "Lease " << result.Id << ": " << result.Ttl << " of " << result.GrantedTtl
+                                      << " s left, " << result.Keys.size() << " key(s)\n";
+                            for (const auto& key : result.Keys) std::cout << "  " << key << "\n";
+                        }
+                    } else {
+                        std::cout << result.Leases.size() << " lease(s)\n";
+                        for (const auto id : result.Leases) std::cout << "  " << id << "\n";
+                    }
                 } else if (replyKind == EReply::Swap) {
                     const auto result = NKvOps::DecodeTxnResult(data);
                     if (result.Succeeded) {
@@ -566,6 +651,32 @@ static std::vector<uint32_t> LoadMembershipTarget(const std::string& path) {
     if (voters.empty() || std::adjacent_find(voters.begin(), voters.end()) != voters.end())
         throw std::runtime_error("Membership file must list distinct voter IDs");
     return voters;
+}
+
+// Lease expiry: the leader revokes, through the log, each lease whose
+// deadline has passed on its clock (docs/kv-leases.md).
+template<typename TPoller, typename TSocket>
+NNet::TVoidTask LeaseExpiryLoop(TPoller& poller, TRaftServer<TSocket>& server, std::shared_ptr<TKv> kv) {
+    TBackgroundLoopGuard running;
+    while (true) {
+        co_await poller.Sleep(std::chrono::milliseconds(100));
+        if (StopRequested) co_return;
+        try {
+            co_await server.RunSerializedRaftTask([&](TRaft& raft) {
+                for (const auto id : kv->TakeExpiredLeases()) {
+                    try {
+                        const NKvOps::TLeaseRequest revoke{.Kind = NKvOps::EKind::LeaseRevoke, .Id = id};
+                        raft.Append(kv->Prepare(NKvOps::MakeLeaseRequest(revoke)));
+                    } catch (const std::exception& error) {
+                        // Offered again once the extension passes.
+                        std::cerr << "Lease " << id << " expired, revoke not proposed: " << error.what() << "\n";
+                    }
+                }
+            });
+        } catch (const std::exception& error) {
+            std::cerr << "Lease expiry: " << error.what() << "\n";
+        }
+    }
 }
 
 static std::string VoterList(const std::vector<uint32_t>& voters) {
@@ -1700,6 +1811,12 @@ int main(int argc, char** argv) {
             server.Serve();
             if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
                 logLimits.TrustLocalSnapshotImages, std::dynamic_pointer_cast<TDurableState>(state));
+            if (auto kv = std::dynamic_pointer_cast<TKv>(rsm)) {
+                // A new leader gives every lease an election timeout on top of
+                // its time to live, as etcd does.
+                kv->SetLeaseClock(std::make_shared<TTimeSource>(), logLimits.ElectionTimeout);
+                LeaseExpiryLoop(loop.Poller(), server, kv);
+            }
     #ifdef __linux__
             if (!membershipFile.empty()) {
                 struct sigaction action{};

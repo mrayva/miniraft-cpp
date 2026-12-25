@@ -224,7 +224,7 @@ TEST(KvRevisions, invalid_txns_are_refused_before_they_reach_the_log) {
     refused({.Success = {TPutOp{.Key = "p/a", .Value = "1"}, TDeleteOp{.Key = "p/", .RangeEnd = "p0"}}});
     refused({.Success = {TPutOp{.Key = "", .Value = "1"}}});
     refused({.Success = {TPutOp{.Key = "a", .Value = std::string(MaxValueBytes + 1, 'x')}}});
-    refused({.Success = {TPutOp{.Key = "a", .Value = "1", .Lease = 5}}});
+    refused({.Success = {TPutOp{.Key = "a", .Value = "1", .Lease = uint64_t(-1)}}});
     TTxn many;
     for (size_t i = 0; i <= MaxTxnOps; ++i) many.Success.push_back(TPutOp{.Key = "k" + std::to_string(i)});
     refused(many);
