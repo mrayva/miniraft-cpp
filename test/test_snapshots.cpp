@@ -543,8 +543,10 @@ TEST(Snapshots, snapshot_metadata_and_declared_lengths_are_bounded) {
 TEST(Snapshots, kv_snapshot_is_canonical_and_binary_safe) {
     TKv a, b;
     const std::string binary("a\0z", 3);
+    // Replicas apply the same entries at the same indexes, revisions included;
+    // a deleted key leaves no trace.
     Apply(a, "z", "last", 1); Apply(a, "a", binary, 2); Apply(a, "gone", "remove", 3); Apply(a, "gone", {}, 4);
-    Apply(b, "a", binary, 1); Apply(b, "z", "last", 2);
+    Apply(b, "z", "last", 1); Apply(b, "a", binary, 2); Apply(b, "other", "x", 3); Apply(b, "other", {}, 4);
     ASSERT_TRUE(a.SaveSnapshot() == b.SaveSnapshot());
     TKv restored;
     restored.LoadSnapshot(a.SaveSnapshot(), 4);
@@ -566,7 +568,10 @@ TEST(Snapshots, kv_invalid_snapshot_preserves_existing_state_and_progress) {
     auto trailing = bytes + "x";
     Reject([&] { target.LoadSnapshot(trailing, 2); });
     auto duplicate = bytes;
-    duplicate[36] = 'a'; // second record's key; duplicate canonical key must fail
+    // The second record's key: MRKV0002's header is 16 bytes, each record's
+    // 40, then "a" and "one".
+    ASSERT_EQ(bytes.substr(100, 1), "b");
+    duplicate[100] = 'a'; // a duplicate canonical key must fail
     Reject([&] { target.LoadSnapshot(duplicate, 2); });
     std::string oversized = "MRKV0001";
     NSnapshotCodec::Put(oversized, 1, 8);

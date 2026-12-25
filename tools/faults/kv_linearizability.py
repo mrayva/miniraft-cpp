@@ -1202,8 +1202,8 @@ logfile="{os.path.join(directory, "lazyfs.log")}"
 @dataclass
 class Op:
     key: str
-    kind: str           # "r" or "w"
-    value: object       # written value, or value read (None for missing)
+    kind: str           # "r", "w" or "cas"
+    value: object       # written value, value read (None for missing), or (expected, new) for a cas
     call: float
     ret: float          # float("inf") when the outcome is unknown
     status: str         # ok, info (unknown), fail (definitely did not happen)
@@ -1218,6 +1218,8 @@ class Stats:
     retries: int = 0          # Idempotent write attempts after the first.
     retry_reasons: dict = field(default_factory=dict)
     protocol_errors: list = field(default_factory=list)
+    cas_swapped: int = 0      # --cas: compares that held.
+    cas_refused: int = 0      # --cas: compares that did not (recorded as reads).
 
 
 def encode_membership_target(voters, endpoints=(), retire=()):
@@ -1497,8 +1499,47 @@ async def preload(cluster, total_bytes, log, workers=8, first_key=0):
     return written * len(value)
 
 
-async def client(number, cluster, ops, stats, deadline, start, read_flags, idempotent=False):
+def bytes_field(data):
+    return struct.pack("<I", len(data)) + data
+
+
+def encode_cas(key, expected, new):
+    """An extended kv transaction (examples/kv_ops.h): if the key's value is
+    expected (None: if the key is absent), put new; otherwise read the key."""
+    kb = key.encode()
+    if expected is None:
+        compare = struct.pack("<BB", 2, 0) + bytes_field(kb) + bytes_field(b"") + struct.pack("<Q", 0)
+    else:
+        compare = struct.pack("<BB", 0, 0) + bytes_field(kb) + bytes_field(b"") + bytes_field(pad_value(expected).encode())
+    put = struct.pack("<B", 2) + bytes_field(kb) + bytes_field(pad_value(new).encode()) + struct.pack("<QBBB", 0, 0, 0, 0)
+    read = struct.pack("<B", 1) + bytes_field(kb) + bytes_field(b"") + struct.pack("<QQBB", 0, 0, 0, 0)
+    return (b"\0\0\0\0KVX1\x01" + struct.pack("<I", 1) + compare + struct.pack("<I", 1) + put
+            + struct.pack("<I", 1) + read)
+
+
+def decode_cas_result(data):
+    """(succeeded, value read by the failure branch or None)."""
+    succeeded, count = struct.unpack("<BI", data[:5])
+    if succeeded:
+        return True, None
+    offset = 5
+    kind, _, _, kvs = struct.unpack("<BQBI", data[offset:offset + 14])
+    offset += 14
+    if kind != 1 or count != 1:
+        raise ConnectionError("unexpected cas result")
+    if not kvs:
+        return False, None
+    key_length, = struct.unpack("<I", data[offset:offset + 4])
+    offset += 4 + key_length
+    value_length, = struct.unpack("<I", data[offset:offset + 4])
+    offset += 4
+    return False, unpad_value(data[offset:offset + value_length].decode())
+
+
+async def client(number, cluster, ops, stats, deadline, start, read_flags, idempotent=False, cas=False):
     session = Session(random.Random(number * 104729 + 1)) if idempotent else None
+    # --cas: the value this client last saw for each key, its cas's expectation.
+    seen = {}
     rng = random.Random(number * 7919)
     connection = None
     cookie = 0
@@ -1533,7 +1574,13 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags, idemp
                 stats.fail += 1
             await asyncio.sleep(rng.uniform(0.01, 0.05))
             continue
-        if idempotent or rng.random() < 0.5:
+        choice = rng.random()
+        if cas and choice < 0.3:
+            sequence += 1
+            kind, value = "cas", (seen.get(key), f"c{number}-{sequence}")
+            payload = encode_cas(key, *value)
+            frame = struct.pack("<IIII", 8, 16 + len(payload), 1, cookie) + payload
+        elif idempotent or choice < (0.65 if cas else 0.5):
             kind, value = "r", None
             frame = struct.pack("<IIIIH", 8, 24 + len(kb), read_flags, cookie, len(kb)) + kb + bytes(6)
         else:
@@ -1551,14 +1598,14 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags, idemp
         except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
             writer.close()
             connection = None
-            if kind == "w":
+            if kind in ("w", "cas"):
                 ops.append(Op(key, kind, value, call, float("inf"), "info"))
                 stats.info += 1
             else:
                 stats.fail += 1
             continue
         if error:
-            if kind == "w" and error not in DEFINITE_WRITE_ERRORS:
+            if kind in ("w", "cas") and error not in DEFINITE_WRITE_ERRORS:
                 ops.append(Op(key, kind, value, call, float("inf"), "info"))
                 stats.info += 1
             else:
@@ -1567,6 +1614,19 @@ async def client(number, cluster, ops, stats, deadline, start, read_flags, idemp
             continue
         if kind == "r":
             value = unpad_value(data.decode()) if data else None
+            seen[key] = value
+        elif kind == "w":
+            seen[key] = value
+        else:
+            succeeded, current = decode_cas_result(data)
+            if succeeded:
+                seen[key] = value[1]
+                stats.cas_swapped += 1
+            else:
+                stats.cas_refused += 1
+                # A failed compare read the key: record it as that read.
+                kind, value = "r", current
+                seen[key] = current
         ops.append(Op(key, kind, value, call, ret, "ok"))
         stats.ok += 1
         await asyncio.sleep(rng.uniform(0.01, 0.05))
@@ -2038,8 +2098,11 @@ def prune_unread_unknown_writes(history):
     placed after everything else, so dropping it cannot change the verdict;
     keeping it only multiplies the search."""
     read_values = {op.value for op in history if op.kind == "r" and op.status == "ok"}
+    # A cas expects a value as a read does; an unknown cas writes like a write.
+    read_values |= {op.value[0] for op in history if op.kind == "cas"}
     return [op for op in history
-            if not (op.kind == "w" and op.status == "info" and op.value not in read_values)]
+            if not (op.kind in ("w", "cas") and op.status == "info"
+                    and (op.value if op.kind == "w" else op.value[1]) not in read_values)]
 
 
 def linearizable(ops, max_steps=None):
@@ -2093,6 +2156,14 @@ def linearizable(ops, max_steps=None):
             op = entry.op
             if op.kind == "w":
                 ok, new_state = True, op.value
+            elif op.kind == "cas":
+                # A cas that succeeded found its expected value. One with an
+                # unknown outcome either did or found another value and
+                # changed nothing (the search may also place it last).
+                if op.status == "ok":
+                    ok, new_state = state == op.value[0], op.value[1]
+                else:
+                    ok, new_state = True, op.value[1] if state == op.value[0] else state
             else:
                 ok, new_state = state == op.value, state
             if ok:
@@ -2289,7 +2360,7 @@ async def run(args):
     read_flags = {"consistent": 4, "leader": 0, "stale": 2}[args.reads]
     cluster.history, cluster.started, cluster.read_flags = ops, start, read_flags
     tasks = [asyncio.create_task(client(n, cluster, ops, stats, deadline, start, read_flags,
-                                        args.idempotent))
+                                        args.idempotent, args.cas))
              for n in range(CLIENTS)]
     tasks.append(asyncio.create_task(nemesis(cluster, stats, deadline, rng, log)))
     if args.netem:
@@ -2536,6 +2607,8 @@ async def run(args):
             log(f"checker self-check: a corrupted read in {victim.key} ({len(busiest)} ops) is rejected "
                 f"in {time.monotonic() - self_check_started:.1f}s")
     log(f"ops ok={stats.ok} info={stats.info} fail={stats.fail}; faults {stats.faults}")
+    if args.cas:
+        log(f"cas: {stats.cas_swapped} swapped, {stats.cas_refused} refused")
     log("snapshot traffic between servers: {ranges} ranges ({windowed} windowed), {chunks} legacy chunks, "
         "{mib:.1f} MiB".format(mib=SNAPSHOT_TRAFFIC["bytes"] / 2**20, **SNAPSHOT_TRAFFIC))
     if LEGACY_CHUNKS_BY_LINK:
@@ -2837,6 +2910,8 @@ def main():
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--reads", choices=["consistent", "leader", "stale"], default="consistent")
     parser.add_argument("--idempotent", action="store_true")
+    parser.add_argument("--cas", action="store_true",
+                        help="clients also compare-and-swap values with extended kv transactions")
     parser.add_argument("--membership", action="store_true")
     parser.add_argument("--membership-long", action="store_true")
     parser.add_argument("--membership-file-target", action="store_true",
@@ -2909,6 +2984,8 @@ def main():
     parser.add_argument("--lazyfs-multithreaded", action="store_true",
                         help="run LazyFS with FUSE's worker threads, which race (lazyfs issue #19)")
     args = parser.parse_args()
+    if args.cas and args.idempotent:
+        raise SystemExit("--cas cannot be combined with --idempotent")
     if args.value_bytes:
         if args.idempotent or not 0 < args.value_bytes <= 60000:
             raise SystemExit("--value-bytes takes 1..60000 and cannot be combined with --idempotent")

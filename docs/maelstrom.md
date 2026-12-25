@@ -5,7 +5,9 @@ runs each node as a process speaking JSON over stdin and stdout, simulates the
 network between them, injects faults, and checks the recorded client history
 with Jepsen's checkers. `examples/maelstrom.cpp` is a miniraft node for its
 `lin-kv` workload (read, write and compare-and-swap on integer keys), checked
-for linearizability per key with Knossos.
+for linearizability per key with Knossos. Its state machine is the kv
+example's `TKv`: writes and compare-and-swap are kv transactions and reads are
+range reads ([KV revisions and transactions](kv-revisions.md)).
 
 ```sh
 cmake --build build --target maelstrom
