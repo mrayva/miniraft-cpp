@@ -15,6 +15,7 @@ install(TARGETS miniraft.net EXPORT miniraftTargets
 install(FILES
     server.h
     node_impl.h
+    log_line.h
     retirable_ssl_socket.h
     peer_identity.h
     worker_completion.h

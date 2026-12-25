@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <coroio/all.hpp>
+#include <miniraft/net/log_line.h>
 #include <miniraft/net/retirable_ssl_socket.h>
 #include <miniraft/net/worker_completion.h>
 
@@ -735,9 +736,9 @@ struct THost {
     }
 
     void DebugPrint() const {
-        std::cout << "Addr: '" << Address << "'\n";
-        std::cout << "Port: " << Port << "\n";
-        std::cout << "Id: " << Id << "\n";
+        NNet::TLogLine() << "Addr: '" << Address << "'\n";
+        NNet::TLogLine() << "Port: " << Port << "\n";
+        NNet::TLogLine() << "Id: " << Id << "\n";
     }
 };
 
@@ -926,7 +927,7 @@ public:
             // old peer, and the connection would otherwise stay without
             // sessionized forwarding for its whole life. Shut it down: its reader
             // fails, and the reconnect probes again.
-            std::cout << "Legacy fallback to " << Name << " on connection " << ConnectionGeneration
+            NNet::TLogLine() << "Legacy fallback to " << Name << " on connection " << ConnectionGeneration
                 << " ended after " << ElapsedMs(LegacyFallbackSince) << " ms; reconnecting to probe, at "
                 << MonotonicMs() << " ms monotonic\n";
             LegacyFallback = false;
@@ -938,7 +939,7 @@ public:
             return false;
 
         TimedOutCapabilityGeneration = ConnectionGeneration;
-        std::cout << "Capability probe to " << Name << " timed out on connection " << ConnectionGeneration
+        NNet::TLogLine() << "Capability probe to " << Name << " timed out on connection " << ConnectionGeneration
             << " after " << ElapsedMs(ProbeSentAt) << " ms (" << (Connected ? "connected" : "not connected")
             << "), at " << MonotonicMs() << " ms monotonic\n";
         // A live connection whose peer ignores the probe: it may be an old
@@ -970,7 +971,7 @@ public:
             return false;
         PeerFeatures = response->Version == TPeerCapabilitiesRequest::CurrentVersion
             ? response->Features : 0;
-        std::cout << "Capability probe to " << Name << " answered on connection " << generation
+        NNet::TLogLine() << "Capability probe to " << Name << " answered on connection " << generation
             << " after " << ElapsedMs(ProbeSentAt) << " ms" << (lateNegotiation ? " (after its timeout)" : "")
             << ", at " << MonotonicMs() << " ms monotonic\n";
         PeerAnsweredProbe = true;
@@ -985,7 +986,7 @@ public:
     void FailCapabilityNegotiation(uint64_t generation, bool logFailure = true) {
         if (!CapabilityNegotiating || generation != ConnectionGeneration) return;
         if (logFailure)
-            std::cout << "Capability probe to " << Name << " failed with connection " << generation
+            NNet::TLogLine() << "Capability probe to " << Name << " failed with connection " << generation
                 << " after " << ElapsedMs(ProbeSentAt) << " ms, at " << MonotonicMs() << " ms monotonic\n";
         if (PeerAnsweredProbe && ProbeFailingSince == NoProbeFailure)
             ProbeFailingSince = TimeSource->Now().time_since_epoch().count();
