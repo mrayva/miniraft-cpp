@@ -54,12 +54,18 @@ private:
 };
 
 // Snapshot formats. MRKV0001 records are a key length and a value length
-// (uint32 each), the key and the value; values are not empty. MRKV0002, the
-// one written, puts the key's create and mod revisions, version and lease
-// (uint64 each) after the two lengths and allows empty values. Records are
-// in strictly increasing key order in both.
+// (uint32 each), the key and the value; values are not empty. MRKV0002 puts
+// the key's create and mod revisions, version and lease (uint64 each) after
+// the two lengths and allows empty values; every lease is 0. MRKV0003 is
+// MRKV0002 followed by the leases: a count (uint64), then each lease's id
+// and granted time to live (uint64 each) in increasing id order. Records are
+// in strictly increasing key order in all three. An image is written as
+// MRKV0002 while there are no leases, so nodes without lease support can
+// still read it.
 constexpr std::string_view LegacyMagic = "MRKV0001";
-constexpr std::string_view Magic = "MRKV0002";
+constexpr std::string_view RevisionsMagic = "MRKV0002";
+constexpr std::string_view LeasesMagic = "MRKV0003";
+constexpr uint64_t LeaseRecordBytes = 16;
 constexpr uint64_t HeaderBytes = 16;  // Magic and record count.
 constexpr uint64_t LegacyRecordHeaderBytes = 8;
 constexpr uint64_t RecordHeaderBytes = 8 + 4 * 8;
@@ -83,6 +89,24 @@ void CheckRecordLimits(std::string_view key, const TKv::TRecord& record) {
         throw std::runtime_error("KV snapshot field too large");
 }
 
+std::string_view MagicFor(const TKv::TLeases& leases) { return leases.empty() ? RevisionsMagic : LeasesMagic; }
+
+// The bytes after the records: nothing without leases.
+std::string LeaseTrailer(const TKv::TLeases& leases) {
+    std::string out;
+    if (leases.empty()) return out;
+    NSnapshotCodec::Put(out, leases.size(), 8);
+    for (const auto& [id, lease] : leases) {
+        NSnapshotCodec::Put(out, uint64_t(id), 8);
+        NSnapshotCodec::Put(out, uint64_t(lease.Ttl), 8);
+    }
+    return out;
+}
+
+uint64_t LeaseTrailerBytes(const TKv::TLeases& leases) {
+    return leases.empty() ? 0 : 8 + LeaseRecordBytes * leases.size();
+}
+
 class TStringSnapshotReader {
 public:
     explicit TStringSnapshotReader(std::string_view bytes) : Reader{bytes} { }
@@ -97,10 +121,11 @@ private:
 // Records restored from MRKV0001, which has no revisions, get the image's
 // index for both and version 1: every replica restoring it does the same.
 template<class TReaderType>
-TKv::TEntries DecodeKvSnapshot(TReaderType& reader, uint64_t size, uint64_t index) {
+TKv::TImage DecodeKvSnapshot(TReaderType& reader, uint64_t size, uint64_t index) {
     const auto magic = reader.ReadString(8);
     const bool legacy = magic == LegacyMagic;
-    if (!legacy && magic != Magic) throw std::runtime_error("Unknown KV snapshot format");
+    const bool withLeases = magic == LeasesMagic;
+    if (!legacy && !withLeases && magic != RevisionsMagic) throw std::runtime_error("Unknown KV snapshot format");
     const auto count = reader.Take(8);
     if (count > (size - HeaderBytes) / (legacy ? LegacyRecordHeaderBytes : RecordHeaderBytes))
         throw std::runtime_error("Invalid KV snapshot count");
@@ -129,11 +154,33 @@ TKv::TEntries DecodeKvSnapshot(TReaderType& reader, uint64_t size, uint64_t inde
         record.Value = std::make_shared<const std::string>(reader.ReadString(size_t(valueLength)));
         if ((legacy && !valueLength) || (i && key <= previous))
             throw std::runtime_error("Invalid KV snapshot order/value");
+        if (record.Lease && !withLeases) throw std::runtime_error("KV snapshot lease without a lease table");
         previous = key;
         candidate.emplace_hint(candidate.end(), std::move(key), std::move(record));
     }
+    TKv::TLeases leases;
+    if (withLeases) {
+        const auto leaseCount = reader.Take(8);
+        if (!leaseCount || leaseCount > reader.Remaining() / LeaseRecordBytes)
+            throw std::runtime_error("Invalid KV snapshot lease count");
+        int64_t previousId = 0;
+        for (uint64_t i = 0; i < leaseCount; ++i) {
+            const auto id = reader.Take(8), ttl = reader.Take(8);
+            if (!id || id > uint64_t(INT64_MAX) || int64_t(id) <= previousId || !ttl ||
+                ttl > uint64_t(NKvOps::MaxLeaseTtl))
+                throw std::runtime_error("Invalid KV snapshot lease");
+            previousId = int64_t(id);
+            leases.emplace_hint(leases.end(), int64_t(id), TKv::TLease{.Ttl = int64_t(ttl)});
+        }
+        for (const auto& [key, record] : candidate) {
+            if (!record.Lease) continue;
+            auto lease = record.Lease <= uint64_t(INT64_MAX) ? leases.find(int64_t(record.Lease)) : leases.end();
+            if (lease == leases.end()) throw std::runtime_error("KV snapshot key on an unknown lease");
+            lease->second.Keys.emplace_hint(lease->second.Keys.end(), key);
+        }
+    }
     if (reader.Remaining()) throw std::runtime_error("Trailing KV snapshot bytes");
-    return candidate;
+    return TKv::TImage{std::move(candidate), std::move(leases)};
 }
 
 class TSourceSnapshotReader : public TSnapshotSourceReader {
@@ -142,7 +189,7 @@ public:
     uint64_t Remaining() const { return Size() - Offset(); }
 };
 
-TKv::TEntries DecodeKvSnapshotSource(const TSnapshotDataSource& source, uint64_t index, uint64_t currentIndex) {
+TKv::TImage DecodeKvSnapshotSource(const TSnapshotDataSource& source, uint64_t index, uint64_t currentIndex) {
     if (!index || index > uint64_t(INT64_MAX) || index < currentIndex ||
         source.Size() > TSnapshot::MaxLargeBytes || source.Size() < HeaderBytes)
         throw std::runtime_error("Invalid KV snapshot progress/size");
@@ -196,11 +243,19 @@ void TKv::Validate(TMessageHolder<TCommandRequest> message) const {
     if (!message || message->Len < sizeof(TCommandRequest)) throw TMessageError("Short KV command");
     const auto payload = CommandPayload(message);
     if (message->Flags & TCommandRequest::EWrite) {
-        if (NKvOps::IsExtendedWrite(payload)) { (void)NKvOps::DecodeTxnPayload(payload); return; }
+        if (const auto kind = NKvOps::ExtendedWriteKind(payload)) {
+            if (*kind == NKvOps::EKind::Txn) (void)NKvOps::DecodeTxnPayload(payload);
+            else (void)NKvOps::DecodeLeasePayload(payload);
+            return;
+        }
         auto write = message.Cast<TWriteKv>();
         ValidatePayloadRange(message, write->TKvEntry::Data, uint64_t(write->KeySize) + write->ValSize);
     } else {
-        if (NKvOps::IsExtendedRead(payload)) { (void)NKvOps::DecodeRangePayload(payload); return; }
+        if (const auto kind = NKvOps::ExtendedReadKind(payload)) {
+            if (*kind == NKvOps::EKind::Range) (void)NKvOps::DecodeRangePayload(payload);
+            else (void)NKvOps::DecodeLeasePayload(payload);
+            return;
+        }
         auto read = message.Cast<TReadKv>();
         ValidatePayloadRange(message, read->Data, read->KeySize);
     }
@@ -226,8 +281,13 @@ NKvOps::TRangeResult TKv::Range(const NKvOps::TRangeOp& range) const {
 }
 
 TMessageHolder<TMessage> TKv::Read(TMessageHolder<TCommandRequest> message, uint64_t index) {
-    if (message->Len >= sizeof(TCommandRequest) && NKvOps::IsExtendedRead(CommandPayload(message))) {
-        const auto data = NKvOps::EncodeRangeResult(Range(NKvOps::DecodeRangePayload(CommandPayload(message))));
+    const auto kind = message->Len >= sizeof(TCommandRequest)
+        ? NKvOps::ExtendedReadKind(CommandPayload(message)) : std::nullopt;
+    if (kind) {
+        const auto payload = CommandPayload(message);
+        const auto data = *kind == NKvOps::EKind::Range
+            ? NKvOps::EncodeRangeResult(Range(NKvOps::DecodeRangePayload(payload)))
+            : NKvOps::EncodeLeaseResult(ReadLease(NKvOps::DecodeLeasePayload(payload)));
         CheckResponseSize(data.size());
         auto res = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + data.size());
         memcpy(res->Data, data.data(), data.size());
@@ -366,6 +426,8 @@ NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::s
             const auto* existing = view.Find(put->Key);
             if ((put->IgnoreValue || put->IgnoreLease) && !existing)
                 throw TMessageError("etcdserver: key not found");
+            if (!put->IgnoreLease && put->Lease && !L.contains(int64_t(put->Lease)))
+                throw TMessageError("etcdserver: requested lease not found");
             TRecord record;
             record.Value = put->IgnoreValue ? existing->Value : std::make_shared<const std::string>(put->Value);
             record.Lease = put->IgnoreLease ? existing->Lease : put->Lease;
@@ -399,6 +461,23 @@ NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::s
     for (const auto& [key, change] : view.GetChanges()) {
         if (change && !H.contains(key)) added.emplace_hint(added.end(), key, *change);
     }
+    // Keys moving onto a lease: their set nodes are built here too.
+    std::vector<std::pair<int64_t, std::set<std::string, std::less<>>::node_type>> attach;
+    attach.reserve(view.GetChanges().size());
+    for (const auto& [key, change] : view.GetChanges()) {
+        const auto it = H.find(key);
+        const uint64_t before = it == H.end() ? 0 : it->second.Lease, after = change ? change->Lease : 0;
+        if (after && after != before) {
+            std::set<std::string, std::less<>> one{key};
+            attach.emplace_back(int64_t(after), one.extract(one.begin()));
+        }
+    }
+    for (const auto& [key, change] : view.GetChanges()) {
+        const auto it = H.find(key);
+        const uint64_t before = it == H.end() ? 0 : it->second.Lease, after = change ? change->Lease : 0;
+        if (before && before != after) L.at(int64_t(before)).Keys.erase(key);
+    }
+    for (auto& [lease, node] : attach) L.at(lease).Keys.insert(std::move(node));
     for (const auto& [key, change] : view.GetChanges()) {
         if (!change) {
             if (auto it = H.find(key); it != H.end()) H.erase(it);
@@ -419,7 +498,11 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
         std::string data;
         uint32_t error = TCommandResponse::Success;
         try {
-            (void)ApplyTxn(NKvOps::DecodeTxnPayload(payload), index, &data);
+            if (NKvOps::ExtendedWriteKind(payload) == NKvOps::EKind::Txn) {
+                (void)ApplyTxn(NKvOps::DecodeTxnPayload(payload), index, &data);
+            } else {
+                data = NKvOps::EncodeLeaseResult(ApplyLease(NKvOps::DecodeLeasePayload(payload), index));
+            }
         } catch (const TMessageError& rejected) {
             // Deterministic on every replica, and nothing changed.
             error = TCommandResponse::ApplicationRejected;
@@ -453,6 +536,7 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
             H.emplace(std::string(k), std::move(record));
         }
     } else if (auto it = H.find(k); it != H.end()) {
+        if (it->second.Lease) L.at(int64_t(it->second.Lease)).Keys.erase(it->first);
         H.erase(it);
     }
     LastAppliedIndex = index;
@@ -461,7 +545,10 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
 
 TMessageHolder<TLogEntry> TKv::Prepare(TMessageHolder<TCommandRequest> command) {
     if (command->Len >= sizeof(TCommandRequest) && NKvOps::IsExtendedWrite(CommandPayload(command))) {
-        (void)NKvOps::DecodeTxnPayload(CommandPayload(command));
+        if (NKvOps::ExtendedWriteKind(CommandPayload(command)) == NKvOps::EKind::Txn)
+            (void)NKvOps::DecodeTxnPayload(CommandPayload(command));
+        else
+            (void)NKvOps::DecodeLeasePayload(CommandPayload(command));
     } else {
         auto write = command.Cast<TWriteKv>();
         ValidatePayloadRange(command, write->TKvEntry::Data, uint64_t(write->KeySize) + write->ValSize);
@@ -487,6 +574,7 @@ std::optional<uint64_t> TKv::SnapshotSizeUpperBound() const {
         account(key.size());
         account(record.Value->size());
     }
+    account(LeaseTrailerBytes(L));
     return encodedSize;
 }
 
@@ -499,7 +587,7 @@ std::string TKv::SaveSnapshot() const {
     const auto encodedSize = size_t(SnapshotSizeUpperBound().value());
     std::string bytes;
     bytes.reserve(encodedSize);
-    Append(bytes, Magic);
+    Append(bytes, MagicFor(L));
     Put(bytes, H.size(), 8);
     for (const auto& [key, record] : H) {
         const auto header = RecordHeader(key.size(), record);
@@ -507,6 +595,7 @@ std::string TKv::SaveSnapshot() const {
         Append(bytes, key);
         Append(bytes, *record.Value);
     }
+    Append(bytes, LeaseTrailer(L));
     if (bytes.size() != encodedSize) throw std::logic_error("KV snapshot size calculation mismatch");
     return bytes;
 }
@@ -514,7 +603,7 @@ std::string TKv::SaveSnapshot() const {
 void TKv::WriteSnapshot(uint64_t index, ISnapshotSink& sink) const {
     if (index != LastAppliedIndex) throw std::logic_error("KV snapshot writer index mismatch");
     (void)SnapshotSizeUpperBound();
-    std::string header(Magic);
+    std::string header(MagicFor(L));
     NSnapshotCodec::Put(header, H.size(), 8);
     sink.Write(std::span<const char>(header.data(), header.size()));
     for (const auto& [key, record] : H) {
@@ -522,10 +611,12 @@ void TKv::WriteSnapshot(uint64_t index, ISnapshotSink& sink) const {
         sink.Write(std::span<const char>(key.data(), key.size()));
         sink.Write(std::span<const char>(record.Value->data(), record.Value->size()));
     }
+    const auto trailer = LeaseTrailer(L);
+    if (!trailer.empty()) sink.Write(std::span<const char>(trailer.data(), trailer.size()));
 }
 
 namespace {
-// A frozen KV image in the MRKV0002 encoding: the keys in order, with the
+// A frozen KV image in the MRKV0002 or MRKV0003 encoding: the keys in order, with the
 // records they had at capture. Values are shared with the live map and never
 // change (a write replaces the map's pointer), so the image stays fixed while
 // the map moves on.
@@ -534,9 +625,9 @@ class TFrozenKvSource final : public ISnapshotSource, public ISnapshotSourceHeap
 public:
     using TEntry = std::pair<std::string, TKv::TRecord>;
 
-    explicit TFrozenKvSource(std::vector<TEntry> entries)
-        : Entries(std::move(entries)) {
-        Header = std::string(Magic);
+    TFrozenKvSource(std::vector<TEntry> entries, const TKv::TLeases& leases)
+        : Entries(std::move(entries)), Trailer(LeaseTrailer(leases)) {
+        Header = std::string(MagicFor(leases));
         NSnapshotCodec::Put(Header, Entries.size(), 8);
         Starts.reserve(Entries.size());
         uint64_t offset = Header.size();
@@ -544,7 +635,7 @@ public:
             Starts.push_back(offset);
             offset += RecordHeaderBytes + key.size() + record.Value->size();
         }
-        Total = offset;
+        Total = offset + Trailer.size();
     }
 
     uint64_t Size() const override { return Total; }
@@ -574,12 +665,14 @@ public:
             copy(key, Starts[i] + RecordHeaderBytes);
             copy(*record.Value, Starts[i] + RecordHeaderBytes + key.size());
         }
+        copy(Trailer, Total - Trailer.size());
         return written;
     }
 
 private:
     std::vector<TEntry> Entries;
     std::vector<uint64_t> Starts;
+    std::string Trailer;
     std::string Header;
     uint64_t Total = 0;
 };
@@ -590,7 +683,7 @@ std::shared_ptr<const ISnapshotSource> TStreamingKv::OpenSnapshotSource(uint64_t
     if (index != LastAppliedIndex) throw std::logic_error("KV snapshot source index mismatch");
     (void)SnapshotSizeUpperBound();  // Checks the field limits.
     std::vector<TFrozenKvSource::TEntry> entries(Entries().begin(), Entries().end());
-    return std::make_shared<TFrozenKvSource>(std::move(entries));
+    return std::make_shared<TFrozenKvSource>(std::move(entries), Leases());
 }
 
 void TKv::LoadSnapshot(std::string_view bytes, uint64_t index) {
@@ -598,30 +691,31 @@ void TKv::LoadSnapshot(std::string_view bytes, uint64_t index) {
         bytes.size() < HeaderBytes)
         throw std::runtime_error("Invalid KV snapshot progress/size");
     TStringSnapshotReader reader(bytes);
-    auto candidate = DecodeKvSnapshot(reader, bytes.size(), index);
-    H.swap(candidate);
-    LastAppliedIndex = index;
+    InstallSnapshotImage(DecodeKvSnapshot(reader, bytes.size(), index), index);
 }
 
-void TKv::InstallSnapshotEntries(TEntries&& entries, uint64_t index) {
-    H.swap(entries);
+void TKv::InstallSnapshotImage(TImage&& image, uint64_t index) {
+    H.swap(image.Entries);
+    L.swap(image.Leases);
     LastAppliedIndex = index;
+    Revoking.clear();
+    ResetLeaseDeadlines(Extension);
 }
 
 struct TStreamingKv::TInstallation final : IStagedSnapshotInstallation {
     TStreamingKv& Application;
-    TEntries Entries;
+    TImage Image;
     uint64_t Index;
     uint64_t ExpectedCurrentIndex;
 
-    TInstallation(TStreamingKv& application, TEntries entries, uint64_t index)
-        : Application(application), Entries(std::move(entries)), Index(index),
+    TInstallation(TStreamingKv& application, TImage image, uint64_t index)
+        : Application(application), Image(std::move(image)), Index(index),
           ExpectedCurrentIndex(application.LastAppliedIndex) { }
 
     void Install() override {
         if (Application.LastAppliedIndex != ExpectedCurrentIndex)
             throw std::logic_error("KV application advanced after snapshot preparation");
-        Application.InstallSnapshotEntries(std::move(Entries), Index);
+        Application.InstallSnapshotImage(std::move(Image), Index);
     }
 };
 
@@ -636,3 +730,138 @@ void TKv::ValidateSnapshot(std::string_view bytes, uint64_t index) const {
     candidate.LoadSnapshot(bytes, index);
 }
 
+
+namespace {
+// now + seconds + extra, or the clock's end where that would overflow.
+ITimeSource::Time Later(ITimeSource::Time now, int64_t ttl, ITimeSource::Time::duration extra) {
+    const auto room = ITimeSource::Time::max() - now;
+    if (extra >= room) return ITimeSource::Time::max();
+    const auto left = std::chrono::duration_cast<std::chrono::seconds>(room - extra).count();
+    return ttl >= left ? ITimeSource::Time::max() : now + extra + std::chrono::seconds(ttl);
+}
+}
+
+TKv::TKv()
+    : Clock(std::make_shared<TTimeSource>())
+    , Extension(std::chrono::seconds(5))
+{ }
+
+void TKv::SetLeaseClock(std::shared_ptr<ITimeSource> clock, ITimeSource::Time::duration extension) {
+    if (!clock || extension < ITimeSource::Time::duration::zero())
+        throw std::invalid_argument("KV lease clock requires a time source and a non-negative extension");
+    Clock = std::move(clock);
+    Extension = extension;
+    ResetLeaseDeadlines(Extension);
+}
+
+void TKv::ResetLeaseDeadlines(ITimeSource::Time::duration extra) {
+    const auto now = Clock->Now();
+    Deadlines.clear();
+    for (const auto& [id, lease] : L) Deadlines.emplace_hint(Deadlines.end(), id, Later(now, lease.Ttl, extra));
+}
+
+NKvOps::TLeaseResult TKv::ApplyLease(const NKvOps::TLeaseRequest& request, uint64_t index) {
+    NKvOps::ValidateLease(request);
+    NKvOps::TLeaseResult result;
+    if (request.Kind == NKvOps::EKind::LeaseGrant) {
+        auto id = request.Id;
+        if (id && L.contains(id)) throw TMessageError("etcdserver: lease already exists");
+        if (!id) {
+            // Every replica picks the same: the entry's index, or the next free id after it.
+            id = int64_t(std::min<uint64_t>(index, INT64_MAX));
+            while (L.contains(id)) {
+                if (id == INT64_MAX) throw TMessageError("etcdserver: no lease ID is free");
+                ++id;
+            }
+        }
+        L.emplace(id, TLease{.Ttl = request.Ttl});
+        Deadlines.insert_or_assign(id, Later(Clock->Now(), request.Ttl, {}));
+        Revoking.erase(id);
+        result.Id = id;
+        result.Ttl = request.Ttl;
+        return result;
+    }
+    if (request.Kind != NKvOps::EKind::LeaseRevoke) throw TMessageError("Not a lease write");
+    auto lease = L.find(request.Id);
+    if (lease == L.end()) throw TMessageError("etcdserver: requested lease not found");
+    // Its keys are deleted at this index, with the lease.
+    for (const auto& key : lease->second.Keys) {
+        if (auto it = H.find(key); it != H.end()) H.erase(it);
+    }
+    L.erase(lease);
+    Deadlines.erase(request.Id);
+    Revoking.erase(request.Id);
+    result.Id = request.Id;
+    return result;
+}
+
+NKvOps::TLeaseResult TKv::ReadLease(const NKvOps::TLeaseRequest& request) {
+    NKvOps::ValidateLease(request);
+    NKvOps::TLeaseResult result;
+    if (request.Kind == NKvOps::EKind::LeaseLeases) {
+        for (const auto& [id, lease] : L) result.Leases.push_back(id);
+        CheckResponseSize(8 * result.Leases.size() + 32);
+        return result;
+    }
+    if (request.Kind != NKvOps::EKind::LeaseKeepAlive && request.Kind != NKvOps::EKind::LeaseTimeToLive)
+        throw TMessageError("Not a lease read");
+    // Only the leader's deadlines decide expiry.
+    if (!Leading) throw TMessageError("etcdserver: not leader");
+    result.Id = request.Id;
+    const auto lease = L.find(request.Id);
+    // A lease whose revoke is under way is as good as gone.
+    const bool live = lease != L.end() && !Revoking.contains(request.Id);
+    const auto now = Clock->Now();
+    if (request.Kind == NKvOps::EKind::LeaseKeepAlive) {
+        // etcd answers a keep-alive of an unknown lease with time to live 0.
+        if (!live) return result;
+        Deadlines.insert_or_assign(request.Id, Later(now, lease->second.Ttl, {}));
+        result.Ttl = lease->second.Ttl;
+        return result;
+    }
+    if (lease == L.end()) { result.Ttl = -1; return result; }
+    result.GrantedTtl = lease->second.Ttl;
+    if (live) {
+        const auto deadline = Deadlines.contains(request.Id) ? Deadlines.at(request.Id) : now;
+        const auto left = deadline > now ? deadline - now : ITimeSource::Time::duration::zero();
+        // Rounded up: a lease with any time left reports at least a second.
+        result.Ttl = std::chrono::ceil<std::chrono::seconds>(left).count();
+    }
+    if (request.Keys) {
+        size_t bytes = 64;
+        for (const auto& key : lease->second.Keys) {
+            bytes += 4 + key.size();
+            CheckResponseSize(bytes);
+            result.Keys.push_back(key);
+        }
+    }
+    return result;
+}
+
+std::vector<int64_t> TKv::TakeExpiredLeases() {
+    std::vector<int64_t> expired;
+    if (!Leading) return expired;
+    const auto now = Clock->Now();
+    for (const auto& [id, deadline] : Deadlines) {
+        if (deadline > now || !L.contains(id)) continue;
+        if (auto offered = Revoking.find(id); offered != Revoking.end() && now - offered->second < Extension)
+            continue;
+        Revoking.insert_or_assign(id, now);
+        expired.push_back(id);
+    }
+    return expired;
+}
+
+void TKv::OnLeadershipStarted(uint64_t) {
+    // Every lease applied so far gets its full time to live and the
+    // extension from now: keep-alives sent to the old leader are not known
+    // here, and clients need time to find this node.
+    Leading = true;
+    Revoking.clear();
+    ResetLeaseDeadlines(Extension);
+}
+
+void TKv::OnLeadershipStopped(uint64_t) {
+    Leading = false;
+    Revoking.clear();
+}

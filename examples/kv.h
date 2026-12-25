@@ -2,14 +2,17 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <vector>
 
 #include <miniraft/raft.h>
 
 #include "kv_ops.h"
 
-class TKv: public IRsm, public IStreamingSnapshotWriterRsm {
+class TKv: public IRsm, public IStreamingSnapshotWriterRsm, public ILeadershipObserver {
 public:
+    TKv();
     void Validate(TMessageHolder<TCommandRequest> message) const override;
     TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest> message, uint64_t index) override;
     TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry> message, uint64_t index) override;
@@ -34,6 +37,18 @@ public:
     };
     // Ordered, for range reads and for snapshots in key order.
     using TEntries = std::map<std::string, TRecord, std::less<>>;
+    // A lease: the time to live it was granted, in seconds, and its keys
+    // (derived from the records, kept for revocation).
+    struct TLease {
+        int64_t Ttl = 0;
+        std::set<std::string, std::less<>> Keys;
+    };
+    using TLeases = std::map<int64_t, TLease>;
+    // Everything a snapshot holds.
+    struct TImage {
+        TEntries Entries;
+        TLeases Leases;
+    };
 
     // An extended range read, as Read answers it.
     NKvOps::TRangeResult Range(const NKvOps::TRangeOp& range) const;
@@ -42,13 +57,43 @@ public:
     // and throws TMessageError.
     // encoded, when given, receives the result in its response encoding.
     NKvOps::TTxnResult ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::string* encoded = nullptr);
+    // Applies a lease grant or revoke at index, or throws TMessageError and
+    // changes nothing (docs/kv-leases.md).
+    NKvOps::TLeaseResult ApplyLease(const NKvOps::TLeaseRequest& request, uint64_t index);
+    // Answers a keep-alive, time-to-live or list read. Keep-alives and
+    // time-to-live need this node to lead.
+    NKvOps::TLeaseResult ReadLease(const NKvOps::TLeaseRequest& request);
+
+    // Lease expiry is decided by the leader alone, on its own monotonic
+    // clock: each lease has a deadline here that a grant or keep-alive moves
+    // to now + its time to live, and that taking over leadership moves to
+    // now + its time to live + extension. Nothing of it is replicated.
+    void SetLeaseClock(std::shared_ptr<ITimeSource> clock, ITimeSource::Time::duration extension);
+    // While leading: the leases whose deadline has passed, for the caller
+    // to revoke through the log. Each is offered once, then again only if
+    // its revoke has not applied within the extension.
+    std::vector<int64_t> TakeExpiredLeases();
+    bool IsLeading() const { return Leading; }
+    void OnLeadershipStarted(uint64_t term) override;
+    void OnLeadershipStopped(uint64_t term) override;
+
+    const TLeases& Leases() const { return L; }
 
 protected:
-    void InstallSnapshotEntries(TEntries&& entries, uint64_t index);
+    void InstallSnapshotImage(TImage&& image, uint64_t index);
     const TEntries& Entries() const { return H; }
 
 private:
+    void ResetLeaseDeadlines(ITimeSource::Time::duration extra);
+
     TEntries H;
+    TLeases L;
+    // Leader-local lease timing.
+    std::shared_ptr<ITimeSource> Clock;
+    ITimeSource::Time::duration Extension;
+    bool Leading = false;
+    std::map<int64_t, ITimeSource::Time> Deadlines;
+    std::map<int64_t, ITimeSource::Time> Revoking;  // Offered for revocation at.
 };
 
 // Range-based installer variant for deployments that enable disk-staged
@@ -67,5 +112,6 @@ public:
 
 private:
     struct TInstallation;
+    using TKv::InstallSnapshotImage;
     bool RetainedSnapshotSources = false;
 };

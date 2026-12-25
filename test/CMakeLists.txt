@@ -30,6 +30,7 @@ ut(test_snapshots "test_snapshots.cpp;../examples/kv_rsm.cpp;../examples/kv_ops.
 ut(test_compaction "test_compaction.cpp;../examples/kv_rsm.cpp;../examples/kv_ops.cpp" miniraft)
 ut(test_learners "test_learners.cpp;../examples/kv_rsm.cpp;../examples/kv_ops.cpp" miniraft)
 ut(test_kv_revisions "test_kv_revisions.cpp;../examples/kv_rsm.cpp;../examples/kv_ops.cpp" miniraft)
+ut(test_kv_leases "test_kv_leases.cpp;../examples/kv_rsm.cpp;../examples/kv_ops.cpp" miniraft)
 find_package(SQLite3 QUIET)
 if(SQLite3_FOUND)
 ut(test_sql_payloads "test_sql_payloads.cpp;../examples/sql_rsm.cpp" miniraft)
@@ -124,6 +125,9 @@ set_tests_properties(test_kv_stop_cli PROPERTIES TIMEOUT 90)
 add_test(NAME test_kv_config_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_config.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_config_cli PROPERTIES TIMEOUT 90)
+add_test(NAME test_kv_leases_cli COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_leases.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_leases_cli PROPERTIES TIMEOUT 120)
 add_test(NAME test_idempotent_kv_client_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_idempotent_kv_client.py $<TARGET_FILE:kv>)
 set_tests_properties(test_idempotent_kv_client_cli PROPERTIES TIMEOUT 45)
