@@ -140,6 +140,19 @@ A direct check confirmed that partitions bite: with server 1 isolated, a
 write through it timed out while one through the majority committed, and after
 healing writes through server 1 committed again.
 
+## Compare-and-swap
+
+`--cas` makes about 30% of operations a compare-and-swap. Each one is a kv
+transaction ([KV revisions](kv-revisions.md)): if the key holds the value this
+client last saw (or is absent, if it saw none), put a new value; otherwise read
+the key. The checker models a swap that succeeded as finding its expected value
+and writing the new one. It models a refused swap as the read its failure
+branch returned, and a swap with an unknown outcome as one that may or may not
+have applied. On 2026-12-25, 45 s runs with seeds 7100101–7100104 (7100104 with
+`--membership`) passed with partitions, kills and pauses; the two runs that
+counted them made 516 and 415 swaps and 3013 and 2264 refusals. `--reads stale` with seed 7100105 failed, as stale
+reads must.
+
 ## Read modes and stale reads
 
 `--reads` picks the read flags: `consistent` (4, the default) confirms

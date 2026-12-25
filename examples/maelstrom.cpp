@@ -27,6 +27,8 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
+#include "kv.h"
+#include "kv_ops.h"
 
 namespace {
 
@@ -246,69 +248,15 @@ struct TPeer final : INode {
     std::string Dest;
 };
 
-// ---- The lin-kv state machine: integer keys and values.
+// ---- lin-kv over the kv example's state machine: keys and values are the
+// decimal integers; writes and compare-and-swap are extended kv transactions
+// (examples/kv_ops.h), reads are extended ranges (transactions with --reads log).
 enum class EOp : uint8_t { Read = 1, Write = 2, Cas = 3 };
-enum class EStatus : uint8_t { Ok = 0, Missing = 1, Mismatch = 2 };
-struct TKvCommand { EOp Op; int64_t Key, A, B; };
-
-struct TLinKv final : IRsm {
-    std::unordered_map<int64_t, int64_t> Values;
-
-    static TKvCommand Decode(const char* data, size_t size) {
-        TKvCommand command{};
-        if (size != 1 + 3 * sizeof(int64_t)) throw TMessageError("bad lin-kv command");
-        command.Op = EOp(uint8_t(data[0]));
-        memcpy(&command.Key, data + 1, 8);
-        memcpy(&command.A, data + 9, 8);
-        memcpy(&command.B, data + 17, 8);
-        if (command.Op < EOp::Read || command.Op > EOp::Cas) throw TMessageError("bad lin-kv op");
-        return command;
-    }
-    static TMessageHolder<TMessage> Reply(uint64_t index, EStatus status, int64_t value = 0) {
-        auto reply = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + 1 + sizeof(int64_t));
-        reply->Index = index;
-        reply->Data[0] = char(status);
-        memcpy(reply->Data + 1, &value, sizeof(value));
-        return reply;
-    }
-    TMessageHolder<TMessage> Apply(const TKvCommand& command, uint64_t index) {
-        const auto it = Values.find(command.Key);
-        switch (command.Op) {
-        case EOp::Read:
-            return it == Values.end() ? Reply(index, EStatus::Missing) : Reply(index, EStatus::Ok, it->second);
-        case EOp::Write:
-            Values[command.Key] = command.A;
-            return Reply(index, EStatus::Ok);
-        case EOp::Cas:
-            if (it == Values.end()) return Reply(index, EStatus::Missing);
-            if (it->second != command.A) return Reply(index, EStatus::Mismatch, it->second);
-            it->second = command.B;
-            return Reply(index, EStatus::Ok);
-        }
-        throw std::logic_error("unreachable");
-    }
-    void Validate(TMessageHolder<TCommandRequest> message) const override {
-        (void)Decode(message->Data, message->Len - sizeof(TCommandRequest));
-    }
-    TMessageHolder<TMessage> Read(TMessageHolder<TCommandRequest> message, uint64_t index) override {
-        const auto command = Decode(message->Data, message->Len - sizeof(TCommandRequest));
-        if (command.Op != EOp::Read) throw TMessageError("not a read");
-        return Apply(command, index);
-    }
-    TMessageHolder<TMessage> Write(TMessageHolder<TLogEntry> entry, uint64_t index) override {
-        return Apply(Decode(entry->Data, entry->Len - sizeof(TLogEntry)), index);
-    }
-    TMessageHolder<TLogEntry> Prepare(TMessageHolder<TCommandRequest> message) override {
-        const auto size = message->Len - sizeof(TCommandRequest);
-        auto entry = NewHoldedMessage<TLogEntry>(sizeof(TLogEntry) + size);
-        memcpy(entry->Data, message->Data, size);
-        return entry;
-    }
-};
 
 // Client replies: TRequestProcessor answers here, keyed by cookie.
 struct TClients final : INode {
-    struct TPending { std::string Client; int64_t MsgId; EOp Op; };
+    // Txn: the reply is a transaction result; otherwise a range result.
+    struct TPending { std::string Client; int64_t MsgId; EOp Op; bool Txn; };
     explicit TClients(std::shared_ptr<TOutput> output) : Output(std::move(output)) { }
 
     void Send(TMessageHolder<TMessage> message) override {
@@ -331,17 +279,33 @@ struct TClients final : INode {
                 response->ErrorCode == TCommandResponse::Overloaded ||
                 response->ErrorCode == TCommandResponse::Unsupported;
             error(definite ? 11 : 0, "miniraft error " + std::to_string(response->ErrorCode));
-        } else if (response->Len < sizeof(TCommandResponse) + 1 + sizeof(int64_t)) {
-            error(pending.Op == EOp::Read ? 11 : 0, "short reply");
         } else {
-            const auto status = EStatus(uint8_t(response->Data[0]));
-            int64_t value = 0;
-            memcpy(&value, response->Data + 1, sizeof(value));
-            if (status == EStatus::Missing) error(20, "key does not exist");
-            else if (status == EStatus::Mismatch) error(22, "expected a different value");
-            else if (pending.Op == EOp::Read) reply("\"type\":\"read_ok\",\"value\":" + std::to_string(value));
-            else if (pending.Op == EOp::Write) reply("\"type\":\"write_ok\"");
-            else reply("\"type\":\"cas_ok\"");
+            try {
+                const std::string_view data(response->Data, response->Len - sizeof(TCommandResponse));
+                NKvOps::TRangeResult read;
+                bool succeeded = true;
+                if (pending.Txn) {
+                    auto result = NKvOps::DecodeTxnResult(data);
+                    succeeded = result.Succeeded;
+                    if (!result.Results.empty())
+                        if (auto* range = std::get_if<NKvOps::TRangeResult>(&result.Results[0])) read = *range;
+                } else {
+                    read = NKvOps::DecodeRangeResult(data);
+                }
+                if (pending.Op == EOp::Write) {
+                    reply("\"type\":\"write_ok\"");
+                } else if (pending.Op == EOp::Cas && succeeded) {
+                    reply("\"type\":\"cas_ok\"");
+                } else if (read.Kvs.empty()) {
+                    error(20, "key does not exist");
+                } else if (pending.Op == EOp::Cas) {
+                    error(22, "expected a different value");
+                } else {
+                    reply("\"type\":\"read_ok\",\"value\":" + read.Kvs[0].Value);
+                }
+            } catch (const std::exception& failure) {
+                error(pending.Op == EOp::Read ? 11 : 0, std::string("bad reply: ") + failure.what());
+            }
         }
         Output->Send(pending.Client, body);
     }
@@ -395,7 +359,7 @@ private:
         for (size_t i = 0; i < ids.size(); ++i) voters.push_back(uint32_t(i + 1));
         state->BindVoters(voters);
         Raft = std::make_shared<TRaft>(state, self, peers, std::vector<uint32_t>{}, Limits);
-        Rsm = std::make_shared<TLinKv>();
+        Rsm = std::make_shared<TKv>();
         TRequestProcessor::TAdmissionLimits limits;
         limits.RequestTimeout = std::chrono::seconds(5);
         Processor = std::make_unique<TRequestProcessor>(Raft, Rsm, peers, limits);
@@ -434,29 +398,33 @@ private:
 
     void OnClient(const std::string& src, const std::string& type, const TJson& body) {
         const auto msgId = body.At("msg_id").Int();
-        TKvCommand command{};
-        command.Key = body.At("key").Int();
+        const auto key = std::to_string(body.At("key").Int());
+        EOp op = EOp::Read;
+        NKvOps::TTxn txn;
+        TMessageHolder<TCommandRequest> request;
         if (type == "read") {
-            command.Op = EOp::Read;
+            if (Reads == EReads::Log) {
+                txn.Success.push_back(NKvOps::TRangeOp{.Key = key});
+            } else {
+                request = NKvOps::MakeRangeRequest({.Key = key},
+                    Reads == EReads::Consistent ? uint32_t(TCommandRequest::EConsistent) : 0u);
+            }
         } else if (type == "write") {
-            command.Op = EOp::Write;
-            command.A = body.At("value").Int();
+            op = EOp::Write;
+            txn.Success.push_back(NKvOps::TPutOp{.Key = key, .Value = std::to_string(body.At("value").Int())});
         } else {
-            command.Op = EOp::Cas;
-            command.A = body.At("from").Int();
-            command.B = body.At("to").Int();
+            op = EOp::Cas;
+            txn.Compares.push_back({.Target = NKvOps::ECompareTarget::Value, .Key = key,
+                                    .Value = std::to_string(body.At("from").Int())});
+            txn.Success.push_back(NKvOps::TPutOp{.Key = key, .Value = std::to_string(body.At("to").Int())});
+            txn.Failure.push_back(NKvOps::TRangeOp{.Key = key});
         }
-        auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + 1 + 3 * sizeof(int64_t));
-        request->Data[0] = char(command.Op);
-        memcpy(request->Data + 1, &command.Key, 8);
-        memcpy(request->Data + 9, &command.A, 8);
-        memcpy(request->Data + 17, &command.B, 8);
-        if (command.Op != EOp::Read || Reads == EReads::Log) request->Flags = TCommandRequest::EWrite;
-        else if (Reads == EReads::Consistent) request->Flags = TCommandRequest::EConsistent;
+        const bool isTxn = !request;
+        if (isTxn) request = NKvOps::MakeTxnRequest(txn);
         const auto cookie = Clients->NextCookie++;
         if (!Clients->NextCookie) Clients->NextCookie = 1;
         request->Cookie = cookie;
-        Clients->Pending[cookie] = {src, msgId, command.Op};
+        Clients->Pending[cookie] = {src, msgId, op, isTxn};
         Processor->OnCommandRequest(request, Clients);
         Settle();
     }
@@ -477,7 +445,7 @@ private:
     std::shared_ptr<TClients> Clients = std::make_shared<TClients>(Output);
     std::unordered_map<std::string, std::shared_ptr<TPeer>> PeersByName;
     std::shared_ptr<TRaft> Raft;
-    std::shared_ptr<TLinKv> Rsm;
+    std::shared_ptr<TKv> Rsm;
     std::unique_ptr<TRequestProcessor> Processor;
 };
 

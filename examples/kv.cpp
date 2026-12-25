@@ -24,6 +24,7 @@
 #include <miniraft/membership_reconciler.h>
 #include <miniraft/membership_target.h>
 #include <miniraft/net/peer_identity.h>
+#include "kv_ops.h"
 #include "membership_admin.h"
 #include "peer_config.h"
 #include "storage_intent.h"
@@ -95,6 +96,25 @@ struct TUnsupportedIdempotentTransport {
     }
 };
 
+// The end of the range of keys with this prefix, as etcd computes it: the
+// prefix with its last byte below 0xff incremented and what follows dropped;
+// "\0" (every key from the prefix on) when there is no such byte.
+static std::string PrefixEnd(std::string prefix) {
+    while (!prefix.empty()) {
+        if (static_cast<unsigned char>(prefix.back()) < 0xff) {
+            prefix.back() = char(static_cast<unsigned char>(prefix.back()) + 1);
+            return prefix;
+        }
+        prefix.pop_back();
+    }
+    return std::string("\0", 1);
+}
+
+static void PrintKeyValue(const NKvOps::TKeyValue& kv) {
+    std::cout << kv.Key << " = " << kv.Value << " (create " << kv.CreateRevision << ", mod " << kv.ModRevision
+              << ", version " << kv.Version << ")\n";
+}
+
 template<typename TPoller, typename TSocket>
 NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
         NNet::TAddress address, uint32_t flags,
@@ -161,6 +181,13 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
             TMessageHolder<TMessage> req;
             bool isWrite = false;
             std::string idempotentPayload;
+            // How to print the reply of an extended operation.
+            enum class EReply { Plain, Range, Swap } replyKind = EReply::Plain;
+            const auto extended = [&]() {
+                if (!idempotentClient) return true;
+                std::cout << "Revision commands are not available with --idempotent\n> " << std::flush;
+                return false;
+            };
 
             if (!strcmp(prefix, "replace-terminal-session") && idempotentClient) {
                 const auto* argument = strtok(nullptr, sep);
@@ -229,6 +256,50 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                 mes->ValSize = 0;
                 memcpy(mes->TKvEntry::Data, key, size);
                 req = mes;
+            } else if (!strcmp(prefix, "rev") || !strcmp(prefix, "range") || !strcmp(prefix, "prefix")) {
+                // rev <key>, range <from> <to>, prefix <prefix>: keys with their revisions.
+                const bool single = !strcmp(prefix, "rev"), byPrefix = !strcmp(prefix, "prefix");
+                auto key = strtok(nullptr, sep);
+                auto end = single || byPrefix ? nullptr : strtok(nullptr, sep);
+                if (!key || (!single && !byPrefix && !end)) {
+                    std::cout << "Expected rev <key>, range <from> <to> or prefix <prefix>\n> " << std::flush;
+                    continue;
+                }
+                if (!extended()) continue;
+                NKvOps::TRangeOp range{.Key = key};
+                if (end) range.RangeEnd = end;
+                if (byPrefix) range.RangeEnd = PrefixEnd(key);
+                req = NKvOps::MakeRangeRequest(range, flags);
+                replyKind = EReply::Range;
+            } else if (!strcmp(prefix, "cas") || !strcmp(prefix, "cad")) {
+                // cas <key> <mod revision> <value>: set the key only if its mod
+                // revision is still that (0: only if it is absent); cad <key>
+                // <mod revision> deletes it on the same condition.
+                const bool remove = !strcmp(prefix, "cad");
+                auto key = strtok(nullptr, sep);
+                auto revision = strtok(nullptr, sep);
+                auto val = remove ? nullptr : strtok(nullptr, sep);
+                uint64_t expected = 0;
+                const auto parsed = revision ? std::from_chars(revision, revision + strlen(revision), expected)
+                                             : std::from_chars_result{nullptr, std::errc::invalid_argument};
+                if (!key || parsed.ec != std::errc{} || *parsed.ptr || (!remove && !val)) {
+                    std::cout << "Expected cas <key> <mod revision> <value> or cad <key> <mod revision>\n> "
+                              << std::flush;
+                    continue;
+                }
+                if (!extended()) continue;
+                NKvOps::TTxn txn{
+                    .Compares = {{.Target = NKvOps::ECompareTarget::Mod, .Key = key, .Number = expected}},
+                    .Failure = {NKvOps::TRangeOp{.Key = key}}};
+                if (remove) txn.Success.push_back(NKvOps::TDeleteOp{.Key = key});
+                else txn.Success.push_back(NKvOps::TPutOp{.Key = key, .Value = val});
+                try {
+                    req = NKvOps::MakeTxnRequest(txn);
+                } catch (const std::exception& error) {
+                    std::cout << error.what() << "\n> " << std::flush;
+                    continue;
+                }
+                replyKind = EReply::Swap;
             } else {
                 std::cout << "Cannot parse command: " << strLine << "\n";
                 continue;
@@ -272,9 +343,25 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                 auto res = reply.template Cast<TCommandResponse>();
                 auto len = res->Len - sizeof(TCommandResponse);
                 std::string_view data(res->Data, len);
-                if (res->ErrorCode) {
+                if (res->ErrorCode == TCommandResponse::ApplicationRejected) {
+                    std::cout << "Rejected at index " << res->Index << ": " << data << "\n";
+                } else if (res->ErrorCode) {
                     std::cout << "Request failed (error " << res->ErrorCode
                               << "). A write may still have committed.\n";
+                } else if (replyKind == EReply::Range) {
+                    const auto result = NKvOps::DecodeRangeResult(data);
+                    std::cout << "Ok, revision " << res->Index << ", " << result.Count << " key(s)\n";
+                    for (const auto& kv : result.Kvs) PrintKeyValue(kv);
+                } else if (replyKind == EReply::Swap) {
+                    const auto result = NKvOps::DecodeTxnResult(data);
+                    if (result.Succeeded) {
+                        std::cout << "Swapped at revision " << res->Index << "\n";
+                    } else {
+                        const auto& current = std::get<NKvOps::TRangeResult>(result.Results.at(0));
+                        std::cout << "Not swapped: ";
+                        if (current.Kvs.empty()) std::cout << "the key is absent\n";
+                        else std::cout << "its mod revision is " << current.Kvs[0].ModRevision << "\n";
+                    }
                 } else {
                     std::cout << "Ok, commitIndex: " << res->Index << "\n";
                     if (!data.empty()) std::cout << data << "\n";

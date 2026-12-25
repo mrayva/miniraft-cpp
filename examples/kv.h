@@ -1,10 +1,12 @@
 #pragma once
 
+#include <map>
 #include <memory>
-#include <unordered_map>
 #include <string>
 
 #include <miniraft/raft.h>
+
+#include "kv_ops.h"
 
 class TKv: public IRsm, public IStreamingSnapshotWriterRsm {
 public:
@@ -19,11 +21,29 @@ public:
     void LoadSnapshot(std::string_view bytes, uint64_t index) override;
     bool SupportsApplicationSnapshotInstall() const override { return true; }
 
-protected:
     // Values are immutable and shared: a write replaces the pointer, so a
     // frozen snapshot image keeps the values it was captured with.
     using TValue = std::shared_ptr<const std::string>;
-    using TEntries = std::unordered_map<std::string, TValue>;
+    // A key's revisions are Raft log indexes (docs/kv-revisions.md).
+    struct TRecord {
+        TValue Value;
+        uint64_t CreateRevision = 0;
+        uint64_t ModRevision = 0;
+        uint64_t Version = 0;
+        uint64_t Lease = 0;
+    };
+    // Ordered, for range reads and for snapshots in key order.
+    using TEntries = std::map<std::string, TRecord, std::less<>>;
+
+    // An extended range read, as Read answers it.
+    NKvOps::TRangeResult Range(const NKvOps::TRangeOp& range) const;
+    // Applies a transaction at index, all or nothing: an error (the key of
+    // an IgnoreValue put missing, a result too large to send) changes nothing
+    // and throws TMessageError.
+    // encoded, when given, receives the result in its response encoding.
+    NKvOps::TTxnResult ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::string* encoded = nullptr);
+
+protected:
     void InstallSnapshotEntries(TEntries&& entries, uint64_t index);
     const TEntries& Entries() const { return H; }
 

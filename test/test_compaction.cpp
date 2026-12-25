@@ -448,14 +448,18 @@ TEST(Compaction, kv_snapshot_precomputes_size_without_changing_encoding) {
     TCollectingSnapshotSink streamed;
     source.WriteSnapshot(source.LastAppliedIndex, streamed);
     ASSERT_TRUE(streamed.Data == bytes);
-    std::string expected = "MRKV0001";
+    // Key and value lengths, create and mod revisions, version and lease,
+    // then the key and the value, in key order.
+    std::string expected = "MRKV0002";
     NSnapshotCodec::Put(expected, 2, 8);
     NSnapshotCodec::Put(expected, binaryKey.size(), 4);
     NSnapshotCodec::Put(expected, binaryValue.size(), 4);
+    for (uint64_t field : {2, 2, 1, 0}) NSnapshotCodec::Put(expected, field, 8);
     NSnapshotCodec::Append(expected, binaryKey);
     NSnapshotCodec::Append(expected, binaryValue);
     NSnapshotCodec::Put(expected, 1, 4);
     NSnapshotCodec::Put(expected, 4, 4);
+    for (uint64_t field : {1, 1, 1, 0}) NSnapshotCodec::Put(expected, field, 8);
     NSnapshotCodec::Append(expected, "z");
     NSnapshotCodec::Append(expected, "last");
     ASSERT_TRUE(bytes == expected);

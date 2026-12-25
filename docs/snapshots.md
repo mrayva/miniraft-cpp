@@ -90,7 +90,9 @@ image above 64 MiB is compacted only when every active voter accepts it.
 Learners without that certificate retain the 64 MiB local-compaction limit.
 Older binaries cannot reopen a snapshot larger than 64 MiB, so do not downgrade
 while any node's authoritative snapshot exceeds that legacy limit.
-The KV payload has its own `MRKV0001` version, count and length-prefixed entries.
+The KV payload has its own version, count and length-prefixed entries: `MRKV0002`
+records carry each key's revisions, version and lease
+([KV revisions](kv-revisions.md)); `MRKV0001` images still load.
 
 TSnapshotStore takes an exclusive advisory writer lock and publishes through temp
 creation, complete write, file fsync, atomic rename and directory fsync. Startup
