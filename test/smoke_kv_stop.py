@@ -72,11 +72,12 @@ class Server:
 
 
 def wait_ready(server, node_id, port_number):
-    # The library logs to stdout too, so the ready line need not be the first.
+    # Logs go to stderr, so the ready line is the first and only line on stdout.
     expected = f"ready node {node_id} listening on 127.0.0.1:{port_number}\n"
     deadline = time.monotonic() + READY_SECONDS
     while time.monotonic() < deadline:
-        if expected in server.stdout:
+        if server.stdout:
+            assert server.stdout == [expected], server.stdout
             # The listener accepts connections once the line is out.
             socket.create_connection(("127.0.0.1", port_number), timeout=2).close()
             return
@@ -95,6 +96,7 @@ def stop(server, signum, expected_name):
         raise AssertionError(f"no exit within {STOP_SECONDS} s of {expected_name}: {''.join(server.stderr)[-2000:]}")
     for reader in server.readers:
         reader.join(timeout=5)
+    assert len(server.stdout) == 1, server.stdout
     err = "".join(server.stderr)
     assert server.process.returncode == 0, (server.process.returncode, err[-2000:])
     assert f"Received {expected_name}, stopping\n" in err and err.endswith("Stopped\n"), err[-2000:]

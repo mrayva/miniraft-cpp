@@ -287,7 +287,7 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoDrain() {
             }
         }
     } catch (const std::exception& ex) {
-        std::cout << "Error on write: " << ex.what() << "\n";
+        NNet::TLogLine() << "Error on write: " << ex.what() << "\n";
         RecountPendingMessages();
         if (!Retired) {
             if (Connected && ResponseReaderActive) {
@@ -339,7 +339,7 @@ void TNode<TSocket>::Connect() {
 
 template<typename TSocket>
 NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
-    std::cout << "Connecting " << Name << "\n";
+    NNet::TLogLine() << "Connecting " << Name << "\n";
     Connected = false;
     PeerFeatures = 0;
     CapabilityNegotiating = false;
@@ -382,7 +382,7 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
                 if (skipProbe) {
                     LegacyFallbackStarted = TimeSource->Now();
                     LegacyFallbackSince = std::chrono::steady_clock::now();
-                    std::cout << "Connection " << ConnectionGeneration << " to " << Name
+                    NNet::TLogLine() << "Connection " << ConnectionGeneration << " to " << Name
                         << " skips its capability probe (legacy fallback"
                         << (KnownProbingPeer(LegacyFallbackStarted) ? ", known peer" : ", unknown peer")
                         << "), at " << MonotonicMs() << " ms monotonic\n";
@@ -400,17 +400,17 @@ NNet::TVoidSuspendedTask TNode<TSocket>::DoConnect() {
                         TPeerCapabilitiesRequest::SnapshotTransferLarge;
                     probe->ConnectionId = ConnectionGeneration;
                     ProbeSentAt = std::chrono::steady_clock::now();
-                    std::cout << "Capability probe to " << Name << " sent on connection "
+                    NNet::TLogLine() << "Capability probe to " << Name << " sent on connection "
                         << ConnectionGeneration << ", at " << MonotonicMs(ProbeSentAt) << " ms monotonic\n";
                     co_await TMessageWriter(Socket).Write(std::move(probe));
                 }
             }
-            std::cout << "Connected " << Name << "\n";
+            NNet::TLogLine() << "Connected " << Name << "\n";
             ConnectedAt = std::chrono::steady_clock::now();
             Connected = true;
         } catch (const std::exception& ex) {
             if (CapabilityNegotiating) FailCapabilityNegotiation(ConnectionGeneration);
-            std::cout << "Error on connect: " << Name << " " << ex.what() << "\n";
+            NNet::TLogLine() << "Error on connect: " << Name << " " << ex.what() << "\n";
         }
         if (!Connected && !Retired) {
             co_await Socket.Poller()->Sleep(std::chrono::milliseconds(1000));

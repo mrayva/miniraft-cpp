@@ -102,7 +102,7 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                     (request->Features & TPeerCapabilitiesRequest::SnapshotTransferLarge))
                     response->Features |= TPeerCapabilitiesRequest::SnapshotTransferLarge;
                 response->ConnectionId = request->ConnectionId;
-                std::cout << "Answered capability probe for connection " << request->ConnectionId
+                NNet::TLogLine() << "Answered capability probe for connection " << request->ConnectionId
                     << ", at " << std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count() << " ms monotonic\n";
                 client->Send(std::move(response));
@@ -703,7 +703,7 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundServe(TSocket* listener, bool clien
             if (!connectionReservation && EvictLeastRecentlyActiveInbound())
                 connectionReservation = InboundMessageBudget->TryReserveConnection(EvictingInbound.size());
             if (!connectionReservation) continue;
-            std::cout << "Accepted\n";
+            NNet::TLogLine() << "Accepted\n";
             InboundConnection(std::move(client), std::move(connectionReservation), clientOnly);
         } catch (const std::system_error& ex) {
             if (Stopping) break;
@@ -744,32 +744,33 @@ void TRaftServer<TSocket>::DebugPrint() {
     if (state == PersistentFields && volatileState == VolatileFields) {
         return;
     }
+    NNet::TLogLine line;
     if (Raft->CurrentStateName() == EState::LEADER) {
-        std::cout << "Leader, "
+        line << "Leader, "
             << "Term: " << state.CurrentTerm << ", "
             << "Index: " << state.LastLogIndex << ", "
             << "CommitIndex: " << volatileState.CommitIndex << ", ";
-        std::cout << "Delay: ";
+        line << "Delay: ";
         for (auto [id, index] : volatileState.MatchIndex) {
-            std::cout << id << ":" << (state.LastLogIndex - index) << " ";
+            line << id << ":" << (state.LastLogIndex - index) << " ";
         }
-        std::cout << "MatchIndex: ";
+        line << "MatchIndex: ";
         for (auto [id, index] : volatileState.MatchIndex) {
-            std::cout << id << ":" << index << " ";
+            line << id << ":" << index << " ";
         }
-        std::cout << "NextIndex: ";
+        line << "NextIndex: ";
         for (auto [id, index] : volatileState.NextIndex) {
-            std::cout << id << ":" << index << " ";
+            line << id << ":" << index << " ";
         }
-        std::cout << "\n";
+        line << "\n";
     } else if (Raft->CurrentStateName() == EState::CANDIDATE) {
-        std::cout << "Candidate, "
+        line << "Candidate, "
             << "Term: " << state.CurrentTerm << ", "
             << "Index: " << state.LastLogIndex << ", "
             << "CommitIndex: " << volatileState.CommitIndex << ", "
             << "\n";
     } else if (Raft->CurrentStateName() == EState::FOLLOWER) {
-        std::cout << "Follower, "
+        line << "Follower, "
             << "Term: " << state.CurrentTerm << ", "
             << "Index: " << state.LastLogIndex << ", "
             << "CommitIndex: " << volatileState.CommitIndex << ", "
