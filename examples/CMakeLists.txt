@@ -18,7 +18,7 @@ if (NOT WIN32)
 target(maelstrom maelstrom.cpp)
 target_sources(maelstrom PRIVATE kv_rsm.cpp kv_ops.cpp)
 endif()
-target_sources(kv PRIVATE kv_rsm.cpp kv_ops.cpp idempotent_kv_rsm.cpp)
+target_sources(kv PRIVATE kv_rsm.cpp kv_ops.cpp kv_gateway.cpp idempotent_kv_rsm.cpp)
 # A coroio poller class for kv instead of the platform default (benchmarks).
 set(MINIRAFT_KV_POLLER "" CACHE STRING "coroio poller class for kv, e.g. TUring; empty for the default")
 if (MINIRAFT_KV_POLLER)

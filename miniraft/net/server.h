@@ -1135,6 +1135,72 @@ private:
 // Disabled is the legacy behavior: with no resolver, claimed IDs are trusted.
 enum class EPeerAuthMode { Disabled, Required };
 
+// A client inside the process, such as an HTTP gateway: TRaftServer hands
+// its requests to the request processor as a client connection's, and its
+// replies and stream frames queue here until the poller takes them
+// (TRaftServer::SendLocal, ReceiveLocal, CloseLocal; docs/kv-gateway.md).
+class TLocalConnection final : public INode {
+public:
+    // Frames held at once; past either bound TrySend refuses (a stream then
+    // ends) and Send marks the connection overflowed.
+    static constexpr size_t MaxFrames = 4096;
+    static constexpr uint64_t MaxBytes = 64 << 20;
+
+    explicit TLocalConnection(std::function<void()> signal) : Signal(std::move(signal)) { }
+    void Send(TMessageHolder<TMessage> message) override {
+        if (!TrySend(std::move(message))) {
+            std::lock_guard lock(Mutex);
+            Overflowed = true;
+        }
+        if (Signal) Signal();
+    }
+    bool TrySend(TMessageHolder<TMessage> message) override {
+        auto frame = message.Cast<TCommandResponse>();
+        {
+            std::lock_guard lock(Mutex);
+            if (Closed || Overflowed || Frames.size() >= MaxFrames || frame->Len > MaxBytes - Bytes) return false;
+            Bytes += frame->Len;
+            Frames.push_back(std::move(frame));
+        }
+        if (Signal) Signal();
+        return true;
+    }
+    void Drain() override { }
+    // A frame is waiting, or the connection can no longer get one.
+    bool Ready() const {
+        std::lock_guard lock(Mutex);
+        return !Frames.empty() || Overflowed || Closed;
+    }
+    // The next frame; throws once the connection overflowed or closed.
+    TMessageHolder<TCommandResponse> Pop() {
+        std::lock_guard lock(Mutex);
+        if (Frames.empty()) {
+            throw std::runtime_error(Overflowed ? "Local connection overflowed" : "Local connection closed");
+        }
+        auto frame = std::move(Frames.front());
+        Frames.pop_front();
+        Bytes -= frame->Len;
+        return frame;
+    }
+    void Close() {
+        {
+            std::lock_guard lock(Mutex);
+            Closed = true;
+            Frames.clear();
+            Bytes = 0;
+        }
+        if (Signal) Signal();
+    }
+
+private:
+    std::function<void()> Signal;
+    mutable std::mutex Mutex;
+    std::deque<TMessageHolder<TCommandResponse>> Frames;
+    uint64_t Bytes = 0;
+    bool Overflowed = false;
+    bool Closed = false;
+};
+
 template<typename TSocket>
 class TRaftServer {
 public:
@@ -1246,6 +1312,61 @@ public:
         co_return;
     }
     bool IsStopped() const { return Stopping && ActiveTasks == 0 && !HasPendingRetirement(); }
+
+    // In-process clients. Call from poller coroutines.
+    std::shared_ptr<TLocalConnection> OpenLocalConnection() {
+        if (!LocalCompletion) LocalCompletion = CreateCompletion(Poller);
+        std::function<void()> signal;
+#ifdef __linux__
+        if (LocalCompletion) signal = [completion = LocalCompletion] { completion->Signal(); };
+#endif
+        return std::make_shared<TLocalConnection>(std::move(signal));
+    }
+    // Hands a request to the request processor, as a client connection's
+    // request; its reply, or a stream's frames, come through ReceiveLocal.
+    // Throws what the processor throws for an invalid request.
+    NNet::TValueTask<void> SendLocal(std::shared_ptr<TLocalConnection> connection,
+                                     TMessageHolder<TCommandRequest> request) {
+        if (Stopping) throw std::runtime_error("Raft server is stopping");
+        TTaskGuard taskGuard(*this);
+        const auto now = CurrentTime();
+        const bool staged = co_await RunOnRaftWorker([this, connection, request = std::move(request), now]() mutable {
+            RequestProcessor->OnCommandRequest(std::move(request), connection);
+            Raft->ProcessTimeout(now);
+            RequestProcessor->CheckStateChange();
+            ApplyCommitted();
+            RequestProcessor->ProcessWaiting();
+            return Raft->HasStagedEntries();
+        });
+        if (staged) ScheduleFlush();
+        DrainNodes();
+    }
+    // The connection's next frame. Throws once it overflowed or closed, or
+    // the server stops.
+    NNet::TValueTask<TMessageHolder<TCommandResponse>> ReceiveLocal(std::shared_ptr<TLocalConnection> connection) {
+        const auto ready = [this, connection] { return Stopping || connection->Ready(); };
+        while (!ready()) {
+#ifdef __linux__
+            if constexpr (SupportsCompletionEvents) {
+                if (LocalCompletion) {
+                    co_await TWorkerCompletion::TAwaiter(LocalCompletion, ready);
+                    continue;
+                }
+            }
+#endif
+            co_await Poller.Sleep(std::chrono::milliseconds(1));
+        }
+        if (!connection->Ready()) throw std::runtime_error("Raft server is stopping");
+        co_return connection->Pop();
+    }
+    // Ends the connection: its pending requests and streams go, as when a
+    // client disconnects.
+    NNet::TValueTask<void> CloseLocal(std::shared_ptr<TLocalConnection> connection) {
+        connection->Close();
+        if (Stopping) co_return;
+        TTaskGuard taskGuard(*this);
+        co_await RunOnRaftWorker([this, connection] { RequestProcessor->CleanUp(connection); });
+    }
 
     class TSerializedAccessGuard {
     public:
@@ -1647,6 +1768,8 @@ private:
     std::shared_ptr<TNodeGraveyard> Graveyard;
     TCompletionPointer Completion;
     TCompletionPointer DurabilityCompletion{};
+    // Wakes ReceiveLocal; its own, as waiters there can wait long.
+    TCompletionPointer LocalCompletion{};
     TSerializedRaftWorker RaftWorker;
 };
 

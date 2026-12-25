@@ -1,0 +1,102 @@
+# KV etcd v3 JSON gateway
+
+`kv --server --gateway-listen ip:port` also answers HTTP/1.1 requests in the
+JSON form of etcd's gRPC gateway, so etcd v3 clients that speak JSON (Patroni's
+etcd3 client, `curl`) can use the kv store. This first part covers the KV
+calls; leases, watches, cluster, maintenance and auth calls follow (see
+[Plan](kv-revisions.md#plan)).
+
+```
+kv --server --id 1 --node ... --durable --gateway-listen 127.0.0.1:2379
+curl -s localhost:2379/v3/kv/put -d '{"key":"Zm9v","value":"YmFy"}'
+curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
+```
+
+## Calls
+
+| Path | Request | Notes |
+|---|---|---|
+| `POST /v3/kv/range` | `RangeRequest` | `serializable: true` reads the node's own state; otherwise linearizable |
+| `POST /v3/kv/put` | `PutRequest` | One-put transaction: `prev_kv`, `lease`, `ignore_value`, `ignore_lease` |
+| `POST /v3/kv/deleterange` | `DeleteRangeRequest` | `prev_kv` |
+| `POST /v3/kv/txn` | `TxnRequest` | Compares on value, version, create, mod and lease; range, put and delete operations |
+| `GET /version` | | `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}` |
+| `GET /health` | | A linearizable read; `?serializable=true` for the node alone. 503 without a leader |
+
+`/v3beta/` and `/v3alpha/` are accepted as prefixes too, as older clients use
+them. Other paths answer 404.
+
+Ranges sort (`sort_order`, `sort_target`) and filter (`min_mod_revision`,
+`max_mod_revision`, `min_create_revision`, `max_create_revision`) in the
+gateway: such a range reads the whole range from the node, then filters,
+sorts and applies `limit`, so it costs as much as the range without a limit.
+Inside a transaction these options are refused. A nested `request_txn`
+answers code 12 (unimplemented) for now.
+
+## JSON form
+
+As etcd's gateway writes it: keys and values are base64, 64-bit numbers are
+strings (`"revision":"5"`), and fields at their default (zero, false, empty)
+are left out, so a failed transaction has no `succeeded` field and an empty
+range has no `kvs` and no `count`. Requests may use snake_case or camelCase
+names, numbers or strings for numbers, enum names or numbers (`"target":"MOD"`
+or `"target":2`), and base64 with the standard or URL-safe alphabet, padded or
+not.
+
+Every response header has `revision`, the node's applied revision that the
+answer reflects (for a write, the revision the write made), and `member_id`,
+the node's id. `cluster_id` and `raft_term` are left out.
+
+## Errors
+
+etcd's gateway form, with the HTTP status for the gRPC code:
+
+```
+{"error":"etcdserver: requested lease not found","code":5,"message":"etcdserver: requested lease not found"}
+```
+
+| Code | HTTP | When |
+|---|---|---|
+| 3 InvalidArgument | 400 | Bad JSON or base64, a missing key, and the kv store's own refusals (`etcdserver: ...` texts) |
+| 5 NotFound | 404 | `etcdserver: requested lease not found`; an unknown path |
+| 11 OutOfRange | 400 | `etcdserver: mvcc: required revision has been compacted` or `... is a future revision` |
+| 12 Unimplemented | 501 | Calls and options not done yet |
+| 14 Unavailable | 503 | `etcdserver: request timed out`, `etcdserver: leader changed` |
+| 8 ResourceExhausted | 429 | `etcdserver: too many requests` (the node's admission limits) |
+
+The texts come from the kv store (docs/kv-revisions.md, docs/kv-leases.md).
+For this the core now puts the text of an application's `TMessageError` from
+a read into the `ApplicationReadFailed` reply's Data, as it already did for
+refused writes.
+
+## How it works
+
+The gateway runs in the kv server's own event loop. Each HTTP connection is an
+in-process client of the node's request processor: `TRaftServer::
+OpenLocalConnection` gives a `TLocalConnection`, `SendLocal` hands it a
+`TCommandRequest` on the Raft worker as if it had come from a socket, and
+`ReceiveLocal` waits for the reply. Requests therefore get everything a
+network client gets: forwarding to the leader from a follower, admission
+limits, linearizable reads, and the same replies. `CloseLocal` cleans up the
+connection's waiting requests when the HTTP connection ends.
+
+A write's reply comes from the leader once the write commits, which can be
+before the node the gateway runs on has applied it. The gateway then waits,
+up to 5 s, until that node has applied the write before answering, so a
+client that stays with one node reads its own writes even with
+`serializable: true`.
+
+HTTP: requests need `Content-Length` (chunked bodies answer 411); headers are
+bounded at 64 KiB and bodies at 16 MiB (413); keep-alive is the default for
+HTTP/1.1, and `Expect: 100-continue` is answered. A connection idle for 5
+minutes is closed. There is no TLS on the gateway listener yet: bind it to
+localhost or a private network.
+
+## Tests
+
+- `test/test_kv_gateway.cpp` runs routed calls against a `TKv`: the JSON form,
+  sorting and filters, transactions, error codes and statuses, the HTTP parser,
+  JSON and base64 corner cases, and `TLocalConnection`'s bounds.
+- `test/smoke_kv_gateway.py` drives a follower's gateway on a three-node
+  cluster with `http.client`: keep-alive read-your-writes, Patroni's
+  create-if-absent transaction, errors, and writes after the leader dies.

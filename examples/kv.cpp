@@ -24,6 +24,7 @@
 #include <miniraft/membership_reconciler.h>
 #include <miniraft/membership_target.h>
 #include <miniraft/net/peer_identity.h>
+#include "kv_gateway.h"
 #include "kv_ops.h"
 #include "membership_admin.h"
 #include "peer_config.h"
@@ -850,6 +851,7 @@ void usage(const char* prog) {
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
         "[--tls-expiry-report-seconds n (86400)] [--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
+        "[--gateway-listen ip:port (etcd v3 JSON over HTTP, docs/kv-gateway.md)] "
         "[--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
@@ -1287,6 +1289,7 @@ int main(int argc, char** argv) {
     auto& tlsKey = tlsOptions.Key;
     auto& tlsCa = tlsOptions.Ca;
     std::string clientListen, clientTlsCa, clientTlsCert, clientTlsKey;
+    std::string gatewayListen;
     bool peersOnly = false;
     auto& tlsClusterId = tlsOptions.ClusterId;
     auto& tlsIdentity = tlsOptions.Identity;
@@ -1317,6 +1320,11 @@ int main(int argc, char** argv) {
             if (!tlsError.empty()) { std::cerr << tlsError << "\n"; return 1; }
         } else if (!strcmp(argv[i], "--peers-only-main-port")) {
             peersOnly = true;
+        } else if (!strcmp(argv[i], "--gateway-listen")) {
+            if (i + 1 >= argc || !argv[i + 1][0] || !gatewayListen.empty()) {
+                std::cerr << argv[i] << " requires one value\n"; return 1;
+            }
+            gatewayListen = argv[++i];
         } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca") ||
                    !strcmp(argv[i], "--client-tls-cert") || !strcmp(argv[i], "--client-tls-key")) {
             std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen
@@ -1607,6 +1615,11 @@ int main(int argc, char** argv) {
     if (clientTlsCert.empty() != clientTlsKey.empty() || (!clientTlsCert.empty() && clientListen.empty())) {
         std::cerr << "--client-tls-cert and --client-tls-key go together and need --client-listen\n"; return 1;
     }
+    if (!gatewayListen.empty()) {
+        if (!server || idempotent) { std::cerr << "--gateway-listen needs --server, without --idempotent\n"; return 1; }
+        try { THost{gatewayListen + ":1"}; }
+        catch (const std::invalid_argument&) { std::cerr << "--gateway-listen requires ip:port\n"; return 1; }
+    }
     if (peersOnly && clientListen.empty()) {
         std::cerr << "--peers-only-main-port needs --client-listen\n"; return 1;
     }
@@ -1861,6 +1874,15 @@ int main(int argc, char** argv) {
                 }
             }
             server.Serve();
+            if (!gatewayListen.empty()) {
+                // The etcd v3 JSON gateway (docs/kv-gateway.md), plain HTTP.
+                const THost gatewayHost{gatewayListen + ":1"};
+                TPoller::TSocket gatewaySocket(NNet::TAddress{gatewayHost.Address, gatewayHost.Port}, loop.Poller());
+                gatewaySocket.Bind();
+                gatewaySocket.Listen();
+                NKvGateway::Serve(std::move(gatewaySocket), server, loop.Poller(),
+                    NKvGateway::TOptions{.MemberId = myHost.Id, .Rsm = rsm}, [] { return StopRequested != 0; });
+            }
             if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
                 logLimits.TrustLocalSnapshotImages, std::dynamic_pointer_cast<TDurableState>(state));
             if (auto kv = std::dynamic_pointer_cast<TKv>(rsm)) {
@@ -1932,6 +1954,8 @@ int main(int argc, char** argv) {
             bool stopped = false;
             if (!RunningBackgroundLoops) StopServerAndMark(server, stopped);
             while (!stopped && std::chrono::steady_clock::now() < deadline) loop.Step();
+            // Gateway connections waiting on the server give up once it stops.
+            while (NKvGateway::ActiveTasks && std::chrono::steady_clock::now() < deadline) loop.Step();
             if (!stopped) {
                 std::cerr << "The server did not stop within 10 s; exiting without a clean stop\n";
                 std::cerr.flush();
