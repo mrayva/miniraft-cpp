@@ -7,6 +7,7 @@
 #include <chrono>
 #include <charconv>
 #include <csignal>
+#include <unistd.h>
 #include <fstream>
 #include <filesystem>
 #include <map>
@@ -285,6 +286,33 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
     co_return;
 }
 
+// The first SIGTERM or SIGINT asks the server to stop cleanly; a second one,
+// while it is stopping, exits at once.
+static volatile std::sig_atomic_t StopRequested = 0;
+
+static void RequestStop(int signal) {
+    if (StopRequested) _exit(1);
+    StopRequested = signal;
+}
+
+// Background loops that use the server: a stop waits for them to return
+// before it stops the server, so none is left suspended holding the server,
+// the state machine or durable storage.
+static int RunningBackgroundLoops = 0;
+
+struct TBackgroundLoopGuard {
+    TBackgroundLoopGuard() { ++RunningBackgroundLoops; }
+    ~TBackgroundLoopGuard() { --RunningBackgroundLoops; }
+    TBackgroundLoopGuard(const TBackgroundLoopGuard&) = delete;
+    TBackgroundLoopGuard& operator=(const TBackgroundLoopGuard&) = delete;
+};
+
+template<typename TSocket>
+NNet::TVoidTask StopServerAndMark(TRaftServer<TSocket>& server, bool& stopped) {
+    co_await server.Stop();
+    stopped = true;
+}
+
 template<typename TPoller, typename TSocket>
 NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
     std::shared_ptr<IRsm> rsm, std::shared_ptr<TSnapshotStore> store, uint64_t interval, uint64_t saved,
@@ -299,8 +327,10 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
     // can line client latency up with it.
     auto compactBegan = std::chrono::steady_clock::now();
     auto pendingSince = std::chrono::steady_clock::now();
+    TBackgroundLoopGuard running;
     while (true) {
         co_await poller.Sleep(std::chrono::seconds(1));
+        if (StopRequested) co_return;
         try {
             if (pendingIndex) {
                 // A store idle since the compaction switches only when asked.
@@ -459,8 +489,10 @@ template<typename TPoller, typename TSocket>
 NNet::TVoidTask MembershipLoop(TPoller& poller, TRaftServer<TSocket>& server, std::string path) {
     std::vector<uint32_t> target;
     std::string lastStatus;
+    TBackgroundLoopGuard running;
     while (true) {
         co_await poller.Sleep(std::chrono::milliseconds(200));
+        if (StopRequested) co_return;
         if (MembershipReloadRequested) {
             MembershipReloadRequested = 0;
             try {
@@ -1495,11 +1527,25 @@ int main(int argc, char** argv) {
                 MembershipLoop(loop.Poller(), server, membershipFile);
             }
     #endif
+            // Before this point SIGTERM keeps its default action: the durable
+            // store survives a kill, so there is nothing to finish yet.
+            for (const int signal : {SIGTERM, SIGINT}) {
+                struct sigaction action{};
+                action.sa_handler = RequestStop;
+                sigemptyset(&action.sa_mask);
+                if (sigaction(signal, &action, nullptr) != 0) {
+                    std::cerr << "Cannot install the stop handler\n";
+                    return 1;
+                }
+            }
+            // Readiness for a supervisor: the listeners accept connections.
+            std::cout << "ready node " << myHost.Id << " listening on " << myHost.Address << ":"
+                      << myHost.Port << std::endl;
     #ifdef __linux__
             if (!peerConfig.empty() || reloadTls) {
                 auto nextExpiryReport = std::chrono::steady_clock::now() +
                     std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
-                for (;;) {
+                while (!StopRequested) {
                     loop.Step();
                     if (tls) tlsOptions.ReportExpiryIfDue(nextExpiryReport);
                     if (!PeerConfigReloadRequested) continue;
@@ -1524,8 +1570,28 @@ int main(int argc, char** argv) {
                 }
             }
     #endif
-            loop.Loop();
-        return 0;
+            while (!StopRequested) loop.Step();
+            std::cerr << "Received " << (StopRequested == SIGINT ? "SIGINT" : "SIGTERM") << ", stopping\n";
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            // Let a checkpoint in progress finish first; it needs the server.
+            while (RunningBackgroundLoops && std::chrono::steady_clock::now() < deadline) loop.Step();
+            bool stopped = false;
+            if (!RunningBackgroundLoops) StopServerAndMark(server, stopped);
+            while (!stopped && std::chrono::steady_clock::now() < deadline) loop.Step();
+            if (!stopped) {
+                std::cerr << "The server did not stop within 10 s; exiting without a clean stop\n";
+                std::cerr.flush();
+                _exit(1);
+            }
+            // The Raft worker has stopped, so nothing else touches storage now.
+            try {
+                state->Flush();
+            } catch (const std::exception& error) {
+                std::cerr << "Cannot flush storage while stopping: " << error.what() << "\n";
+                return 1;
+            }
+            std::cerr << "Stopped\n";
+            return 0;
         };
         if (!tls) {
             return serve.template operator()<TPoller::TSocket>(

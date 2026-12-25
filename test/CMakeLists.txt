@@ -117,6 +117,9 @@ set_tests_properties(test_sql_membership_admin_hardened PROPERTIES TIMEOUT 180)
 add_test(NAME test_kv_checkpoints_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_checkpoints.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_checkpoints_cli PROPERTIES TIMEOUT 35)
+add_test(NAME test_kv_stop_cli COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_stop.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_stop_cli PROPERTIES TIMEOUT 90)
 add_test(NAME test_idempotent_kv_client_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_idempotent_kv_client.py $<TARGET_FILE:kv>)
 set_tests_properties(test_idempotent_kv_client_cli PROPERTIES TIMEOUT 45)
