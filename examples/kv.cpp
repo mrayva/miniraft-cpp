@@ -182,7 +182,7 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
             bool isWrite = false;
             std::string idempotentPayload;
             // How to print the reply of an extended operation.
-            enum class EReply { Plain, Range, Swap, Lease, Put } replyKind = EReply::Plain;
+            enum class EReply { Plain, Range, Swap, Lease, Put, Watch } replyKind = EReply::Plain;
             NKvOps::EKind leaseKind{};
             const auto extended = [&]() {
                 if (!idempotentClient) return true;
@@ -340,6 +340,23 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                 }
                 replyKind = EReply::Lease;
                 leaseKind = lease.Kind;
+            } else if (!strcmp(prefix, "watch") || !strcmp(prefix, "watchprefix")) {
+                // watch <key> [revision], watchprefix <prefix> [revision]:
+                // prints changes until the stream ends (interrupt to stop).
+                auto key = strtok(nullptr, sep);
+                auto revision = strtok(nullptr, sep);
+                uint64_t start = 0;
+                const bool parsed = !revision ||
+                    (std::from_chars(revision, revision + strlen(revision), start).ec == std::errc{});
+                if (!key || !parsed) {
+                    std::cout << "Expected watch <key> [revision] or watchprefix <prefix> [revision]\n> " << std::flush;
+                    continue;
+                }
+                if (!extended()) continue;
+                NKvOps::TWatchRequest watch{.Key = key, .StartRevision = start};
+                if (!strcmp(prefix, "watchprefix")) watch.RangeEnd = PrefixEnd(key);
+                req = NKvOps::MakeWatchRequest(watch);
+                replyKind = EReply::Watch;
             } else if (!strcmp(prefix, "lput")) {
                 // lput <key> <lease id> <value>: a put attached to a lease.
                 auto key = strtok(nullptr, sep);
@@ -400,6 +417,39 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                     socketConnected = true;
                 }
                 co_await TMessageWriter(*socket).Write(std::move(req));
+                if (replyKind == EReply::Watch) {
+                    // Frames until the last one.
+                    while (true) {
+                        auto frame = (co_await TMessageReader(*socket).Read()).template Cast<TCommandResponse>();
+                        const std::string_view data(frame->Data, frame->Len - sizeof(TCommandResponse));
+                        if (frame->ErrorCode != TCommandResponse::Success &&
+                                frame->ErrorCode != TCommandResponse::StreamEnded) {
+                            std::cout << "Watch failed (error " << frame->ErrorCode << "): " << data << "\n";
+                            break;
+                        }
+                        const auto response = NKvOps::DecodeWatchResponse(data);
+                        if (response.Created) std::cout << "Watching, revision " << response.Revision << "\n";
+                        for (const auto& event : response.Events) {
+                            if (event.Type == NKvOps::TWatchEvent::EType::Put) {
+                                std::cout << "PUT ";
+                                PrintKeyValue(event.Kv);
+                            } else {
+                                std::cout << "DELETE " << event.Kv.Key << " at revision " << event.Kv.ModRevision << "\n";
+                            }
+                        }
+                        if (response.Events.empty() && !response.Created && !response.Canceled)
+                            std::cout << "Progress: revision " << response.Revision << "\n";
+                        std::cout << std::flush;
+                        if (response.Canceled) {
+                            std::cout << "Watch canceled" << (response.CancelReason.empty() ? "" : ": ")
+                                      << response.CancelReason << "\n";
+                            break;
+                        }
+                        if (frame->ErrorCode == TCommandResponse::StreamEnded) break;
+                    }
+                    std::cout << "> " << std::flush;
+                    continue;
+                }
                 auto reply = co_await TMessageReader(*socket).Read();
                 auto res = reply.template Cast<TCommandResponse>();
                 auto len = res->Len - sizeof(TCommandResponse);
@@ -654,15 +704,17 @@ static std::vector<uint32_t> LoadMembershipTarget(const std::string& path) {
 }
 
 // Lease expiry: the leader revokes, through the log, each lease whose
-// deadline has passed on its clock (docs/kv-leases.md).
+// deadline has passed on its clock (docs/kv-leases.md). Idle watches that
+// asked for progress get a progress frame every 10 s (docs/kv-watches.md).
 template<typename TPoller, typename TSocket>
 NNet::TVoidTask LeaseExpiryLoop(TPoller& poller, TRaftServer<TSocket>& server, std::shared_ptr<TKv> kv) {
     TBackgroundLoopGuard running;
-    while (true) {
+    for (uint64_t tick = 1;; ++tick) {
         co_await poller.Sleep(std::chrono::milliseconds(100));
         if (StopRequested) co_return;
         try {
             co_await server.RunSerializedRaftTask([&](TRaft& raft) {
+                if (tick % 100 == 0) kv->NotifyWatchProgress();
                 for (const auto id : kv->TakeExpiredLeases()) {
                     try {
                         const NKvOps::TLeaseRequest revoke{.Kind = NKvOps::EKind::LeaseRevoke, .Id = id};

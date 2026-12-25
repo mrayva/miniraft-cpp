@@ -36,6 +36,8 @@ inline constexpr size_t MaxTxnOps = 128;
 // which the leader answers from its own lease deadlines.
 enum class EKind : uint8_t {
     Txn = 1, Range = 2, LeaseGrant = 3, LeaseRevoke = 4, LeaseKeepAlive = 5, LeaseTimeToLive = 6, LeaseLeases = 7,
+    // A stream request (TCommandRequest::EStream), docs/kv-watches.md.
+    Watch = 8,
 };
 // etcd's limit on a lease's time to live, in seconds.
 inline constexpr int64_t MaxLeaseTtl = 9'000'000'000;
@@ -143,6 +145,46 @@ struct TLeaseResult {
     bool operator==(const TLeaseResult&) const = default;
 };
 
+// A watch: the payload of an EStream request. Create opens a watch of a
+// key, or of [Key, RangeEnd) by range conventions, from StartRevision (0:
+// changes after the current revision); the request's cookie names it.
+// Cancel and Progress go to an open watch's cookie: Cancel ends it, Progress
+// asks for a frame with the current revision.
+struct TWatchRequest {
+    enum class EAction : uint8_t { Create = 1, Cancel = 2, Progress = 3 };
+    EAction Action = EAction::Create;
+    std::string Key;
+    std::string RangeEnd;
+    uint64_t StartRevision = 0;
+    bool PrevKv = false;
+    bool ProgressNotify = false;  // Idle watches get progress frames.
+    bool NoPut = false;
+    bool NoDelete = false;
+};
+
+struct TWatchEvent {
+    enum class EType : uint8_t { Put = 0, Delete = 1 };
+    EType Type = EType::Put;
+    // A delete carries the key and its mod revision, the deletion's.
+    TKeyValue Kv;
+    std::optional<TKeyValue> PrevKv;
+    bool operator==(const TWatchEvent&) const = default;
+};
+
+// One frame of a watch. Revision: the node's applied revision when sent.
+// Created: the first frame. Canceled: the last, with CancelReason; a start
+// revision lost from history gives CompactRevision, the oldest one it can
+// resume from minus one.
+struct TWatchResponse {
+    uint64_t Revision = 0;
+    bool Created = false;
+    bool Canceled = false;
+    uint64_t CompactRevision = 0;
+    std::string CancelReason;
+    std::vector<TWatchEvent> Events;
+    bool operator==(const TWatchResponse&) const = default;
+};
+
 // The kind of an extended write or read payload, or nullopt for a legacy one.
 std::optional<EKind> ExtendedWriteKind(std::string_view payload);
 std::optional<EKind> ExtendedReadKind(std::string_view payload);
@@ -183,11 +225,21 @@ void ValidateLease(const TLeaseRequest& request);
 std::string EncodeLeaseResult(const TLeaseResult& result);
 TLeaseResult DecodeLeaseResult(std::string_view data);
 
+std::string EncodeWatchPayload(const TWatchRequest& request);
+TWatchRequest DecodeWatchPayload(std::string_view payload);
+void ValidateWatch(const TWatchRequest& request);
+std::string EncodeWatchResponse(const TWatchResponse& response);
+TWatchResponse DecodeWatchResponse(std::string_view data);
+// Bytes an event adds to an encoded response.
+size_t EncodedEventBytes(const TWatchEvent& event);
+
 // Requests ready to send.
 TMessageHolder<TCommandRequest> MakeTxnRequest(const TTxn& txn);
 TMessageHolder<TCommandRequest> MakeRangeRequest(const TRangeOp& range, uint32_t flags = 0);
 // Grant and Revoke are writes; the others are reads, sent with flags
 // (keep-alives and time-to-live queries are answered by the leader).
 TMessageHolder<TCommandRequest> MakeLeaseRequest(const TLeaseRequest& request, uint32_t flags = 0);
+// An EStream request; send Create with a new cookie, the others with the watch's.
+TMessageHolder<TCommandRequest> MakeWatchRequest(const TWatchRequest& request);
 
 } // namespace NKvOps

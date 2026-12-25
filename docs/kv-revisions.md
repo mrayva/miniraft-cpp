@@ -2,8 +2,9 @@
 
 The kv example keeps etcd v3 style metadata on every key and answers range
 reads and compare-then-write transactions. This is the first step of an
-etcd-style coordination store on miniraft (leases, watches and an etcd v3
-JSON gateway follow; see [Plan](#plan)).
+etcd-style coordination store on miniraft ([leases](kv-leases.md) and
+[watches](kv-watches.md) are done, an etcd v3 JSON gateway follows; see
+[Plan](#plan)).
 
 ## Revisions
 
@@ -122,12 +123,8 @@ Not yet supported:
 The rest of the etcd-style store, in order; each step is useful on its own:
 
 1. **Leases.** Done: [KV leases](kv-leases.md).
-2. **Watches.** Server-pushed streams in the network layer (done:
-   [server-pushed streams](streams.md)), then watches of
-   one key or a range, with progress notifications. Each node keeps a bounded
-   history of recent changes and serves its own watches from what it applied,
-   so a watch can resume from a revision; a revision already compacted is
-   refused with a clear error.
+2. **Watches.** Done: [server-pushed streams](streams.md) and
+   [KV watches](kv-watches.md).
 3. **etcd v3 JSON gateway.** The gRPC gateway JSON form of etcd's KV, lease,
    watch, cluster, maintenance and auth calls, with base64 keys and values,
    etcd 3.5 error texts and codes, and linearizable reads by default. A

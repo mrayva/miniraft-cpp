@@ -254,6 +254,89 @@ bool IsLeaseKind(EKind kind) {
 bool IsExtendedWrite(std::string_view payload) { return HasHeader(payload, WritePrefix); }
 bool IsExtendedRead(std::string_view payload) { return HasHeader(payload, ReadPrefix); }
 
+void ValidateWatch(const TWatchRequest& request) {
+    using EAction = TWatchRequest::EAction;
+    if (request.Action != EAction::Create && request.Action != EAction::Cancel && request.Action != EAction::Progress)
+        throw TMessageError("Unknown watch action");
+    if (request.Action != EAction::Create) return;
+    CheckKey(request.Key, "watch");
+    CheckRangeEnd(request.RangeEnd);
+    if (request.StartRevision > uint64_t(INT64_MAX)) throw TMessageError("watch: start revision is invalid");
+}
+
+std::string EncodeWatchPayload(const TWatchRequest& request) {
+    TWriter out;
+    out.Byte(uint8_t(request.Action));
+    out.String(request.Key);
+    out.String(request.RangeEnd);
+    out.Number(request.StartRevision);
+    out.Byte(request.PrevKv);
+    out.Byte(request.ProgressNotify);
+    out.Byte(request.NoPut);
+    out.Byte(request.NoDelete);
+    return Prefixed(ReadPrefix, EKind::Watch, std::move(out.Out));
+}
+
+TWatchRequest DecodeWatchPayload(std::string_view payload) {
+    TReader in(Body(payload, ReadPrefix, EKind::Watch));
+    TWatchRequest request;
+    request.Action = TWatchRequest::EAction(in.Byte());
+    request.Key = in.String();
+    request.RangeEnd = in.String();
+    request.StartRevision = in.Number();
+    request.PrevKv = in.Flag();
+    request.ProgressNotify = in.Flag();
+    request.NoPut = in.Flag();
+    request.NoDelete = in.Flag();
+    in.Finish();
+    ValidateWatch(request);
+    return request;
+}
+
+size_t EncodedEventBytes(const TWatchEvent& event) {
+    const auto kv = [](const TKeyValue& value) { return MinKvBytes + value.Key.size() + value.Value.size(); };
+    return 2 + kv(event.Kv) + (event.PrevKv ? kv(*event.PrevKv) : 0);
+}
+
+std::string EncodeWatchResponse(const TWatchResponse& response) {
+    TWriter out;
+    out.Number(response.Revision);
+    out.Byte(response.Created);
+    out.Byte(response.Canceled);
+    out.Number(response.CompactRevision);
+    out.String(response.CancelReason);
+    out.Number(response.Events.size(), 4);
+    for (const auto& event : response.Events) {
+        out.Byte(uint8_t(event.Type));
+        PutKv(out, event.Kv);
+        out.Byte(event.PrevKv.has_value());
+        if (event.PrevKv) PutKv(out, *event.PrevKv);
+    }
+    return std::move(out.Out);
+}
+
+TWatchResponse DecodeWatchResponse(std::string_view data) {
+    TReader in(data);
+    TWatchResponse response;
+    response.Revision = in.Number();
+    response.Created = in.Flag();
+    response.Canceled = in.Flag();
+    response.CompactRevision = in.Number();
+    response.CancelReason = in.String();
+    const auto count = in.Count(2 + MinKvBytes);
+    for (uint64_t i = 0; i < count; ++i) {
+        TWatchEvent event;
+        const auto type = in.Byte();
+        if (type > 1) throw TMessageError("Unknown watch event type");
+        event.Type = TWatchEvent::EType(type);
+        event.Kv = TakeKv(in);
+        if (in.Flag()) event.PrevKv = TakeKv(in);
+        response.Events.push_back(std::move(event));
+    }
+    in.Finish();
+    return response;
+}
+
 std::optional<EKind> ExtendedWriteKind(std::string_view payload) {
     if (!IsExtendedWrite(payload)) return std::nullopt;
     return EKind(uint8_t(payload[WritePrefix.size() + Magic.size()]));
@@ -485,6 +568,11 @@ TMessageHolder<TCommandRequest> MakeLeaseRequest(const TLeaseRequest& request, u
     ValidateLease(request);
     return MakeRequest(EncodeLeasePayload(request), IsWriteKind(request.Kind)
         ? uint32_t(TCommandRequest::EWrite) : flags & ~uint32_t(TCommandRequest::EWrite));
+}
+
+TMessageHolder<TCommandRequest> MakeWatchRequest(const TWatchRequest& request) {
+    ValidateWatch(request);
+    return MakeRequest(EncodeWatchPayload(request), TCommandRequest::EStream);
 }
 
 TMessageHolder<TCommandRequest> MakeRangeRequest(const TRangeOp& range, uint32_t flags) {
