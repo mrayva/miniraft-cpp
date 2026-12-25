@@ -115,6 +115,26 @@ requests, closes its peer and client connections, flushes storage, prints
 or a second signal arrives while it runs, the server exits at once with status 1.
 Durable storage survives that, as it survives a kill.
 
+Options can also come from a file, `--config node.conf`, one per line: `name
+value`, `name=value` or a bare `name` for a switch, with or without the leading
+`--`; blank lines and `#` comments are skipped. The file's options take the place
+of `--config`, so options after it on the command line override single-valued
+ones, and `--node` and `--learner` add to the file's. An error in the file names
+its line. `--data-dir dir` keeps the storage files there instead of in the
+working directory; other relative paths, the config file's included, stay
+relative to the working directory.
+
+```sh
+# node1.conf
+server
+id 1
+node 127.0.0.1:8001:1
+node 127.0.0.1:8002:2
+node 127.0.0.1:8003:3
+durable
+data-dir /var/lib/kv/node1
+```
+
 ### Log replication demo
 
 `debug_server` and `debug_client` replicate plain strings. Start the servers

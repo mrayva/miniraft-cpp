@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <chrono>
 #include <charconv>
+#include <cerrno>
 #include <csignal>
+#include <cstring>
 #include <unistd.h>
 #include <fstream>
 #include <filesystem>
@@ -522,11 +524,78 @@ static void RequestPeerConfigReload(int) {
 
 #endif
 
+// --config path: options read from a file, one per line, as "name value",
+// "name=value" or a bare "name" for a switch; the leading "--" is optional,
+// and blank lines and lines starting with '#' are skipped. They take the
+// place of "--config path" on the command line, so options after it
+// override single-valued ones from the file, and list options (--node,
+// --learner) add to the file's. Origins[i] names the file and line an
+// argument came from, empty for the command line.
+static bool ExpandConfigFile(int argc, char** argv, std::vector<std::string>& args, std::vector<std::string>& origins) {
+    args.assign(1, argv[0]);
+    origins.assign(1, "");
+    bool seen = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--config")) {
+            args.emplace_back(argv[i]);
+            origins.emplace_back();
+            continue;
+        }
+        if (i + 1 >= argc) { std::cerr << "--config requires a file\n"; return false; }
+        if (seen) { std::cerr << "--config may be given only once\n"; return false; }
+        seen = true;
+        const std::string path = argv[++i];
+        std::ifstream file(path);
+        if (!file) {
+            std::cerr << "Cannot read config file " << path << ": " << std::strerror(errno) << "\n";
+            return false;
+        }
+        std::string line;
+        for (int number = 1; std::getline(file, line); ++number) {
+            const auto origin = "config file " + path + " line " + std::to_string(number);
+            const auto first = line.find_first_not_of(" \t\r");
+            if (first == std::string::npos || line[first] == '#') continue;
+            line = line.substr(first, line.find_last_not_of(" \t\r") + 1 - first);
+            auto split = line.find_first_of(" \t=");
+            std::string name = line.substr(0, split), value;
+            if (split != std::string::npos) {
+                const auto start = line.find_first_not_of(" \t", line[split] == '=' ? split + 1 : split);
+                // "name value", "name=value" and "name = value".
+                if (start != std::string::npos && line[start] == '=' && line[split] != '=') {
+                    const auto after = line.find_first_not_of(" \t", start + 1);
+                    value = after == std::string::npos ? "" : line.substr(after);
+                } else if (start != std::string::npos) {
+                    value = line.substr(start);
+                }
+                if (value.empty()) {
+                    std::cerr << origin << ": " << name << " has an empty value\n";
+                    return false;
+                }
+            }
+            if (name.rfind("--", 0) != 0) name = "--" + name;
+            if (name == "--config") { std::cerr << origin << ": --config cannot be nested\n"; return false; }
+            args.push_back(name);
+            origins.push_back(origin);
+            if (!value.empty()) {
+                args.push_back(value);
+                origins.push_back(origin);
+            }
+        }
+        if (file.bad()) {
+            std::cerr << "Cannot read config file " << path << ": " << std::strerror(errno) << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 void usage(const char* prog) {
-    std::cerr << prog << " --client|--server --id myid "
+    std::cerr << prog << " [--config path (options from a file, one per line: \"name value\")] "
+        "--client|--server --id myid "
         "(--node ip:port:id [--node ip:port:id ...] [--learner id ...] | --peer-config path) "
         "[--persist|--durable [--sync-storage|--sync-compaction]] "
-        "[--initialize (create the Raft storage: only the first time a node runs)] [--snapshots entries] "
+        "[--initialize (create the Raft storage: only the first time a node runs)] "
+        "[--data-dir dir (storage files; default the working directory)] [--snapshots entries] "
         "[--snapshot-staging-dir path --snapshot-staging-namespace group] "
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
@@ -927,6 +996,14 @@ int main(int argc, char** argv) {
         catch (const std::exception& error) { std::cerr << "kv --admin: " << error.what() << "\n"; return 1; }
     }
 #endif
+    std::vector<std::string> expandedArgs, argOrigins;
+    if (!ExpandConfigFile(argc, argv, expandedArgs, argOrigins)) return 1;
+    std::vector<char*> expandedArgv;
+    for (auto& arg : expandedArgs) expandedArgv.push_back(arg.data());
+    expandedArgv.push_back(nullptr);
+    argc = static_cast<int>(expandedArgs.size());
+    argv = expandedArgv.data();
+    std::string dataDir;
     std::vector<THost> hosts;
     THost myHost;
     TNodeDict nodes;
@@ -974,9 +1051,14 @@ int main(int argc, char** argv) {
     uint64_t snapshotInterval = 0;
     std::optional<uint64_t> certificateMaxTermAge;
     uint32_t flags = 0;
-    for (int i = 1; i < argc; i++) {
+    int i = 1;
+    const int parseError = [&]() -> int {
+    for (; i < argc; i++) {
         if (!strcmp(argv[i], "--server")) {
             server = true;
+        } else if (!strcmp(argv[i], "--data-dir")) {
+            if (i + 1 >= argc) { std::cerr << "--data-dir requires a directory\n"; return 1; }
+            dataDir = argv[++i];
         } else if (!strcmp(argv[i], "--node")) {
             if (i + 1 >= argc) { std::cerr << "--node requires address:port:id\n"; return 1; }
             try { hosts.emplace_back(argv[++i]); }
@@ -1147,6 +1229,22 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    return 0;
+    }();
+    if (parseError) {
+        const auto& origin = argOrigins[std::min(i, argc - 1)];
+        if (!origin.empty()) std::cerr << "  (from " << origin << ")\n";
+        return parseError;
+    }
+    if (!dataDir.empty()) {
+        std::error_code error;
+        if (!server) { std::cerr << "--data-dir requires --server\n"; return 1; }
+        if (!std::filesystem::is_directory(dataDir, error)) {
+            std::cerr << "--data-dir " << dataDir << " is not an existing directory\n"; return 1;
+        }
+    }
+    // Storage files: state.durable.<id>, state.snapshot.<id> and the like.
+    const std::string storageBase = dataDir.empty() ? "state" : (std::filesystem::path(dataDir) / "state").string();
 
     if (asyncStorage && (!server || !durable)) {
         std::cerr << (*asyncStorage ? "--async-storage" : "--sync-storage")
@@ -1382,7 +1480,7 @@ int main(int argc, char** argv) {
             if (initialize && !persist) {
                 std::cerr << "--initialize requires --persist or --durable\n"; return 1;
             }
-            if (persist && !CheckStorageIntent("state", myHost.Id, initialize)) return 1;
+            if (persist && !CheckStorageIntent(storageBase, myHost.Id, initialize)) return 1;
             if (persist) {
                 // A new store carries its voter binding from its first write
                 // (the voters Raft derives: this node and its peers, less
@@ -1405,13 +1503,13 @@ int main(int argc, char** argv) {
                 // uncaught exception: the node must not serve, and an operator
                 // replaces it (docs/durable-state.md, "Lost storage").
                 try {
-                    if (durable) state = std::make_shared<TDurableState>("state", myHost.Id,
+                    if (durable) state = std::make_shared<TDurableState>(storageBase, myHost.Id,
                         TDurableState::TOptions{.AsyncPublication = asyncStorage.value_or(true),
                             .AdoptSnapshotPayload = !logLimits.SnapshotStagingDirectory.empty(),
                             .AsyncCompaction = asyncCompactionOn,
                             .Open = initialize ? TDurableState::EOpen::CreateNew : TDurableState::EOpen::OpenExisting,
                             .InitialVoters = initialVoters});
-                    else state = std::make_shared<TDiskState>("state", myHost.Id);
+                    else state = std::make_shared<TDiskState>(storageBase, myHost.Id);
                 } catch (const std::exception& error) {
                     std::cerr << "Cannot open Raft storage: " << error.what() << "\n";
                     return 1;
@@ -1448,7 +1546,7 @@ int main(int argc, char** argv) {
             std::shared_ptr<TSnapshotStore> snapshots;
             uint64_t savedSnapshot = state->SnapshotIndex;
             if (snapshotInterval) {
-                snapshots = std::make_shared<TSnapshotStore>("state", myHost.Id);
+                snapshots = std::make_shared<TSnapshotStore>(storageBase, myHost.Id);
                 // A damaged checkpoint export stops the node like damaged Raft
                 // storage: detected corruption points at the disk, and the
                 // operator decides (test/smoke_kv_checkpoints.py).
@@ -1506,7 +1604,7 @@ int main(int argc, char** argv) {
                 server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {
                     return makeEndpoint(THost(address + ":" + std::to_string(id)));
                 });
-                server.SetMembershipTargetFile("state.membership-target." + std::to_string(myHost.Id));
+                server.SetMembershipTargetFile(storageBase + ".membership-target." + std::to_string(myHost.Id));
                 if (!membershipAdminFrom.empty() || !membershipAdminCertNames.empty()) {
                     server.SetMembershipAdminAuthorizer(MakeMembershipAdminAuthorizer<TSock>(
                         membershipAdminFrom, membershipAdminCertNames, tlsPolicy.ClusterId));
