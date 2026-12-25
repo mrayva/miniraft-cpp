@@ -62,3 +62,24 @@ from the last quorum response. A shorter expiration also makes a healthy leader
 step down whenever a quorum's replies stall for that long (slow fsyncs, pauses,
 delayed links), and each such step-down costs an election. The default keeps
 four heartbeat rounds of 2.5 s, as many as `RpcTimeout`.
+
+## Telling the application
+
+An application state machine that also derives from `ILeadershipObserver`
+(`miniraft/raft.h`) is told when its node starts and stops leading.
+`TRequestProcessor` finds the interface when it is constructed and calls it
+from `CheckStateChange` and `ProcessCommitted`, on the thread that applies
+entries, never during a `Write`.
+
+- `OnLeadershipStarted(term)` comes once the node leads `term` and has applied
+  that term's first entry. By then the application has applied every entry
+  committed before the term began.
+- `OnLeadershipStopped(term)` comes once the node no longer leads that term:
+  it expired as described above, stepped down, or saw a later term.
+
+Each start is followed by its stop before the next start. The notifications
+report the node's belief, so an application acting on them, such as a lease
+store deciding expiry, must still go through the log.
+`test/test_correctness.cpp` checks three things: the start waits for the
+term's first entry to commit, a later leader's term stops the old one, and
+expiration without a quorum stops it.

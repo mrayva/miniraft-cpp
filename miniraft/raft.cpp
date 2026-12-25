@@ -6573,6 +6573,7 @@ TRequestProcessor::TRequestProcessor(std::shared_ptr<TRaft> raft, std::shared_pt
     , TimeSource(timeSource ? std::move(timeSource) : std::make_shared<TTimeSource>())
 {
     if (!Raft || !Rsm) throw std::invalid_argument("Request processor requires Raft and application state");
+    LeadershipObserver = dynamic_cast<ILeadershipObserver*>(Rsm.get());
     if (AdmissionLimits.RequestTimeout <= ITimeSource::Time::duration::zero())
         throw std::invalid_argument("Request timeout must be positive");
     ForwardingSession = AllocateForwardingSession();
@@ -6701,8 +6702,24 @@ void TRequestProcessor::DispatchCommandRequest(TMessageHolder<TCommandRequest> m
     return OnWriteRequest(std::move(message), replyTo, admissionId);
 }
 
+void TRequestProcessor::NotifyLeadership() {
+    if (!LeadershipObserver) return;
+    const bool leading = Raft->CurrentStateName() == EState::LEADER;
+    const auto term = Raft->GetState()->CurrentTerm;
+    if (ObservedLeaderTerm && (!leading || term != ObservedLeaderTerm)) {
+        const auto stopped = ObservedLeaderTerm;
+        ObservedLeaderTerm = 0;
+        LeadershipObserver->OnLeadershipStopped(stopped);
+    }
+    if (leading && !ObservedLeaderTerm && LastAppliedTerm == term) {
+        ObservedLeaderTerm = term;
+        LeadershipObserver->OnLeadershipStarted(term);
+    }
+}
+
 void TRequestProcessor::CheckStateChange() {
     PruneRequests();
+    NotifyLeadership();
     if (WaitingStateChange.empty()) {
         return;
     }
@@ -7593,10 +7610,11 @@ void TRequestProcessor::ProcessCommitted() {
     PruneRequests();
     auto commitIndex = Raft->GetVolatileState()->CommitIndex;
     // Never rewind application progress, or overflow LastAppliedIndex + 1.
-    if (commitIndex <= Rsm->LastAppliedIndex) return;
+    if (commitIndex <= Rsm->LastAppliedIndex) { NotifyLeadership(); return; }
     auto& state = Raft->GetState();
     for (auto i = Rsm->LastAppliedIndex+1; i <= commitIndex; i++) {
         auto entry = state->Get(i);
+        LastAppliedTerm = entry->Term;
         if (entry->Flags & TLogEntry::EConfiguration) {
             // Configuration is Raft metadata, never an application command.
             // Validate its control record and advance the application boundary
@@ -7701,6 +7719,7 @@ void TRequestProcessor::ProcessCommitted() {
         }
     }
     Rsm->LastAppliedIndex = commitIndex;
+    NotifyLeadership();
 }
 
 void TRequestProcessor::ProcessWaiting() {
