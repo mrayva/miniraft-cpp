@@ -122,7 +122,8 @@ Not yet supported:
 The rest of the etcd-style store, in order; each step is useful on its own:
 
 1. **Leases.** Done: [KV leases](kv-leases.md).
-2. **Watches.** Server-pushed streams in the network layer, then watches of
+2. **Watches.** Server-pushed streams in the network layer (done:
+   [server-pushed streams](streams.md)), then watches of
    one key or a range, with progress notifications. Each node keeps a bounded
    history of recent changes and serves its own watches from what it applied,
    so a watch can resume from a revision; a revision already compacted is

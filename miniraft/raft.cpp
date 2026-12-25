@@ -6574,6 +6574,7 @@ TRequestProcessor::TRequestProcessor(std::shared_ptr<TRaft> raft, std::shared_pt
 {
     if (!Raft || !Rsm) throw std::invalid_argument("Request processor requires Raft and application state");
     LeadershipObserver = dynamic_cast<ILeadershipObserver*>(Rsm.get());
+    StreamingRsm = dynamic_cast<IStreamingRsm*>(Rsm.get());
     if (AdmissionLimits.RequestTimeout <= ITimeSource::Time::duration::zero())
         throw std::invalid_argument("Request timeout must be positive");
     ForwardingSession = AllocateForwardingSession();
@@ -7233,6 +7234,10 @@ void TRequestProcessor::OnCommandRequest(TMessageHolder<TCommandRequest> command
         throw TMessageError("Invalid command request");
     ValidateMessageTree(command);
     PruneRequests();
+    if (command->Flags & TCommandRequest::EStream) {
+        OnStreamRequest(std::move(command), replyTo);
+        return;
+    }
     const auto cookie = command->Cookie;
     uint64_t admissionId = 0;
     if (!TryAdmit(command, replyTo, admissionId)) {
@@ -7604,6 +7609,97 @@ void TRequestProcessor::RemovePeerEndpoint(uint32_t id, const std::shared_ptr<IN
 void TRequestProcessor::CleanUp(const std::shared_ptr<INode>& replyTo) {
     if (!replyTo) return;
     PruneRequests(replyTo);
+    CloseStreams(replyTo.get(), true);
+}
+
+bool TStream::Push(std::string_view data, uint64_t index) {
+    if (!Open) return false;
+    auto frame = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + data.size());
+    frame->Cookie = StreamCookie;
+    frame->Index = index;
+    if (!data.empty()) memcpy(frame->Data, data.data(), data.size());
+    if (Client->TrySend(std::move(frame))) return true;
+    End(TCommandResponse::Overloaded, "stream overflowed", index);
+    return false;
+}
+
+void TStream::End(uint32_t errorCode, std::string_view data, uint64_t index) {
+    if (!Open) return;
+    auto frame = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + data.size());
+    frame->Cookie = StreamCookie;
+    frame->Index = index;
+    frame->ErrorCode = errorCode == TCommandResponse::Success ? uint32_t(TCommandResponse::StreamEnded) : errorCode;
+    if (!data.empty()) memcpy(frame->Data, data.data(), data.size());
+    auto client = Client;
+    Close();
+    // A connection that cannot queue even this is closed by its transport,
+    // which tells the client as well.
+    try { client->Send(std::move(frame)); } catch (const std::exception&) { }
+}
+
+void TStream::Close() {
+    if (!Open) return;
+    Open = false;
+    if (auto detach = std::move(Detach)) detach(*this);
+}
+
+TRequestProcessor::~TRequestProcessor() {
+    // Streams the application still holds stay closed, and never call back.
+    for (auto& [client, streams] : Streams) {
+        for (auto& [cookie, stream] : streams) {
+            stream->Detach = nullptr;
+            stream->Open = false;
+        }
+    }
+}
+
+void TRequestProcessor::CloseStreams(const INode* client, bool notify) {
+    auto node = Streams.extract(client);
+    if (!node) return;
+    for (auto& [cookie, stream] : node.mapped()) {
+        stream->Detach = nullptr;
+        stream->Open = false;
+        --StreamCount;
+    }
+    if (!notify || !StreamingRsm) return;
+    for (auto& [cookie, stream] : node.mapped()) StreamingRsm->OnStreamClosed(stream);
+}
+
+void TRequestProcessor::OnStreamRequest(TMessageHolder<TCommandRequest> command,
+        const std::shared_ptr<INode>& replyTo) {
+    if (command->Flags != TCommandRequest::EStream) throw TMessageError("Invalid stream request flags");
+    if (!replyTo) return;
+    const auto cookie = command->Cookie;
+    if (!StreamingRsm) {
+        replyTo->Send(NewHoldedMessage(TCommandResponse{.Cookie = cookie, .ErrorCode = TCommandResponse::Unsupported}));
+        return;
+    }
+    std::shared_ptr<TStream> stream;
+    bool opened = false;
+    if (auto connection = Streams.find(replyTo.get()); connection != Streams.end()) {
+        if (auto open = connection->second.find(cookie); open != connection->second.end()) stream = open->second;
+    }
+    if (!stream) {
+        if (StreamCount >= AdmissionLimits.MaxStreams) {
+            replyTo->Send(NewHoldedMessage(TCommandResponse{.Cookie = cookie, .ErrorCode = TCommandResponse::Overloaded}));
+            return;
+        }
+        const INode* client = replyTo.get();
+        stream.reset(new TStream(replyTo, cookie, [this, client, cookie](TStream&) {
+            auto connection = Streams.find(client);
+            if (connection == Streams.end() || !connection->second.erase(cookie)) return;
+            --StreamCount;
+            if (connection->second.empty()) Streams.erase(connection);
+        }));
+        Streams[client].emplace(cookie, stream);
+        ++StreamCount;
+        opened = true;
+    }
+    try {
+        StreamingRsm->OnStreamRequest(std::move(command), stream, opened);
+    } catch (const TMessageError& error) {
+        stream->End(TCommandResponse::ApplicationRejected, error.what());
+    }
 }
 
 void TRequestProcessor::ProcessCommitted() {

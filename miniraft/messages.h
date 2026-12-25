@@ -321,6 +321,11 @@ struct TCommandRequest: public TMessage {
         // its committed target and active configuration.
         EMembership = 16,
         EMembershipStatus = 32,
+        // Opens a server-pushed stream on this connection, or, with the
+        // cookie of a stream still open on it, sends that stream a request
+        // (docs/streams.md). Alone: never with another flag. Answered by
+        // the node it reaches, never forwarded.
+        EStream = 64,
     };
     uint32_t Flags = ENone;
     uint32_t Cookie = 0;
@@ -363,6 +368,10 @@ struct TCommandResponse: public TMessage {
         // The write committed and its index was consumed, but the application
         // rejected it without effects; Data may carry the reason.
         ApplicationRejected = 11,
+        // The last frame of a stream that ended normally; Data may carry a
+        // reason. Every frame before it has Success, and a stream that
+        // fails ends with another error code instead.
+        StreamEnded = 12,
     };
     uint64_t Index = 0;
     uint32_t Cookie = 0;
