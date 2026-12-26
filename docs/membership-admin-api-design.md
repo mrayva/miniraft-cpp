@@ -322,3 +322,39 @@ serving clients.
 out after sending and none is committed yet (it may still commit). A script that sees 3 should treat
 the change as made; one that sees 4 should read `status` again before retrying, because retrying
 a change that later commits would be refused by the compare-and-set or repeated by `--force`.
+
+## Handing leadership to a voter
+
+Added 2026-12-26. `kv --admin ip:port transfer <id>` asks the cluster to make voter
+`<id>` its leader, for instance to drain a node before maintenance. The gateway's
+`POST /v3/maintenance/transfer-leadership` (etcd's MoveLeader, `targetID`) sends the
+same request. The gateway's call is not limited to administrators, as its writes are not:
+a client that can reach the gateway can already change every key, and at worst a
+transfer pauses writes for an election timeout.
+
+It is a `TCommandRequest` with `ELeadershipTransfer` and the target id as its 4-byte
+data, authorized on a client connection as a membership request
+(`SetMembershipAdminAuthorizer`). A node that
+does not lead forwards it. The leader calls `TRaft::TransferLeadership`: if the target
+holds the whole log it gets `TimeoutNow` at once; otherwise the leader stops taking
+writes until the target catches up, for at most an election timeout. A refusal (not a
+voter, a configuration change in flight, no entry of the leader's term committed yet)
+is answered at once, and `kv --admin` prints it after `refused:` with exit code 1.
+
+The reply comes once the asked node sees the target lead, as `leader <id>`, or after
+two election timeouts as a failure, which `kv --admin` retries until `--admin-timeout`.
+A transfer to the current leader answers at once. A forwarding node answers from its
+own view rather than the leader's reply, because a transfer that works changes the
+leader, and a leader change cancels every forwarded request (`CancelForwarded`).
+
+Over plain TCP, `--membership-admin-from` must also list the other nodes' addresses
+for forwarded admin requests to be accepted, as for membership changes; over TLS a
+peer's certificate authorizes them.
+
+Older nodes do not know the request: upgrade every replica before using it.
+
+Tests: `test_kv_transfer` moves leadership with `kv --admin` through a node that is
+neither leader nor target, transfers to the current leader, is refused a non-voter
+through the leader and a follower, and moves it back through the gateway of a third
+node, writing after each move. `test_kv_mutual_tls` checks that clients without an
+administrator certificate are refused.

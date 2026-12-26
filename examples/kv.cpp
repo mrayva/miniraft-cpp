@@ -879,7 +879,7 @@ void usage(const char* prog) {
 #include <poll.h>
 #include <unistd.h>
 
-// kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force]
+// kv --admin ip:port status | add <id> <ip:port> [--force] | remove <id> [--force] | transfer <id>
 // Membership admin client: reads the status from any server, builds the new
 // voter set from the committed configuration and sends it as a membership
 // target with that configuration's index as a compare-and-set, retrying when
@@ -1144,7 +1144,7 @@ int Run(int argc, char** argv) {
     argv = kept.data();
     if (argc < 4) {
         std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force] "
-                     "[--admin-timeout seconds] [--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
+                     "| transfer <id> [--admin-timeout seconds] [--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
@@ -1155,11 +1155,39 @@ int Run(int argc, char** argv) {
         std::cout << reply.Text;
         return reply.Error ? 1 : 0;
     }
+    if (command == "transfer") {
+        // Hands leadership to a voter; the reply comes once it leads.
+        uint32_t target = 0;
+        const std::string_view text = argc == 5 ? argv[4] : "";
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), target);
+        if (argc != 5 || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !target) {
+            std::cerr << "usage: kv --admin ip:port transfer <id>\n";
+            return 2;
+        }
+        std::string payload(sizeof(target), '\0');
+        memcpy(payload.data(), &target, sizeof(target));
+        std::string reason = "no attempt completed";
+        int attempts = 0;
+        for (;;) {
+            if (attempts && std::chrono::steady_clock::now() >= Deadline) break;
+            if (attempts++) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            const auto reply = Exchange(server, TCommandRequest::ELeadershipTransfer, payload, ++cookie);
+            if (!reply.Error) { std::cout << reply.Text; return 0; }
+            if (reply.Error != TCommandResponse::Failed && reply.Error != TCommandResponse::Overloaded) {
+                std::cerr << "refused: " << reply.Text << "\n";
+                return 1;
+            }
+            reason = !reply.Text.empty() ? reply.Text
+                : reply.Error == TCommandResponse::Overloaded ? "the leader is overloaded" : "no leader answered";
+        }
+        std::cerr << "gave up after " << timeoutSeconds << " s (" << attempts << " attempts): " << reason << "\n";
+        return 1;
+    }
     const bool force = argc >= 5 && !strcmp(argv[argc - 1], "--force");
     const int arguments = argc - (force ? 1 : 0);
     if ((command != "add" || arguments != 6) && (command != "move" || arguments != 6) &&
             (command != "remove" || arguments != 5)) {
-        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force]\n";
+        std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force] | transfer <id>\n";
         return 2;
     }
     uint32_t id = 0;

@@ -999,6 +999,7 @@ public:
     bool SupportsDurableSnapshotTransferResume() const noexcept;
     // Large-image mode is configured (TLogLimits::MaxLargeSnapshotImageBytes).
     bool SupportsLargeSnapshots() const noexcept { return LogLimits.MaxLargeSnapshotImageBytes != 0; }
+    std::chrono::milliseconds ElectionTimeout() const noexcept { return LogLimits.ElectionTimeout; }
     // The largest manifest-transferred image this node handles: the
     // large-image limit in large-image mode, otherwise MaxStreamedBytes.
     // The largest image this node captures: MaxSnapshotImageBytes, raised to
@@ -1571,6 +1572,10 @@ private:
         uint64_t admissionId);
     void OnMembershipStatus(TMessageHolder<TCommandRequest> message, const std::shared_ptr<INode>& replyTo,
         uint64_t admissionId);
+    void OnLeadershipTransfer(TMessageHolder<TCommandRequest> message, const std::shared_ptr<INode>& replyTo,
+        uint64_t admissionId);
+    // Answers leadership transfers whose target now leads or whose time ran out.
+    void ProcessLeadershipTransfers();
     void OnWriteRequest(TMessageHolder<TCommandRequest> message, const std::shared_ptr<INode>& replyTo,
                         uint64_t admissionId);
     void OnIdempotentCommandRequestInternal(TMessageHolder<TIdempotentCommandRequest> message,
@@ -1606,6 +1611,22 @@ private:
     std::queue<TWaiting> Waiting;
     std::queue<TWaiting> StrongWaiting;
     std::queue<TWaiting> WaitingStateChange;
+    // A leadership transfer's client, answered once. A follower forwards the
+    // request but also answers it itself once it sees the target lead: the
+    // leader change cancels the forwarded copy (CancelForwarded).
+    struct TTransferAnswer {
+        uint64_t Cookie = 0;
+        std::shared_ptr<INode> ReplyTo;
+        uint64_t AdmissionId = 0;
+        bool Answered = false;
+    };
+    struct TTransferWaiter {
+        uint32_t Target = 0;
+        ITimeSource::Time Deadline;
+        std::shared_ptr<TTransferAnswer> Answer;
+    };
+    std::vector<TTransferWaiter> TransferWaiters;
+    void AnswerTransfer(TTransferAnswer& answer, uint32_t code, std::string_view text);
 
     struct TAnswer {
         uint64_t Term;

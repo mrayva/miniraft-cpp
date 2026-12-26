@@ -6730,6 +6730,8 @@ void TRequestProcessor::DispatchCommandRequest(TMessageHolder<TCommandRequest> m
         return OnMembershipRequest(std::move(message), replyTo, admissionId);
     if (message->Flags & TCommandRequest::EMembershipStatus)
         return OnMembershipStatus(std::move(message), replyTo, admissionId);
+    if (message->Flags & TCommandRequest::ELeadershipTransfer)
+        return OnLeadershipTransfer(std::move(message), replyTo, admissionId);
     if (!(message->Flags & TCommandRequest::EWrite))
         return OnReadRequest(std::move(message), replyTo, admissionId);
     return OnWriteRequest(std::move(message), replyTo, admissionId);
@@ -7220,6 +7222,101 @@ void TRequestProcessor::OnMembershipStatus(TMessageHolder<TCommandRequest> comma
     replyTo->Send(std::move(reply));
 }
 
+namespace {
+
+// The reply route of a leadership transfer that a follower forwarded: relays
+// the leader's own answers (a refusal, or success) and drops the bare failure
+// that a forwarded request gets when the leader changes, since a transfer
+// that works always changes it. The follower's waiter decides then.
+class TTransferRelayNode final : public INode {
+public:
+    explicit TTransferRelayNode(std::function<void(TMessageHolder<TCommandResponse>)> onReply)
+        : OnReply(std::move(onReply)) { }
+    void Send(TMessageHolder<TMessage> message) override {
+        if (message && message->Type == uint32_t(EMessageType::COMMAND_RESPONSE))
+            OnReply(message.Cast<TCommandResponse>());
+    }
+    bool TrySend(TMessageHolder<TMessage> message) override { Send(std::move(message)); return true; }
+    void Drain() override { }
+
+private:
+    std::function<void(TMessageHolder<TCommandResponse>)> OnReply;
+};
+
+} // namespace
+
+void TRequestProcessor::AnswerTransfer(TTransferAnswer& answer, uint32_t code, std::string_view text) {
+    if (answer.Answered) return;
+    answer.Answered = true;
+    ReleaseAdmission(answer.AdmissionId);
+    if (!answer.ReplyTo) return;
+    auto reply = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + text.size());
+    reply->Cookie = answer.Cookie;
+    reply->ErrorCode = code;
+    reply->Index = Raft->GetVolatileState()->CommitIndex;
+    memcpy(reply->Data, text.data(), text.size());
+    answer.ReplyTo->Send(std::move(reply));
+}
+
+void TRequestProcessor::OnLeadershipTransfer(TMessageHolder<TCommandRequest> command,
+        const std::shared_ptr<INode>& replyTo, uint64_t admissionId) {
+    auto answer = std::make_shared<TTransferAnswer>(TTransferAnswer{
+        .Cookie = command->Cookie, .ReplyTo = replyTo, .AdmissionId = admissionId});
+    if (command->Len - sizeof(TCommandRequest) != sizeof(uint32_t))
+        return AnswerTransfer(*answer, TCommandResponse::Unsupported, "a leadership transfer names one node id");
+    uint32_t target = 0;
+    memcpy(&target, command->Data, sizeof(target));
+    if (!target) return AnswerTransfer(*answer, TCommandResponse::Unsupported, "a leadership transfer names one node id");
+    const auto done = "leader " + std::to_string(target) + "\n";
+    // Already there, as etcd answers a move to the current leader.
+    if (Raft->GetLeaderId() == target &&
+        (target != Raft->GetId() || Raft->CurrentStateName() == EState::LEADER))
+        return AnswerTransfer(*answer, 0, done);
+    const auto now = TimeSource->Now();
+    const auto deadline = now + 2 * Raft->ElectionTimeout();
+    if (Raft->CurrentStateName() != EState::LEADER) {
+        // Requeued after an election (WaitingStateChange): its waiter exists.
+        if (std::dynamic_pointer_cast<TTransferRelayNode>(replyTo))
+            return Forward(std::move(command), replyTo, admissionId);
+        // The admission stays with the forwarded copy; the waiter holds none.
+        answer->AdmissionId = 0;
+        TransferWaiters.push_back(TTransferWaiter{.Target = target, .Deadline = deadline, .Answer = answer});
+        auto relay = std::make_shared<TTransferRelayNode>([this, answer](TMessageHolder<TCommandResponse> reply) {
+            const auto bytes = reply->Len - sizeof(TCommandResponse);
+            if (reply->ErrorCode == TCommandResponse::Failed && !bytes) return;
+            AnswerTransfer(*answer, reply->ErrorCode, std::string_view(reply->Data, bytes));
+        });
+        return Forward(std::move(command), relay, admissionId);
+    }
+    try {
+        Raft->TransferLeadership(target, now);
+    } catch (const std::exception& error) {
+        // Not a voter, a configuration change in flight, no entry of this
+        // term committed yet: definite, nothing changed.
+        return AnswerTransfer(*answer, TCommandResponse::Unsupported, error.what());
+    }
+    TransferWaiters.push_back(TTransferWaiter{.Target = target, .Deadline = deadline, .Answer = answer});
+}
+
+void TRequestProcessor::ProcessLeadershipTransfers() {
+    if (TransferWaiters.empty()) return;
+    const auto now = TimeSource->Now();
+    const auto leader = Raft->GetLeaderId();
+    const bool settled = leader && Raft->CurrentStateName() != EState::CANDIDATE;
+    std::erase_if(TransferWaiters, [&](TTransferWaiter& waiter) {
+        if (waiter.Answer->Answered) return true;
+        if (settled && leader == waiter.Target) {
+            AnswerTransfer(*waiter.Answer, 0, "leader " + std::to_string(leader) + "\n");
+        } else if (now >= waiter.Deadline) {
+            AnswerTransfer(*waiter.Answer, TCommandResponse::Failed,
+                "node " + std::to_string(waiter.Target) + " did not take over leadership in time");
+        } else {
+            return false;
+        }
+        return true;
+    });
+}
+
 void TRequestProcessor::OnWriteRequest(TMessageHolder<TCommandRequest> command,
         const std::shared_ptr<INode>& replyTo, uint64_t admissionId) {
     auto stateName = Raft->CurrentStateName();
@@ -7278,12 +7375,14 @@ void TRequestProcessor::OnCommandRequest(TMessageHolder<TCommandRequest> command
         return;
     }
     try {
-        constexpr uint32_t membershipFlags = TCommandRequest::EMembership | TCommandRequest::EMembershipStatus;
+        constexpr uint32_t membershipFlags = TCommandRequest::EMembership | TCommandRequest::EMembershipStatus |
+            TCommandRequest::ELeadershipTransfer;
         if (command->Flags & membershipFlags) {
             // Admin requests never reach the application: one kind at a time,
             // with only the forwarding marker beside it.
             const auto kind = command->Flags & membershipFlags;
-            if ((kind != TCommandRequest::EMembership && kind != TCommandRequest::EMembershipStatus) ||
+            if ((kind != TCommandRequest::EMembership && kind != TCommandRequest::EMembershipStatus &&
+                 kind != TCommandRequest::ELeadershipTransfer) ||
                 (command->Flags & ~(membershipFlags | TCommandRequest::EForwarded)))
                 throw TMessageError("Invalid membership request flags");
         } else {
@@ -7479,7 +7578,8 @@ void TRequestProcessor::OnForwardedCommandRequest(TMessageHolder<TForwardedComma
         !(message->Flags & TCommandRequest::EForwarded) ||
         (message->Flags & ~(TCommandRequest::EWrite | TCommandRequest::EStale |
             TCommandRequest::EConsistent | TCommandRequest::EForwarded |
-            TCommandRequest::EMembership | TCommandRequest::EMembershipStatus)))
+            TCommandRequest::EMembership | TCommandRequest::EMembershipStatus |
+            TCommandRequest::ELeadershipTransfer)))
         throw TMessageError("Invalid extended forwarded command metadata");
     const auto payloadBytes = message->Len - sizeof(TForwardedCommandRequest);
     auto command = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + payloadBytes);
@@ -7500,7 +7600,8 @@ void TRequestProcessor::OnSessionForwardedCommandRequest(
     const bool idempotent = message->Flags & TSessionForwardedCommandRequest::EIdempotent;
     constexpr uint32_t commandFlags = TCommandRequest::EWrite | TCommandRequest::EStale |
         TCommandRequest::EConsistent | TCommandRequest::EForwarded |
-        TCommandRequest::EMembership | TCommandRequest::EMembershipStatus;
+        TCommandRequest::EMembership | TCommandRequest::EMembershipStatus |
+        TCommandRequest::ELeadershipTransfer;
     if (!peer || !message->SessionId || !message->ForwardCookie ||
         !(message->Flags & TCommandRequest::EForwarded) ||
         (message->Flags & ~(commandFlags | TSessionForwardedCommandRequest::EIdempotent)) ||
@@ -7857,6 +7958,7 @@ void TRequestProcessor::ProcessCommitted() {
 
 void TRequestProcessor::ProcessWaiting() {
     PruneRequests();
+    ProcessLeadershipTransfers();
     auto lastApplied = Rsm->LastAppliedIndex;
     while (!Waiting.empty()) {
         if (Waiting.front().Term != 0 && (Raft->CurrentStateName() != EState::LEADER ||
