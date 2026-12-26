@@ -137,6 +137,9 @@ set_tests_properties(test_kv_watches_cli PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_gateway_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_gateway.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_gateway_cli PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_gateway_tls_cli COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_gateway_tls.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_gateway_tls_cli PROPERTIES TIMEOUT 120)
 # Patroni's own etcd3 client against the gateway; skipped (77) unless this
 # Python has Patroni, e.g. -DMINIRAFT_PATRONI_PYTHON=/path/to/venv/bin/python.
 set(MINIRAFT_PATRONI_PYTHON "${Python3_EXECUTABLE}" CACHE FILEPATH "Python with Patroni for test_kv_gateway_patroni")
