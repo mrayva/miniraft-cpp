@@ -1,4 +1,5 @@
-"""sql --membership-admin: kv --admin moves and removes a voter of a SQL cluster.
+"""sql --membership-admin: kv --admin moves and removes a voter of a SQL cluster,
+and hands leadership to another voter.
 
 The admin client speaks the generic membership protocol, so kv --admin works
 against sql servers. Usage: smoke_sql_membership_admin.py <sql> <kv> [tls]; with "tls"
@@ -125,9 +126,22 @@ def main():
                      "a write after the move")
             wait_for(lambda: re.search(r"(?m)^3$", rows(new_port)), 30, "node 3 to follow after the move")
 
+            # Hand leadership to another voter, asked of node 1 (forwarded when
+            # node 1 does not lead); the status then names the new leader.
+            def leader():
+                found = re.search(r"(?m)^leader (\d+)$", admin("status").stdout)
+                return int(found.group(1)) if found else 0
+            wait_for(lambda: leader() != 0, 30, "a leader in the status")
+            target = next(n for n in (2, 3, 1) if n != leader())
+            transferred = admin("transfer", str(target))
+            assert transferred.returncode == 0 and transferred.stdout == f"leader {target}\n", transferred
+            assert leader() == target, (leader(), target)
+            wait_for(lambda: "commitIndex" in client(ports[1], "insert into t values (4)\n").stdout, 30,
+                     "a write after the transfer")
+
             # Add a real fourth node. The voters first compact their logs, so it can only
             # get the old prefix by installing a snapshot.
-            for i in range(4, 40):
+            for i in range(5, 40):
                 wait_for(lambda i=i: "commitIndex" in client(ports[1], f"insert into t values ({i})\n").stdout, 30,
                          "an insert")
             third = {1: ports[1], 2: ports[2], 3: new_port}
