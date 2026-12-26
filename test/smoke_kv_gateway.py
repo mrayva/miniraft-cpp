@@ -155,6 +155,40 @@ def main():
         status, error = gw.post("/v3/kv/range", {"key": b64("g/x"), "revision": "999999"})
         assert status == 400 and error["code"] == 11, error
 
+        # An idle keep-alive connection stays usable.
+        time.sleep(1.5)
+        status, _ = gw.call("GET", "/version")
+        assert status == 200
+
+        # A watch on the follower: a chunked stream of etcd lines.
+        watcher = http.client.HTTPConnection("127.0.0.1", gateways[follower], timeout=15)
+        watcher.request("POST", "/v3/watch", body=json.dumps(
+            {"create_request": {"key": b64("w/"), "range_end": b64("w0"), "prev_kv": True}}))
+        stream = watcher.getresponse()
+        assert stream.status == 200 and stream.getheader("Transfer-Encoding") == "chunked"
+        created = json.loads(stream.readline())
+        assert created["result"].get("created") is True, created
+        gw.post("/v3/kv/put", {"key": b64("w/a"), "value": b64("1")})
+        gw.post("/v3/kv/put", {"key": b64("w/a"), "value": b64("2")})
+        gw.post("/v3/kv/deleterange", {"key": b64("w/a")})
+        seen = []
+        while len(seen) < 3:
+            line = json.loads(stream.readline())
+            for event in line["result"].get("events", []):
+                seen.append((event.get("type", "PUT"), unb64(event["kv"].get("value", "")),
+                             unb64(event.get("prev_kv", {}).get("value", ""))))
+        assert seen == [("PUT", "1", ""), ("PUT", "2", "1"), ("DELETE", "", "2")], seen
+        watcher.close()
+        # A watch from a past revision catches up.
+        catchup = http.client.HTTPConnection("127.0.0.1", gateways[follower], timeout=15)
+        catchup.request("POST", "/v3/watch", body=json.dumps(
+            {"create_request": {"key": b64("w/a"), "start_revision": created["result"]["header"]["revision"]}}))
+        past = catchup.getresponse()
+        lines = [json.loads(past.readline()) for _ in range(4)]
+        kinds = [e.get("type", "PUT") for line in lines for e in line["result"].get("events", [])]
+        assert kinds == ["PUT", "PUT", "DELETE"], lines
+        catchup.close()
+
         # Leases through the follower: keep-alive and time to live are
         # forwarded to the leader, whose clock decides expiry.
         status, grant = gw.post("/v3/lease/grant", {"TTL": "30"})
@@ -202,7 +236,7 @@ def main():
         assert done, "no write through the gateway after failover"
         status, got = Gateway(gateways[follower]).post("/v3/kv/range", {"key": b64("g/after")})
         assert status == 200 and unb64(got["kvs"][0]["value"]) == "ok", got
-        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, errors, read-your-writes and failover OK")
+        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, errors, read-your-writes and failover OK")
     finally:
         for server in servers:
             server.stop()

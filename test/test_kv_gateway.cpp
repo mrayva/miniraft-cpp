@@ -299,6 +299,81 @@ TEST(KvGateway, leases_grant_keep_alive_and_revoke) {
     ASSERT_EQ(fixture.Post("/v3/lease/grant", R"({"TTL":0})", 400).At("code").Int(), 3);
 }
 
+TEST(KvGateway, watch_requests_open_kv_watches) {
+    TFixture fixture;
+    auto routed = Route("POST", "/v3/watch",
+        R"({"create_request":{"key":")" + B("w/") + R"(","range_end":")" + B("w0") +
+        R"(","start_revision":"7","prev_kv":true,"progress_notify":true,"filters":["NOPUT",1]}})"
+        R"({"createRequest":{"key":")" + B("x") + R"(","watch_id":"9"}})"
+        R"({"create_request":{"key":")" + B("y") + R"("}} {"cancel_request":{"watch_id":0}} {"create_request":{}})",
+        fixture.Options);
+    auto& watches = std::get<TWatches>(routed);
+    ASSERT_EQ(watches.Items.size(), 5u);
+    const auto& first = std::get<TWatchItem>(watches.Items[0]);
+    ASSERT_EQ(first.WatchId, 0);
+    ASSERT_EQ(first.Request->Flags, uint32_t(TCommandRequest::EStream));
+    const auto request = NKvOps::DecodeWatchPayload(
+        std::string_view(first.Request->Data, first.Request->Len - sizeof(TCommandRequest)));
+    ASSERT_EQ(request.Key, "w/");
+    ASSERT_EQ(request.RangeEnd, "w0");
+    ASSERT_EQ(request.StartRevision, 7u);
+    ASSERT_TRUE(request.PrevKv && request.ProgressNotify && request.NoPut && request.NoDelete);
+    ASSERT_EQ(std::get<TWatchItem>(watches.Items[1]).WatchId, 9);
+    ASSERT_EQ(std::get<TWatchItem>(watches.Items[2]).WatchId, 1);  // The next one picked.
+    ASSERT_EQ(std::get<TReply>(watches.Items[3]).Code, 12);
+    ASSERT_EQ(std::get<TReply>(watches.Items[4]).Code, 3);        // No key.
+    auto empty = Route("POST", "/v3/watch", "", fixture.Options);
+    ASSERT_EQ(std::get<TReply>(empty).Status, 400);
+}
+
+TEST(KvGateway, watch_frames_become_etcd_lines) {
+    TOptions options{.MemberId = 2};
+    bool last = true;
+    const auto line = [&](const NKvOps::TWatchResponse& response, uint32_t errorCode = TCommandResponse::Success,
+                          int64_t id = 3) {
+        return TJsonParser(WatchLine(options, id, errorCode, NKvOps::EncodeWatchResponse(response), last)).Parse();
+    };
+    auto created = line({.Revision = 5, .Created = true});
+    ASSERT_FALSE(last);
+    ASSERT_TRUE(created.At("result").At("created").Bool());
+    ASSERT_EQ(created.At("result").At("watch_id").Str(), "3");
+    ASSERT_EQ(created.At("result").At("header").At("revision").Str(), "5");
+    ASSERT_FALSE(line({.Revision = 5, .Created = true}, TCommandResponse::Success, 0).At("result").Find("watch_id"));
+
+    NKvOps::TKeyValue kv{.Key = "k", .Value = "v", .CreateRevision = 6, .ModRevision = 6, .Version = 1};
+    auto events = line({.Revision = 7, .Events = {
+        {.Kv = kv},
+        {.Type = NKvOps::TWatchEvent::EType::Delete, .Kv = {.Key = "k", .ModRevision = 7}, .PrevKv = kv}}});
+    const auto& list = events.At("result").At("events").Arr();
+    ASSERT_FALSE(list.at(0).Find("type"));  // PUT is etcd's default.
+    ASSERT_EQ(list.at(0).At("kv").At("value").Str(), B("v"));
+    ASSERT_EQ(list.at(1).At("type").Str(), "DELETE");
+    ASSERT_EQ(list.at(1).At("prev_kv").At("value").Str(), B("v"));
+    ASSERT_EQ(list.at(1).At("kv").At("mod_revision").Str(), "7");
+
+    auto canceled = line({.Revision = 9, .Canceled = true, .CompactRevision = 4,
+                          .CancelReason = "etcdserver: mvcc: required revision has been compacted"},
+                         TCommandResponse::StreamEnded);
+    ASSERT_TRUE(last);
+    ASSERT_TRUE(canceled.At("result").At("canceled").Bool());
+    ASSERT_EQ(canceled.At("result").At("compact_revision").Str(), "4");
+    ASSERT_EQ(canceled.At("result").At("cancel_reason").Str(), "etcdserver: mvcc: required revision has been compacted");
+
+    auto overflowed = TJsonParser(WatchLine(options, 3, TCommandResponse::Overloaded, "", last)).Parse();
+    ASSERT_TRUE(last);
+    ASSERT_EQ(overflowed.At("error").At("grpc_code").Int(), 8);
+    ASSERT_EQ(overflowed.At("error").At("http_code").Int(), 429);
+}
+
+TEST(KvGateway, chunked_responses) {
+    using namespace NDetail;
+    ASSERT_EQ(Chunk("hello"), "5\r\nhello\r\n");
+    ASSERT_EQ(Chunk(std::string(26, 'x')).substr(0, 4), "1a\r\n");
+    ASSERT_EQ(Chunk(""), "0\r\n\r\n");
+    ASSERT_EQ(ChunkedHead(true), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+    ASSERT_NE(ChunkedHead(false).find("Connection: close\r\n"), std::string::npos);
+}
+
 TEST(KvGateway, local_connections_queue_bound_and_close) {
     int signals = 0;
     TLocalConnection connection([&] { ++signals; });

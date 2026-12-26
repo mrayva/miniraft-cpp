@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <set>
 
 namespace NKvGateway {
 
@@ -416,7 +417,7 @@ TCall KeepAliveCall(const TJson& body, const TOptions& options) {
         });
 }
 
-std::variant<TReply, TCall, TStream> RouteLease(std::string_view path, std::string_view text, const TJson& body,
+std::variant<TReply, TCall, TStream, TWatches> RouteLease(std::string_view path, std::string_view text, const TJson& body,
                                                 const TOptions& options) {
     if (path == "/lease/grant") {
         return LeaseCall({.Kind = EKind::LeaseGrant, .Id = LeaseId(body), .Ttl = LeaseTtl(body)},
@@ -485,8 +486,65 @@ std::variant<TReply, TCall, TStream> RouteLease(std::string_view path, std::stri
     return Error(5, "Not Found");
 }
 
-std::variant<TReply, TCall, TStream> RouteV3(std::string_view path, std::string_view text, const TJson& body,
-                                             const TOptions& options) {
+// ---- Watches.
+
+constexpr size_t MaxWatchesPerRequest = 64;
+
+// The watch id: the one asked for, or the lowest one not used yet, as etcd
+// picks them on a stream.
+TWatchItem ParseWatchCreate(const TJson& create, std::set<int64_t>& used) {
+    TWatchRequest request;
+    request.Key = Bytes(create, "key");
+    request.RangeEnd = Bytes(create, "range_end");
+    request.StartRevision = Unsigned(create, "start_revision");
+    request.PrevKv = Flag(create, "prev_kv");
+    request.ProgressNotify = Flag(create, "progress_notify");
+    if (const auto* filters = Field(create, "filters"); filters && filters->IsArray()) {
+        for (const auto& filter : filters->Arr()) {
+            const TJson holder{TJsonObject{{"filter", filter}}};
+            (Enum(holder, "filter", {"NOPUT", "NODELETE"}) ? request.NoDelete : request.NoPut) = true;
+        }
+    }
+    auto id = Signed(create, "watch_id");
+    if (id < 0) throw TBadRequest("watch_id must not be negative");
+    auto message = MakeWatchRequest(request);
+    if (id && used.contains(id)) throw TMessageError("etcdserver: duplicate watch ID");
+    if (!id) while (used.contains(id)) ++id;
+    used.insert(id);
+    return TWatchItem{std::move(message), id};
+}
+
+TWatches RouteWatch(std::string_view text) {
+    TWatches watches;
+    NJson::TJsonParser parser(text);
+    std::set<int64_t> used;
+    while (!parser.AtEnd()) {
+        if (watches.Items.size() >= MaxWatchesPerRequest) throw TBadRequest("too many watch requests in one body");
+        const auto item = parser.ParseNext();
+        try {
+            if (const auto* create = Field(item, "create_request")) {
+                watches.Items.emplace_back(ParseWatchCreate(*create, used));
+            } else if (Field(item, "cancel_request") || Field(item, "progress_request")) {
+                // A request body is sent whole before the watches start, so
+                // these have nothing to act on.
+                watches.Items.emplace_back(Error(12, "etcdserver: cancel and progress requests are not supported "
+                                                     "in a request body"));
+            } else {
+                throw TBadRequest("a watch request needs create_request");
+            }
+        } catch (const TMessageError& error) {
+            watches.Items.emplace_back(Error(CodeForText(error.what()), error.what()));
+        } catch (const std::exception& error) {
+            watches.Items.emplace_back(Error(3, std::string("bad request: ") + error.what()));
+        }
+    }
+    if (watches.Items.empty()) throw TBadRequest("a watch needs a create_request");
+    return watches;
+}
+
+std::variant<TReply, TCall, TStream, TWatches> RouteV3(std::string_view path, std::string_view text,
+                                                       const TJson& body, const TOptions& options) {
+    if (path == "/watch") return RouteWatch(text);
     if (path.starts_with("/lease/") || path.starts_with("/kv/lease/")) return RouteLease(path, text, body, options);
     if (path == "/kv/range") {
         auto request = ParseRange(body);
@@ -568,6 +626,42 @@ TReply Error(int grpcCode, std::string_view message) {
                           ",\"message\":" + quoted + "}", grpcCode, std::string(message)};
 }
 
+std::string WatchLine(const TOptions& options, int64_t watchId, uint32_t errorCode, std::string_view data,
+                      bool& last) {
+    last = errorCode != TCommandResponse::Success;
+    TWatchResponse response;
+    if (errorCode == TCommandResponse::Success || errorCode == TCommandResponse::StreamEnded) {
+        try {
+            response = DecodeWatchResponse(data);
+        } catch (const std::exception&) {
+            last = true;
+            return StreamLine(Error(13, "etcdserver: bad watch frame"));
+        }
+    } else {
+        return StreamLine(CallError(errorCode, data));
+    }
+    if (response.Canceled) last = true;
+    std::string events;
+    if (!response.Events.empty()) {
+        events = "[";
+        for (const auto& event : response.Events) {
+            if (events.size() > 1) events += ',';
+            TObjectWriter out;
+            if (event.Type == TWatchEvent::EType::Delete) out.Raw("type", "\"DELETE\"");
+            out.Raw("kv", KeyValue(event.Kv));
+            if (event.PrevKv) out.Raw("prev_kv", KeyValue(*event.PrevKv));
+            events += out.Done();
+        }
+        events += "]";
+    }
+    TObjectWriter result;
+    result.Raw("header", Header(options, response.Revision)).SignedNumber("watch_id", watchId)
+        .Bool("created", response.Created).Bool("canceled", response.Canceled)
+        .Number("compact_revision", response.CompactRevision).String("cancel_reason", response.CancelReason);
+    if (!events.empty()) result.Raw("events", events);
+    return "{\"result\":" + result.Done() + "}";
+}
+
 std::string StreamLine(const TReply& reply) {
     if (reply.Status == 200) return "{\"result\":" + reply.Body + "}";
     return "{\"error\":{\"grpc_code\":" + std::to_string(reply.Code) + ",\"http_code\":" +
@@ -575,7 +669,7 @@ std::string StreamLine(const TReply& reply) {
            NJson::Quote(Reason(reply.Status)) + "}}";
 }
 
-std::variant<TReply, TCall, TStream> Route(std::string_view method, std::string_view target, std::string_view body,
+std::variant<TReply, TCall, TStream, TWatches> Route(std::string_view method, std::string_view target, std::string_view body,
                                   const TOptions& options) {
     std::string_view path = target.substr(0, target.find('?'));
     const std::string_view query = target.size() > path.size() ? target.substr(path.size() + 1) : "";
@@ -593,8 +687,8 @@ std::variant<TReply, TCall, TStream> Route(std::string_view method, std::string_
             if (method != "POST") return Error(5, "Not Found");
             const auto rest = path.substr(prefix.size() - 1);
             TJson json{TJsonObject{}};
-            // A keep-alive body may hold several objects; RouteLease reads them.
-            if (rest != "/lease/keepalive" && body.find_first_not_of(" \t\r\n") != std::string_view::npos)
+            // Keep-alive and watch bodies may hold several objects; their routes read them.
+            if (rest != "/lease/keepalive" && rest != "/watch" && body.find_first_not_of(" \t\r\n") != std::string_view::npos)
                 json = NJson::TJsonParser(body).Parse();
             if (!json.IsObject()) throw TBadRequest("the body must be a JSON object");
             return RouteV3(rest, body, json, options);
@@ -669,6 +763,21 @@ EParse ParseHead(std::string_view buffer, const TOptions& options, TRequest& req
     request.BodyBytes = length.value_or(0);
     if (request.BodyBytes > options.MaxBodyBytes) return EParse::TooLarge;
     return EParse::Done;
+}
+
+std::string ChunkedHead(bool keepAlive) {
+    std::string out = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n";
+    if (!keepAlive) out += "Connection: close\r\n";
+    return out + "\r\n";
+}
+
+std::string Chunk(std::string_view data) {
+    static constexpr char Hex[] = "0123456789abcdef";
+    std::string size;
+    for (auto n = data.size(); n || size.empty(); n >>= 4) size.insert(size.begin(), Hex[n & 15]);
+    std::string out = size + "\r\n";
+    out += data;
+    return out + "\r\n";
 }
 
 std::string Response(const TReply& reply, bool keepAlive) {

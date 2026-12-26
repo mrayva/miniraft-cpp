@@ -108,7 +108,7 @@ Keys carry etcd style revisions, and the server also answers range reads and
 compare-then-write transactions ([KV revisions and transactions](docs/kv-revisions.md)).
 Leases expire keys when nobody keeps them alive ([KV leases](docs/kv-leases.md)),
 and watches push changes to clients ([KV watches](docs/kv-watches.md)).
-`--gateway-listen ip:port` serves etcd v3 JSON for the KV and lease calls
+`--gateway-listen ip:port` serves etcd v3 JSON for the KV, lease and watch calls
 ([KV etcd v3 JSON gateway](docs/kv-gateway.md)).
 
 Add `--durable` to keep state across restarts and `--snapshots N` to compact
