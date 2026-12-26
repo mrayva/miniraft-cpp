@@ -535,6 +535,9 @@ def main():
                 for identity in (client_identity, node_certs[2]):
                     refusal = admin(identity, "add", "4", f"127.0.0.1:{free_port()}")
                     assert refusal.returncode == 1 and "not authorized" in refusal.stderr, refusal
+                    # A leadership transfer needs the same rights.
+                    refusal = admin(identity, "transfer", "1")
+                    assert refusal.returncode == 1 and "not authorized" in refusal.stderr, refusal
                 accepted = admin(admin_identity, "add", "4", f"127.0.0.1:{free_port()}")
                 assert accepted.returncode == 0 and "accepted target 1 2 3 4" in accepted.stdout, accepted
                 # kv --admin checks revocation too, and refuses a list it cannot use.

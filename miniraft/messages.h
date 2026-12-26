@@ -326,6 +326,11 @@ struct TCommandRequest: public TMessage {
         // (docs/streams.md). Alone: never with another flag. Answered by
         // the node it reaches, never forwarded.
         EStream = 64,
+        // An admin request (authorized as EMembership) to hand leadership to
+        // the voter whose id is the 4-byte Data. Forwarded to the leader,
+        // which answers once the target leads, or with an error if it does
+        // not within two election timeouts.
+        ELeadershipTransfer = 128,
     };
     uint32_t Flags = ENone;
     uint32_t Cookie = 0;

@@ -597,6 +597,26 @@ std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteV3(std::string_vi
     if (path == "/maintenance/status") {
         return TInfoCall{[options](const TNodeInfo& node) { return Status(options, node); }};
     }
+    if (path == "/maintenance/transfer-leadership") {
+        // etcd's MoveLeader: answered once the target leads, as kv --admin
+        // transfer (TCommandRequest::ELeadershipTransfer).
+        const auto target = Unsigned(body, "targetID");
+        if (!target || target > UINT32_MAX) return Error(9, "etcdserver: bad leader transferee");
+        auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(uint32_t));
+        request->Flags = TCommandRequest::ELeadershipTransfer;
+        const auto id = uint32_t(target);
+        memcpy(request->Data, &id, sizeof(id));
+        return TCall{.Request = std::move(request), .Answer = [options](uint32_t errorCode, uint64_t index,
+                std::string_view data) {
+            if (errorCode == TCommandResponse::Success)
+                return TReply{200, TObjectWriter().Raw("header", Header(options, index)).Done()};
+            if (errorCode == TCommandResponse::Unsupported)
+                return Error(9, "etcdserver: bad leader transferee: " + std::string(data));
+            if (errorCode == TCommandResponse::Failed && !data.empty())
+                return Error(14, "etcdserver: request timed out, leader transfer took too long");
+            return CallError(errorCode, data);
+        }};
+    }
     if (path == "/auth/authenticate") {
         // The kv store has no users: etcd's answer when auth is off, which
         // clients such as Patroni take as "go on without a token".

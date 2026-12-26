@@ -154,7 +154,7 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                         forwardedFlags = maybe.Cast()->Flags;
                     else if (auto maybe = mes.template Maybe<TSessionForwardedCommandRequest>())
                         forwardedFlags = maybe.Cast()->Flags;
-                    if ((forwardedFlags & TCommandRequest::EMembership) &&
+                    if ((forwardedFlags & (TCommandRequest::EMembership | TCommandRequest::ELeadershipTransfer)) &&
                             !(MembershipAdminAuthorizer && client->SocketSatisfies(MembershipAdminAuthorizer)))
                         throw TMessageError("Forwarded membership request from an unauthorized connection");
                 }
@@ -177,7 +177,8 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(
                                 std::move(maybe.Cast()), client);
                         } else if (auto maybe = request.template Maybe<TCommandRequest>()) {
                             auto command = std::move(maybe.Cast());
-                            const bool admin = (command->Flags & TCommandRequest::EMembership) &&
+                            const bool admin = (command->Flags &
+                                    (TCommandRequest::EMembership | TCommandRequest::ELeadershipTransfer)) &&
                                 !((command->Flags & TCommandRequest::EForwarded) && trustedPeer);
                             if (admin && !(MembershipAdminAuthorizer &&
                                     client->SocketSatisfies(MembershipAdminAuthorizer))) {

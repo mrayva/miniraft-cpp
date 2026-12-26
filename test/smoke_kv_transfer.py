@@ -1,0 +1,105 @@
+"""Leadership transfer: kv --admin transfer and the gateway's MoveLeader.
+
+Three nodes with membership admin from 127.0.0.1. A transfer asked of a node
+that is neither leader nor target is forwarded, and answers once the target
+leads; the status then names it. A transfer to the current leader answers at
+once, and one to an id that is no voter is refused. The gateway's
+/v3/maintenance/transfer-leadership does the same, and a write still works
+after each move.
+"""
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from smoke_kv_gateway import Server, Gateway, b64, port
+
+
+def main():
+    binary = str(pathlib.Path(sys.argv[1]).resolve())
+    root = pathlib.Path(tempfile.mkdtemp(prefix="miniraft-kv-transfer-"))
+    servers = []
+    try:
+        ports = [port() for _ in range(3)]
+        gateways = [port() for _ in range(3)]
+        nodes = [a for i, p in enumerate(ports, 1) for a in ("--node", f"127.0.0.1:{p}:{i}")]
+        for i in (1, 2, 3):
+            cwd = root / f"node{i}"
+            cwd.mkdir()
+            args = [binary, "--server", "--id", str(i), *nodes, "--durable", "--initialize",
+                    "--gateway-listen", f"127.0.0.1:{gateways[i - 1]}"]
+            args += ["--membership-admin", "--membership-admin-from", "127.0.0.1"]
+            servers.append(Server(args, cwd))
+
+        def admin(node, *command, timeout=10):
+            return subprocess.run([binary, "--admin", f"127.0.0.1:{ports[node - 1]}", *command,
+                                   "--admin-timeout", str(timeout)],
+                                  capture_output=True, text=True, timeout=60)
+
+        def leader():
+            for g in gateways:
+                try:
+                    status, body = Gateway(g).post("/v3/maintenance/status", {})
+                    if status == 200 and int(body.get("leader", 0)):
+                        return int(body["leader"])
+                except OSError:
+                    pass
+            return 0
+
+        def put(key):
+            status, body = Gateway(gateways[0]).post("/v3/kv/put", {"key": b64(key), "value": b64("v")})
+            assert status == 200, (status, body)
+
+        deadline = time.monotonic() + 60
+        while not leader():
+            assert time.monotonic() < deadline, "no leader"
+            time.sleep(0.2)
+        put("before")
+
+        # Through a node that is neither the leader nor the target (forwarded),
+        # when such an admin node exists; node 3 refuses admin requests.
+        old = leader()
+        target = next(n for n in (1, 2, 3) if n != old)
+        via = next(n for n in (1, 2, 3) if n not in (old, target))
+        moved = admin(via, "transfer", str(target))
+        assert moved.returncode == 0 and moved.stdout == f"leader {target}\n", moved
+        assert leader() == target, (leader(), target)
+        status, members = Gateway(gateways[target - 1]).post("/v3/maintenance/status", {})
+        assert int(members["leader"]) == target, members
+        put("after-admin")
+
+        # To the leader itself: at once.
+        again = admin(via, "transfer", str(target))
+        assert again.returncode == 0 and again.stdout == f"leader {target}\n", again
+
+        # An id that is no voter, through the leader and through a follower.
+        # (smoke_kv_tls.py checks that a client without admin rights is refused.)
+        for node in (target, via):
+            refused = admin(node, "transfer", "9")
+            assert refused.returncode == 1 and "refused:" in refused.stderr and "voter" in refused.stderr, refused
+        assert leader() == target
+
+        # The gateway's MoveLeader, asked of a follower.
+        next_target = next(n for n in (1, 2, 3) if n != target)
+        asked = next(n for n in (1, 2, 3) if n not in (target, next_target))
+        status, body = Gateway(gateways[asked - 1]).post("/v3/maintenance/transfer-leadership",
+                                                         {"targetID": str(next_target)})
+        assert status == 200 and "header" in body, (status, body)
+        assert leader() == next_target, (leader(), next_target)
+        status, body = Gateway(gateways[0]).post("/v3/maintenance/transfer-leadership", {"targetID": "9"})
+        assert status != 200 and "bad leader transferee" in body["error"], (status, body)
+        status, body = Gateway(gateways[0]).post("/v3/maintenance/transfer-leadership", {})
+        assert status != 200 and "bad leader transferee" in body["error"], (status, body)
+        put("after-gateway")
+        print(f"kv leadership transfer: {old} -> {target} by kv --admin via node {via}, "
+              f"{target} -> {next_target} by node {asked}'s gateway: ok")
+    finally:
+        for server in servers:
+            server.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -28,6 +28,7 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/lease/leases` | | Also at `/v3/kv/lease/leases` |
 | `POST /v3/watch` | `WatchRequest` | A chunked stream; see below |
 | `POST /v3/cluster/member/list` | `linearizable` | Voters and learners; see below |
+| `POST /v3/maintenance/transfer-leadership` | `targetID` | etcd's MoveLeader: answered once the target leads ([handing leadership to a voter](membership-admin-api-design.md#handing-leadership-to-a-voter)). Code 9 for an id that is no voter, 14 if it does not take over in two election timeouts. Not limited to administrators: any gateway client may call it, as any may write keys |
 | `POST /v3/maintenance/status` | | `version`, `leader`, `raftIndex` (commit index), `raftTerm`, `raftAppliedIndex`, `isLearner` |
 | `POST /v3/auth/authenticate` | `name`, `password` | Code 9 `etcdserver: authentication is not enabled`: the kv store has no users |
 | `GET /version` | | `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}` |
@@ -125,10 +126,8 @@ What an etcd v3 client may expect that the gateway does not offer (as of
   absent; use `kv --admin add`, `remove` and `move`
   ([membership admin](membership-admin-api-design.md)). The member list is
   read only.
-- **Maintenance.** Only `status`. No `alarm`, `defragment`, `hash`,
-  `hashkv`, `snapshot`, `movetoleader` or `downgrade`. kv itself has no
-  call to hand leadership to a chosen node either (`kv --admin move` changes
-  a node's address); the library's leadership transfer is not exposed.
+- **Maintenance.** Only `status` and `transfer-leadership`. No `alarm`,
+  `defragment`, `hash`, `hashkv`, `snapshot` or `downgrade`.
 - **Transactions.** Range sorting and revision filters are refused inside a
   transaction (code 12).
 
