@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Patroni's own etcd3 client against the kv etcd gateway (docs/kv-gateway.md).
 
-    patroni_kv_gateway.py KV_BINARY
+    patroni_kv_gateway.py KV_BINARY [--tls]
 
 Run it with a Python that has Patroni and psycopg installed, for example
 PATRONI_PYTHON=venv/bin/python with ctest. Without Patroni it exits 77, which
@@ -11,6 +11,11 @@ Starts a three-node kv cluster with --gateway-listen and --gateway-member,
 makes every call of Patroni's etcd3 client through a follower's gateway
 (the steps of pgraft's test/etcd/patroni_calls.py), then kills that follower
 and checks that Patroni goes on through another member.
+
+With --tls the gateways serve HTTPS and require client certificates from a
+test CA (--gateway-tls-cert/-key/-ca), and Patroni connects with protocol
+https, cacert, cert and key: its certificate checks, its client certificate
+and the https clientURLs it moves to on failover. Needs the openssl tool.
 """
 import json
 import logging
@@ -31,6 +36,9 @@ except ImportError as error:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from smoke_ports import free_port  # noqa: E402
+
+# Patroni's etcd3 TLS settings, filled by main() with --tls.
+ETCD_TLS = {}
 
 TTL = 20
 ELECTION_MS = 1000
@@ -66,7 +74,7 @@ def wait_for(code, seconds=15):
 
 def connect(name, host):
     return get_dcs({'scope': 'demo', 'namespace': '/service/', 'name': name, 'ttl': TTL,
-                    'loop_wait': 5, 'retry_timeout': 5, 'etcd3': {'host': host}})
+                    'loop_wait': 5, 'retry_timeout': 5, 'etcd3': {'host': host, **ETCD_TLS}})
 
 
 def calls(host, kill):
@@ -183,14 +191,25 @@ def leader_of(servers):
 
 def main():
     binary = os.path.abspath(sys.argv[1])
+    tls = sys.argv[2:] == ['--tls']
     root = pathlib.Path(tempfile.mkdtemp(prefix='miniraft-patroni-'))
     servers = []
     try:
+        scheme, gateway_tls = 'http', []
+        if tls:
+            from smoke_kv_tls import Authority
+            ca = Authority(root, 'patronica')
+            server_cert, server_key = ca.issue('gateway', 'IP:127.0.0.1')
+            client_cert, client_key = ca.issue('patroni', None)
+            scheme = 'https'
+            gateway_tls = ['--gateway-tls-cert', str(server_cert), '--gateway-tls-key', str(server_key),
+                           '--gateway-tls-ca', str(ca.cert)]
+            ETCD_TLS.update(protocol='https', cacert=str(ca.cert), cert=str(client_cert), key=str(client_key))
         ports = [free_port() for _ in range(3)]
         gateways = [free_port() for _ in range(3)]
         nodes = [arg for i, p in enumerate(ports, 1) for arg in ('--node', '127.0.0.1:%d:%d' % (p, i))]
         members = [arg for i, g in enumerate(gateways, 1)
-                   for arg in ('--gateway-member', '%d=http://127.0.0.1:%d' % (i, g))]
+                   for arg in ('--gateway-member', '%d=%s://127.0.0.1:%d' % (i, scheme, g))]
         for i in (1, 2, 3):
             cwd = root / ('node%d' % i)
             cwd.mkdir()
@@ -198,7 +217,7 @@ def main():
             process = subprocess.Popen(
                 [binary, '--server', '--id', str(i), *nodes, '--durable', '--initialize',
                  '--election-timeout-ms', str(ELECTION_MS), '--gateway-listen', '127.0.0.1:%d' % gateways[i - 1],
-                 *members],
+                 *members, *gateway_tls],
                 cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr.open('w'))
             servers.append((process, stderr))
         deadline = time.time() + 20
@@ -208,9 +227,27 @@ def main():
         assert leader is not None, 'no leader'
         follower = (leader + 1) % 3
         host = '127.0.0.1:%d' % gateways[follower]
-        assert wait_for(lambda: subprocess.run(
-            ['curl', '-sf', 'http://%s/version' % host], capture_output=True).returncode == 0
-            if shutil.which('curl') else True, 20)
+        if tls:
+            # The strict checks Patroni's client makes; fail here, not in its retries.
+            import ssl
+            import urllib.request
+            context = ssl.create_default_context(cafile=ETCD_TLS['cacert'])
+            context.load_cert_chain(ETCD_TLS['cert'], ETCD_TLS['key'])
+            error = None
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    urllib.request.urlopen('https://%s/version' % host, context=context, timeout=5).read()
+                    break
+                except Exception as e:  # noqa: BLE001
+                    error = e
+                    time.sleep(0.2)
+            else:
+                raise AssertionError('the TLS gateway is not reachable with strict checks: %r' % error)
+        else:
+            assert wait_for(lambda: subprocess.run(
+                ['curl', '-sf', 'http://%s/version' % host], capture_output=True).returncode == 0
+                if shutil.which('curl') else True, 20)
 
         def kill():
             servers[follower][0].kill()
@@ -228,7 +265,8 @@ def main():
                     process.kill()
                     process.wait()
         shutil.rmtree(root, ignore_errors=True)
-    print('%d failed' % failures if failures else 'Patroni etcd3 client against the kv gateway OK', flush=True)
+    print('%d failed' % failures if failures else 'Patroni etcd3 client against the kv gateway%s OK'
+          % (' over TLS' if tls else ''), flush=True)
 
 
 main()

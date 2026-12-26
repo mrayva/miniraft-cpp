@@ -146,6 +146,9 @@ set(MINIRAFT_PATRONI_PYTHON "${Python3_EXECUTABLE}" CACHE FILEPATH "Python with 
 add_test(NAME test_kv_gateway_patroni COMMAND ${MINIRAFT_PATRONI_PYTHON}
   ${CMAKE_CURRENT_SOURCE_DIR}/patroni_kv_gateway.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_gateway_patroni PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+add_test(NAME test_kv_gateway_patroni_tls COMMAND ${MINIRAFT_PATRONI_PYTHON}
+  ${CMAKE_CURRENT_SOURCE_DIR}/patroni_kv_gateway.py $<TARGET_FILE:kv> --tls)
+set_tests_properties(test_kv_gateway_patroni_tls PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 add_test(NAME test_idempotent_kv_client_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_idempotent_kv_client.py $<TARGET_FILE:kv>)
 set_tests_properties(test_idempotent_kv_client_cli PROPERTIES TIMEOUT 45)
