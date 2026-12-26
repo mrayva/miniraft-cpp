@@ -839,6 +839,52 @@ TEST(Raft, leader_heartbeat) {
 // commit, not at the next heartbeat: the leader sends the new commit index to
 // an idle follower as soon as it moves. The clock never moves here, so no
 // heartbeat falls due after the election.
+TEST(Raft, follower_grants_pre_vote_one_election_timeout_after_leader_contact) {
+    // As etcd's check-quorum lease: a follower refuses pre-votes for one fixed
+    // election timeout after leader contact, not until its own randomized
+    // election deadline (one to two timeouts), so the first survivor to time
+    // out after a leader dies can win at once.
+    std::deque<TMessageHolder<TMessage>> queue;
+    auto send = [&](TMessageHolder<TMessage> message) { queue.push_back(std::move(message)); };
+    std::map<uint32_t, std::shared_ptr<TRaft>> rafts;
+    for (uint32_t id : {1u, 2u, 3u}) {
+        TNodeDict peers;
+        for (uint32_t peer : {1u, 2u, 3u})
+            if (peer != id) peers[peer] = std::make_shared<TFakeNode>(send);
+        rafts[id] = std::make_shared<TRaft>(std::make_shared<TState>(), id, peers);
+    }
+    auto now = ITimeSource::Time{} + std::chrono::seconds(20);
+    auto deliverAll = [&] {
+        while (!queue.empty()) {
+            auto message = std::move(queue.front());
+            queue.pop_front();
+            rafts.at(message.Cast<TMessageEx>()->Dst)->Process(now, std::move(message));
+        }
+    };
+    for (int i = 0; i < 8; ++i) { rafts[1]->ProcessTimeout(now); deliverAll(); }
+    ASSERT_EQ(rafts[1]->CurrentStateName(), EState::LEADER);
+    auto& follower = *rafts[2];
+    const auto contact = now;
+    ASSERT_TRUE(follower.GetVolatileState()->LeaderContactDue == contact + TTimeout::Election);
+    // The randomized deadline lies past the window, so the old rule refused here.
+    ASSERT_TRUE(follower.GetVolatileState()->ElectionDue > contact + TTimeout::Election);
+
+    auto preVote = [&](ITimeSource::Time at) {
+        const auto& state = *rafts[3]->GetState();
+        follower.Process(at, NewHoldedMessage(
+            TMessageEx{.Src = 3, .Dst = 2, .Term = state.CurrentTerm, .Seqno = 77},
+            TPreVoteRequest{.ProspectiveTerm = state.CurrentTerm + 1,
+                .LastLogIndex = state.LastLogIndex, .LastLogTerm = state.LogTerm(), .CandidateId = 3}));
+        EXPECT_EQ(queue.size(), 1u);
+        auto response = std::move(queue.back());
+        queue.clear();
+        return bool(response.Cast<TPreVoteResponse>()->VoteGranted);
+    };
+    EXPECT_FALSE(preVote(contact + TTimeout::Election - std::chrono::milliseconds(1)));
+    EXPECT_TRUE(preVote(contact + TTimeout::Election));
+    EXPECT_EQ(follower.CurrentStateName(), EState::FOLLOWER); // a pre-vote changes no term
+}
+
 TEST(Raft, follower_learns_commit_without_waiting_for_heartbeat) {
     std::deque<TMessageHolder<TMessage>> queue;
     auto send = [&](TMessageHolder<TMessage> message) { queue.push_back(std::move(message)); };

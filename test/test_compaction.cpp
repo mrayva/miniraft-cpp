@@ -5404,8 +5404,9 @@ TEST(Compaction, corrupt_snapshot_and_invalid_headers_cannot_mutate_application)
     }
     auto valid = Chunk(snapshot, encoded, 0, encoded.size()); raft->Process({}, valid);
     ASSERT_TRUE(replies.back()->Installed); ASSERT_EQ(app->Loads, 1);
-    ASSERT_TRUE(raft->GetVolatileState()->LeaderContactDue == raft->GetVolatileState()->ElectionDue);
-    ASSERT_TRUE(raft->GetVolatileState()->LeaderContactDue > ITimeSource::Time{});
+    // Pre-votes are refused for one fixed election timeout after the contact.
+    ASSERT_TRUE(raft->GetVolatileState()->LeaderContactDue == ITimeSource::Time{} + TTimeout::Election);
+    ASSERT_TRUE(raft->GetVolatileState()->LeaderContactDue <= raft->GetVolatileState()->ElectionDue);
     ASSERT_TRUE(Read(*app, "a") == "new");
     raft->Process({}, valid); ASSERT_EQ(app->Loads, 1); // duplicate completion is idempotent
     snapshot.Index = 3; auto stale = EncodeSnapshot(snapshot);
