@@ -1,0 +1,101 @@
+"""A voter restarted with a --node list that lacks a member added later
+(kv --admin add) still reaches that member.
+
+Nodes 1-3 start with --node entries for 1-3; node 4 joins as a learner and
+`kv --admin add` makes it a voter. Node 1 restarts with its original --node
+list, so its recovered configuration names voter 4 without a peer entry: kv
+stands in an unreachable node, and the committed membership target's
+endpoint for 4 must replace it. Then `remove 3` and node 3 stops: writes go
+on through node 4's gateway, and the restarted node 1 does not repeat its
+registration error every tick.
+"""
+from smoke_kv_gateway import Gateway, Server, b64, unb64
+from smoke_ports import free_port
+from smoke_storage import initialize_if_new
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def main():
+    binary = sys.argv[1]
+    root = pathlib.Path(tempfile.mkdtemp(prefix="miniraft-kv-missing-peer-"))
+    servers = {}
+    try:
+        ports = {i: free_port() for i in (1, 2, 3, 4)}
+        gateways = {i: free_port() for i in (1, 2, 3, 4)}
+
+        def node_args(ids):
+            return [arg for i in ids for arg in ("--node", f"127.0.0.1:{ports[i]}:{i}")]
+
+        def start(i, ids, *extra):
+            cwd = root / f"node{i}"
+            cwd.mkdir(exist_ok=True)
+            servers[i] = Server([binary, "--server", "--id", str(i), *node_args(ids), "--durable",
+                                 "--membership-admin", "--membership-admin-from", "127.0.0.1",
+                                 "--election-timeout-ms", "1000", "--heartbeat-ms", "100",
+                                 "--gateway-listen", f"127.0.0.1:{gateways[i]}",
+                                 *extra, *initialize_if_new(cwd, i)], cwd)
+
+        def admin(i, *args):
+            result = subprocess.run([binary, "--admin", f"127.0.0.1:{ports[i]}", *args],
+                                    capture_output=True, text=True, timeout=60)
+            return result.returncode, result.stdout + result.stderr
+
+        def put_through(i, key, value, within):
+            deadline = time.monotonic() + within
+            last = None
+            while time.monotonic() < deadline:
+                try:
+                    status, body = Gateway(gateways[i]).post("/v3/kv/put", {"key": b64(key), "value": b64(value)})
+                    if status == 200:
+                        return
+                    last = body
+                except OSError as error:
+                    last = error
+                time.sleep(0.2)
+            raise AssertionError(f"no write through node {i}'s gateway: {last!r}")
+
+        def admin_until(i, *args):
+            deadline = time.monotonic() + 30
+            while True:
+                code, out = admin(i, *args)
+                if code == 0 and "accepted" in out:
+                    return out
+                assert time.monotonic() < deadline, f"admin {args}: {out}"
+                time.sleep(0.5)
+
+        for i in (1, 2, 3):
+            start(i, (1, 2, 3))
+        put_through(1, "m/before", "1", 30)
+        start(4, (1, 2, 3, 4), "--learner", "4")
+        admin_until(1, "add", "4", f"127.0.0.1:{ports[4]}")
+        put_through(4, "m/added", "1", 30)
+
+        # Node 1 restarts with its original peer list, without node 4.
+        servers[1].stop()
+        start(1, (1, 2, 3))
+        put_through(1, "m/restarted", "1", 30)
+
+        admin_until(1, "remove", "3")
+        servers[3].stop()
+        put_through(4, "m/after", "ok", 30)
+        status, got = Gateway(gateways[1]).post("/v3/kv/range", {"key": b64("m/after")})
+        assert status == 200 and unb64(got["kvs"][0]["value"]) == "ok", got
+        # A stop of node 2 leaves 1 and 4: they must reach each other.
+        servers[2].stop()
+        put_through(4, "m/pair", "ok", 30)
+        errors = sum("cannot register peer" in line for line in servers[1].stderr)
+        assert errors <= 1, f"node 1 logged its registration error {errors} times"
+        print("kv restart with a peer list lacking an added member: endpoint replaced, writes go on OK")
+    finally:
+        for server in servers.values():
+            server.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

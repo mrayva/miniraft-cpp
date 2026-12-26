@@ -384,6 +384,17 @@ void TRaftServer<TSocket>::RegisterPeerTargetImpl(
     if (Stopping) throw std::logic_error("Cannot register peers on a stopped Raft server");
     if (!node || node->IsRetired()) throw std::invalid_argument("Invalid peer target endpoint");
     ValidatePeerIdentity(id, node);
+    // A voter of the recovered configuration that the peer list given at
+    // startup lacked was registered as a stand-in that is not a network node
+    // (kv's TUnreachableNode). The committed membership target's endpoint
+    // takes its place in Raft and request routing.
+    if (!PeerNodes.contains(id)) {
+        auto standIn = RequestProcessor->PeerEndpoint(id);
+        if (standIn && !std::dynamic_pointer_cast<TNode<TSocket>>(standIn)) {
+            ReplaceStandInPeerTarget(id, std::move(node), std::move(standIn));
+            return;
+        }
+    }
     auto [peer, insertedPeer] = PeerNodes.emplace(id, node);
     if (!insertedPeer) throw std::invalid_argument("Duplicate network peer ID");
 
@@ -409,6 +420,35 @@ void TRaftServer<TSocket>::RegisterPeerTargetImpl(
     // Routing and Raft target registration is already committed. A reader
     // launch failure must not report this operation as failed; Idle retries
     // readers whose reservation was rolled back by reconciliation.
+    ReconcilePeerReadersBestEffort();
+}
+
+template<typename TSocket>
+void TRaftServer<TSocket>::ReplaceStandInPeerTarget(
+        uint32_t id, std::shared_ptr<TNode<TSocket>> node, std::shared_ptr<INode> standIn) {
+    // Called from RegisterPeerTargetImpl with the serialized access held.
+    auto [peer, insertedPeer] = PeerNodes.emplace(id, node);
+    if (!insertedPeer) throw std::invalid_argument("Duplicate network peer ID");
+    bool insertedNode = false;
+    bool attachedQueueBudget = false;
+    bool replacedRequestPeer = false;
+    try {
+        attachedQueueBudget = node->AttachQueueBudget(OutboundQueueBudget);
+        insertedNode = Nodes.insert(node).second;
+        if (!insertedNode) throw std::invalid_argument("Peer endpoint is already registered");
+        if (!RequestProcessor->ReplacePeerEndpoint(id, standIn, node))
+            throw std::logic_error("Request-routing peer endpoint is out of sync");
+        replacedRequestPeer = true;
+        Raft->ReplacePeerTarget(id, node);
+    } catch (...) {
+        if (replacedRequestPeer) RequestProcessor->ReplacePeerEndpoint(id, node, standIn);
+        if (insertedNode) Nodes.erase(node);
+        if (attachedQueueBudget) node->DetachQueueBudget(OutboundQueueBudget);
+        PeerNodes.erase(peer);
+        throw;
+    }
+    Nodes.erase(standIn);
+    BindPeerIdentity(id, node);
     ReconcilePeerReadersBestEffort();
 }
 
@@ -943,8 +983,14 @@ NNet::TValueTask<void> TRaftServer<TSocket>::FollowMembershipTarget(ITimeSource:
             try {
                 RegisterPeerTarget(endpoint.Id, MembershipEndpointFactory(endpoint.Id, endpoint.Address));
                 AppliedEndpointText[endpoint.Id] = endpoint.Address;
+                FailedEndpointText.erase(endpoint.Id);
             } catch (const std::exception& ex) {
-                std::cerr << "Membership target: cannot register peer " << endpoint.Id << ": " << ex.what() << "\n";
+                // Retried every pass; said once per address.
+                auto& failed = FailedEndpointText[endpoint.Id];
+                if (failed != endpoint.Address) {
+                    failed = endpoint.Address;
+                    std::cerr << "Membership target: cannot register peer " << endpoint.Id << ": " << ex.what() << "\n";
+                }
             }
             continue;
         }
