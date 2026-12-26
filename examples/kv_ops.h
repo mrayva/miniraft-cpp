@@ -113,10 +113,15 @@ struct TKeyValue {
     bool operator==(const TKeyValue&) const = default;
 };
 
+// Revision in the results below: the store's revision when it answered,
+// the index of the last entry that changed a key (docs/kv-revisions.md), as
+// etcd's header revision. Set on a top-level result only, encoded after it,
+// and 0 when decoded from a node that does not send it.
 struct TRangeResult {
     std::vector<TKeyValue> Kvs;
     bool More = false;
     uint64_t Count = 0;
+    uint64_t Revision = 0;
 };
 
 struct TPutResult {
@@ -139,6 +144,7 @@ using TOpResult = std::variant<TRangeResult, TPutResult, TDeleteResult, TTxnOpRe
 struct TTxnResult {
     bool Succeeded = false;
     std::vector<TOpResult> Results;
+    uint64_t Revision = 0;
 };
 
 // A lease request. Grant: Id (0: the leader picks one) and Ttl in seconds.
@@ -160,6 +166,7 @@ struct TLeaseResult {
     int64_t GrantedTtl = 0;
     std::vector<std::string> Keys;
     std::vector<int64_t> Leases;
+    uint64_t Revision = 0;
     bool operator==(const TLeaseResult&) const = default;
 };
 

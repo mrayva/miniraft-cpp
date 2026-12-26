@@ -116,9 +116,11 @@ names, numbers or strings for numbers, enum names or numbers (`"target":"MOD"`
 or `"target":2`), and base64 with the standard or URL-safe alphabet, padded or
 not.
 
-Every response header has `revision`, the node's applied revision that the
-answer reflects (for a write, the revision the write made), and `member_id`,
-the node's id. `cluster_id` and `raft_term` are left out.
+Every response header has `revision`, the store's revision that the answer
+reflects: the index of the last entry that changed a key, so, as in etcd, it
+moves only when keys change, not on a new leader's or a configuration entry
+(for a write that changed keys, the revision the write made; see
+[KV revisions](kv-revisions.md)); and `member_id`, the node's id. `cluster_id` and `raft_term` are left out.
 
 ## Errors
 
@@ -225,4 +227,6 @@ gateway to localhost or a private network.
   raw connection never sends its handshake.
 - `test/smoke_kv_gateway.py` drives a follower's gateway on a three-node
   cluster with `http.client`: keep-alive read-your-writes, Patroni's
-  create-if-absent transaction, errors, and writes after the leader dies.
+  create-if-absent transaction, errors, and writes after the leader dies,
+  with the header revision unchanged across that failover (the new leader's
+  entry changes no key).

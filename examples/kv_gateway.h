@@ -23,6 +23,7 @@
 
 #include "json.h"
 #include "kv_ops.h"
+#include "kv.h"
 
 namespace NKvGateway {
 
@@ -58,6 +59,8 @@ struct TNodeInfo {
     uint64_t Term = 0;
     uint64_t CommitIndex = 0;
     uint64_t AppliedIndex = 0;
+    // The store's revision (TKv::CurrentRevision), the header revision.
+    uint64_t Revision = 0;
     std::vector<uint32_t> Voters;
     std::vector<uint32_t> Learners;
 };
@@ -292,6 +295,8 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
                     node.Term = raft.GetState()->CurrentTerm;
                     node.CommitIndex = raft.GetVolatileState()->CommitIndex;
                     node.AppliedIndex = rsm ? rsm->LastAppliedIndex : 0;
+                    const auto kv = std::dynamic_pointer_cast<TKv>(rsm);
+                    node.Revision = kv ? kv->CurrentRevision() : node.AppliedIndex;
                     node.Voters = raft.GetVoterIds();
                     node.Learners = raft.GetLearnerIds();
                     return node;

@@ -65,6 +65,11 @@ private:
 constexpr std::string_view LegacyMagic = "MRKV0001";
 constexpr std::string_view RevisionsMagic = "MRKV0002";
 constexpr std::string_view LeasesMagic = "MRKV0003";
+// MRKV0004: as MRKV0003, then after the records the store's revision
+// (uint64) and a lease count that may be 0. Written only when that revision
+// is past every record's mod revision (the last change deleted keys), which
+// is what the other formats imply on restore.
+constexpr std::string_view RevisionTrailerMagic = "MRKV0004";
 constexpr uint64_t LeaseRecordBytes = 16;
 constexpr uint64_t HeaderBytes = 16;  // Magic and record count.
 constexpr uint64_t LegacyRecordHeaderBytes = 8;
@@ -89,12 +94,33 @@ void CheckRecordLimits(std::string_view key, const TKv::TRecord& record) {
         throw std::runtime_error("KV snapshot field too large");
 }
 
-std::string_view MagicFor(const TKv::TLeases& leases) { return leases.empty() ? RevisionsMagic : LeasesMagic; }
+template<class TRange>
+uint64_t MaxModRevision(const TRange& entries) {
+    uint64_t revision = 0;
+    for (const auto& [_, record] : entries) revision = std::max(revision, record.ModRevision);
+    return revision;
+}
 
-// The bytes after the records: nothing without leases.
-std::string LeaseTrailer(const TKv::TLeases& leases) {
+// What the encoding needs beyond the records.
+struct TTrailerShape {
+    bool Revision = false;  // MRKV0004.
+    bool Leases = false;
+};
+
+template<class TRange>
+TTrailerShape TrailerShape(const TRange& entries, const TKv::TLeases& leases, uint64_t revision) {
+    return {.Revision = revision > MaxModRevision(entries), .Leases = !leases.empty()};
+}
+
+std::string_view MagicFor(TTrailerShape shape) {
+    return shape.Revision ? RevisionTrailerMagic : shape.Leases ? LeasesMagic : RevisionsMagic;
+}
+
+// The bytes after the records: nothing without leases or a revision.
+std::string Trailer(TTrailerShape shape, const TKv::TLeases& leases, uint64_t revision) {
     std::string out;
-    if (leases.empty()) return out;
+    if (shape.Revision) NSnapshotCodec::Put(out, revision, 8);
+    if (!shape.Revision && leases.empty()) return out;
     NSnapshotCodec::Put(out, leases.size(), 8);
     for (const auto& [id, lease] : leases) {
         NSnapshotCodec::Put(out, uint64_t(id), 8);
@@ -103,8 +129,8 @@ std::string LeaseTrailer(const TKv::TLeases& leases) {
     return out;
 }
 
-uint64_t LeaseTrailerBytes(const TKv::TLeases& leases) {
-    return leases.empty() ? 0 : 8 + LeaseRecordBytes * leases.size();
+uint64_t TrailerBytes(TTrailerShape shape, const TKv::TLeases& leases) {
+    return (shape.Revision ? 16 : leases.empty() ? 0 : 8) + LeaseRecordBytes * leases.size();
 }
 
 class TStringSnapshotReader {
@@ -124,7 +150,8 @@ template<class TReaderType>
 TKv::TImage DecodeKvSnapshot(TReaderType& reader, uint64_t size, uint64_t index) {
     const auto magic = reader.ReadString(8);
     const bool legacy = magic == LegacyMagic;
-    const bool withLeases = magic == LeasesMagic;
+    const bool withRevision = magic == RevisionTrailerMagic;
+    const bool withLeases = magic == LeasesMagic || withRevision;
     if (!legacy && !withLeases && magic != RevisionsMagic) throw std::runtime_error("Unknown KV snapshot format");
     const auto count = reader.Take(8);
     if (count > (size - HeaderBytes) / (legacy ? LegacyRecordHeaderBytes : RecordHeaderBytes))
@@ -158,10 +185,17 @@ TKv::TImage DecodeKvSnapshot(TReaderType& reader, uint64_t size, uint64_t index)
         previous = key;
         candidate.emplace_hint(candidate.end(), std::move(key), std::move(record));
     }
+    // The other formats imply the newest mod revision.
+    auto revision = MaxModRevision(candidate);
+    if (withRevision) {
+        const auto stored = reader.Take(8);
+        if (stored <= revision || stored > index) throw std::runtime_error("Invalid KV snapshot revision");
+        revision = stored;
+    }
     TKv::TLeases leases;
     if (withLeases) {
         const auto leaseCount = reader.Take(8);
-        if (!leaseCount || leaseCount > reader.Remaining() / LeaseRecordBytes)
+        if ((!leaseCount && !withRevision) || leaseCount > reader.Remaining() / LeaseRecordBytes)
             throw std::runtime_error("Invalid KV snapshot lease count");
         int64_t previousId = 0;
         for (uint64_t i = 0; i < leaseCount; ++i) {
@@ -180,7 +214,7 @@ TKv::TImage DecodeKvSnapshot(TReaderType& reader, uint64_t size, uint64_t index)
         }
     }
     if (reader.Remaining()) throw std::runtime_error("Trailing KV snapshot bytes");
-    return TKv::TImage{std::move(candidate), std::move(leases)};
+    return TKv::TImage{std::move(candidate), std::move(leases), revision};
 }
 
 class TSourceSnapshotReader : public TSnapshotSourceReader {
@@ -262,9 +296,9 @@ void TKv::Validate(TMessageHolder<TCommandRequest> message) const {
 }
 
 NKvOps::TRangeResult TKv::Range(const NKvOps::TRangeOp& range) const {
-    if (range.Revision > LastAppliedIndex)
+    if (range.Revision > Revision)
         throw TMessageError("etcdserver: mvcc: required revision is a future revision");
-    if (range.Revision && range.Revision < LastAppliedIndex)
+    if (range.Revision && range.Revision < Revision)
         throw TMessageError("etcdserver: mvcc: required revision has been compacted");
     NKvOps::TRangeResult result;
     const auto [first, last] = Bounds(H, range.Key, range.RangeEnd);
@@ -285,9 +319,16 @@ TMessageHolder<TMessage> TKv::Read(TMessageHolder<TCommandRequest> message, uint
         ? NKvOps::ExtendedReadKind(CommandPayload(message)) : std::nullopt;
     if (kind) {
         const auto payload = CommandPayload(message);
-        const auto data = *kind == NKvOps::EKind::Range
-            ? NKvOps::EncodeRangeResult(Range(NKvOps::DecodeRangePayload(payload)))
-            : NKvOps::EncodeLeaseResult(ReadLease(NKvOps::DecodeLeasePayload(payload)));
+        std::string data;
+        if (*kind == NKvOps::EKind::Range) {
+            auto result = Range(NKvOps::DecodeRangePayload(payload));
+            result.Revision = Revision;
+            data = NKvOps::EncodeRangeResult(result);
+        } else {
+            auto result = ReadLease(NKvOps::DecodeLeasePayload(payload));
+            result.Revision = Revision;
+            data = NKvOps::EncodeLeaseResult(result);
+        }
         CheckResponseSize(data.size());
         auto res = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + data.size());
         memcpy(res->Data, data.data(), data.size());
@@ -461,6 +502,10 @@ NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::s
     TTxnView view(H);
     NKvOps::TTxnResult result;
     RunTxn(view, L, txn, index, result);
+    // A txn that changes a key moves the revision to its index.
+    const bool changes = std::any_of(view.GetChanges().begin(), view.GetChanges().end(),
+        [&](const auto& change) { return change.second || H.contains(change.first); });
+    result.Revision = changes ? index : Revision;
     auto data = NKvOps::EncodeTxnResult(result);
     CheckResponseSize(data.size());
 
@@ -520,7 +565,9 @@ TMessageHolder<TMessage> TKv::Write(TMessageHolder<TLogEntry> message, uint64_t 
             if (NKvOps::ExtendedWriteKind(payload) == NKvOps::EKind::Txn) {
                 (void)ApplyTxn(NKvOps::DecodeTxnPayload(payload), index, &data);
             } else {
-                data = NKvOps::EncodeLeaseResult(ApplyLease(NKvOps::DecodeLeasePayload(payload), index));
+                auto lease = ApplyLease(NKvOps::DecodeLeasePayload(payload), index);
+                lease.Revision = Revision;  // After a revoke deleted its keys.
+                data = NKvOps::EncodeLeaseResult(lease);
             }
         } catch (const TMessageError& rejected) {
             // Deterministic on every replica, and nothing changed.
@@ -601,7 +648,7 @@ std::optional<uint64_t> TKv::SnapshotSizeUpperBound() const {
         account(key.size());
         account(record.Value->size());
     }
-    account(LeaseTrailerBytes(L));
+    account(TrailerBytes(TrailerShape(H, L, Revision), L));
     return encodedSize;
 }
 
@@ -614,7 +661,8 @@ std::string TKv::SaveSnapshot() const {
     const auto encodedSize = size_t(SnapshotSizeUpperBound().value());
     std::string bytes;
     bytes.reserve(encodedSize);
-    Append(bytes, MagicFor(L));
+    const auto shape = TrailerShape(H, L, Revision);
+    Append(bytes, MagicFor(shape));
     Put(bytes, H.size(), 8);
     for (const auto& [key, record] : H) {
         const auto header = RecordHeader(key.size(), record);
@@ -622,7 +670,7 @@ std::string TKv::SaveSnapshot() const {
         Append(bytes, key);
         Append(bytes, *record.Value);
     }
-    Append(bytes, LeaseTrailer(L));
+    Append(bytes, Trailer(shape, L, Revision));
     if (bytes.size() != encodedSize) throw std::logic_error("KV snapshot size calculation mismatch");
     return bytes;
 }
@@ -630,7 +678,8 @@ std::string TKv::SaveSnapshot() const {
 void TKv::WriteSnapshot(uint64_t index, ISnapshotSink& sink) const {
     if (index != LastAppliedIndex) throw std::logic_error("KV snapshot writer index mismatch");
     (void)SnapshotSizeUpperBound();
-    std::string header(MagicFor(L));
+    const auto shape = TrailerShape(H, L, Revision);
+    std::string header(MagicFor(shape));
     NSnapshotCodec::Put(header, H.size(), 8);
     sink.Write(std::span<const char>(header.data(), header.size()));
     for (const auto& [key, record] : H) {
@@ -638,7 +687,7 @@ void TKv::WriteSnapshot(uint64_t index, ISnapshotSink& sink) const {
         sink.Write(std::span<const char>(key.data(), key.size()));
         sink.Write(std::span<const char>(record.Value->data(), record.Value->size()));
     }
-    const auto trailer = LeaseTrailer(L);
+    const auto trailer = Trailer(shape, L, Revision);
     if (!trailer.empty()) sink.Write(std::span<const char>(trailer.data(), trailer.size()));
 }
 
@@ -652,9 +701,11 @@ class TFrozenKvSource final : public ISnapshotSource, public ISnapshotSourceHeap
 public:
     using TEntry = std::pair<std::string, TKv::TRecord>;
 
-    TFrozenKvSource(std::vector<TEntry> entries, const TKv::TLeases& leases)
-        : Entries(std::move(entries)), Trailer(LeaseTrailer(leases)) {
-        Header = std::string(MagicFor(leases));
+    TFrozenKvSource(std::vector<TEntry> entries, const TKv::TLeases& leases, uint64_t revision)
+        : Entries(std::move(entries)) {
+        const auto shape = TrailerShape(Entries, leases, revision);
+        Trailer = ::Trailer(shape, leases, revision);
+        Header = std::string(MagicFor(shape));
         NSnapshotCodec::Put(Header, Entries.size(), 8);
         Starts.reserve(Entries.size());
         uint64_t offset = Header.size();
@@ -710,7 +761,7 @@ std::shared_ptr<const ISnapshotSource> TStreamingKv::OpenSnapshotSource(uint64_t
     if (index != LastAppliedIndex) throw std::logic_error("KV snapshot source index mismatch");
     (void)SnapshotSizeUpperBound();  // Checks the field limits.
     std::vector<TFrozenKvSource::TEntry> entries(Entries().begin(), Entries().end());
-    return std::make_shared<TFrozenKvSource>(std::move(entries), Leases());
+    return std::make_shared<TFrozenKvSource>(std::move(entries), Leases(), CurrentRevision());
 }
 
 void TKv::LoadSnapshot(std::string_view bytes, uint64_t index) {
@@ -724,6 +775,7 @@ void TKv::LoadSnapshot(std::string_view bytes, uint64_t index) {
 void TKv::InstallSnapshotImage(TImage&& image, uint64_t index) {
     H.swap(image.Entries);
     L.swap(image.Leases);
+    Revision = image.Revision;
     LastAppliedIndex = index;
     Revoking.clear();
     ResetLeaseDeadlines(Extension);
@@ -959,6 +1011,7 @@ bool TKv::Deliver(TWatch& watch, uint64_t revision, THistoryIterator first, THis
 
 void TKv::PublishEvents(uint64_t index, std::vector<TEvent> events) {
     if (events.empty()) return;
+    Revision = index;
     try {
         for (auto& event : events) {
             HistoryBytes += EventBytes(event.Key, event.Record, event.Prev);
@@ -1004,17 +1057,19 @@ void TKv::OnStreamRequest(TMessageHolder<TCommandRequest> request, const std::sh
     if (NKvOps::ExtendedReadKind(payload) != NKvOps::EKind::Watch) throw TMessageError("Not a watch request");
     auto watchRequest = NKvOps::DecodeWatchPayload(payload);
     using EAction = NKvOps::TWatchRequest::EAction;
-    const auto current = LastAppliedIndex;
+    // Frames carry the store's revision; streams are ordered by the index.
+    const auto current = Revision;
+    const auto applied = LastAppliedIndex;
     auto watch = Watches.find(stream.get());
     if (watchRequest.Action != EAction::Create) {
         if (watch == Watches.end()) throw TMessageError("watch: no such watch");
         if (watchRequest.Action == EAction::Progress) {
             watch->second.Sent = true;
-            stream->Push(NKvOps::EncodeWatchResponse({.Revision = current}), current);
+            stream->Push(NKvOps::EncodeWatchResponse({.Revision = current}), applied);
         } else {
             Watches.erase(watch);
             stream->End(TCommandResponse::StreamEnded,
-                NKvOps::EncodeWatchResponse({.Revision = current, .Canceled = true}), current);
+                NKvOps::EncodeWatchResponse({.Revision = current, .Canceled = true}), applied);
         }
         return;
     }
@@ -1023,10 +1078,10 @@ void TKv::OnStreamRequest(TMessageHolder<TCommandRequest> request, const std::sh
     if (start && start <= CompactRevision) {
         stream->End(TCommandResponse::StreamEnded, NKvOps::EncodeWatchResponse({
             .Revision = current, .Created = true, .Canceled = true, .CompactRevision = CompactRevision,
-            .CancelReason = std::string(CompactedReason)}), current);
+            .CancelReason = std::string(CompactedReason)}), applied);
         return;
     }
-    if (!stream->Push(NKvOps::EncodeWatchResponse({.Revision = current, .Created = true}), current)) return;
+    if (!stream->Push(NKvOps::EncodeWatchResponse({.Revision = current, .Created = true}), applied)) return;
     TWatch fresh{std::move(watchRequest), stream};
     // Catch up from history, one revision at a time.
     if (start && start <= current) {
@@ -1050,7 +1105,7 @@ void TKv::NotifyWatchProgress() {
     std::vector<const TPushStream*> failed;
     for (auto& [stream, watch] : Watches) {
         if (watch.Request.ProgressNotify && !watch.Sent &&
-                !watch.Stream->Push(NKvOps::EncodeWatchResponse({.Revision = LastAppliedIndex}), LastAppliedIndex))
+                !watch.Stream->Push(NKvOps::EncodeWatchResponse({.Revision = Revision}), LastAppliedIndex))
             failed.push_back(stream);
         watch.Sent = false;
     }

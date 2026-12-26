@@ -233,9 +233,26 @@ def main():
             time.sleep(0.2)
         assert "kvs" not in got, "the short lease did not expire"
 
+        # The header revision is the last change's index: it stays put
+        # across a leader change, whose own log entry changes no key.
+        status, before = gw.post("/v3/kv/range", {"key": b64("g/none")})
+        assert status == 200, before
+        revision = int(before["header"]["revision"])
+
         # The leader dies; the follower's gateway answers once a new one is up.
         servers[old].process.kill()
         servers[old].process.wait()
+        deadline = time.monotonic() + 20
+        after = None
+        while after is None and time.monotonic() < deadline:
+            try:
+                status, body = Gateway(gateways[follower]).post("/v3/kv/range", {"key": b64("g/none")})
+                after = body if status == 200 else None
+            except OSError:
+                pass
+            time.sleep(0.2)
+        assert after, "no linearizable read after failover"
+        assert int(after["header"]["revision"]) == revision, (revision, after["header"])
         deadline = time.monotonic() + 20
         done = None
         while done is None and time.monotonic() < deadline:

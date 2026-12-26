@@ -184,6 +184,76 @@ TEST(KvRevisions, ranges_at_other_revisions_are_refused) {
     EXPECT_THROW(Range(kv, {.Key = "a", .Revision = 5}), TMessageError);
 }
 
+// The store's revision is the index of the last entry that changed a key: a
+// new leader's or a configuration entry (applied by moving LastAppliedIndex,
+// as TRequestProcessor does), a lease grant, a delete of nothing or a txn
+// that writes nothing leave it, as etcd's revision.
+TEST(KvRevisions, the_revision_moves_only_when_keys_change) {
+    TKv kv;
+    Apply(kv, "a", "1", 1);
+    Apply(kv, "b", "1", 2);
+    EXPECT_EQ(kv.CurrentRevision(), 2u);
+    kv.LastAppliedIndex = 3;  // A new leader's entry.
+    EXPECT_EQ(kv.CurrentRevision(), 2u);
+    EXPECT_EQ(Range(kv, {.Key = "a"}).Revision, 2u);
+    EXPECT_EQ(Range(kv, {.Key = "a", .Revision = 2}).Kvs.size(), 1u);
+    EXPECT_THROW(Range(kv, {.Key = "a", .Revision = 3}), TMessageError);  // A future revision.
+    kv.ApplyLease({.Kind = EKind::LeaseGrant, .Id = 7, .Ttl = 10}, 4);
+    kv.LastAppliedIndex = 4;
+    EXPECT_EQ(kv.CurrentRevision(), 2u);
+    EXPECT_EQ(Txn(kv, {.Success = {TDeleteOp{.Key = "absent"}}}, 5).Revision, 2u);
+    EXPECT_EQ(Txn(kv, {.Compares = {CompareMod("a", 9)}, .Success = {TPutOp{.Key = "a", .Value = "x"}}}, 6).Revision,
+              2u);
+    EXPECT_EQ(kv.CurrentRevision(), 2u);
+    // A put moves it, so does a delete; the txn result carries the new one.
+    EXPECT_EQ(Txn(kv, {.Success = {TPutOp{.Key = "a", .Value = "2"}}}, 7).Revision, 7u);
+    EXPECT_EQ(Txn(kv, {.Success = {TDeleteOp{.Key = "b"}}}, 8).Revision, 8u);
+    EXPECT_EQ(kv.CurrentRevision(), 8u);
+    kv.LastAppliedIndex = 9;
+
+    // The last change deleted a key, so no record's mod revision tells the
+    // revision: the image says it (MRKV0004) on every capture path.
+    const auto bytes = kv.SaveSnapshot();
+    EXPECT_EQ(bytes.substr(0, 8), "MRKV0004");
+    EXPECT_EQ(kv.SnapshotSizeUpperBound().value(), bytes.size());
+    struct TSink : ISnapshotSink {
+        std::string Data;
+        void Write(std::span<const char> part) override { Data.append(part.data(), part.size()); }
+    } streamed;
+    kv.WriteSnapshot(9, streamed);
+    EXPECT_EQ(streamed.Data, bytes);
+    TStreamingKv streaming;
+    streaming.LoadSnapshot(bytes, 9);
+    streaming.EnableRetainedSnapshotSources();
+    auto frozen = streaming.OpenSnapshotSource(9);
+    ASSERT_TRUE(frozen);
+    std::string read(frozen->Size(), '\0');
+    ASSERT_EQ(frozen->Read(0, std::span<char>(read.data(), read.size())), read.size());
+    EXPECT_EQ(read, bytes);
+    TKv restored;
+    restored.LoadSnapshot(bytes, 9);
+    EXPECT_EQ(restored.CurrentRevision(), 8u);
+    EXPECT_EQ(Range(restored, {.Key = "a"}).Revision, 8u);
+    EXPECT_EQ(Get(restored, "a"), Kv("a", "2", 1, 7, 2));
+    EXPECT_FALSE(Get(restored, "b"));
+    EXPECT_EQ(restored.Leases().size(), 1u);
+    // An image that claims a revision below a record's, or past its index, is refused.
+    auto corrupt = bytes;
+    const auto revisionAt = corrupt.size() - 16 - 16;  // Before the lease count and one lease.
+    corrupt[revisionAt] = 6;
+    EXPECT_ANY_THROW(TKv().LoadSnapshot(corrupt, 9));
+    EXPECT_ANY_THROW(TKv().LoadSnapshot(bytes, 7));
+
+    // Once a put is the newest change the older encoding serves, and its
+    // newest mod revision is the revision on restore.
+    Apply(restored, "c", "1", 10);
+    const auto plain = restored.SaveSnapshot();
+    EXPECT_EQ(plain.substr(0, 8), "MRKV0003");
+    TKv again;
+    again.LoadSnapshot(plain, 10);
+    EXPECT_EQ(again.CurrentRevision(), 10u);
+}
+
 TEST(KvRevisions, a_rejected_txn_changes_nothing_and_consumes_its_index) {
     TKv kv;
     Apply(kv, "a", "1", 1);
@@ -251,10 +321,15 @@ TEST(KvRevisions, encodings_round_trip_and_reject_truncation) {
     TTxnResult result{.Succeeded = true, .Results = {
         TRangeResult{.Kvs = {Kv("a", "1", 1, 2, 3)}, .More = true, .Count = 4},
         TPutResult{.PrevKv = Kv("b", "", 5, 6, 7)},
-        TDeleteResult{.Deleted = 2, .PrevKvs = {Kv("c", "x", 1, 1, 1)}}}};
+        TDeleteResult{.Deleted = 2, .PrevKvs = {Kv("c", "x", 1, 1, 1)}}}, .Revision = 9};
     const auto data = EncodeTxnResult(result);
     EXPECT_EQ(EncodeTxnResult(DecodeTxnResult(data)), data);
-    for (size_t size = 0; size < data.size(); ++size) EXPECT_ANY_THROW(DecodeTxnResult(data.substr(0, size)));
+    EXPECT_EQ(DecodeTxnResult(data).Revision, 9u);
+    // Without its last 8 bytes, the revision, it is what an older node sends.
+    for (size_t size = 0; size < data.size(); ++size) {
+        if (size == data.size() - 8) EXPECT_EQ(DecodeTxnResult(data.substr(0, size)).Revision, 0u);
+        else EXPECT_ANY_THROW(DecodeTxnResult(data.substr(0, size))) << size;
+    }
 }
 
 namespace {
@@ -391,7 +466,11 @@ TEST(KvRevisions, nested_txn_encodings_round_trip_and_reject_truncation) {
         TTxnResult{.Results = {TTxnOpResult{innermost}, TDeleteResult{.Deleted = 1}}})}}};
     const auto data = EncodeTxnResult(result);
     EXPECT_EQ(EncodeTxnResult(DecodeTxnResult(data)), data);
-    for (size_t size = 0; size < data.size(); ++size) EXPECT_ANY_THROW(DecodeTxnResult(data.substr(0, size)));
+    // Without its last 8 bytes, the revision, it is what an older node sends.
+    for (size_t size = 0; size < data.size(); ++size) {
+        if (size == data.size() - 8) EXPECT_EQ(DecodeTxnResult(data.substr(0, size)).Revision, 0u);
+        else EXPECT_ANY_THROW(DecodeTxnResult(data.substr(0, size))) << size;
+    }
 }
 
 TEST(KvRevisions, snapshots_keep_revisions_in_every_capture_and_install_path) {

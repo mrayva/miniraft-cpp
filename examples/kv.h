@@ -49,6 +49,7 @@ public:
     struct TImage {
         TEntries Entries;
         TLeases Leases;
+        uint64_t Revision = 0;
     };
 
     // An extended range read, as Read answers it.
@@ -92,6 +93,11 @@ public:
     void SetWatchHistoryLimits(size_t maxEvents, uint64_t maxBytes);
     // Every change after this revision is in the history.
     uint64_t WatchCompactRevision() const { return CompactRevision; }
+    // The store's revision: the index of the last entry that changed a key,
+    // 0 before any. Unlike the applied index it does not move on entries that
+    // change no key (a new leader's, a configuration's, a lease grant), so,
+    // as etcd's, it moves only when the keys do (docs/kv-revisions.md).
+    uint64_t CurrentRevision() const { return Revision; }
     size_t WatchCount() const { return Watches.size(); }
 
 protected:
@@ -131,6 +137,7 @@ private:
     std::deque<TEvent> History;
     uint64_t HistoryBytes = 0;
     uint64_t CompactRevision = 0;
+    uint64_t Revision = 0;
     size_t MaxHistoryEvents = 10000;
     uint64_t MaxHistoryBytes = 16 << 20;
     std::map<const TPushStream*, TWatch> Watches;
