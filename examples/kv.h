@@ -98,6 +98,10 @@ public:
     // change no key (a new leader's, a configuration's, a lease grant), so,
     // as etcd's, it moves only when the keys do (docs/kv-revisions.md).
     uint64_t CurrentRevision() const { return Revision; }
+    // A hash of every key with its value, revisions, version and lease, in key
+    // order: equal on replicas at the same revision (the gateway's HashKV).
+    // Not etcd's hash, so compare it only between kv nodes. Walks the store.
+    uint32_t HashKeys() const;
     size_t WatchCount() const { return Watches.size(); }
 
 protected:

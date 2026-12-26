@@ -61,6 +61,8 @@ struct TNodeInfo {
     uint64_t AppliedIndex = 0;
     // The store's revision (TKv::CurrentRevision), the header revision.
     uint64_t Revision = 0;
+    // TKv::HashKeys, filled only for a TInfoCall that asks for it.
+    uint32_t Hash = 0;
     std::vector<uint32_t> Voters;
     std::vector<uint32_t> Learners;
 };
@@ -68,6 +70,7 @@ struct TNodeInfo {
 // A request answered from TNodeInfo (member list, status).
 struct TInfoCall {
     std::function<TReply(const TNodeInfo&)> Answer;
+    bool Hash = false;  // Fill TNodeInfo::Hash (walks the whole store).
 };
 
 // etcd's error body and the HTTP status for a gRPC code.
@@ -288,7 +291,8 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
                 reply = co_await RunCall(server, poller, connection, *call, ++cookie, options, stopping);
             } else if (auto* info = std::get_if<TInfoCall>(&routed)) {
                 auto rsm = options.Rsm;
-                const auto facts = co_await server.RunSerializedRaftTask([rsm](TRaft& raft) {
+                const bool hash = info->Hash;
+                const auto facts = co_await server.RunSerializedRaftTask([rsm, hash](TRaft& raft) {
                     TNodeInfo node;
                     node.Id = raft.GetId();
                     node.LeaderId = raft.GetLeaderId();
@@ -297,6 +301,7 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
                     node.AppliedIndex = rsm ? rsm->LastAppliedIndex : 0;
                     const auto kv = std::dynamic_pointer_cast<TKv>(rsm);
                     node.Revision = kv ? kv->CurrentRevision() : node.AppliedIndex;
+                    if (hash && kv) node.Hash = kv->HashKeys();
                     node.Voters = raft.GetVoterIds();
                     node.Learners = raft.GetLearnerIds();
                     return node;

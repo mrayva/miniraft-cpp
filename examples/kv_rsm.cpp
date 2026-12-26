@@ -1111,3 +1111,29 @@ void TKv::NotifyWatchProgress() {
     }
     for (auto* stream : failed) Watches.erase(stream);
 }
+
+uint32_t TKv::HashKeys() const {
+    // FNV-1a over length-prefixed fields, so no two stores share an input.
+    uint32_t hash = 2166136261u;
+    auto bytes = [&](const void* data, size_t size) {
+        for (size_t i = 0; i < size; ++i) {
+            hash ^= static_cast<const unsigned char*>(data)[i];
+            hash *= 16777619u;
+        }
+    };
+    auto number = [&](uint64_t value) {
+        unsigned char little[8];
+        for (int i = 0; i < 8; ++i) little[i] = static_cast<unsigned char>(value >> (8 * i));
+        bytes(little, sizeof(little));
+    };
+    auto text = [&](std::string_view value) { number(value.size()); bytes(value.data(), value.size()); };
+    for (const auto& [key, record] : H) {
+        text(key);
+        text(record.Value ? std::string_view(*record.Value) : std::string_view());
+        number(record.CreateRevision);
+        number(record.ModRevision);
+        number(record.Version);
+        number(record.Lease);
+    }
+    return hash;
+}
