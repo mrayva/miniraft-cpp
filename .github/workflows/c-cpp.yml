@@ -22,6 +22,13 @@ jobs:
       run: sudo apt-get update
     - name: Install packages
       run: sudo apt-get install libgtest-dev liburing-dev cmake ninja-build
+    - name: Install Patroni
+      # For test_kv_gateway_patroni: Patroni's own etcd3 client against the
+      # kv etcd gateway (docs/kv-gateway.md). Pinned so a Patroni release
+      # does not change the test under an unrelated pull request.
+      run: |
+        python3 -m venv "$RUNNER_TEMP/patroni"
+        "$RUNNER_TEMP/patroni/bin/pip" install --quiet 'patroni[etcd3]==5.0.0' 'psycopg[binary]==3.3.11'
     - name: configure
       # Pass ASan through the cache flags, not local.cmake: test_install_package
       # builds a consumer against the installed libraries with these flags.
@@ -30,6 +37,7 @@ jobs:
         -DCMAKE_C_FLAGS=-fsanitize=address
         -DCMAKE_CXX_FLAGS=-fsanitize=address
         -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address
+        -DMINIRAFT_PATRONI_PYTHON=$RUNNER_TEMP/patroni/bin/python
     - name: make
       run: cmake --build build
     - name: test
