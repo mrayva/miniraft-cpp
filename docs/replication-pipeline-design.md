@@ -712,7 +712,8 @@ until a deployment needs it.
 A follower learns the leader's commit index only from an AppendEntries. A
 batch carries the commit index the leader had when it sent the batch, so
 the commit that the batch's own replies cause reached an idle follower only
-with the next heartbeat: 2.5 s at kv's default timing. A write through a
+with the next heartbeat: 2.5 s at the library's default timing (kv's
+default was the same until it moved to etcd's 1000/100 ms). A write through a
 follower's kv gateway waits until that follower applies it, so it took a
 full heartbeat interval (2503 ms against 1 ms at the leader), and so did
 read-your-writes there.

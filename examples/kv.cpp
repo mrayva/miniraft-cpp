@@ -859,7 +859,7 @@ void usage(const char* prog) {
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
         "[--validate-local-snapshots (decode each checkpoint's own image before publishing it)] "
         "[--compaction-certificate-max-term-age terms (0 disables)] "
-        "[--election-timeout-ms n] [--heartbeat-ms n] [--rpc-timeout-ms n] "
+        "[--election-timeout-ms n (1000)] [--heartbeat-ms n (100; half the election timeout when that is given)] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
         "[--max-inflight-appends batches (1..128; 1 sends one batch per round trip)] "
         "[--pipeline-hold-ms n (0 sends every write at once)] "
@@ -1596,6 +1596,13 @@ int main(int argc, char** argv) {
         logLimits.CompactionCertificateMaxTermAge = *certificateMaxTermAge;
     }
     if (pipelineOptions && !server) { std::cerr << "Replication pipeline options require --server\n"; return 1; }
+    // etcd's timing by default: a 1000 ms election timeout and a 100 ms
+    // heartbeat (the library's 5000 ms and 2500 ms took a failover about
+    // 7 s). The RPC timeout and leadership expiration scale with it.
+    if (server && !electionMs) {
+        electionMs = 1000;
+        if (!heartbeatMs) heartbeatMs = 100;
+    }
     if (electionMs || heartbeatMs || rpcMs || expirationMs) {
         if (!server) { std::cerr << "Timing options require --server\n"; return 1; }
         using std::chrono::milliseconds;

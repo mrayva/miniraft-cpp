@@ -52,7 +52,7 @@ application"):
 - **Taking over.** `OnLeadershipStarted` comes once the new leader has applied
   everything committed before its term. It then gives every lease its full
   time to live plus an **extension** from now. The kv server sets the
-  extension to the election timeout (`--election-timeout-ms`, 5 s by
+  extension to the election timeout (`--election-timeout-ms`, 1 s by
   default). A new leader cannot know of keep-alives sent to the old one, and
   clients need time to find it. So a lease never expires sooner than its time
   to live plus the extension after a leader change, whatever the clocks of the

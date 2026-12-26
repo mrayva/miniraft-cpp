@@ -58,6 +58,10 @@ def main():
             logs[n] = (directory / "output.log").open("a+")
             children[n] = subprocess.Popen(
                 ["stdbuf", "-oL", binary, "--server", "--id", str(n), "--durable", *initialize_if_new(directory, n), "--membership-admin", *tls_flags(n),
+                 # The immediate move counts on there being no leader yet
+                 # for its 1 s budget: the library's 5 s election timeout,
+                 # not kv's 1 s default.
+                 *(["--election-timeout-ms", "5000"] if immediate else []),
                  *[a for m in (1, 2, 3) for a in ("--node", f"127.0.0.1:{node_ports[m]}:{m}")]],
                 cwd=directory, stdout=logs[n], stderr=logs[n], env=NODE_ENV, preexec_fn=no_core)
 
