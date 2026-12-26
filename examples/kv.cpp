@@ -37,6 +37,8 @@
 
 #include "kv.h"
 
+#include <openssl/sha.h>
+
 #include "kv_messages.h"
 
 #include "idempotent_kv_rsm.h"
@@ -1144,7 +1146,7 @@ int Run(int argc, char** argv) {
     argv = kept.data();
     if (argc < 4) {
         std::cerr << "usage: kv --admin ip:port status | add <id> <ip:port> [--force] | move <id> <ip:port> [--force] | remove <id> [--force] "
-                     "| transfer <id> [--admin-timeout seconds] [--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
+                     "| transfer <id> | load-image <file> [--admin-timeout seconds] [--tls-ca pem --tls-cert pem --tls-key pem [--tls-expect-node id [--tls-cluster-id name | --tls-identity cn]] [--tls-crl pem]]\n";
         return 2;
     }
     const std::string server = argv[2], command = argv[3];
@@ -1154,6 +1156,71 @@ int Run(int argc, char** argv) {
         const auto reply = Exchange(server, TCommandRequest::EMembershipStatus, "", cookie);
         std::cout << reply.Text;
         return reply.Error ? 1 : 0;
+    }
+    if (command == "load-image") {
+        // Replays a gateway snapshot (/v3/maintenance/snapshot: the image and
+        // its SHA-256) into an empty cluster as ordinary puts. Keys get new
+        // revisions and leases are not restored (docs/kv-gateway.md).
+        if (argc != 5) { std::cerr << "usage: kv --admin ip:port load-image <file>\n"; return 2; }
+        std::ifstream file(argv[4], std::ios::binary);
+        if (!file) { std::cerr << "kv --admin: cannot read " << argv[4] << "\n"; return 1; }
+        std::string blob((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        if (blob.size() < SHA256_DIGEST_LENGTH) { std::cerr << "kv --admin: " << argv[4] << " is too short\n"; return 1; }
+        const auto image = std::string_view(blob).substr(0, blob.size() - SHA256_DIGEST_LENGTH);
+        unsigned char digest[SHA256_DIGEST_LENGTH];
+        SHA256(reinterpret_cast<const unsigned char*>(image.data()), image.size(), digest);
+        if (memcmp(digest, blob.data() + image.size(), sizeof(digest)) != 0) {
+            std::cerr << "kv --admin: " << argv[4] << " fails its SHA-256 check\n"; return 1;
+        }
+        TKv source;
+        try {
+            // Its index only bounds the image's revisions; any past them will do.
+            source.LoadSnapshot(image, uint64_t(INT64_MAX));
+        } catch (const std::exception& error) {
+            std::cerr << "kv --admin: " << argv[4] << " is not a kv image: " << error.what() << "\n"; return 1;
+        }
+        const NKvOps::TRangeOp everything{.Key = std::string(1, '\0'), .RangeEnd = std::string(1, '\0')};
+        auto all = source.Read(NKvOps::MakeRangeRequest(everything), source.LastAppliedIndex).Cast<TCommandResponse>();
+        const auto keys = NKvOps::DecodeRangeResult(std::string_view(all->Data, all->Len - sizeof(TCommandResponse))).Kvs;
+        // Retries a write until the deadline: an election or a busy leader passes.
+        auto send = [&](const TMessageHolder<TCommandRequest>& request) {
+            const std::string payload(request->Data, request->Len - sizeof(TCommandRequest));
+            std::string reason = "no attempt completed";
+            for (int attempts = 0;; ++attempts) {
+                if (attempts && std::chrono::steady_clock::now() >= Deadline)
+                    throw std::runtime_error("gave up after " + std::to_string(timeoutSeconds) + " s: " + reason);
+                if (attempts) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                const auto reply = Exchange(server, request->Flags, payload, ++cookie);
+                if (!reply.Error) return reply;
+                if (reply.Error != TCommandResponse::Failed && reply.Error != TCommandResponse::Overloaded)
+                    throw std::runtime_error("refused: " + reply.Text);
+                reason = reply.Text.empty() ? "no leader answered" : reply.Text;
+            }
+        };
+        // Only into an empty store: a restore must not merge with live keys.
+        const auto present = send(NKvOps::MakeRangeRequest(NKvOps::TRangeOp{
+            .Key = everything.Key, .RangeEnd = everything.RangeEnd, .CountOnly = true}, TCommandRequest::EConsistent));
+        if (NKvOps::DecodeRangeResult(present.Text).Count) {
+            std::cerr << "kv --admin: the cluster already has keys; load-image needs an empty one\n"; return 1;
+        }
+        size_t transactions = 0;
+        uint64_t revision = 0;
+        for (size_t first = 0; first < keys.size();) {
+            NKvOps::TTxn txn;
+            size_t bytes = 0;
+            while (first < keys.size() && txn.Success.size() < NKvOps::MaxTxnOps &&
+                   (txn.Success.empty() || bytes + keys[first].Key.size() + keys[first].Value.size() < (1u << 20))) {
+                bytes += keys[first].Key.size() + keys[first].Value.size();
+                txn.Success.push_back(NKvOps::TPutOp{.Key = keys[first].Key, .Value = keys[first].Value});
+                ++first;
+            }
+            revision = send(NKvOps::MakeTxnRequest(txn)).Index;
+            ++transactions;
+        }
+        std::cout << "loaded " << keys.size() << " keys in " << transactions << " transactions";
+        if (transactions) std::cout << " at index " << revision;
+        std::cout << "\n";
+        return 0;
     }
     if (command == "transfer") {
         // Hands leadership to a voter; the reply comes once it leads.

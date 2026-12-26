@@ -63,6 +63,11 @@ struct TNodeInfo {
     uint64_t Revision = 0;
     // TKv::HashKeys, filled only for a TInfoCall that asks for it.
     uint32_t Hash = 0;
+    // The kv snapshot image (TKv::SaveSnapshot) at AppliedIndex, filled only
+    // for a TInfoCall that asks for it; ImageBytes is its size bound, and the
+    // image is left empty when that exceeds MaxGatewaySnapshotBytes.
+    std::string Image;
+    uint64_t ImageBytes = 0;
     std::vector<uint32_t> Voters;
     std::vector<uint32_t> Learners;
 };
@@ -71,7 +76,12 @@ struct TNodeInfo {
 struct TInfoCall {
     std::function<TReply(const TNodeInfo&)> Answer;
     bool Hash = false;  // Fill TNodeInfo::Hash (walks the whole store).
+    bool Image = false;  // Fill TNodeInfo::Image (copies the whole store).
 };
+
+// The largest image /v3/maintenance/snapshot sends: it is built in memory on
+// the Raft worker, then sent base64-encoded.
+inline constexpr uint64_t MaxGatewaySnapshotBytes = 64ull << 20;
 
 // etcd's error body and the HTTP status for a gRPC code.
 TReply Error(int grpcCode, std::string_view message);
@@ -291,8 +301,8 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
                 reply = co_await RunCall(server, poller, connection, *call, ++cookie, options, stopping);
             } else if (auto* info = std::get_if<TInfoCall>(&routed)) {
                 auto rsm = options.Rsm;
-                const bool hash = info->Hash;
-                const auto facts = co_await server.RunSerializedRaftTask([rsm, hash](TRaft& raft) {
+                const bool hash = info->Hash, image = info->Image;
+                const auto facts = co_await server.RunSerializedRaftTask([rsm, hash, image](TRaft& raft) {
                     TNodeInfo node;
                     node.Id = raft.GetId();
                     node.LeaderId = raft.GetLeaderId();
@@ -302,6 +312,10 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
                     const auto kv = std::dynamic_pointer_cast<TKv>(rsm);
                     node.Revision = kv ? kv->CurrentRevision() : node.AppliedIndex;
                     if (hash && kv) node.Hash = kv->HashKeys();
+                    if (image && kv) {
+                        node.ImageBytes = kv->SnapshotSizeUpperBound().value_or(0);
+                        if (node.ImageBytes <= MaxGatewaySnapshotBytes) node.Image = kv->SaveSnapshot();
+                    }
                     node.Voters = raft.GetVoterIds();
                     node.Learners = raft.GetLearnerIds();
                     return node;
