@@ -852,7 +852,7 @@ void usage(const char* prog) {
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
         "[--tls-expiry-report-seconds n (86400)] [--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
         "[--gateway-listen ip:port (etcd v3 JSON over HTTP, docs/kv-gateway.md) [--gateway-member id=url ...] "
-        "[--gateway-tls-cert pem --gateway-tls-key pem [--gateway-tls-ca pem] (HTTPS; the CA verifies client certificates; reloaded on SIGHUP)]] "
+        "[--gateway-tls-cert pem --gateway-tls-key pem [--gateway-tls-ca pem [--gateway-tls-crl pem]] (HTTPS; the CA verifies client certificates, the CRL revokes them; reloaded on SIGHUP)]] "
         "[--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
@@ -1290,7 +1290,7 @@ int main(int argc, char** argv) {
     auto& tlsKey = tlsOptions.Key;
     auto& tlsCa = tlsOptions.Ca;
     std::string clientListen, clientTlsCa, clientTlsCert, clientTlsKey;
-    std::string gatewayListen, gatewayTlsCert, gatewayTlsKey, gatewayTlsCa;
+    std::string gatewayListen, gatewayTlsCert, gatewayTlsKey, gatewayTlsCa, gatewayTlsCrl;
     std::map<uint32_t, std::string> gatewayMembers;
     bool peersOnly = false;
     auto& tlsClusterId = tlsOptions.ClusterId;
@@ -1328,9 +1328,10 @@ int main(int argc, char** argv) {
             }
             gatewayListen = argv[++i];
         } else if (!strcmp(argv[i], "--gateway-tls-cert") || !strcmp(argv[i], "--gateway-tls-key") ||
-                   !strcmp(argv[i], "--gateway-tls-ca")) {
+                   !strcmp(argv[i], "--gateway-tls-ca") || !strcmp(argv[i], "--gateway-tls-crl")) {
             std::string& target = !strcmp(argv[i], "--gateway-tls-cert") ? gatewayTlsCert
-                : !strcmp(argv[i], "--gateway-tls-key") ? gatewayTlsKey : gatewayTlsCa;
+                : !strcmp(argv[i], "--gateway-tls-key") ? gatewayTlsKey
+                : !strcmp(argv[i], "--gateway-tls-ca") ? gatewayTlsCa : gatewayTlsCrl;
             if (i + 1 >= argc || !argv[i + 1][0] || !target.empty()) {
                 std::cerr << argv[i] << " requires one value\n"; return 1;
             }
@@ -1649,16 +1650,22 @@ int main(int argc, char** argv) {
                      "--gateway-tls-ca needs them\n";
         return 1;
     }
+    if (!gatewayTlsCrl.empty() && gatewayTlsCa.empty()) {
+        std::cerr << "--gateway-tls-crl needs --gateway-tls-ca: it revokes client certificates\n"; return 1;
+    }
     // The gateway's own TLS, independent of the peers': built before the
     // server starts so a bad file stops startup.
     // SIGHUP builds a fresh one and swaps it in: new connections use it,
     // established ones keep theirs.
     const auto makeGatewayTlsContext = [&] {
         const auto log = [](const char* message) { std::cerr << message << "\n"; };
-        return gatewayTlsCa.empty()
+        auto context = gatewayTlsCa.empty()
             ? NNet::TSslContext::Server(gatewayTlsCert.c_str(), gatewayTlsKey.c_str(), log)
             : NNet::TSslContext::MutualTlsServer(gatewayTlsCert.c_str(), gatewayTlsKey.c_str(),
                                                  gatewayTlsCa.c_str(), log);
+        // Client certificates are checked against these revocation lists.
+        if (!gatewayTlsCrl.empty()) NPeerIdentity::LoadCrl(context.Ctx, gatewayTlsCrl);
+        return context;
     };
     std::shared_ptr<NNet::TSslContext> gatewayTlsContext;
     // As the peers' certificate is: at startup, after a reload, and every
@@ -1667,6 +1674,9 @@ int main(int argc, char** argv) {
         if (const auto notice = NPeerIdentity::CertificateExpiryNotice(gatewayTlsCert, tlsOptions.ExpiryWarnDays);
                 !notice.empty())
             std::cerr << "Gateway " << notice << "\n";
+        if (!gatewayTlsCrl.empty())
+            if (const auto notice = NPeerIdentity::CrlNotice(gatewayTlsCrl, tlsOptions.ExpiryWarnDays); !notice.empty())
+                std::cerr << "Gateway " << notice << "\n";
     };
     if (!gatewayTlsCert.empty()) {
         try {
