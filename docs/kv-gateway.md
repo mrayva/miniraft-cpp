@@ -106,6 +106,35 @@ by closing the connection.
 While a watch is idle the gateway checks every 20 ms whether its client has
 closed the connection, so the node's watch goes at once.
 
+## Not covered
+
+What an etcd v3 client may expect that the gateway does not offer (as of
+2026-12-26). Each answers 404 unless noted.
+
+- **gRPC.** Only the JSON gateway over HTTP/1.1. etcdctl and Go's
+  `clientv3`, which speak gRPC over HTTP/2, cannot connect.
+- **History.** The kv store keeps no old revisions: a range at a past
+  revision is "compacted", and `/v3/kv/compaction` is absent. A watch can
+  start a little in the past, from each node's window of recent changes,
+  but not before it ([kv watches](kv-watches.md)). Revisions are log
+  indexes, so they jump ([kv revisions](kv-revisions.md)).
+- **Auth.** No users or roles; `/v3/auth/authenticate` answers code 9
+  "authentication is not enabled", which Patroni accepts. Use the
+  [TLS](#tls) client certificates to restrict access.
+- **Member changes.** `member/add`, `remove`, `update` and `promote` are
+  absent; use `kv --admin add`, `remove` and `move`
+  ([membership admin](membership-admin-api-design.md)). The member list is
+  read only.
+- **Maintenance.** Only `status`. No `alarm`, `defragment`, `hash`,
+  `hashkv`, `snapshot`, `movetoleader` or `downgrade`. kv itself has no
+  call to hand leadership to a chosen node either (`kv --admin move` changes
+  a node's address); the library's leadership transfer is not exposed.
+- **Transactions.** Range sorting and revision filters are refused inside a
+  transaction (code 12).
+
+Failover takes about 1 to 1.7 s at kv's default timing
+([timing](timing.md#failover-time)).
+
 ## JSON form
 
 As etcd's gateway writes it: keys and values are base64, 64-bit numbers are
