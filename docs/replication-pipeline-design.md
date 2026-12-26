@@ -707,6 +707,26 @@ disks, about one follower publication time on a LAN, or `MaxInflightAppends =
 time, which the follower could report, would remove the guess; not planned
 until a deployment needs it.
 
+### Commit news to idle followers (2026-12-26)
+
+A follower learns the leader's commit index only from an AppendEntries. A
+batch carries the commit index the leader had when it sent the batch, so
+the commit that the batch's own replies cause reached an idle follower only
+with the next heartbeat: 2.5 s at kv's default timing. A write through a
+follower's kv gateway waits until that follower applies it, so it took a
+full heartbeat interval (2503 ms against 1 ms at the leader), and so did
+read-your-writes there.
+
+The leader now keeps `CommitSent`, the highest commit index each follower
+has been sent. In the Replicate state, when nothing else went to a
+follower and `min(CommitIndex, NextIndex - 1)`, the most a heartbeat can
+tell it, is past `CommitSent`, the leader sends one at once. The heartbeat
+schedule is unchanged. Under load the next batch carries the commit index
+anyway. When idle, this adds one message per commit per follower. A
+follower write through the gateway now takes 1–2 ms at the default timing
+(`test/smoke_kv_gateway_latency.py`;
+`Raft.follower_learns_commit_without_waiting_for_heartbeat`).
+
 ## Decisions
 
 1. **Group commit is on by default in `TRaftServer`.** It adds no delay and keeps

@@ -835,6 +835,48 @@ TEST(Raft, leader_heartbeat) {
     ASSERT_EQ(req1->Nentries, 0);
 }
 
+// A follower learns that an entry committed about one round trip after the
+// commit, not at the next heartbeat: the leader sends the new commit index to
+// an idle follower as soon as it moves. The clock never moves here, so no
+// heartbeat falls due after the election.
+TEST(Raft, follower_learns_commit_without_waiting_for_heartbeat) {
+    std::deque<TMessageHolder<TMessage>> queue;
+    auto send = [&](TMessageHolder<TMessage> message) { queue.push_back(std::move(message)); };
+    std::map<uint32_t, std::shared_ptr<TRaft>> rafts;
+    for (uint32_t id : {1u, 2u, 3u}) {
+        TNodeDict peers;
+        for (uint32_t peer : {1u, 2u, 3u})
+            if (peer != id) peers[peer] = std::make_shared<TFakeNode>(send);
+        rafts[id] = std::make_shared<TRaft>(std::make_shared<TState>(), id, peers);
+    }
+    auto now = ITimeSource::Time{} + std::chrono::seconds(20);
+    auto& leader = *rafts[1];
+    auto deliverAll = [&] {
+        while (!queue.empty()) {
+            auto message = std::move(queue.front());
+            queue.pop_front();
+            rafts.at(message.Cast<TMessageEx>()->Dst)->Process(now, std::move(message));
+        }
+    };
+    auto round = [&] {
+        leader.ProcessTimeout(now);
+        deliverAll();
+    };
+    for (int i = 0; i < 5; ++i) round();
+    ASSERT_EQ(leader.CurrentStateName(), EState::LEADER);
+    for (int i = 0; i < 3; ++i) round();
+    const auto before = leader.GetVolatileState()->CommitIndex;
+    for (uint32_t id : {2u, 3u}) ASSERT_EQ(rafts[id]->GetVolatileState()->CommitIndex, before);
+
+    const auto index = leader.Append(NewHoldedMessage<TLogEntry>());
+    for (int i = 0; i < 3; ++i) round();
+    ASSERT_EQ(leader.GetVolatileState()->CommitIndex, index);
+    for (uint32_t id : {2u, 3u}) ASSERT_EQ(rafts[id]->GetVolatileState()->CommitIndex, index) << "node " << id;
+    // Nothing more to tell: further rounds send nothing.
+    leader.ProcessTimeout(now);
+    ASSERT_TRUE(queue.empty());
+}
+
 TEST(Raft, disk_state) {
     remove("test_disk_state.entries.1");
     remove("test_disk_state.index.1");
