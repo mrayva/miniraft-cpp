@@ -130,6 +130,18 @@ def main():
         held = second["responses"][0]["response_range"]["kvs"][0]
         assert unb64(held["value"]) == "sys-id", second
 
+        # Patroni's update_leader shape: the outer compare on the lease fails,
+        # the nested txn moves the key if it still holds our value.
+        nested = {"compare": [{"key": b64("g/initialize"), "target": "LEASE", "lease": "7"}],
+                  "failure": [{"request_txn": {
+                      "compare": [{"key": b64("g/initialize"), "target": "VALUE", "value": b64("sys-id")}],
+                      "success": [{"request_put": {"key": b64("g/initialize"), "value": b64("moved")}}]}}]}
+        status, moved = gw.post("/v3/kv/txn", nested)
+        assert status == 200 and "succeeded" not in moved, moved
+        assert moved["responses"][0]["response_txn"]["succeeded"] is True, moved
+        status, got = gw.post("/v3/kv/range", {"key": b64("g/initialize"), "serializable": True})
+        assert unb64(got["kvs"][0]["value"]) == "moved", got
+
         status, prefix = gw.post("/v3/kv/range", {"key": b64("g/"), "range_end": b64("g0"), "keys_only": True})
         assert [unb64(kv["key"]) for kv in prefix["kvs"]] == ["g/counter", "g/initialize"], prefix
 
@@ -159,7 +171,7 @@ def main():
         assert done, "no write through the gateway after failover"
         status, got = Gateway(gateways[follower]).post("/v3/kv/range", {"key": b64("g/after")})
         assert status == 200 and unb64(got["kvs"][0]["value"]) == "ok", got
-        print("kv gateway: etcd JSON put/range/txn/delete, errors, read-your-writes and failover OK")
+        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, errors, read-your-writes and failover OK")
     finally:
         for server in servers:
             server.stop()

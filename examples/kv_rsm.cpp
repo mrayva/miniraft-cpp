@@ -397,15 +397,15 @@ bool Holds(const NKvOps::TCompare& compare, const TKv::TRecord* record) {
     }
     return Compare(actual, compare.Number, compare.Result);
 }
-}
 
-NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::string* encoded) {
-    TTxnView view(H);
-    NKvOps::TTxnResult result;
+// Runs txn on view: its compares, then the chosen branch's operations, nested
+// txns seeing what the operations before them did.
+void RunTxn(TTxnView& view, const TKv::TLeases& leases, const NKvOps::TTxn& txn, uint64_t index,
+            NKvOps::TTxnResult& result) {
     result.Succeeded = true;
     for (const auto& compare : txn.Compares) {
         bool any = false, holds = true;
-        view.Scan(compare.Key, compare.RangeEnd, [&](std::string_view, const TRecord& record) {
+        view.Scan(compare.Key, compare.RangeEnd, [&](std::string_view, const TKv::TRecord& record) {
             any = true;
             holds = holds && Holds(compare, &record);
         });
@@ -415,7 +415,7 @@ NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::s
         if (const auto* range = std::get_if<NKvOps::TRangeOp>(&op)) {
             if (range->Revision) throw TMessageError("etcdserver: a range in a txn reads the current revision");
             NKvOps::TRangeResult item;
-            view.Scan(range->Key, range->RangeEnd, [&](std::string_view key, const TRecord& record) {
+            view.Scan(range->Key, range->RangeEnd, [&](std::string_view key, const TKv::TRecord& record) {
                 ++item.Count;
                 if (range->CountOnly || (range->Limit && item.Kvs.size() >= range->Limit)) return;
                 item.Kvs.push_back(ToKeyValue(key, record, range->KeysOnly));
@@ -426,9 +426,9 @@ NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::s
             const auto* existing = view.Find(put->Key);
             if ((put->IgnoreValue || put->IgnoreLease) && !existing)
                 throw TMessageError("etcdserver: key not found");
-            if (!put->IgnoreLease && put->Lease && !L.contains(int64_t(put->Lease)))
+            if (!put->IgnoreLease && put->Lease && !leases.contains(int64_t(put->Lease)))
                 throw TMessageError("etcdserver: requested lease not found");
-            TRecord record;
+            TKv::TRecord record;
             record.Value = put->IgnoreValue ? existing->Value : std::make_shared<const std::string>(put->Value);
             record.Lease = put->IgnoreLease ? existing->Lease : put->Lease;
             record.CreateRevision = existing ? existing->CreateRevision : index;
@@ -438,19 +438,29 @@ NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::s
             if (put->PrevKv && existing) item.PrevKv = ToKeyValue(put->Key, *existing);
             view.Set(put->Key, std::move(record));
             result.Results.emplace_back(std::move(item));
-        } else {
-            const auto& remove = std::get<NKvOps::TDeleteOp>(op);
+        } else if (const auto* remove = std::get_if<NKvOps::TDeleteOp>(&op)) {
             NKvOps::TDeleteResult item;
             std::vector<std::string> keys;
-            view.Scan(remove.Key, remove.RangeEnd, [&](std::string_view key, const TRecord& record) {
+            view.Scan(remove->Key, remove->RangeEnd, [&](std::string_view key, const TKv::TRecord& record) {
                 keys.emplace_back(key);
-                if (remove.PrevKv) item.PrevKvs.push_back(ToKeyValue(key, record));
+                if (remove->PrevKv) item.PrevKvs.push_back(ToKeyValue(key, record));
             });
             for (const auto& key : keys) view.Set(key, std::nullopt);
             item.Deleted = keys.size();
             result.Results.emplace_back(std::move(item));
+        } else {
+            auto nested = std::make_shared<NKvOps::TTxnResult>();
+            RunTxn(view, leases, *std::get<NKvOps::TTxnOp>(op).Txn, index, *nested);
+            result.Results.emplace_back(NKvOps::TTxnOpResult{std::move(nested)});
         }
     }
+}
+}
+
+NKvOps::TTxnResult TKv::ApplyTxn(const NKvOps::TTxn& txn, uint64_t index, std::string* encoded) {
+    TTxnView view(H);
+    NKvOps::TTxnResult result;
+    RunTxn(view, L, txn, index, result);
     auto data = NKvOps::EncodeTxnResult(result);
     CheckResponseSize(data.size());
 

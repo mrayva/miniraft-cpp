@@ -16,6 +16,7 @@
 // Revisions are the Raft log index of the entry that made the change.
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,6 +32,8 @@ inline constexpr size_t MaxKeyBytes = 65535;
 inline constexpr size_t MaxValueBytes = 1 << 20;
 // Per branch, and for the compares; etcd's default --max-txn-ops.
 inline constexpr size_t MaxTxnOps = 128;
+// A txn may hold txns as operations, this many levels in all.
+inline constexpr size_t MaxTxnDepth = 8;
 
 // Writes: Txn, LeaseGrant, LeaseRevoke. Reads: Range and the lease reads,
 // which the leader answers from its own lease deadlines.
@@ -83,7 +86,16 @@ struct TDeleteOp {
     bool PrevKv = false;
 };
 
-using TOp = std::variant<TRangeOp, TPutOp, TDeleteOp>;
+struct TTxn;
+
+// A txn as an operation of another (etcd's request_txn): its compares are
+// checked against the state the earlier operations left, and its result is
+// one entry in the outer result.
+struct TTxnOp {
+    std::shared_ptr<const TTxn> Txn;
+};
+
+using TOp = std::variant<TRangeOp, TPutOp, TDeleteOp, TTxnOp>;
 
 struct TTxn {
     std::vector<TCompare> Compares;
@@ -116,7 +128,13 @@ struct TDeleteResult {
     std::vector<TKeyValue> PrevKvs;
 };
 
-using TOpResult = std::variant<TRangeResult, TPutResult, TDeleteResult>;
+struct TTxnResult;
+
+struct TTxnOpResult {
+    std::shared_ptr<const TTxnResult> Result;
+};
+
+using TOpResult = std::variant<TRangeResult, TPutResult, TDeleteResult, TTxnOpResult>;
 
 struct TTxnResult {
     bool Succeeded = false;
@@ -203,8 +221,10 @@ TTxn DecodeTxnPayload(std::string_view payload);
 TRangeOp DecodeRangePayload(std::string_view payload);
 
 // Limits and etcd's request checks: at most MaxTxnOps compares and ops per
-// branch, key and value sizes, no empty key, and in each branch no key put
-// twice and no put inside a deleted range.
+// branch, MaxTxnDepth levels, key and value sizes, no empty key, and in each
+// branch no key put twice and no put inside a deleted range, nested txns
+// included as etcd counts them (a key may be put in both branches of one
+// nested txn, as only one runs).
 void ValidateTxn(const TTxn& txn);
 void ValidateRange(const TRangeOp& range);
 

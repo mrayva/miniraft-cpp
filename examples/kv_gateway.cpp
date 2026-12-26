@@ -280,6 +280,8 @@ TDeleteOp ParseDelete(const TJson& json) {
     return TDeleteOp{.Key = Bytes(json, "key"), .RangeEnd = Bytes(json, "range_end"), .PrevKv = Flag(json, "prev_kv")};
 }
 
+TTxn ParseTxn(const TJson& body);
+
 std::vector<TOp> ParseOps(const TJson& body, std::string_view name) {
     std::vector<TOp> ops;
     const auto* list = Field(body, name);
@@ -295,13 +297,23 @@ std::vector<TOp> ParseOps(const TJson& body, std::string_view name) {
             ops.push_back(ParsePut(*put));
         } else if (const auto* remove = Field(item, "request_delete_range")) {
             ops.push_back(ParseDelete(*remove));
-        } else if (Field(item, "request_txn")) {
-            throw TMessageError("etcdserver: nested transactions are not supported yet");
+        } else if (const auto* nested = Field(item, "request_txn")) {
+            ops.push_back(TTxnOp{std::make_shared<const TTxn>(ParseTxn(*nested))});
         } else {
-            throw TBadRequest("an operation needs request_range, request_put or request_delete_range");
+            throw TBadRequest("an operation needs request_range, request_put, request_delete_range or request_txn");
         }
     }
     return ops;
+}
+
+TTxn ParseTxn(const TJson& body) {
+    TTxn txn;
+    if (const auto* compares = Field(body, "compare"); compares && compares->IsArray()) {
+        for (const auto& compare : compares->Arr()) txn.Compares.push_back(ParseCompare(compare));
+    }
+    txn.Success = ParseOps(body, "success");
+    txn.Failure = ParseOps(body, "failure");
+    return txn;
 }
 
 std::string PutBody(const TOptions& options, uint64_t revision, const TPutResult& result) {
@@ -326,9 +338,11 @@ std::string TxnBody(const TOptions& options, uint64_t revision, const TTxnResult
             responses += TObjectWriter().Raw("response_range", RangeBody(options, revision, *range)).Done();
         else if (const auto* put = std::get_if<TPutResult>(&item))
             responses += TObjectWriter().Raw("response_put", PutBody(options, revision, *put)).Done();
+        else if (const auto* remove = std::get_if<TDeleteResult>(&item))
+            responses += TObjectWriter().Raw("response_delete_range", DeleteBody(options, revision, *remove)).Done();
         else
-            responses += TObjectWriter().Raw("response_delete_range",
-                DeleteBody(options, revision, std::get<TDeleteResult>(item))).Done();
+            responses += TObjectWriter().Raw("response_txn",
+                TxnBody(options, revision, *std::get<TTxnOpResult>(item).Result)).Done();
     }
     responses += "]";
     TObjectWriter out;
@@ -394,13 +408,7 @@ std::variant<TReply, TCall> RouteV3(std::string_view path, const TJson& body, co
         });
     }
     if (path == "/kv/txn") {
-        TTxn txn;
-        if (const auto* compares = Field(body, "compare"); compares && compares->IsArray()) {
-            for (const auto& compare : compares->Arr()) txn.Compares.push_back(ParseCompare(compare));
-        }
-        txn.Success = ParseOps(body, "success");
-        txn.Failure = ParseOps(body, "failure");
-        return TxnCall(txn, [options](uint64_t index, const TTxnResult& result) {
+        return TxnCall(ParseTxn(body), [options](uint64_t index, const TTxnResult& result) {
             return TxnBody(options, index, result);
         });
     }

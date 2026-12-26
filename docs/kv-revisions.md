@@ -43,18 +43,28 @@ command is a kv command whose legacy header has zero sizes, followed by
   create revision, mod revision or lease with `=`, `>`, `<` or `!=`. As in
   etcd, a value compare on a missing key is false, and the other targets
   compare a missing key as 0. If every compare holds, the success branch runs,
-  otherwise the failure branch. A branch is a list of range, put and
-  delete-range operations, run in order; a range sees the branch's earlier
-  writes. A put can return the previous key-value pair and can keep the
-  current value (`ignore_value`) or lease (`ignore_lease`). A delete can
-  return the pairs it deleted.
+  otherwise the failure branch. A branch is a list of range, put,
+  delete-range and transaction operations, run in order; a range sees the
+  branch's earlier writes. A put can return the previous key-value pair and
+  can keep the current value (`ignore_value`) or lease (`ignore_lease`). A
+  delete can return the pairs it deleted.
+- A **nested transaction** (etcd's `request_txn`) is an operation of a
+  branch: its compares see what the operations before it did, its writes
+  share the outer transaction's revision, and its result (which branch ran,
+  and that branch's results) is one entry of the outer results. Patroni's
+  `update_leader` nests two deep: keep the leader key under the old lease,
+  else move it to the new lease if it still names us, else create it.
 
 Checks follow etcd. They run before a request is proposed, by the client
 helpers and again in `IRsm::Validate`:
 
 - at most 128 compares and 128 operations per branch;
 - keys of 1 to 65535 bytes, values up to 1 MiB;
-- in one branch, no key put twice and no put inside a range the branch deletes.
+- at most 8 levels of transactions, the outer one included;
+- in one branch, no key put twice and no put inside a range the branch deletes,
+  counting the keys and ranges of nested transactions in it (both their
+  branches) as etcd's `checkIntervals` does; a key may be put in both branches
+  of one nested transaction, as only one runs.
 
 A transaction that fails while it is applied changes nothing and is answered
 with `ApplicationRejected` and the reason. The same thing happens on every
@@ -71,7 +81,7 @@ Not yet supported:
 - Extended operations under `--idempotent`: the idempotent wrapper accepts
   only legacy writes. A compare-then-write transaction already tolerates
   retries, because its compare fails the second time.
-- Nested transactions, and ranges at past revisions.
+- Ranges at past revisions.
 
 ## Compatibility
 
@@ -126,7 +136,7 @@ The rest of the etcd-style store, in order; each step is useful on its own:
 2. **Watches.** Done: [server-pushed streams](streams.md) and
    [KV watches](kv-watches.md).
 3. **etcd v3 JSON gateway.** Started: the KV calls, [KV etcd v3 JSON
-   gateway](kv-gateway.md). Next nested transactions, then the rest. The gRPC gateway JSON form of etcd's KV, lease,
+   gateway](kv-gateway.md), with nested transactions. Next the lease calls, then the rest. The gRPC gateway JSON form of etcd's KV, lease,
    watch, cluster, maintenance and auth calls, with base64 keys and values,
    etcd 3.5 error texts and codes, and linearizable reads by default. A
    Patroni compatibility test drives Patroni's own etcd3 client against it.

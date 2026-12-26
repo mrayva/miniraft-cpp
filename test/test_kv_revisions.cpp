@@ -257,6 +257,143 @@ TEST(KvRevisions, encodings_round_trip_and_reject_truncation) {
     for (size_t size = 0; size < data.size(); ++size) EXPECT_ANY_THROW(DecodeTxnResult(data.substr(0, size)));
 }
 
+namespace {
+TOp Nested(TTxn txn) { return TTxnOp{std::make_shared<const TTxn>(std::move(txn))}; }
+
+const TTxnResult& NestedResult(const TOpResult& item) { return *std::get<TTxnOpResult>(item).Result; }
+
+// Patroni's update_leader: keep the key if it is ours under the old lease,
+// otherwise move it to the new lease if it is still ours, otherwise create it.
+TTxn UpdateLeader(const std::string& name, uint64_t oldLease, uint64_t newLease) {
+    const auto value = [&](ECompareResult result) {
+        return TCompare{.Target = ECompareTarget::Value, .Result = result, .Key = "leader", .Value = name};
+    };
+    return {
+        .Compares = {value(ECompareResult::Equal),
+                     {.Target = ECompareTarget::Lease, .Result = ECompareResult::Equal, .Key = "leader",
+                      .Number = oldLease}},
+        .Success = {TRangeOp{.Key = "leader"}},
+        .Failure = {Nested({
+            .Compares = {value(ECompareResult::Equal)},
+            .Success = {TPutOp{.Key = "leader", .Value = name, .Lease = newLease}},
+            .Failure = {Nested({
+                .Compares = {{.Target = ECompareTarget::Create, .Result = ECompareResult::Equal, .Key = "leader"}},
+                .Success = {TPutOp{.Key = "leader", .Value = name, .Lease = newLease}}})}})}};
+}
+}
+
+TEST(KvRevisions, nested_txns_choose_branches_on_what_earlier_operations_did) {
+    TKv kv;
+    kv.ApplyLease({.Kind = EKind::LeaseGrant, .Id = 1, .Ttl = 10}, 1);
+    kv.ApplyLease({.Kind = EKind::LeaseGrant, .Id = 2, .Ttl = 10}, 2);
+    Txn(kv, {.Success = {TPutOp{.Key = "leader", .Value = "a", .Lease = 1}}}, 3);
+
+    // Ours under the old lease: the outer success branch.
+    auto kept = Txn(kv, UpdateLeader("a", 1, 2), 4);
+    ASSERT_TRUE(kept.Succeeded);
+    ASSERT_EQ(std::get<TRangeResult>(kept.Results.at(0)).Kvs.at(0).Lease, 1u);
+
+    // Ours under another lease: the nested txn moves it to the new lease.
+    auto moved = Txn(kv, UpdateLeader("a", 7, 2), 5);
+    ASSERT_FALSE(moved.Succeeded);
+    const auto& inner = NestedResult(moved.Results.at(0));
+    ASSERT_TRUE(inner.Succeeded);
+    ASSERT_TRUE(std::holds_alternative<TPutResult>(inner.Results.at(0)));
+    auto leader = Get(kv, "leader");
+    ASSERT_EQ(leader->Lease, 2u);
+    ASSERT_EQ(leader->ModRevision, 5u);
+
+    // The key is gone: two levels down it is created.
+    Txn(kv, {.Success = {TDeleteOp{.Key = "leader"}}}, 6);
+    auto created = Txn(kv, UpdateLeader("a", 2, 2), 7);
+    ASSERT_FALSE(created.Succeeded);
+    ASSERT_FALSE(NestedResult(created.Results.at(0)).Succeeded);
+    ASSERT_TRUE(NestedResult(NestedResult(created.Results.at(0)).Results.at(0)).Succeeded);
+    ASSERT_EQ(Get(kv, "leader")->CreateRevision, 7u);
+    ASSERT_EQ(kv.Leases().at(2).Keys.count("leader"), 1u);
+
+    // Someone else's: nothing happens.
+    Txn(kv, {.Success = {TPutOp{.Key = "leader", .Value = "b"}}}, 8);
+    auto refused = Txn(kv, UpdateLeader("a", 2, 2), 9);
+    ASSERT_FALSE(NestedResult(NestedResult(refused.Results.at(0)).Results.at(0)).Succeeded);
+    ASSERT_EQ(Get(kv, "leader")->Value, "b");
+
+    // A nested txn sees the outer branch's earlier writes, and its writes
+    // share the outer revision.
+    auto chained = Txn(kv, {.Success = {
+        TPutOp{.Key = "x", .Value = "1"},
+        Nested({.Compares = {{.Target = ECompareTarget::Value, .Key = "x", .Value = "1"}},
+                .Success = {TPutOp{.Key = "y", .Value = "2"}, TRangeOp{.Key = "x"}}})}}, 10);
+    const auto& seen = NestedResult(chained.Results.at(1));
+    ASSERT_TRUE(seen.Succeeded);
+    ASSERT_EQ(std::get<TRangeResult>(seen.Results.at(1)).Kvs.at(0).ModRevision, 10u);
+    ASSERT_EQ(Get(kv, "y")->ModRevision, 10u);
+}
+
+TEST(KvRevisions, a_failing_nested_operation_rejects_the_whole_txn) {
+    TKv kv;
+    Apply(kv, "a", "1", 1);
+    uint32_t error = 0;
+    std::string reason;
+    Txn(kv, {.Success = {TPutOp{.Key = "a", .Value = "2"},
+                         Nested({.Success = {TPutOp{.Key = "b", .Value = "x", .Lease = 99}}})}}, 2, &error, &reason);
+    ASSERT_EQ(error, TCommandResponse::ApplicationRejected);
+    ASSERT_EQ(reason, "etcdserver: requested lease not found");
+    ASSERT_EQ(Get(kv, "a")->Value, "1");
+    ASSERT_FALSE(Get(kv, "b"));
+}
+
+TEST(KvRevisions, nested_txn_checks_follow_etcd) {
+    const auto refused = [](const TTxn& txn) { EXPECT_THROW(MakeTxnRequest(txn), TMessageError); };
+    const auto allowed = [](const TTxn& txn) { EXPECT_NO_THROW(MakeTxnRequest(txn)); };
+    // A key put by the branch and by a nested txn in it.
+    refused({.Success = {TPutOp{.Key = "a"}, Nested({.Success = {TPutOp{.Key = "a"}}})}});
+    refused({.Success = {TPutOp{.Key = "a"}, Nested({.Failure = {TPutOp{.Key = "a"}}})}});
+    // Two nested txns putting one key.
+    refused({.Success = {Nested({.Success = {TPutOp{.Key = "a"}}}), Nested({.Success = {TPutOp{.Key = "a"}}})}});
+    // A nested put inside the branch's delete, and a put inside a nested delete.
+    refused({.Success = {TDeleteOp{.Key = "p/", .RangeEnd = "p0"}, Nested({.Success = {TPutOp{.Key = "p/x"}}})}});
+    refused({.Success = {TPutOp{.Key = "p/x"}, Nested({.Failure = {TDeleteOp{.Key = "p/", .RangeEnd = "p0"}}})}});
+    // Both branches of one nested txn may put a key: only one runs.
+    allowed({.Success = {Nested({.Success = {TPutOp{.Key = "a"}}, .Failure = {TPutOp{.Key = "a"}}})}});
+    // Checks reach nested operations.
+    refused({.Success = {Nested({.Success = {TPutOp{.Key = ""}}})}});
+    refused({.Success = {Nested({.Compares = {{.Key = ""}}})}});
+    TTxn many;
+    for (size_t i = 0; i <= MaxTxnOps; ++i) many.Success.push_back(TPutOp{.Key = "k" + std::to_string(i)});
+    refused({.Success = {Nested(many)}});
+    // MaxTxnDepth levels in all.
+    TTxn deep{.Success = {TPutOp{.Key = "a"}}};
+    for (size_t level = 1; level < MaxTxnDepth; ++level) deep = {.Success = {Nested(deep)}};
+    allowed(deep);
+    const TTxn tooDeep{.Success = {Nested(deep)}};
+    refused(tooDeep);
+    // Decoding refuses it too, before checks or recursion go further.
+    EXPECT_THROW(DecodeTxnPayload(EncodeTxnPayload(tooDeep)), TMessageError);
+    EXPECT_NO_THROW(DecodeTxnPayload(EncodeTxnPayload(deep)));
+}
+
+TEST(KvRevisions, nested_txn_encodings_round_trip_and_reject_truncation) {
+    const TTxn txn{.Compares = {CompareMod("m", 3)},
+                   .Success = {TPutOp{.Key = "k", .Value = "v"},
+                               Nested({.Compares = {CompareMod("n", 4)},
+                                       .Success = {TDeleteOp{.Key = "d"}},
+                                       .Failure = {Nested({.Success = {TRangeOp{.Key = "r"}}})}})},
+                   .Failure = {Nested({})}};
+    const auto payload = EncodeTxnPayload(txn);
+    EXPECT_EQ(EncodeTxnPayload(DecodeTxnPayload(payload)), payload);
+    for (size_t size = 0; size < payload.size(); ++size)
+        EXPECT_ANY_THROW(DecodeTxnPayload(payload.substr(0, size))) << size;
+
+    auto innermost = std::make_shared<const TTxnResult>(TTxnResult{.Succeeded = true,
+        .Results = {TRangeResult{.Kvs = {Kv("r", "1", 1, 1, 1)}, .Count = 1}}});
+    const TTxnResult result{.Results = {TPutResult{}, TTxnOpResult{std::make_shared<const TTxnResult>(
+        TTxnResult{.Results = {TTxnOpResult{innermost}, TDeleteResult{.Deleted = 1}}})}}};
+    const auto data = EncodeTxnResult(result);
+    EXPECT_EQ(EncodeTxnResult(DecodeTxnResult(data)), data);
+    for (size_t size = 0; size < data.size(); ++size) EXPECT_ANY_THROW(DecodeTxnResult(data.substr(0, size)));
+}
+
 TEST(KvRevisions, snapshots_keep_revisions_in_every_capture_and_install_path) {
     TStreamingKv kv;
     Apply(kv, "a", "1", 1);

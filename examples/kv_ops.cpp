@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 
 namespace NKvOps {
 namespace {
@@ -62,7 +63,12 @@ private:
     std::string_view Input;
 };
 
-enum class EOpType : uint8_t { Range = 1, Put = 2, Delete = 3 };
+enum class EOpType : uint8_t { Range = 1, Put = 2, Delete = 3, Txn = 4 };
+
+void PutTxn(TWriter& out, const TTxn& txn);
+TTxn TakeTxn(TReader& in, size_t depth);
+void PutTxnResult(TWriter& out, const TTxnResult& result);
+TTxnResult TakeTxnResult(TReader& in, size_t depth);
 
 void PutRange(TWriter& out, const TRangeOp& range) {
     out.String(range.Key);
@@ -96,16 +102,20 @@ void PutOp(TWriter& out, const TOp& op) {
         out.Byte(put->PrevKv);
         out.Byte(put->IgnoreValue);
         out.Byte(put->IgnoreLease);
-    } else {
-        const auto& remove = std::get<TDeleteOp>(op);
+    } else if (const auto* remove = std::get_if<TDeleteOp>(&op)) {
         out.Byte(uint8_t(EOpType::Delete));
-        out.String(remove.Key);
-        out.String(remove.RangeEnd);
-        out.Byte(remove.PrevKv);
+        out.String(remove->Key);
+        out.String(remove->RangeEnd);
+        out.Byte(remove->PrevKv);
+    } else {
+        const auto& nested = std::get<TTxnOp>(op);
+        if (!nested.Txn) throw TMessageError("txn: empty nested txn");
+        out.Byte(uint8_t(EOpType::Txn));
+        PutTxn(out, *nested.Txn);
     }
 }
 
-TOp TakeOp(TReader& in) {
+TOp TakeOp(TReader& in, size_t depth) {
     switch (EOpType(in.Byte())) {
     case EOpType::Range:
         return TakeRange(in);
@@ -126,6 +136,9 @@ TOp TakeOp(TReader& in) {
         remove.PrevKv = in.Flag();
         return remove;
     }
+    case EOpType::Txn:
+        if (depth + 1 > MaxTxnDepth) throw TMessageError("etcdserver: txn nested too deep");
+        return TTxnOp{std::make_shared<const TTxn>(TakeTxn(in, depth + 1))};
     }
     throw TMessageError("Unknown kv operation type");
 }
@@ -177,9 +190,36 @@ void CheckRangeEnd(std::string_view end) {
     if (end.size() > MaxKeyBytes) throw TMessageError("range end is too large");
 }
 
-void CheckBranch(const std::vector<TOp>& ops) {
+struct TIntervals {
+    std::set<std::string, std::less<>> Puts;
+    std::vector<std::pair<std::string, std::string>> Deletes;
+
+    bool Deleted(std::string_view key) const {
+        return std::any_of(Deletes.begin(), Deletes.end(), [&](const auto& range) {
+            return InRange(key, range.first, range.second);
+        });
+    }
+};
+
+void Duplicate() { throw TMessageError("etcdserver: duplicate key given in txn request"); }
+
+void CheckCompares(const std::vector<TCompare>& compares) {
+    if (compares.size() > MaxTxnOps) throw TMessageError("etcdserver: too many operations in txn request");
+    for (const auto& compare : compares) {
+        CheckKey(compare.Key, "compare");
+        CheckRangeEnd(compare.RangeEnd);
+        if (uint8_t(compare.Target) > uint8_t(ECompareTarget::Lease) ||
+            uint8_t(compare.Result) > uint8_t(ECompareResult::NotEqual))
+            throw TMessageError("compare: unknown target or result");
+        if (compare.Value.size() > MaxValueBytes) throw TMessageError("etcdserver: request is too large");
+    }
+}
+
+// One branch's operations, with etcd's checkIntervals: the keys this branch
+// may put and the ranges it may delete, nested txns' both branches included.
+TIntervals CheckBranch(const std::vector<TOp>& ops, size_t depth) {
     if (ops.size() > MaxTxnOps) throw TMessageError("etcdserver: too many operations in txn request");
-    std::vector<std::string_view> puts;
+    TIntervals intervals;
     for (const auto& op : ops) {
         if (const auto* range = std::get_if<TRangeOp>(&op)) {
             ValidateRange(*range);
@@ -191,24 +231,139 @@ void CheckBranch(const std::vector<TOp>& ops) {
             if (put->IgnoreLease && put->Lease)
                 throw TMessageError("etcdserver: lease is provided");
             if (int64_t(put->Lease) < 0) throw TMessageError("etcdserver: lease ID is invalid");
-            puts.push_back(put->Key);
-        } else {
-            const auto& remove = std::get<TDeleteOp>(op);
-            CheckKey(remove.Key, "delete");
-            CheckRangeEnd(remove.RangeEnd);
+        } else if (const auto* remove = std::get_if<TDeleteOp>(&op)) {
+            CheckKey(remove->Key, "delete");
+            CheckRangeEnd(remove->RangeEnd);
+            intervals.Deletes.emplace_back(remove->Key, remove->RangeEnd);
+        } else if (!std::get<TTxnOp>(op).Txn) {
+            throw TMessageError("txn: empty nested txn");
         }
     }
-    std::sort(puts.begin(), puts.end());
-    if (std::adjacent_find(puts.begin(), puts.end()) != puts.end())
-        throw TMessageError("etcdserver: duplicate key given in txn request");
+    // Nested txns first, against this level's deletes, as etcd does.
     for (const auto& op : ops) {
-        const auto* remove = std::get_if<TDeleteOp>(&op);
-        if (!remove) continue;
-        for (auto key : puts) {
-            if (InRange(key, remove->Key, remove->RangeEnd))
-                throw TMessageError("etcdserver: duplicate key given in txn request");
+        const auto* nested = std::get_if<TTxnOp>(&op);
+        if (!nested) continue;
+        if (depth + 1 > MaxTxnDepth) throw TMessageError("etcdserver: txn nested too deep");
+        CheckCompares(nested->Txn->Compares);
+        auto then = CheckBranch(nested->Txn->Success, depth + 1);
+        auto otherwise = CheckBranch(nested->Txn->Failure, depth + 1);
+        // Checked before either branch's keys join: a key in both branches
+        // is fine, as only one runs.
+        for (const auto* puts : {&then.Puts, &otherwise.Puts}) {
+            for (const auto& key : *puts) {
+                if (intervals.Puts.contains(key) || intervals.Deleted(key)) Duplicate();
+            }
+        }
+        intervals.Puts.merge(then.Puts);
+        intervals.Puts.merge(otherwise.Puts);
+        for (auto* deletes : {&then.Deletes, &otherwise.Deletes}) {
+            for (auto& range : *deletes) intervals.Deletes.push_back(std::move(range));
         }
     }
+    for (const auto& op : ops) {
+        const auto* put = std::get_if<TPutOp>(&op);
+        if (!put) continue;
+        if (intervals.Puts.contains(put->Key) || intervals.Deleted(put->Key)) Duplicate();
+        intervals.Puts.insert(put->Key);
+    }
+    return intervals;
+}
+
+void PutTxn(TWriter& out, const TTxn& txn) {
+    out.Number(txn.Compares.size(), 4);
+    for (const auto& compare : txn.Compares) {
+        out.Byte(uint8_t(compare.Target));
+        out.Byte(uint8_t(compare.Result));
+        out.String(compare.Key);
+        out.String(compare.RangeEnd);
+        if (compare.Target == ECompareTarget::Value) out.String(compare.Value);
+        else out.Number(compare.Number);
+    }
+    for (const auto* branch : {&txn.Success, &txn.Failure}) {
+        out.Number(branch->size(), 4);
+        for (const auto& op : *branch) PutOp(out, op);
+    }
+}
+
+TTxn TakeTxn(TReader& in, size_t depth) {
+    TTxn txn;
+    const auto compares = in.Count(2 + 4 + 4 + 4);
+    for (uint64_t i = 0; i < compares; ++i) {
+        TCompare compare;
+        compare.Target = ECompareTarget(in.Byte());
+        compare.Result = ECompareResult(in.Byte());
+        if (uint8_t(compare.Target) > uint8_t(ECompareTarget::Lease) ||
+            uint8_t(compare.Result) > uint8_t(ECompareResult::NotEqual))
+            throw TMessageError("compare: unknown target or result");
+        compare.Key = in.String();
+        compare.RangeEnd = in.String();
+        if (compare.Target == ECompareTarget::Value) compare.Value = in.String();
+        else compare.Number = in.Number();
+        txn.Compares.push_back(std::move(compare));
+    }
+    for (auto* branch : {&txn.Success, &txn.Failure}) {
+        // The smallest operation: a delete (a nested txn takes 13 bytes).
+        const auto count = in.Count(1 + 4 + 4 + 1);
+        for (uint64_t i = 0; i < count; ++i) branch->push_back(TakeOp(in, depth));
+    }
+    return txn;
+}
+
+void PutTxnResult(TWriter& out, const TTxnResult& result) {
+    out.Byte(result.Succeeded);
+    out.Number(result.Results.size(), 4);
+    for (const auto& item : result.Results) {
+        if (const auto* range = std::get_if<TRangeResult>(&item)) {
+            out.Byte(uint8_t(EOpType::Range));
+            PutRangeResult(out, *range);
+        } else if (const auto* put = std::get_if<TPutResult>(&item)) {
+            out.Byte(uint8_t(EOpType::Put));
+            out.Byte(put->PrevKv.has_value());
+            if (put->PrevKv) PutKv(out, *put->PrevKv);
+        } else if (const auto* remove = std::get_if<TDeleteResult>(&item)) {
+            out.Byte(uint8_t(EOpType::Delete));
+            out.Number(remove->Deleted);
+            out.Number(remove->PrevKvs.size(), 4);
+            for (const auto& kv : remove->PrevKvs) PutKv(out, kv);
+        } else {
+            out.Byte(uint8_t(EOpType::Txn));
+            PutTxnResult(out, *std::get<TTxnOpResult>(item).Result);
+        }
+    }
+}
+
+TTxnResult TakeTxnResult(TReader& in, size_t depth) {
+    TTxnResult result;
+    result.Succeeded = in.Flag();
+    const auto count = in.Count(2);
+    for (uint64_t i = 0; i < count; ++i) {
+        switch (EOpType(in.Byte())) {
+        case EOpType::Range:
+            result.Results.emplace_back(TakeRangeResult(in));
+            break;
+        case EOpType::Put: {
+            TPutResult put;
+            if (in.Flag()) put.PrevKv = TakeKv(in);
+            result.Results.emplace_back(std::move(put));
+            break;
+        }
+        case EOpType::Delete: {
+            TDeleteResult remove;
+            remove.Deleted = in.Number();
+            const auto kvs = in.Count(MinKvBytes);
+            for (uint64_t j = 0; j < kvs; ++j) remove.PrevKvs.push_back(TakeKv(in));
+            result.Results.emplace_back(std::move(remove));
+            break;
+        }
+        case EOpType::Txn:
+            if (depth + 1 > MaxTxnDepth) throw TMessageError("Kv txn result nested too deep");
+            result.Results.emplace_back(TTxnOpResult{std::make_shared<const TTxnResult>(TakeTxnResult(in, depth + 1))});
+            break;
+        default:
+            throw TMessageError("Unknown kv operation result type");
+        }
+    }
+    return result;
 }
 
 std::string Prefixed(std::string_view prefix, EKind kind, std::string body) {
@@ -420,58 +575,20 @@ void ValidateRange(const TRangeOp& range) {
 }
 
 void ValidateTxn(const TTxn& txn) {
-    if (txn.Compares.size() > MaxTxnOps) throw TMessageError("etcdserver: too many operations in txn request");
-    for (const auto& compare : txn.Compares) {
-        CheckKey(compare.Key, "compare");
-        CheckRangeEnd(compare.RangeEnd);
-        if (uint8_t(compare.Target) > uint8_t(ECompareTarget::Lease) ||
-            uint8_t(compare.Result) > uint8_t(ECompareResult::NotEqual))
-            throw TMessageError("compare: unknown target or result");
-        if (compare.Value.size() > MaxValueBytes) throw TMessageError("etcdserver: request is too large");
-    }
-    CheckBranch(txn.Success);
-    CheckBranch(txn.Failure);
+    CheckCompares(txn.Compares);
+    CheckBranch(txn.Success, 1);
+    CheckBranch(txn.Failure, 1);
 }
 
 std::string EncodeTxnPayload(const TTxn& txn) {
     TWriter out;
-    out.Number(txn.Compares.size(), 4);
-    for (const auto& compare : txn.Compares) {
-        out.Byte(uint8_t(compare.Target));
-        out.Byte(uint8_t(compare.Result));
-        out.String(compare.Key);
-        out.String(compare.RangeEnd);
-        if (compare.Target == ECompareTarget::Value) out.String(compare.Value);
-        else out.Number(compare.Number);
-    }
-    for (const auto* branch : {&txn.Success, &txn.Failure}) {
-        out.Number(branch->size(), 4);
-        for (const auto& op : *branch) PutOp(out, op);
-    }
+    PutTxn(out, txn);
     return Prefixed(WritePrefix, EKind::Txn, std::move(out.Out));
 }
 
 TTxn DecodeTxnPayload(std::string_view payload) {
     TReader in(Body(payload, WritePrefix, EKind::Txn));
-    TTxn txn;
-    const auto compares = in.Count(2 + 4 + 4 + 4);
-    for (uint64_t i = 0; i < compares; ++i) {
-        TCompare compare;
-        compare.Target = ECompareTarget(in.Byte());
-        compare.Result = ECompareResult(in.Byte());
-        if (uint8_t(compare.Target) > uint8_t(ECompareTarget::Lease) ||
-            uint8_t(compare.Result) > uint8_t(ECompareResult::NotEqual))
-            throw TMessageError("compare: unknown target or result");
-        compare.Key = in.String();
-        compare.RangeEnd = in.String();
-        if (compare.Target == ECompareTarget::Value) compare.Value = in.String();
-        else compare.Number = in.Number();
-        txn.Compares.push_back(std::move(compare));
-    }
-    for (auto* branch : {&txn.Success, &txn.Failure}) {
-        const auto count = in.Count(1 + 4 + 4 + 1);
-        for (uint64_t i = 0; i < count; ++i) branch->push_back(TakeOp(in));
-    }
+    auto txn = TakeTxn(in, 1);
     in.Finish();
     ValidateTxn(txn);
     return txn;
@@ -493,55 +610,13 @@ TRangeOp DecodeRangePayload(std::string_view payload) {
 
 std::string EncodeTxnResult(const TTxnResult& result) {
     TWriter out;
-    out.Byte(result.Succeeded);
-    out.Number(result.Results.size(), 4);
-    for (const auto& item : result.Results) {
-        if (const auto* range = std::get_if<TRangeResult>(&item)) {
-            out.Byte(uint8_t(EOpType::Range));
-            PutRangeResult(out, *range);
-        } else if (const auto* put = std::get_if<TPutResult>(&item)) {
-            out.Byte(uint8_t(EOpType::Put));
-            out.Byte(put->PrevKv.has_value());
-            if (put->PrevKv) PutKv(out, *put->PrevKv);
-        } else {
-            const auto& remove = std::get<TDeleteResult>(item);
-            out.Byte(uint8_t(EOpType::Delete));
-            out.Number(remove.Deleted);
-            out.Number(remove.PrevKvs.size(), 4);
-            for (const auto& kv : remove.PrevKvs) PutKv(out, kv);
-        }
-    }
+    PutTxnResult(out, result);
     return std::move(out.Out);
 }
 
 TTxnResult DecodeTxnResult(std::string_view data) {
     TReader in(data);
-    TTxnResult result;
-    result.Succeeded = in.Flag();
-    const auto count = in.Count(2);
-    for (uint64_t i = 0; i < count; ++i) {
-        switch (EOpType(in.Byte())) {
-        case EOpType::Range:
-            result.Results.emplace_back(TakeRangeResult(in));
-            break;
-        case EOpType::Put: {
-            TPutResult put;
-            if (in.Flag()) put.PrevKv = TakeKv(in);
-            result.Results.emplace_back(std::move(put));
-            break;
-        }
-        case EOpType::Delete: {
-            TDeleteResult remove;
-            remove.Deleted = in.Number();
-            const auto kvs = in.Count(MinKvBytes);
-            for (uint64_t j = 0; j < kvs; ++j) remove.PrevKvs.push_back(TakeKv(in));
-            result.Results.emplace_back(std::move(remove));
-            break;
-        }
-        default:
-            throw TMessageError("Unknown kv operation result type");
-        }
-    }
+    auto result = TakeTxnResult(in, 1);
     in.Finish();
     return result;
 }
