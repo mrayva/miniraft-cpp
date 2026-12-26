@@ -18,10 +18,23 @@ struct TFixture {
     uint64_t Index = 0;
     TOptions Options{.MemberId = 2, .ClusterId = 7};
 
+    TFixture() { Kv.OnLeadershipStarted(1); }
+
     TReply Call(std::string_view method, std::string_view target, std::string_view body = "") {
         auto routed = Route(method, target, body, Options);
         if (auto* reply = std::get_if<TReply>(&routed)) return *reply;
-        auto& call = std::get<TCall>(routed);
+        if (auto* stream = std::get_if<TStream>(&routed)) {
+            TReply out;
+            for (auto& item : stream->Items) {
+                out.Body += StreamLine(std::holds_alternative<TReply>(item) ? std::get<TReply>(item)
+                                                                             : Run(std::get<TCall>(item)));
+                out.Body += '\n';
+            }
+            return out;
+        }
+        return Run(std::get<TCall>(routed));
+    }
+    TReply Run(TCall& call) {
         TMessageHolder<TCommandResponse> response;
         try {
             Kv.Validate(call.Request);
@@ -238,6 +251,52 @@ TEST(KvGateway, json_strings_and_base64) {
     EXPECT_THROW(NJson::Unbase64("a=b"), std::invalid_argument);
     std::string deep(100, '[');
     EXPECT_THROW(TJsonParser(deep).Parse(), std::invalid_argument);
+}
+
+TEST(KvGateway, leases_grant_keep_alive_and_revoke) {
+    TFixture fixture;
+    auto grant = fixture.Post("/v3/lease/grant", R"({"TTL":"30","ID":"0"})");
+    const auto id = grant.At("ID").Str();
+    ASSERT_EQ(grant.At("TTL").Str(), "30");
+    ASSERT_EQ(fixture.Post("/v3/lease/grant", R"({"TTL":10,"ID":77})").At("ID").Str(), "77");
+    auto exists = fixture.Post("/v3/lease/grant", R"({"TTL":10,"ID":77})", 400);
+    ASSERT_EQ(exists.At("code").Int(), 9);
+    ASSERT_EQ(exists.At("error").Str(), "etcdserver: lease already exists");
+    fixture.Post("/v3/kv/put", R"({"key":")" + B("held") + R"(","value":")" + B("x") + R"(","lease":")" + id + "\"}");
+
+    auto ttl = fixture.Post("/v3/lease/timetolive", R"({"ID":")" + id + R"(","keys":true})");
+    ASSERT_EQ(ttl.At("ID").Str(), id);
+    ASSERT_EQ(ttl.At("grantedTTL").Str(), "30");
+    ASSERT_EQ(ttl.At("keys").Arr().at(0).Str(), B("held"));
+    ASSERT_EQ(fixture.Post("/v3/kv/lease/timetolive", R"({"ID":5})").At("TTL").Str(), "-1");
+
+    auto leases = fixture.Post("/v3/lease/leases", "{}");
+    ASSERT_EQ(leases.At("leases").Arr().size(), 2u);
+    ASSERT_EQ(fixture.Post("/v3/kv/lease/leases", "").At("leases").Arr().size(), 2u);
+
+    // Keep-alive is a stream: one line for each object of the body; an
+    // unknown lease has time to live 0, as in etcd.
+    const auto lines = fixture.Call("POST", "/v3/lease/keepalive", R"({"ID":")" + id + R"("} {"ID":5} {"ID":-1})");
+    ASSERT_EQ(lines.Status, 200);
+    NJson::TJsonParser parser(lines.Body);
+    auto first = parser.ParseNext();
+    ASSERT_EQ(first.At("result").At("TTL").Str(), "30");
+    ASSERT_EQ(first.At("result").At("ID").Str(), id);
+    auto unknown = parser.ParseNext();
+    ASSERT_FALSE(unknown.At("result").Find("TTL"));
+    auto invalid = parser.ParseNext();
+    ASSERT_EQ(invalid.At("error").At("grpc_code").Int(), 3);
+    ASSERT_EQ(invalid.At("error").At("http_code").Int(), 400);
+    ASSERT_EQ(invalid.At("error").At("message").Str(), "etcdserver: lease ID is invalid");
+    ASSERT_TRUE(parser.AtEnd());
+    ASSERT_EQ(fixture.Call("POST", "/v3/lease/keepalive", "").Status, 400);
+
+    // Revoking deletes the lease's keys.
+    fixture.Post("/v3/lease/revoke", R"({"ID":")" + id + "\"}");
+    ASSERT_FALSE(fixture.Post("/v3/kv/range", R"({"key":")" + B("held") + R"("})").Find("kvs"));
+    auto gone = fixture.Post("/v3/kv/lease/revoke", R"({"ID":")" + id + "\"}", 404);
+    ASSERT_EQ(gone.At("code").Int(), 5);
+    ASSERT_EQ(fixture.Post("/v3/lease/grant", R"({"TTL":0})", 400).At("code").Int(), 3);
 }
 
 TEST(KvGateway, local_connections_queue_bound_and_close) {
