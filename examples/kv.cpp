@@ -851,7 +851,8 @@ void usage(const char* prog) {
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
         "[--tls-expiry-report-seconds n (86400)] [--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
-        "[--gateway-listen ip:port (etcd v3 JSON over HTTP, docs/kv-gateway.md) [--gateway-member id=url ...]] "
+        "[--gateway-listen ip:port (etcd v3 JSON over HTTP, docs/kv-gateway.md) [--gateway-member id=url ...] "
+        "[--gateway-tls-cert pem --gateway-tls-key pem [--gateway-tls-ca pem] (HTTPS; the CA verifies client certificates)]] "
         "[--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
@@ -1289,7 +1290,7 @@ int main(int argc, char** argv) {
     auto& tlsKey = tlsOptions.Key;
     auto& tlsCa = tlsOptions.Ca;
     std::string clientListen, clientTlsCa, clientTlsCert, clientTlsKey;
-    std::string gatewayListen;
+    std::string gatewayListen, gatewayTlsCert, gatewayTlsKey, gatewayTlsCa;
     std::map<uint32_t, std::string> gatewayMembers;
     bool peersOnly = false;
     auto& tlsClusterId = tlsOptions.ClusterId;
@@ -1326,6 +1327,14 @@ int main(int argc, char** argv) {
                 std::cerr << argv[i] << " requires one value\n"; return 1;
             }
             gatewayListen = argv[++i];
+        } else if (!strcmp(argv[i], "--gateway-tls-cert") || !strcmp(argv[i], "--gateway-tls-key") ||
+                   !strcmp(argv[i], "--gateway-tls-ca")) {
+            std::string& target = !strcmp(argv[i], "--gateway-tls-cert") ? gatewayTlsCert
+                : !strcmp(argv[i], "--gateway-tls-key") ? gatewayTlsKey : gatewayTlsCa;
+            if (i + 1 >= argc || !argv[i + 1][0] || !target.empty()) {
+                std::cerr << argv[i] << " requires one value\n"; return 1;
+            }
+            target = argv[++i];
         } else if (!strcmp(argv[i], "--gateway-member")) {
             // id=url: a member's gateway URL for /v3/cluster/member/list.
             const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
@@ -1632,6 +1641,26 @@ int main(int argc, char** argv) {
     if (!gatewayMembers.empty() && gatewayListen.empty()) {
         std::cerr << "--gateway-member needs --gateway-listen\n"; return 1;
     }
+    if (gatewayTlsCert.empty() != gatewayTlsKey.empty() || (!gatewayTlsCa.empty() && gatewayTlsCert.empty()) ||
+            (!gatewayTlsCert.empty() && gatewayListen.empty())) {
+        std::cerr << "--gateway-tls-cert and --gateway-tls-key go together and need --gateway-listen; "
+                     "--gateway-tls-ca needs them\n";
+        return 1;
+    }
+    // The gateway's own TLS, independent of the peers': built before the
+    // server starts so a bad file stops startup.
+    std::shared_ptr<NNet::TSslContext> gatewayTlsContext;
+    if (!gatewayTlsCert.empty()) {
+        try {
+            const auto log = [](const char* message) { std::cerr << message << "\n"; };
+            gatewayTlsContext = std::make_shared<NNet::TSslContext>(gatewayTlsCa.empty()
+                ? NNet::TSslContext::Server(gatewayTlsCert.c_str(), gatewayTlsKey.c_str(), log)
+                : NNet::TSslContext::MutualTlsServer(gatewayTlsCert.c_str(), gatewayTlsKey.c_str(),
+                                                     gatewayTlsCa.c_str(), log));
+        } catch (const std::exception& error) {
+            std::cerr << "Cannot set up gateway TLS: " << error.what() << "\n"; return 1;
+        }
+    }
     if (!gatewayListen.empty()) {
         if (!server || idempotent) { std::cerr << "--gateway-listen needs --server, without --idempotent\n"; return 1; }
         try { THost{gatewayListen + ":1"}; }
@@ -1904,9 +1933,15 @@ int main(int argc, char** argv) {
                                                        ":" + std::to_string(host.Port);
                 }
                 gatewayOptions.ClientUrls = gatewayMembers;
-                gatewayOptions.ClientUrls.try_emplace(myHost.Id, "http://" + gatewayListen);
-                NKvGateway::Serve(std::move(gatewaySocket), server, loop.Poller(), std::move(gatewayOptions),
-                    [] { return StopRequested != 0; });
+                gatewayOptions.ClientUrls.try_emplace(myHost.Id,
+                    (gatewayTlsContext ? "https://" : "http://") + gatewayListen);
+                if (gatewayTlsContext) {
+                    NKvGateway::ServeTls(NNet::TSslSocket<TPoller::TSocket>(std::move(gatewaySocket), *gatewayTlsContext),
+                        server, loop.Poller(), std::move(gatewayOptions), [] { return StopRequested != 0; });
+                } else {
+                    NKvGateway::Serve(std::move(gatewaySocket), server, loop.Poller(), std::move(gatewayOptions),
+                        [] { return StopRequested != 0; });
+                }
             }
             if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
                 logLimits.TrustLocalSnapshotImages, std::dynamic_pointer_cast<TDurableState>(state));

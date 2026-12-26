@@ -1,0 +1,152 @@
+"""The kv etcd gateway over TLS (kv --gateway-tls-*, docs/kv-gateway.md).
+
+A three-node cluster whose gateways serve HTTPS and verify client
+certificates against their own CA: requests on a keep-alive connection,
+also after it was idle, a watch stream, https client URLs in the member list,
+refusal of a client without a certificate and of plaintext, and a clean stop
+while a client holds a connection that never finished its handshake.
+Needs the openssl command line tool."""
+from smoke_kv_tls import Authority, tls_client
+from smoke_ports import free_port
+import base64
+import http.client
+import json
+import pathlib
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+ELECTION_MS = 1000
+
+
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+class Server:
+    def __init__(self, args, cwd):
+        self.stderr_path = cwd / "stderr"
+        self.process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=self.stderr_path.open("w"))
+
+    def stderr(self):
+        return self.stderr_path.read_text(errors="replace")
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
+def main():
+    binary = sys.argv[1]
+    root = pathlib.Path(tempfile.mkdtemp(prefix="miniraft-kv-gateway-tls-"))
+    servers = []
+    try:
+        ca = Authority(root, "gatewayca")
+        server_identity = ca.issue("gateway", "IP:127.0.0.1")
+        client_identity = ca.issue("client", None)
+        ports = [free_port() for _ in range(3)]
+        gateways = [free_port() for _ in range(3)]
+        nodes = [arg for i, p in enumerate(ports, 1) for arg in ("--node", f"127.0.0.1:{p}:{i}")]
+        members = [arg for i, g in enumerate(gateways, 1) for arg in ("--gateway-member", f"{i}=https://127.0.0.1:{g}")]
+        for i in (1, 2, 3):
+            cwd = root / f"node{i}"
+            cwd.mkdir()
+            servers.append(Server([binary, "--server", "--id", str(i), *nodes, "--durable", "--initialize",
+                                   "--election-timeout-ms", str(ELECTION_MS),
+                                   "--gateway-listen", f"127.0.0.1:{gateways[i - 1]}", *members,
+                                   "--gateway-tls-cert", str(server_identity[0]),
+                                   "--gateway-tls-key", str(server_identity[1]),
+                                   "--gateway-tls-ca", str(ca.cert)], cwd))
+
+        context = tls_client(ca.cert, client_identity)
+        port = gateways[1]
+
+        def connect():
+            return http.client.HTTPSConnection("127.0.0.1", port, timeout=15, context=context)
+
+        def call(connection, method, path, body=None):
+            connection.request(method, path, body=None if body is None else json.dumps(body))
+            response = connection.getresponse()
+            return response.status, json.loads(response.read() or b"{}")
+
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                status, health = call(connect(), "GET", "/health")
+                if status == 200:
+                    break
+            except (OSError, ssl.SSLError):
+                pass
+            assert time.monotonic() < deadline, "the TLS gateway did not become healthy"
+            time.sleep(0.2)
+
+        gw = connect()
+        status, version = call(gw, "GET", "/version")
+        assert status == 200 and version["etcdserver"] == "3.5.0", version
+        for n in range(10):
+            status, put = call(gw, "POST", "/v3/kv/put", {"key": b64("t/k"), "value": b64(str(n))})
+            assert status == 200, put
+            status, got = call(gw, "POST", "/v3/kv/range", {"key": b64("t/k"), "serializable": True})
+            assert base64.b64decode(got["kvs"][0]["value"]).decode() == str(n), got
+        # The same connection after it was idle.
+        time.sleep(1.5)
+        status, _ = call(gw, "GET", "/version")
+        assert status == 200
+
+        status, listed = call(gw, "POST", "/v3/cluster/member/list", {})
+        assert sorted(m["clientURLs"][0] for m in listed["members"]) == \
+            sorted(f"https://127.0.0.1:{g}" for g in gateways), listed
+
+        # A watch over TLS.
+        watcher = connect()
+        watcher.request("POST", "/v3/watch", body=json.dumps({"create_request": {"key": b64("t/w")}}))
+        stream = watcher.getresponse()
+        assert json.loads(stream.readline())["result"].get("created") is True
+        call(gw, "POST", "/v3/kv/put", {"key": b64("t/w"), "value": b64("seen")})
+        event = json.loads(stream.readline())["result"]["events"][0]
+        assert base64.b64decode(event["kv"]["value"]).decode() == "seen", event
+        watcher.close()
+
+        # No client certificate, and plaintext, are refused.
+        try:
+            bare = http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=tls_client(ca.cert))
+            call(bare, "GET", "/version")
+            raise AssertionError("a client without a certificate was served")
+        except (ssl.SSLError, ConnectionError, http.client.HTTPException, OSError):
+            pass
+        try:
+            plain = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            status, _ = call(plain, "GET", "/version")
+            raise AssertionError(f"plaintext was served ({status})")
+        except (ConnectionError, http.client.HTTPException, OSError, ValueError):
+            pass
+
+        # A connection that never sends its handshake does not hold up a stop.
+        stalled = socket.create_connection(("127.0.0.1", port))
+        time.sleep(0.3)
+        started = time.monotonic()
+        servers[1].process.terminate()
+        code = servers[1].process.wait(timeout=20)
+        took = time.monotonic() - started
+        stalled.close()
+        assert code == 0 and "Stopped" in servers[1].stderr(), (code, servers[1].stderr()[-2000:])
+        assert took < 8, f"the stop took {took:.1f} s"
+        print("kv gateway TLS: mutual TLS, keep-alive, watch, https members, refusals and clean stop OK")
+    finally:
+        for server in servers:
+            server.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

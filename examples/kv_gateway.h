@@ -10,6 +10,7 @@
 #include <map>
 #include <sys/socket.h>
 #include <cerrno>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -17,6 +18,7 @@
 #include <variant>
 
 #include <coroio/all.hpp>
+#include <coroio/ssl.hpp>
 #include <miniraft/net/server.h>
 
 #include "json.h"
@@ -335,6 +337,120 @@ NNet::TVoidTask Serve(TSocket listener, TServer& server, TPoller& poller, TOptio
         try {
             auto client = co_await listener.Accept(NNet::TClock::now() + std::chrono::milliseconds(200));
             ServeConnection(std::move(client), server, poller, options, stopping);
+        } catch (const std::system_error& error) {
+            if (error.code() != std::errc::timed_out) std::cerr << "Gateway accept: " << error.what() << "\n";
+        } catch (const std::exception& error) {
+            std::cerr << "Gateway accept: " << error.what() << "\n";
+        }
+    }
+}
+
+// ---- TLS: each accepted connection is terminated here and piped through a
+// socket pair to ServeConnection, whose idle reads and disconnect checks
+// work on the plain end. Two pumps copy bytes, as a TLS peer connection's
+// reader and writer do.
+
+namespace NDetail {
+
+inline NNet::TAddress PairAddress() { return NNet::TAddress{"127.0.0.1", 0}; }
+
+// Copies the plain end to the TLS socket until either side ends.
+template<typename TTls, typename TSocket>
+NNet::TVoidTask PumpDown(TTls& tls, TSocket& plain, int tlsFd, std::shared_ptr<bool> done) {
+    TTaskCount task;
+    char buffer[16384];
+    try {
+        while (true) {
+            const auto size = co_await plain.ReadSome(buffer, sizeof(buffer));
+            if (size == 0) break;
+            if (size < 0) continue;
+            const char* p = buffer;
+            auto left = size_t(size);
+            while (left) {
+                const auto written = co_await tls.WriteSome(p, left);
+                if (written <= 0) throw std::runtime_error("TLS write failed");
+                p += written;
+                left -= size_t(written);
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    // Wakes the other pump if it waits for the client.
+    ::shutdown(tlsFd, SHUT_RDWR);
+    *done = true;
+}
+
+// Ends a handshake that takes longer than its time or outlasts the server:
+// *state is 0 while it runs, and the descriptor is still the connection's.
+template<typename TPoller>
+NNet::TVoidTask HandshakeWatchdog(TPoller& poller, int fd, std::shared_ptr<int> state,
+                                  std::function<bool()> stopping, std::chrono::seconds limit) {
+    TTaskCount task;
+    const auto until = std::chrono::steady_clock::now() + limit;
+    while (*state == 0) {
+        if (stopping() || std::chrono::steady_clock::now() > until) {
+            ::shutdown(fd, SHUT_RDWR);
+            break;
+        }
+        co_await poller.Sleep(std::chrono::milliseconds(100));
+    }
+}
+
+} // namespace NDetail
+
+template<typename TServer, typename TTls, typename TPoller>
+NNet::TVoidTask ServeTlsConnection(TTls tls, TServer& server, TPoller& poller, TOptions options,
+                                   std::function<bool()> stopping) {
+    using TSocket = typename TPoller::TSocket;
+    TTaskCount task;
+    int fds[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) != 0) {
+        std::cerr << "Gateway TLS: socketpair: " << strerror(errno) << "\n";
+        co_return;
+    }
+    TSocket outer(NDetail::PairAddress(), fds[1], poller);
+    ServeConnection(TSocket(NDetail::PairAddress(), fds[0], poller), server, poller, options, stopping);
+    const int tlsFd = tls.Fd();
+    auto done = std::make_shared<bool>(false);
+    bool pumping = false;
+    auto handshake = std::make_shared<int>(0);
+    NDetail::HandshakeWatchdog(poller, tlsFd, handshake, stopping, std::chrono::seconds(10));
+    try {
+        try {
+            co_await tls.AcceptHandshake();
+        } catch (...) {
+            *handshake = 1;
+            throw;
+        }
+        *handshake = 1;
+        NDetail::PumpDown(tls, outer, tlsFd, done);
+        pumping = true;
+        char buffer[16384];
+        while (true) {
+            const auto size = co_await tls.ReadSome(buffer, sizeof(buffer));
+            if (size <= 0) break;
+            co_await NNet::TByteWriter(outer).Write(buffer, size_t(size));
+        }
+    } catch (const std::exception& error) {
+        if (!stopping() && !pumping) std::cerr << "Gateway TLS: " << error.what() << "\n";
+    }
+    // The client is done: the plain end sees end of file, ServeConnection
+    // finishes, and PumpDown ends with it.
+    ::shutdown(fds[1], SHUT_WR);
+    if (!pumping) ::shutdown(fds[1], SHUT_RDWR);
+    while (pumping && !*done) co_await poller.Sleep(std::chrono::milliseconds(5));
+}
+
+// Accepts TLS connections on listener (a TSslSocket over a plain listening
+// socket of the server's poller) until stopping() returns true.
+template<typename TServer, typename TTlsListener, typename TPoller>
+NNet::TVoidTask ServeTls(TTlsListener listener, TServer& server, TPoller& poller, TOptions options,
+                         std::function<bool()> stopping) {
+    TTaskCount task;
+    while (!stopping()) {
+        try {
+            auto client = co_await listener.Accept(NNet::TClock::now() + std::chrono::milliseconds(200));
+            ServeTlsConnection(std::move(client), server, poller, options, stopping);
         } catch (const std::system_error& error) {
             if (error.code() != std::errc::timed_out) std::cerr << "Gateway accept: " << error.what() << "\n";
         } catch (const std::exception& error) {

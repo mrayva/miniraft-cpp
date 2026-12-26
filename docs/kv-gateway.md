@@ -163,8 +163,28 @@ HTTP: requests need `Content-Length` (chunked bodies answer 411); headers are
 bounded at 64 KiB and bodies at 16 MiB (413); keep-alive is the default for
 HTTP/1.1, and `Expect: 100-continue` is answered. Watch responses are
 chunked. A connection idle for 5
-minutes is closed. There is no TLS on the gateway listener yet: bind it to
-localhost or a private network.
+minutes is closed.
+
+## TLS
+
+```
+kv --server ... --gateway-listen 10.0.0.1:2379 \
+   --gateway-tls-cert gateway.crt --gateway-tls-key gateway.key [--gateway-tls-ca clients-ca.crt]
+```
+
+serves the gateway over HTTPS, independent of the peers' `--tls-*`. With
+`--gateway-tls-ca` a client must present a certificate from that CA (as
+etcd's `--client-cert-auth`); without it any client may connect, so bind the
+listener to a network you trust. The node's own `clientURLs` entry becomes
+`https://`; give `--gateway-member` `https://` URLs too. Bad files stop
+startup. The gateway's certificates are read at startup only: SIGHUP reloads
+the peers' TLS files, not these.
+
+Each TLS connection is terminated by the gateway and piped through a socket
+pair to the same HTTP code as plain connections, so keep-alive, watches and
+disconnect checks behave alike. A client that has not finished its handshake
+within 10 s, or when the server stops, is disconnected. Without TLS, bind the
+gateway to localhost or a private network.
 
 ## Tests
 
@@ -185,6 +205,10 @@ localhost or a private network.
   python3 -m venv venv && venv/bin/pip install 'patroni[etcd3]' 'psycopg[binary]'
   cmake -DMINIRAFT_PATRONI_PYTHON=$PWD/venv/bin/python ..   # or run the script directly
   ```
+- `test/smoke_kv_gateway_tls.py` runs the gateways over mutual TLS: keep-alive
+  requests (also after an idle pause), a watch, `https` member URLs, refusal
+  of a client without a certificate and of plaintext, and a clean stop while a
+  raw connection never sends its handshake.
 - `test/smoke_kv_gateway.py` drives a follower's gateway on a three-node
   cluster with `http.client`: keep-alive read-your-writes, Patroni's
   create-if-absent transaction, errors, and writes after the leader dies.
