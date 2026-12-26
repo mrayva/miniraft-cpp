@@ -183,7 +183,7 @@ TEST(KvGateway, errors_have_etcds_form_codes_and_statuses) {
           400, 3, "etcdserver: duplicate key given in txn request");
     error("/v3/kv/put", R"({"key":"!!"})", 400, 3, "bad request: illegal base64 data in key");
     error("/v3/kv/range", "{nope", 400, 3, "bad request: bad JSON object key");
-    error("/v3/kv/compaction", "{}", 404, 5, "Not Found");
+    error("/v3/maintenance/defragment", "{}", 404, 5, "Not Found");
     ASSERT_EQ(fixture.Call("GET", "/v3/kv/range").Status, 404);
 }
 
