@@ -266,7 +266,39 @@ def main():
         assert done, "no write through the gateway after failover"
         status, got = Gateway(gateways[follower]).post("/v3/kv/range", {"key": b64("g/after")})
         assert status == 200 and unb64(got["kvs"][0]["value"]) == "ok", got
-        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, members, status, auth, errors, read-your-writes and failover OK")
+
+        # HashKV: the surviving replicas agree once they reach the same
+        # revision, a write changes the hash, and only the current revision
+        # (or 0) can be asked for.
+        live = [g for g, s in zip(gateways, servers) if s.alive()]
+
+        def hashes():
+            out = {}
+            for g in live:
+                status, body = Gateway(g).post("/v3/maintenance/hashkv", {})
+                assert status == 200, body
+                out[g] = (int(body["hash_revision"]), int(body["hash"]))
+            return out
+
+        def agreed():
+            deadline = time.monotonic() + 10
+            while True:
+                seen = hashes()
+                if len(set(seen.values())) == 1:
+                    return next(iter(seen.values()))
+                assert time.monotonic() < deadline, seen
+                time.sleep(0.1)
+        hashed_at, first = agreed()
+        Gateway(gateways[follower]).post("/v3/kv/put", {"key": b64("g/hash"), "value": b64("1")})
+        rehashed_at, second = agreed()
+        assert rehashed_at > hashed_at and second != first, (hashed_at, first, rehashed_at, second)
+        gw_live = Gateway(live[0])
+        status, body = gw_live.post("/v3/maintenance/hashkv", {"revision": str(rehashed_at)})
+        assert status == 200 and int(body["hash"]) == second, body
+        for revision, reason in ((rehashed_at - 1, "compacted"), (rehashed_at + 1, "future revision")):
+            status, body = gw_live.post("/v3/maintenance/hashkv", {"revision": revision})
+            assert status == 400 and body["code"] == 11 and reason in body["error"], (revision, body)
+        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, members, status, auth, errors, read-your-writes, failover and hashkv OK")
     finally:
         for server in servers:
             server.stop()
