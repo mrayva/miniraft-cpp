@@ -27,174 +27,19 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
+#include "json.h"
 #include "kv.h"
 #include "kv_ops.h"
 
 namespace {
 
-// ---- Minimal JSON: what Maelstrom sends (objects, arrays, strings, integers).
-struct TJson;
-using TJsonObject = std::map<std::string, TJson>;
-using TJsonArray = std::vector<TJson>;
-struct TJson {
-    std::variant<std::nullptr_t, bool, int64_t, double, std::string, TJsonArray, TJsonObject> Value;
-
-    bool IsNumber() const { return std::holds_alternative<int64_t>(Value); }
-    int64_t Int() const {
-        if (!IsNumber()) throw std::invalid_argument("expected an integer");
-        return std::get<int64_t>(Value);
-    }
-    const std::string& Str() const { return std::get<std::string>(Value); }
-    const TJsonArray& Arr() const { return std::get<TJsonArray>(Value); }
-    const TJsonObject& Obj() const { return std::get<TJsonObject>(Value); }
-    const TJson* Find(const std::string& key) const {
-        const auto& object = Obj();
-        const auto it = object.find(key);
-        return it == object.end() ? nullptr : &it->second;
-    }
-    const TJson& At(const std::string& key) const {
-        if (const auto* value = Find(key)) return *value;
-        throw std::invalid_argument("missing field " + key);
-    }
-};
-
-class TJsonParser {
-public:
-    explicit TJsonParser(std::string_view text) : Text(text) { }
-    TJson Parse() {
-        auto value = ParseValue();
-        Skip();
-        if (Pos != Text.size()) throw std::invalid_argument("trailing JSON");
-        return value;
-    }
-
-private:
-    void Skip() { while (Pos < Text.size() && isspace(static_cast<unsigned char>(Text[Pos]))) ++Pos; }
-    char Peek() { Skip(); if (Pos >= Text.size()) throw std::invalid_argument("short JSON"); return Text[Pos]; }
-    void Expect(char c) { if (Peek() != c) throw std::invalid_argument("bad JSON"); ++Pos; }
-    bool Literal(std::string_view word) {
-        if (Text.substr(Pos, word.size()) != word) return false;
-        Pos += word.size();
-        return true;
-    }
-    TJson ParseValue() {
-        const char c = Peek();
-        if (c == '{') {
-            ++Pos;
-            TJsonObject object;
-            if (Peek() == '}') { ++Pos; return {object}; }
-            while (true) {
-                auto key = ParseString();
-                Expect(':');
-                object.emplace(std::move(key), ParseValue());
-                if (Peek() == ',') { ++Pos; continue; }
-                Expect('}');
-                return {std::move(object)};
-            }
-        }
-        if (c == '[') {
-            ++Pos;
-            TJsonArray array;
-            if (Peek() == ']') { ++Pos; return {array}; }
-            while (true) {
-                array.push_back(ParseValue());
-                if (Peek() == ',') { ++Pos; continue; }
-                Expect(']');
-                return {std::move(array)};
-            }
-        }
-        if (c == '"') return {ParseString()};
-        if (Literal("true")) return {true};
-        if (Literal("false")) return {false};
-        if (Literal("null")) return {nullptr};
-        const auto start = Pos;
-        if (Text[Pos] == '-') ++Pos;
-        bool real = false;
-        while (Pos < Text.size() && (isdigit(static_cast<unsigned char>(Text[Pos])) ||
-                Text[Pos] == '.' || Text[Pos] == 'e' || Text[Pos] == 'E' || Text[Pos] == '+' || Text[Pos] == '-')) {
-            real |= !isdigit(static_cast<unsigned char>(Text[Pos]));
-            ++Pos;
-        }
-        const std::string number(Text.substr(start, Pos - start));
-        if (number.empty() || number == "-") throw std::invalid_argument("bad JSON value");
-        if (real) return {std::stod(number)};
-        return {static_cast<int64_t>(std::stoll(number))};
-    }
-    std::string ParseString() {
-        Expect('"');
-        std::string out;
-        while (Pos < Text.size() && Text[Pos] != '"') {
-            char c = Text[Pos++];
-            if (c == '\\') {
-                if (Pos >= Text.size()) break;
-                const char e = Text[Pos++];
-                switch (e) {
-                case 'n': out += '\n'; break;
-                case 't': out += '\t'; break;
-                case 'r': out += '\r'; break;
-                case 'b': out += '\b'; break;
-                case 'f': out += '\f'; break;
-                case 'u': {
-                    const auto code = std::stoul(std::string(Text.substr(Pos, 4)), nullptr, 16);
-                    Pos += 4;
-                    out += code < 0x80 ? char(code) : '?';
-                    break;
-                }
-                default: out += e;
-                }
-            } else {
-                out += c;
-            }
-        }
-        Expect('"');
-        return out;
-    }
-    std::string_view Text;
-    size_t Pos = 0;
-};
-
-std::string Quote(std::string_view text) {
-    std::string out = "\"";
-    for (const char c : text) {
-        if (c == '"' || c == '\\') { out += '\\'; out += c; }
-        else if (c == '\n') out += "\\n";
-        else if (static_cast<unsigned char>(c) < 0x20) out += ' ';
-        else out += c;
-    }
-    return out + "\"";
-}
-
-// ---- base64 for Raft frames.
-constexpr char Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-std::string Base64(std::string_view data) {
-    std::string out;
-    uint32_t buffer = 0;
-    int bits = 0;
-    for (const unsigned char c : data) {
-        buffer = (buffer << 8) | c;
-        bits += 8;
-        while (bits >= 6) { bits -= 6; out += Alphabet[(buffer >> bits) & 63]; }
-    }
-    if (bits) out += Alphabet[(buffer << (6 - bits)) & 63];
-    while (out.size() % 4) out += '=';
-    return out;
-}
-
-std::string Unbase64(std::string_view text) {
-    std::string out;
-    uint32_t buffer = 0;
-    int bits = 0;
-    for (const char c : text) {
-        if (c == '=') break;
-        const auto* found = strchr(Alphabet, c);
-        if (!found || !c) throw std::invalid_argument("bad base64");
-        buffer = (buffer << 6) | uint32_t(found - Alphabet);
-        bits += 6;
-        if (bits >= 8) { bits -= 8; out += char((buffer >> bits) & 0xff); }
-    }
-    return out;
-}
+using NJson::TJson;
+using NJson::TJsonArray;
+using NJson::TJsonObject;
+using NJson::TJsonParser;
+using NJson::Quote;
+using NJson::Base64;
+using NJson::Unbase64;
 
 // ---- Raft frames, as TMessageWriter and TMessageReader lay them out.
 void AppendFrame(std::string& out, const TMessageHolder<TMessage>& message) {

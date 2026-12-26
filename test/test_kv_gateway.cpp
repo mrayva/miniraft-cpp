@@ -1,0 +1,260 @@
+#include "../examples/json.h"
+#include "../examples/kv.h"
+#include "../examples/kv_gateway.h"
+
+#include <gtest/gtest.h>
+
+using namespace NKvGateway;
+using NJson::Base64;
+using NJson::TJson;
+using NJson::TJsonParser;
+
+namespace {
+
+// Runs routed calls against a TKv, as the node would: writes through the log
+// entry path, reads directly.
+struct TFixture {
+    TKv Kv;
+    uint64_t Index = 0;
+    TOptions Options{.MemberId = 2, .ClusterId = 7};
+
+    TReply Call(std::string_view method, std::string_view target, std::string_view body = "") {
+        auto routed = Route(method, target, body, Options);
+        if (auto* reply = std::get_if<TReply>(&routed)) return *reply;
+        auto& call = std::get<TCall>(routed);
+        TMessageHolder<TCommandResponse> response;
+        try {
+            Kv.Validate(call.Request);
+            if (call.Request->Flags & TCommandRequest::EWrite) {
+                response = Kv.Write(Kv.Prepare(call.Request), ++Index).Cast<TCommandResponse>();
+            } else {
+                response = Kv.Read(call.Request, Kv.LastAppliedIndex).Cast<TCommandResponse>();
+            }
+        } catch (const TMessageError& error) {
+            const std::string text = error.what();
+            response = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + text.size());
+            response->ErrorCode = TCommandResponse::ApplicationReadFailed;
+            memcpy(response->Data, text.data(), text.size());
+        }
+        return call.Answer(response->ErrorCode, response->Index,
+                           std::string_view(response->Data, response->Len - sizeof(TCommandResponse)));
+    }
+    TJson Json(std::string_view method, std::string_view target, std::string_view body = "", int status = 200) {
+        const auto reply = Call(method, target, body);
+        EXPECT_EQ(reply.Status, status) << reply.Body;
+        return TJsonParser(reply.Body).Parse();
+    }
+    TJson Post(std::string_view path, std::string_view body, int status = 200) {
+        return Json("POST", path, body, status);
+    }
+};
+
+std::string B(std::string_view text) { return Base64(text); }
+
+}
+
+TEST(KvGateway, put_range_and_delete_in_etcd_json) {
+    TFixture fixture;
+    auto put = fixture.Post("/v3/kv/put", R"({"key":")" + B("greeting") + R"(","value":")" + B("hello") + R"("})");
+    ASSERT_EQ(put.At("header").At("revision").Str(), "1");
+    ASSERT_EQ(put.At("header").At("member_id").Str(), "2");
+    ASSERT_EQ(put.At("header").At("cluster_id").Str(), "7");
+    ASSERT_FALSE(put.Find("prev_kv"));
+    // camelCase names and numbers as strings or numbers.
+    auto again = fixture.Post("/v3beta/kv/put", R"({"key":")" + B("greeting") + R"(","value":")" + B("world") +
+                                                R"(","prevKv":true})");
+    ASSERT_EQ(again.At("prev_kv").At("value").Str(), B("hello"));
+    auto range = fixture.Post("/v3/kv/range", R"({"key":")" + B("greeting") + R"("})");
+    ASSERT_EQ(range.At("count").Str(), "1");
+    const auto& kv = range.At("kvs").Arr().at(0);
+    ASSERT_EQ(kv.At("key").Str(), B("greeting"));
+    ASSERT_EQ(kv.At("value").Str(), B("world"));
+    ASSERT_EQ(kv.At("create_revision").Str(), "1");
+    ASSERT_EQ(kv.At("mod_revision").Str(), "2");
+    ASSERT_EQ(kv.At("version").Str(), "2");
+    ASSERT_FALSE(kv.Find("lease"));    // Defaults are left out.
+    ASSERT_FALSE(range.Find("more"));
+    auto removed = fixture.Post("/v3alpha/kv/deleterange", R"({"key":")" + B("greeting") + R"(","prev_kv":true})");
+    ASSERT_EQ(removed.At("deleted").Str(), "1");
+    ASSERT_EQ(removed.At("prev_kvs").Arr().size(), 1u);
+    auto empty = fixture.Post("/v3/kv/range", R"({"key":")" + B("greeting") + R"("})");
+    ASSERT_FALSE(empty.Find("kvs"));
+    ASSERT_FALSE(empty.Find("count"));
+}
+
+TEST(KvGateway, ranges_sort_filter_and_limit) {
+    TFixture fixture;
+    for (const auto* key : {"p/c", "p/a", "p/b", "q"}) {
+        fixture.Post("/v3/kv/put", R"({"key":")" + B(key) + R"(","value":")" + B(std::string("v") + key) + R"("})");
+    }
+    const auto keys = [](const TJson& json) {
+        std::vector<std::string> out;
+        if (const auto* kvs = json.Find("kvs")) for (const auto& kv : kvs->Arr()) out.push_back(NJson::Unbase64(kv.At("key").Str()));
+        return out;
+    };
+    const auto prefix = R"("key":")" + B("p/") + R"(","range_end":")" + B("p0") + "\"";
+    auto limited = fixture.Post("/v3/kv/range", "{" + prefix + R"(,"limit":2})");
+    ASSERT_EQ(keys(limited), (std::vector<std::string>{"p/a", "p/b"}));
+    ASSERT_TRUE(limited.At("more").Bool());
+    ASSERT_EQ(limited.At("count").Str(), "3");
+    auto byCreate = fixture.Post("/v3/kv/range", "{" + prefix + R"(,"sort_order":"DESCEND","sort_target":"CREATE"})");
+    ASSERT_EQ(keys(byCreate), (std::vector<std::string>{"p/b", "p/a", "p/c"}));
+    auto filtered = fixture.Post("/v3/kv/range", "{" + prefix + R"(,"min_mod_revision":"2","sort_order":1,"limit":1})");
+    ASSERT_EQ(keys(filtered), (std::vector<std::string>{"p/a"}));
+    ASSERT_TRUE(filtered.At("more").Bool());
+    auto keysOnly = fixture.Post("/v3/kv/range", "{" + prefix + R"(,"keys_only":true})");
+    ASSERT_FALSE(keysOnly.At("kvs").Arr().at(0).Find("value"));
+    auto countOnly = fixture.Post("/v3/kv/range", "{" + prefix + R"(,"count_only":true})");
+    ASSERT_FALSE(countOnly.Find("kvs"));
+    ASSERT_EQ(countOnly.At("count").Str(), "3");
+}
+
+TEST(KvGateway, transactions_compare_and_answer_each_operation) {
+    TFixture fixture;
+    fixture.Post("/v3/kv/put", R"({"key":")" + B("leader") + R"(","value":")" + B("a") + R"("})");
+    const auto txn = [&](std::string_view expected) {
+        return fixture.Post("/v3/kv/txn", R"({"compare":[{"key":")" + B("leader") + R"(","target":"VALUE",)"
+            R"("result":"EQUAL","value":")" + B(expected) + R"("}],)"
+            R"("success":[{"request_put":{"key":")" + B("leader") + R"(","value":")" + B("b") + R"("}},)"
+            R"({"request_delete_range":{"key":")" + B("gone") + R"("}}],)"
+            R"("failure":[{"request_range":{"key":")" + B("leader") + R"("}}]})");
+    };
+    auto failed = txn("x");
+    ASSERT_FALSE(failed.Find("succeeded"));
+    ASSERT_EQ(failed.At("responses").Arr().at(0).At("response_range").At("kvs").Arr().at(0).At("value").Str(), B("a"));
+    auto succeeded = txn("a");
+    ASSERT_TRUE(succeeded.At("succeeded").Bool());
+    const auto& responses = succeeded.At("responses").Arr();
+    ASSERT_TRUE(responses.at(0).Find("response_put"));
+    ASSERT_TRUE(responses.at(1).Find("response_delete_range"));
+    // Create revision 0 means absent, as Patroni's initialize asks.
+    auto create = fixture.Post("/v3/kv/txn", R"({"compare":[{"key":")" + B("init") + R"(","target":"CREATE",)"
+        R"("create_revision":"0"}],"success":[{"request_put":{"key":")" + B("init") + R"(","value":")" + B("1") + R"("}}]})");
+    ASSERT_TRUE(create.At("succeeded").Bool());
+    // Numeric enums: target 2 is MOD.
+    auto byMod = fixture.Post("/v3/kv/txn", R"({"compare":[{"key":")" + B("init") + R"(","target":2,"result":1,)"
+        R"("mod_revision":1}]})");
+    ASSERT_TRUE(byMod.At("succeeded").Bool());
+}
+
+TEST(KvGateway, errors_have_etcds_form_codes_and_statuses) {
+    TFixture fixture;
+    const auto error = [&](std::string_view path, std::string_view body, int status, int64_t code,
+                           std::string_view message) {
+        auto json = fixture.Post(path, body, status);
+        EXPECT_EQ(json.At("code").Int(), code) << path << " " << body;
+        EXPECT_EQ(json.At("error").Str(), message);
+        EXPECT_EQ(json.At("message").Str(), message);
+    };
+    error("/v3/kv/put", R"({"key":")" + B("k") + R"(","value":"","lease":"5"})", 404, 5,
+          "etcdserver: requested lease not found");
+    error("/v3/kv/range", R"({"key":")" + B("k") + R"(","revision":99})", 400, 11,
+          "etcdserver: mvcc: required revision is a future revision");
+    error("/v3/kv/put", R"({"value":")" + B("v") + R"("})", 400, 3, "put: key is not provided");
+    error("/v3/kv/txn", R"({"success":[{"request_txn":{}}]})", 501, 12,
+          "etcdserver: nested transactions are not supported yet");
+    error("/v3/kv/put", R"({"key":"!!"})", 400, 3, "bad request: illegal base64 data in key");
+    error("/v3/kv/range", "{nope", 400, 3, "bad request: bad JSON object key");
+    error("/v3/kv/compaction", "{}", 404, 5, "Not Found");
+    ASSERT_EQ(fixture.Call("GET", "/v3/kv/range").Status, 404);
+}
+
+TEST(KvGateway, version_and_health) {
+    TFixture fixture;
+    auto version = fixture.Json("GET", "/version");
+    ASSERT_EQ(version.At("etcdserver").Str(), "3.5.0");
+    ASSERT_EQ(version.At("etcdcluster").Str(), "3.5.0");
+    auto health = fixture.Json("GET", "/health?serializable=true");
+    ASSERT_EQ(health.At("health").Str(), "true");
+    auto routed = Route("GET", "/health", "", fixture.Options);
+    auto& call = std::get<TCall>(routed);
+    ASSERT_TRUE(call.Request->Flags & TCommandRequest::EConsistent);
+    ASSERT_EQ(call.Answer(TCommandResponse::TimedOut, 0, "").Status, 503);
+}
+
+TEST(KvGateway, failed_calls_map_to_etcd_errors) {
+    TFixture fixture;
+    auto routed = Route("POST", "/v3/kv/put", R"({"key":")" + B("k") + "\"}", fixture.Options);
+    auto& call = std::get<TCall>(routed);
+    ASSERT_TRUE(call.Write);
+    const auto check = [&](uint32_t errorCode, int status, std::string_view message) {
+        const auto reply = call.Answer(errorCode, 0, "");
+        EXPECT_EQ(reply.Status, status);
+        EXPECT_EQ(TJsonParser(reply.Body).Parse().At("error").Str(), message);
+    };
+    check(TCommandResponse::TimedOut, 503, "etcdserver: request timed out");
+    check(TCommandResponse::Failed, 503, "etcdserver: leader changed");
+    check(TCommandResponse::Overloaded, 429, "etcdserver: too many requests");
+}
+
+TEST(KvGateway, http_heads_are_parsed_and_bounded) {
+    using namespace NDetail;
+    TOptions options;
+    TRequest request;
+    ASSERT_EQ(ParseHead("POST /v3/kv/put HTTP/1.1\r\nHost: x\r\nContent-Length: 5", options, request), EParse::Incomplete);
+    ASSERT_EQ(ParseHead("POST /v3/kv/put HTTP/1.1\r\ncontent-length:  5 \r\nExpect: 100-continue\r\n\r\nhello", options, request),
+              EParse::Done);
+    ASSERT_EQ(request.Method, "POST");
+    ASSERT_EQ(request.Target, "/v3/kv/put");
+    ASSERT_EQ(request.BodyBytes, 5u);
+    ASSERT_TRUE(request.KeepAlive);
+    ASSERT_TRUE(request.ExpectContinue);
+    TRequest closing;
+    ASSERT_EQ(ParseHead("GET /version HTTP/1.1\r\nConnection: close\r\n\r\n", options, closing), EParse::Done);
+    ASSERT_FALSE(closing.KeepAlive);
+    TRequest old;
+    ASSERT_EQ(ParseHead("GET /version HTTP/1.0\r\n\r\n", options, old), EParse::Done);
+    ASSERT_FALSE(old.KeepAlive);
+    TRequest bad;
+    ASSERT_EQ(ParseHead("GARBAGE\r\n\r\n", options, bad), EParse::Bad);
+    ASSERT_EQ(ParseHead("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", options, bad), EParse::LengthRequired);
+    ASSERT_EQ(ParseHead("POST / HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n", options, bad), EParse::TooLarge);
+    ASSERT_EQ(ParseHead(std::string(options.MaxHeaderBytes + 1, 'x'), options, bad), EParse::TooLarge);
+    const auto response = Response(TReply{404, "{}"}, false);
+    ASSERT_EQ(response, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+                        "Connection: close\r\n\r\n{}");
+}
+
+TEST(KvGateway, json_strings_and_base64) {
+    ASSERT_EQ(TJsonParser(R"("a\u00e9\ud83d\ude00\n")").Parse().Str(), "a\xc3\xa9\xf0\x9f\x98\x80\n");
+    ASSERT_EQ(NJson::Quote(std::string("q\"\\\x01", 4)), R"("q\"\\\u0001")");
+    ASSERT_EQ(NJson::Unbase64("aGVsbG8"), "hello");       // No padding.
+    ASSERT_EQ(NJson::Unbase64("-_8="), NJson::Unbase64("+/8="));  // URL-safe.
+    EXPECT_THROW(NJson::Unbase64("a=b"), std::invalid_argument);
+    std::string deep(100, '[');
+    EXPECT_THROW(TJsonParser(deep).Parse(), std::invalid_argument);
+}
+
+TEST(KvGateway, local_connections_queue_bound_and_close) {
+    int signals = 0;
+    TLocalConnection connection([&] { ++signals; });
+    ASSERT_FALSE(connection.Ready());
+    const auto frame = [](uint32_t cookie) {
+        auto reply = NewHoldedMessage<TCommandResponse>();
+        reply->Cookie = cookie;
+        return TMessageHolder<TMessage>(reply);
+    };
+    connection.Send(frame(1));
+    ASSERT_TRUE(connection.TrySend(frame(2)));
+    ASSERT_TRUE(connection.Ready());
+    ASSERT_GE(signals, 2);
+    ASSERT_EQ(connection.Pop()->Cookie, 1u);
+    ASSERT_EQ(connection.Pop()->Cookie, 2u);
+    ASSERT_FALSE(connection.Ready());
+    // Past MaxFrames TrySend refuses; Send marks the connection overflowed,
+    // and once the queued frames are read it reports that.
+    for (size_t i = 0; i < TLocalConnection::MaxFrames; ++i) ASSERT_TRUE(connection.TrySend(frame(3)));
+    ASSERT_FALSE(connection.TrySend(frame(4)));
+    connection.Send(frame(5));
+    for (size_t i = 0; i < TLocalConnection::MaxFrames; ++i) ASSERT_EQ(connection.Pop()->Cookie, 3u);
+    ASSERT_TRUE(connection.Ready());
+    EXPECT_THROW(connection.Pop(), std::runtime_error);
+    ASSERT_FALSE(connection.TrySend(frame(6)));
+
+    TLocalConnection closing({});
+    ASSERT_TRUE(closing.TrySend(frame(7)));
+    closing.Close();
+    ASSERT_TRUE(closing.Ready());
+    EXPECT_THROW(closing.Pop(), std::runtime_error);
+    ASSERT_FALSE(closing.TrySend(frame(8)));
+}

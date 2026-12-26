@@ -108,6 +108,8 @@ Keys carry etcd style revisions, and the server also answers range reads and
 compare-then-write transactions ([KV revisions and transactions](docs/kv-revisions.md)).
 Leases expire keys when nobody keeps them alive ([KV leases](docs/kv-leases.md)),
 and watches push changes to clients ([KV watches](docs/kv-watches.md)).
+`--gateway-listen ip:port` serves etcd v3 JSON for the KV calls
+([KV etcd v3 JSON gateway](docs/kv-gateway.md)).
 
 Add `--durable` to keep state across restarts and `--snapshots N` to compact
 every N entries. A durable server creates its storage only when started with
@@ -188,7 +190,7 @@ grouped by topic.
 **Networking and clients**
 - [Network frames](docs/network-frames.md), [message extents](docs/message-extents.md), [outbound queue bounds](docs/outbound-queue-bounds.md)
 - [Forwarding](docs/forwarding.md), [pending requests](docs/pending-requests.md), [client idempotency](docs/client-idempotency-design.md), [server-pushed streams](docs/streams.md)
-- [KV revisions and transactions](docs/kv-revisions.md), [KV leases](docs/kv-leases.md), [KV watches](docs/kv-watches.md)
+- [KV revisions and transactions](docs/kv-revisions.md), [KV leases](docs/kv-leases.md), [KV watches](docs/kv-watches.md), [KV etcd v3 JSON gateway](docs/kv-gateway.md)
 
 **Storage and recovery**
 - [Durable state](docs/durable-state.md), [storage off the event loop](docs/storage-off-event-loop-design.md), [persistence recovery](docs/persistence-recovery.md)

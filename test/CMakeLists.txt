@@ -51,6 +51,7 @@ set_tests_properties(test_durable_voter_binding_cli PROPERTIES TIMEOUT 20)
 endif()
 if(MINIRAFT_BUILD_NETWORK)
 ut(test_read_write test_read_write.cpp miniraft.net)
+ut(test_kv_gateway "test_kv_gateway.cpp;../examples/kv_gateway.cpp;../examples/kv_rsm.cpp;../examples/kv_ops.cpp" miniraft.net)
 ut(test_network_frames test_network_frames.cpp miniraft.net)
 ut(test_peer_identity test_peer_identity.cpp miniraft.net)
 ut(test_node_lifecycle test_node_lifecycle.cpp miniraft.net)
@@ -133,6 +134,9 @@ set_tests_properties(test_kv_leases_cli PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_watches_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_watches.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_watches_cli PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_gateway_cli COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_gateway.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_gateway_cli PROPERTIES TIMEOUT 120)
 add_test(NAME test_idempotent_kv_client_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_idempotent_kv_client.py $<TARGET_FILE:kv>)
 set_tests_properties(test_idempotent_kv_client_cli PROPERTIES TIMEOUT 45)

@@ -1,0 +1,170 @@
+"""The etcd v3 JSON gateway on a live three-node cluster (docs/kv-gateway.md).
+
+Puts, ranges, deletes and transactions in etcd's JSON form through a
+follower's gateway, with keep-alive connections, read-your-writes on that
+follower, etcd's error bodies, and a gateway that keeps answering after the
+leader dies.
+"""
+from smoke_storage import initialize_if_new
+import base64
+import http.client
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from smoke_ports import free_port as port
+
+ELECTION_MS = 1000
+
+
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+def unb64(text):
+    return base64.b64decode(text).decode()
+
+
+class Server:
+    def __init__(self, args, cwd):
+        self.process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, bufsize=1)
+        self.stdout, self.stderr = [], []
+        for stream, out in ((self.process.stdout, self.stdout), (self.process.stderr, self.stderr)):
+            threading.Thread(target=lambda s=stream, o=out: [o.append(l.rstrip("\n")) for l in s], daemon=True).start()
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def stop(self):
+        if self.alive():
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
+class Gateway:
+    """One keep-alive HTTP connection to a node's gateway."""
+
+    def __init__(self, port):
+        self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+
+    def call(self, method, path, body=None):
+        payload = None if body is None else json.dumps(body)
+        self.connection.request(method, path, body=payload, headers={"Content-Type": "application/json"})
+        response = self.connection.getresponse()
+        return response.status, json.loads(response.read() or b"{}")
+
+    def post(self, path, body):
+        return self.call("POST", path, body)
+
+
+def main():
+    binary = sys.argv[1]
+    root = pathlib.Path(tempfile.mkdtemp(prefix="miniraft-kv-gateway-"))
+    servers = []
+    try:
+        ports = [port() for _ in range(3)]
+        gateways = [port() for _ in range(3)]
+        nodes = [arg for i, p in enumerate(ports, 1) for arg in ("--node", f"127.0.0.1:{p}:{i}")]
+        for i in (1, 2, 3):
+            cwd = root / f"node{i}"
+            cwd.mkdir()
+            servers.append(Server([binary, "--server", "--id", str(i), *nodes, "--durable",
+                                   "--election-timeout-ms", str(ELECTION_MS),
+                                   "--gateway-listen", f"127.0.0.1:{gateways[i - 1]}",
+                                   *initialize_if_new(cwd, i)], cwd))
+
+        def leader():
+            for i, server in enumerate(servers):
+                if server.alive() and any(l.startswith("Leader, Term") for l in server.stderr[-50:]):
+                    return i
+            return None
+
+        deadline = time.monotonic() + 20
+        while leader() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        old = leader()
+        assert old is not None, "no leader"
+        follower = (old + 1) % 3
+
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                status, version = Gateway(gateways[follower]).call("GET", "/version")
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
+        assert status == 200 and version == {"etcdserver": "3.5.0", "etcdcluster": "3.5.0"}, version
+
+        gw = Gateway(gateways[follower])
+        status, health = gw.call("GET", "/health")
+        assert status == 200 and health["health"] == "true", health
+
+        # Read-your-writes through the follower on one keep-alive connection.
+        for n in range(20):
+            status, put = gw.post("/v3/kv/put", {"key": b64("g/counter"), "value": b64(str(n))})
+            assert status == 200, put
+            status, got = gw.post("/v3/kv/range", {"key": b64("g/counter"), "serializable": True})
+            assert status == 200, got
+            kv = got["kvs"][0]
+            assert unb64(kv["value"]) == str(n) and kv["mod_revision"] == put["header"]["revision"], (put, got)
+
+        # Patroni's initialize: create only if absent.
+        create = {"compare": [{"key": b64("g/initialize"), "target": "CREATE", "create_revision": "0"}],
+                  "success": [{"request_put": {"key": b64("g/initialize"), "value": b64("sys-id")}}],
+                  "failure": [{"request_range": {"key": b64("g/initialize")}}]}
+        status, first = gw.post("/v3/kv/txn", create)
+        assert status == 200 and first.get("succeeded") is True, first
+        status, second = gw.post("/v3/kv/txn", create)
+        assert status == 200 and "succeeded" not in second, second
+        held = second["responses"][0]["response_range"]["kvs"][0]
+        assert unb64(held["value"]) == "sys-id", second
+
+        status, prefix = gw.post("/v3/kv/range", {"key": b64("g/"), "range_end": b64("g0"), "keys_only": True})
+        assert [unb64(kv["key"]) for kv in prefix["kvs"]] == ["g/counter", "g/initialize"], prefix
+
+        status, removed = gw.post("/v3/kv/deleterange", {"key": b64("g/counter"), "prev_kv": True})
+        assert status == 200 and removed["deleted"] == "1", removed
+        assert unb64(removed["prev_kvs"][0]["value"]) == "19", removed
+
+        status, error = gw.post("/v3/kv/put", {"key": b64("g/x"), "value": "", "lease": "12345"})
+        assert status == 404 and error["code"] == 5, error
+        assert error["error"] == "etcdserver: requested lease not found", error
+        status, error = gw.post("/v3/kv/range", {"key": b64("g/x"), "revision": "999999"})
+        assert status == 400 and error["code"] == 11, error
+
+        # The leader dies; the follower's gateway answers once a new one is up.
+        servers[old].process.kill()
+        servers[old].process.wait()
+        deadline = time.monotonic() + 20
+        done = None
+        while done is None and time.monotonic() < deadline:
+            try:
+                status, body = Gateway(gateways[follower]).post("/v3/kv/put", {"key": b64("g/after"),
+                                                                             "value": b64("ok")})
+                done = body if status == 200 else None
+            except OSError:
+                pass
+            time.sleep(0.2)
+        assert done, "no write through the gateway after failover"
+        status, got = Gateway(gateways[follower]).post("/v3/kv/range", {"key": b64("g/after")})
+        assert status == 200 and unb64(got["kvs"][0]["value"]) == "ok", got
+        print("kv gateway: etcd JSON put/range/txn/delete, errors, read-your-writes and failover OK")
+    finally:
+        for server in servers:
+            server.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

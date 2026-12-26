@@ -149,6 +149,19 @@ std::shared_ptr<void> AcquireSnapshotStagingNamespace(
     }
 }
 
+// A read the application refused: ApplicationReadFailed, with the text of a
+// TMessageError (the application's own message) as Data.
+TMessageHolder<TCommandResponse> ReadFailedReply(uint64_t index, const std::exception& error) {
+    std::string_view text;
+    if (dynamic_cast<const TMessageError*>(&error)) text = error.what();
+    text = text.substr(0, 4096);
+    auto reply = NewHoldedMessage<TCommandResponse>(sizeof(TCommandResponse) + text.size());
+    reply->Index = index;
+    reply->ErrorCode = TCommandResponse::ApplicationReadFailed;
+    if (!text.empty()) memcpy(reply->Data, text.data(), text.size());
+    return reply;
+}
+
 // The transport refuses a reply that fails ValidateMessageTree, for example one
 // larger than a frame, and the refusal would leave its client unanswered. Send
 // a small failure with the same index and cookie instead.
@@ -7846,9 +7859,7 @@ void TRequestProcessor::ProcessWaiting() {
             EraseWriteAnswer(w.Index);
         } else {
             try { reply = Rsm->Read(std::move(w.Command), w.Index).Cast<TCommandResponse>(); }
-            catch (const std::exception&) {
-                reply = NewHoldedMessage(TCommandResponse{.Index = w.Index, .ErrorCode = 2});
-            }
+            catch (const std::exception& error) { reply = ReadFailedReply(w.Index, error); }
         }
         if (AdmissionExpired(w.AdmissionId, TimeSource->Now()))
             reply = NewHoldedMessage(TCommandResponse{.Index = w.Index, .ErrorCode = TCommandResponse::TimedOut});
@@ -7870,9 +7881,7 @@ void TRequestProcessor::ProcessWaiting() {
         assert (!(w.Command->Flags & TCommandRequest::EWrite));
         auto cookie = w.Command->Cookie;
         try { reply = Rsm->Read(std::move(w.Command), w.Index).Cast<TCommandResponse>(); }
-        catch (const std::exception&) {
-            reply = NewHoldedMessage(TCommandResponse{.Index = w.Index, .ErrorCode = 2});
-        }
+        catch (const std::exception& error) { reply = ReadFailedReply(w.Index, error); }
         if (AdmissionExpired(w.AdmissionId, TimeSource->Now()))
             reply = NewHoldedMessage(TCommandResponse{.Index = w.Index, .ErrorCode = TCommandResponse::TimedOut});
         reply->Cookie = cookie;

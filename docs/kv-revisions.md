@@ -3,7 +3,7 @@
 The kv example keeps etcd v3 style metadata on every key and answers range
 reads and compare-then-write transactions. This is the first step of an
 etcd-style coordination store on miniraft ([leases](kv-leases.md) and
-[watches](kv-watches.md) are done, an etcd v3 JSON gateway follows; see
+[watches](kv-watches.md) are done, an [etcd v3 JSON gateway](kv-gateway.md) is under way; see
 [Plan](#plan)).
 
 ## Revisions
@@ -125,7 +125,8 @@ The rest of the etcd-style store, in order; each step is useful on its own:
 1. **Leases.** Done: [KV leases](kv-leases.md).
 2. **Watches.** Done: [server-pushed streams](streams.md) and
    [KV watches](kv-watches.md).
-3. **etcd v3 JSON gateway.** The gRPC gateway JSON form of etcd's KV, lease,
+3. **etcd v3 JSON gateway.** Started: the KV calls, [KV etcd v3 JSON
+   gateway](kv-gateway.md). Next nested transactions, then the rest. The gRPC gateway JSON form of etcd's KV, lease,
    watch, cluster, maintenance and auth calls, with base64 keys and values,
    etcd 3.5 error texts and codes, and linearizable reads by default. A
    Patroni compatibility test drives Patroni's own etcd3 client against it.

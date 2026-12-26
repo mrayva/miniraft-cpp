@@ -314,6 +314,13 @@ NNet::TVoidTask TRaftServer<TSocket>::FollowDurability() {
 template<typename TSocket>
 void TRaftServer<TSocket>::RequestStop() {
     if (Stopping) return;
+#ifdef __linux__
+    // ReceiveLocal waiters see Stopping and give up.
+    struct TWakeLocal {
+        TCompletionPointer& Completion;
+        ~TWakeLocal() { if (Completion) Completion->Signal(); }
+    } wakeLocal{LocalCompletion};
+#endif
     if (!Serving) {
         Stopping = true;
         return;

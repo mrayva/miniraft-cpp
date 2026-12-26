@@ -355,6 +355,7 @@ struct TCommandResponse: public TMessage {
     enum EErrorCode : uint32_t {
         Success = 0,
         Failed = 1,
+        // Data may carry the application's reason (a TMessageError's text).
         ApplicationReadFailed = 2,
         Overloaded = 3,
         TimedOut = 4,
