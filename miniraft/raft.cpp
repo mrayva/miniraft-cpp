@@ -2759,7 +2759,11 @@ bool TRaft::SendAppendEntries(uint32_t nodeId, INode& node, bool snapshotBoundar
             pending.pop_front();
         }
     }
-    if (node.TrySend(std::move(message))) return true;
+    if (node.TrySend(std::move(message))) {
+        auto& commitSent = VolatileState->CommitSent[nodeId];
+        commitSent = std::max(commitSent, rpc.LeaderCommit);
+        return true;
+    }
     // Refused: undo, looking the peer up again in case the transport changed it.
     auto pending = VolatileState->PendingAppendRpcs.find(nodeId);
     if (pending != VolatileState->PendingAppendRpcs.end()) {
@@ -3678,6 +3682,13 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
             if (sent || VolatileState->HeartbeatDue[id] <= now) {
                 if (!sent) (void)SendAppendEntries(id, *node);
                 VolatileState->HeartbeatDue[id] = now + LogLimits.HeartbeatInterval;
+            } else if (std::min(VolatileState->CommitIndex, VolatileState->NextIndex[id] - 1) >
+                           VolatileState->CommitSent[id]) {
+                // A heartbeat carries the commit index up to the entries the
+                // follower has been sent: tell it now that this moved past
+                // what it last heard, not at the next heartbeat. The
+                // heartbeat schedule stays as it was.
+                (void)SendAppendEntries(id, *node);
             }
             continue;
         }

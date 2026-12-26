@@ -653,6 +653,11 @@ struct TVolatileState {
     // Successful current-term RPC acknowledgements, separately from log indices.
     std::unordered_map<uint32_t, uint64_t> ReadAckSeqno;
     std::unordered_map<uint32_t, uint64_t> LastSentSeqno;
+    // The highest commit index each follower has been sent. A leader whose
+    // commit index moves past it tells an idle follower at once, instead of
+    // at the next heartbeat, so the follower applies the entry (and answers a
+    // client waiting on it there) about one round trip after the commit.
+    std::unordered_map<uint32_t, uint64_t> CommitSent;
     // Newest read barrier. A peer whose probe was deferred because its window
     // was full gets one as soon as it answers.
     uint64_t ReadBarrierSeqno = 0;
