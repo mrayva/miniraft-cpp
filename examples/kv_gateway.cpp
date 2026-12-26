@@ -381,9 +381,14 @@ TCall MakeCall(TMessageHolder<TCommandRequest> request, TBuild build) {
     }};
 }
 
+// The header revision: the store's, which a result from an older node does
+// not carry; the reply's index then.
+uint64_t HeaderRevision(uint64_t resultRevision, uint64_t index) { return resultRevision ? resultRevision : index; }
+
 TCall TxnCall(const TTxn& txn, std::function<std::string(uint64_t, const TTxnResult&)> body) {
     auto call = MakeCall(MakeTxnRequest(txn), [body](uint64_t index, std::string_view data) {
-        return body(index, DecodeTxnResult(data));
+        const auto result = DecodeTxnResult(data);
+        return body(HeaderRevision(result.Revision, index), result);
     });
     call.Write = true;
     return call;
@@ -404,7 +409,8 @@ int64_t LeaseTtl(const TJson& body) {
 TCall LeaseCall(const TLeaseRequest& request, std::function<std::string(uint64_t, const TLeaseResult&)> body) {
     // Keep-alive and time to live are the leader's; a plain read is forwarded there.
     auto call = MakeCall(MakeLeaseRequest(request), [body](uint64_t index, std::string_view data) {
-        return body(index, DecodeLeaseResult(data));
+        const auto result = DecodeLeaseResult(data);
+        return body(HeaderRevision(result.Revision, index), result);
     });
     call.Write = request.Kind == EKind::LeaseGrant || request.Kind == EKind::LeaseRevoke;
     return call;
@@ -509,14 +515,14 @@ TReply MemberList(const TOptions& options, const TNodeInfo& node) {
         list += member.Bool("isLearner", learner).Done();
     }
     list += "]";
-    return TReply{200, TObjectWriter().Raw("header", Header(options, node.AppliedIndex, node.Term))
+    return TReply{200, TObjectWriter().Raw("header", Header(options, node.Revision, node.Term))
                           .Raw("members", list).Done()};
 }
 
 TReply Status(const TOptions& options, const TNodeInfo& node) {
     const bool learner = std::find(node.Learners.begin(), node.Learners.end(), node.Id) != node.Learners.end();
     return TReply{200, TObjectWriter()
-        .Raw("header", Header(options, node.AppliedIndex, node.Term))
+        .Raw("header", Header(options, node.Revision, node.Term))
         .String("version", "3.5.0")
         .Number("leader", node.LeaderId)
         .Number("raftIndex", node.CommitIndex)
@@ -606,7 +612,7 @@ std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteV3(std::string_vi
                 std::string_view data) {
             auto result = DecodeRangeResult(data);
             PostProcess(request, result, countOnly);
-            return RangeBody(options, index, result);
+            return RangeBody(options, HeaderRevision(result.Revision, index), result);
         });
     }
     if (path == "/kv/put") {

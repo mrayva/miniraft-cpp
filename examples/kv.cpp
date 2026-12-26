@@ -462,7 +462,8 @@ NNet::TFuture<void> Client(TPoller& poller, std::unique_ptr<TSocket> socket,
                               << "). A write may still have committed.\n";
                 } else if (replyKind == EReply::Range) {
                     const auto result = NKvOps::DecodeRangeResult(data);
-                    std::cout << "Ok, revision " << res->Index << ", " << result.Count << " key(s)\n";
+                    std::cout << "Ok, revision " << (result.Revision ? result.Revision : res->Index) << ", "
+                              << result.Count << " key(s)\n";
                     for (const auto& kv : result.Kvs) PrintKeyValue(kv);
                 } else if (replyKind == EReply::Put) {
                     std::cout << "Ok, revision " << res->Index << "\n";

@@ -55,6 +55,7 @@ public:
         if (count > Input.size() / minimum) throw TMessageError("Invalid kv operation count");
         return count;
     }
+    bool Empty() const { return Input.empty(); }
     void Finish() const {
         if (!Input.empty()) throw TMessageError("Trailing bytes in kv operation");
     }
@@ -545,6 +546,7 @@ std::string EncodeLeaseResult(const TLeaseResult& result) {
     for (const auto& key : result.Keys) out.String(key);
     out.Number(result.Leases.size(), 4);
     for (const auto id : result.Leases) out.Number(uint64_t(id));
+    out.Number(result.Revision);
     return std::move(out.Out);
 }
 
@@ -558,6 +560,7 @@ TLeaseResult DecodeLeaseResult(std::string_view data) {
     for (uint64_t i = 0; i < keys; ++i) result.Keys.push_back(in.String());
     const auto leases = in.Count(8);
     for (uint64_t i = 0; i < leases; ++i) result.Leases.push_back(int64_t(in.Number()));
+    if (!in.Empty()) result.Revision = in.Number();
     in.Finish();
     return result;
 }
@@ -611,12 +614,14 @@ TRangeOp DecodeRangePayload(std::string_view payload) {
 std::string EncodeTxnResult(const TTxnResult& result) {
     TWriter out;
     PutTxnResult(out, result);
+    out.Number(result.Revision);
     return std::move(out.Out);
 }
 
 TTxnResult DecodeTxnResult(std::string_view data) {
     TReader in(data);
     auto result = TakeTxnResult(in, 1);
+    if (!in.Empty()) result.Revision = in.Number();
     in.Finish();
     return result;
 }
@@ -624,12 +629,14 @@ TTxnResult DecodeTxnResult(std::string_view data) {
 std::string EncodeRangeResult(const TRangeResult& result) {
     TWriter out;
     PutRangeResult(out, result);
+    out.Number(result.Revision);
     return std::move(out.Out);
 }
 
 TRangeResult DecodeRangeResult(std::string_view data) {
     TReader in(data);
     auto result = TakeRangeResult(in);
+    if (!in.Empty()) result.Revision = in.Number();
     in.Finish();
     return result;
 }

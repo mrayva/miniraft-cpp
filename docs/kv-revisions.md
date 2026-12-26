@@ -21,8 +21,19 @@ A revision is the Raft log index of the entry that made the change, so every
 replica computes the same metadata, and all changes of one transaction share
 one revision. Revisions grow but are not contiguous: entries that change no
 key, such as a leader's first entry of its term or a configuration change,
-also take indexes. A response's `Index` is the store's revision for the
-answer: the read index for a read, the entry's index for a write.
+also take indexes.
+
+The **store's revision** (`TKv::CurrentRevision`, etcd's header revision) is
+the index of the last entry that changed a key, 0 before any. It moves only
+when keys change: a new leader's entry, a configuration change, a lease
+grant, a delete of an absent key or a txn whose compares failed leave it
+where it was, so a client can poll it to see whether anything changed. Like
+the key revisions it is a log index, not a count of changes: it jumps by
+the indexes in between. Extended results (range, txn, lease) carry it after
+the result (`Revision` in `TRangeResult`, `TTxnResult`, `TLeaseResult`); a
+range at a given revision is checked against it. A response's `Index` stays
+the log index: the read index for a read, the entry's index for a write,
+which the gateway waits for before it answers.
 
 Legacy `set` and `del` keep working and update the metadata the same way.
 
@@ -89,6 +100,17 @@ Not yet supported:
   `MRKV0002`, which adds the four metadata fields to each record and allows
   empty values. `MRKV0001` images still load. Their keys get the image's index
   as both revisions and version 1, the same on every replica.
+- **The store's revision in snapshots:** an image implies the newest mod
+  revision among its keys. When the last change deleted keys the revision is
+  past that, and the image is written as `MRKV0004`: `MRKV0003` with the
+  revision (uint64) after the records and a lease count that may be 0. An
+  image of an older format restores the newest mod revision, the same on
+  every replica; only the header revision depends on it, never a key's
+  metadata or a compare, so replicas cannot diverge over it.
+- **Results from older nodes** carry no revision: the gateway and the client
+  then show the response's index. An older node refuses a newer node's
+  extended results (trailing bytes) and `MRKV0004` images: upgrade every
+  replica before relying on it.
 - **Mixed versions:** an older node cannot load an `MRKV0002` image, and it
   reads an extended write as a delete of the empty key. Upgrade every replica
   before a client sends an extended operation, and before a new leader may
