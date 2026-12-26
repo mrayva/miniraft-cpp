@@ -81,7 +81,34 @@ correctness workflow and in 36 C/C++ CI runs, with no failure and no rerun
 (one more correctness run, on a flake-hunt branch, was cancelled).
 The cause is still unknown; the next failure's output should show it.
 
-Other failures of the same kind:
+### Null reference in a joint snapshot install (2026-12-26)
+
+The `sanitizers` job of PR #170 failed in
+`ReadWrite.server_transitions_membership_and_installs_joint_snapshot_over_socket_transport`
+(run 52017032373, attempt 1), and the rerun passed. The forked child that runs
+the test exited with code 1, which UBSan uses after a report; the test's own
+stage 1 (creating its directory) also returns 1, but the child's log showed:
+
+    /usr/include/c++/15/bits/stl_uninitialized.h:145:17: runtime error:
+    reference binding to null pointer of type 'struct TSnapshotConfigurationTransition'
+
+It came while node 4 installed the joint snapshot from leader 2.
+
+- It was a race in the test, not in the library. Each `TRaftServer` runs Raft
+  on its own worker thread, but the test called `TRaft`, `TDurableState` and
+  the application from the poller thread without the server's serialization
+  gate. A poll of node 4's configuration copied a configuration history that
+  the worker was reassigning in `TRaft::RefreshConfiguration`.
+- One run of the test under ThreadSanitizer reported 173 races. The test now
+  makes every such call with all servers held through
+  `TRaftServer::WithSerializedRaft`, and TSan reports none.
+- The failure never reproduced locally: 100 regular runs and 300 under ASan
+  and UBSan (the same GCC 15.2 as CI), before and after the fix, all passed.
+- The `sanitizers` job now sets `UBSAN_OPTIONS=print_stacktrace=1`, so a
+  UBSan report names its caller.
+
+### Other failures a rerun passed
+
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package
   repository on the runner image answered 403 Forbidden. The other jobs of

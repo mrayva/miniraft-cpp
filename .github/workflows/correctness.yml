@@ -59,6 +59,10 @@ jobs:
             build/core/test/test_simulation
   sanitizers:
     runs-on: ubuntu-latest
+    # A UBSan report names the line but not the caller without a stack trace
+    # (docs/ci.md, "Null reference in a joint snapshot install").
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1
     steps:
       - uses: actions/checkout@v7
         with:
