@@ -3,7 +3,9 @@
 A three-node cluster whose gateways serve HTTPS and verify client
 certificates against their own CA: requests on a keep-alive connection,
 also after it was idle, a watch stream, https client URLs in the member list,
-refusal of a client without a certificate and of plaintext, and a clean stop
+refusal of a client without a certificate and of plaintext, a SIGHUP reload
+of the certificate (new connections get it, an open one goes on; a bad file
+changes nothing), and a clean stop
 while a client holds a connection that never finished its handshake.
 Needs the openssl command line tool."""
 from smoke_kv_tls import Authority, tls_client
@@ -13,6 +15,7 @@ import http.client
 import json
 import pathlib
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -131,6 +134,43 @@ def main():
         except (ConnectionError, http.client.HTTPException, OSError, ValueError):
             pass
 
+        # SIGHUP reloads the gateway's certificate: a new one in the same files.
+        def served_cert():
+            probe = connect()
+            call(probe, "GET", "/version")
+            der = probe.sock.getpeercert(binary_form=True)
+            probe.close()
+            return der
+
+        def file_cert():
+            return ssl.PEM_cert_to_DER_cert(server_identity[0].read_text())
+
+        def wait_log(text, count):
+            deadline = time.monotonic() + 10
+            while servers[1].stderr().count(text) < count:
+                assert time.monotonic() < deadline, f"no {text!r} in the log"
+                time.sleep(0.1)
+
+        assert served_cert() == file_cert()
+        held = connect()
+        assert call(held, "GET", "/version")[0] == 200
+        old = file_cert()
+        ca.issue("gateway", "IP:127.0.0.1")
+        assert file_cert() != old
+        servers[1].process.send_signal(signal.SIGHUP)
+        wait_log("Gateway TLS certificates reloaded", 1)
+        assert served_cert() == file_cert(), "a new connection still gets the old certificate"
+        assert call(held, "GET", "/version")[0] == 200, "the open connection broke on reload"
+        assert held.sock.getpeercert(binary_form=True) == old
+        held.close()
+        # A bad key keeps the current certificate.
+        current = file_cert()
+        server_identity[1].write_text("not a key\n")
+        servers[1].process.send_signal(signal.SIGHUP)
+        wait_log("Gateway TLS reload failed", 1)
+        assert served_cert() == current
+        assert servers[1].process.poll() is None
+
         # A connection that never sends its handshake does not hold up a stop.
         stalled = socket.create_connection(("127.0.0.1", port))
         time.sleep(0.3)
@@ -141,7 +181,7 @@ def main():
         stalled.close()
         assert code == 0 and "Stopped" in servers[1].stderr(), (code, servers[1].stderr()[-2000:])
         assert took < 8, f"the stop took {took:.1f} s"
-        print("kv gateway TLS: mutual TLS, keep-alive, watch, https members, refusals and clean stop OK")
+        print("kv gateway TLS: mutual TLS, keep-alive, watch, https members, refusals, reload and clean stop OK")
     finally:
         for server in servers:
             server.stop()
