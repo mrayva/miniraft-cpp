@@ -775,7 +775,8 @@ struct TVolatileState {
     std::unordered_map<uint32_t, int> BackOff;
     ITimeSource::Time ElectionDue;
     // Tracks only valid leader contact. Campaign and vote retry timers must
-    // not make a voter appear to have recently heard from a leader.
+    // not make a voter appear to have recently heard from a leader. Pre-votes
+    // are refused until it: one election timeout after the contact.
     ITimeSource::Time LeaderContactDue{};
     ITimeSource::Time LeadershipExpiryDue = ITimeSource::Max;
     std::unordered_map<uint32_t, ITimeSource::Time> QuorumResponseTime;
@@ -1299,6 +1300,7 @@ private:
     // Whether another batch fits in the peer's Replicate window.
     bool AppendWindowOpen(uint32_t nodeId) const;
     ITimeSource::Time MakeElection(ITimeSource::Time now);
+    ITimeSource::Time LeaderContactDeadline(ITimeSource::Time now) const;
     uint64_t NextSeqno();
     // A stable one-voter configuration naming this replica.
     bool IsSoleVoter() const;

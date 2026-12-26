@@ -2487,7 +2487,7 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
     (*VolatileState)
         .SetLeaderId(message->LeaderId)
         .SetElectionDue(MakeElection(now));
-    VolatileState->LeaderContactDue = VolatileState->ElectionDue;
+    VolatileState->LeaderContactDue = LeaderContactDeadline(now);
 
     VolatileState->PreVoting = false;
     VolatileState->PreVoteTerm = 0;
@@ -4104,6 +4104,14 @@ void TRaft::ProcessTimeoutImpl(ITimeSource::Time now) {
             }
         }
     }
+}
+
+// Until when a follower that heard from its leader at now refuses pre-votes:
+// one fixed election timeout, as etcd's check-quorum lease. Its own
+// randomized election deadline (one to two timeouts) would make a failover
+// wait for the later of the survivors' deadlines, not the earlier.
+ITimeSource::Time TRaft::LeaderContactDeadline(ITimeSource::Time now) const {
+    return now + LogLimits.ElectionTimeout;
 }
 
 ITimeSource::Time TRaft::MakeElection(ITimeSource::Time now) {
@@ -5749,7 +5757,7 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         VolatileState->LeadershipTransfer.reset();
         VolatileState->LeaderId = request->LeaderId;
         VolatileState->ElectionDue = MakeElection(now);
-        VolatileState->LeaderContactDue = VolatileState->ElectionDue;
+        VolatileState->LeaderContactDue = LeaderContactDeadline(now);
     };
     if (request->SnapshotIndex <= VolatileState->CommitIndex) {
         const auto term = State->LogTerm(request->SnapshotIndex);

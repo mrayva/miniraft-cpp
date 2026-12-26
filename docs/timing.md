@@ -37,18 +37,19 @@ the RPC timeout and leadership expiration.
 ## Failover time
 
 Killing the leader of three kv nodes, until a write through a survivor's
-gateway succeeds (2026-12-26, loopback): 1.65 to 1.96 s with kv's defaults
-(once 2.96 s), 6.7 to 8.4 s with a 5000 ms election timeout.
+gateway succeeds (2026-12-26, loopback): 1.01 to 1.66 s with kv's defaults,
+6.7 to 8.4 s with a 5000 ms election timeout.
 
-The election timeout sets this, not the leadership expiration (1000 ms
-instead of 2000 ms gave the same 1.85 to 1.96 s) or the RPC timeout. A
-follower grants a pre-vote only once its own randomized election deadline
-has passed, one to two election timeouts after its last leader contact
-(`LeaderContactDue`). The first survivor to time out is refused until the
-other's deadline passes too, so a failover takes about the later of the two
-survivors' deadlines, plus an election and a commit. etcd refuses votes only
-within the fixed election timeout after leader contact, which would make it
-about the earlier one. A node's sequence of randomized deadlines is the same
-on every run (`TRaft` seeds it from the node id), so repeated runs give the
-same times. `TRaftServer` prints its state line at most every 2 s, so its log
-cannot time a failover more finely than that.
+The election timeout sets this, not the leadership expiration or the RPC
+timeout. A follower refuses pre-votes for one fixed election timeout after
+leader contact (`LeaderContactDue`), as etcd's check-quorum lease does, and
+campaigns at its own randomized deadline, one to two timeouts after it. The
+first survivor to time out therefore wins at once: a failover takes about
+the earlier of the survivors' deadlines, plus an election and a commit.
+Until 2026-12 the refusal lasted until the follower's own randomized
+deadline, so a failover waited for the later one (1.65 to 1.96 s here).
+
+A node's sequence of randomized deadlines is the same on every run (`TRaft`
+seeds it from the node id), so repeated runs give similar times.
+`TRaftServer` prints its state line at most every 2 s, so its log cannot
+time a failover more finely than that.

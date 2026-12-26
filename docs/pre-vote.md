@@ -4,9 +4,18 @@ Election timeouts start a pre-vote campaign before changing durable term or
 vote state. A candidate asks each configured voter whether it would support
 the next term. A voter grants only when the request is well formed, its log is
 up to date, the prospective term is newer, and the voter has passed the
-deadline of its most recent accepted leader contact. AppendEntries and
+deadline of its most recent accepted leader contact: one election timeout
+after that contact, as etcd's check-quorum lease. AppendEntries and
 supported InstallSnapshot traffic refresh that deadline; malformed or
 unsupported snapshot metadata does not.
+
+The deadline is fixed, not the voter's own randomized election deadline (one
+to two timeouts after contact). With the randomized one, the first survivor
+to time out after a leader failed was refused until the other's deadline had
+also passed, so a failover waited for the later deadline. A partitioned node
+still cannot disrupt a healthy leader: its followers hear from the leader
+every heartbeat, well inside one election timeout. See
+[timing](timing.md#failover-time).
 
 Pre-vote grants are volatile and do not reset election timers. They use the
 active stable or joint configuration quorum, with distinct voter IDs. Only
