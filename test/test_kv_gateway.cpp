@@ -131,6 +131,18 @@ TEST(KvGateway, transactions_compare_and_answer_each_operation) {
     auto create = fixture.Post("/v3/kv/txn", R"({"compare":[{"key":")" + B("init") + R"(","target":"CREATE",)"
         R"("create_revision":"0"}],"success":[{"request_put":{"key":")" + B("init") + R"(","value":")" + B("1") + R"("}}]})");
     ASSERT_TRUE(create.At("succeeded").Bool());
+    // A nested txn, as Patroni's update_leader sends: the outer compare on
+    // the lease fails, the nested one on the value holds.
+    auto nested = fixture.Post("/v3/kv/txn", R"({"compare":[{"key":")" + B("leader") + R"(","target":"LEASE",)"
+        R"("lease":"5"}],"failure":[{"request_txn":{"compare":[{"key":")" + B("leader") + R"(","target":"VALUE",)"
+        R"("value":")" + B("b") + R"("}],"success":[{"request_put":{"key":")" + B("leader") + R"(","value":")" + B("c") +
+        R"("}}]}}]})");
+    ASSERT_FALSE(nested.Find("succeeded"));
+    const auto& inner = nested.At("responses").Arr().at(0).At("response_txn");
+    ASSERT_TRUE(inner.At("succeeded").Bool());
+    ASSERT_TRUE(inner.At("responses").Arr().at(0).Find("response_put"));
+    auto now = fixture.Post("/v3/kv/range", R"({"key":")" + B("leader") + R"("})");
+    ASSERT_EQ(now.At("kvs").Arr().at(0).At("value").Str(), B("c"));
     // Numeric enums: target 2 is MOD.
     auto byMod = fixture.Post("/v3/kv/txn", R"({"compare":[{"key":")" + B("init") + R"(","target":2,"result":1,)"
         R"("mod_revision":1}]})");
@@ -151,8 +163,11 @@ TEST(KvGateway, errors_have_etcds_form_codes_and_statuses) {
     error("/v3/kv/range", R"({"key":")" + B("k") + R"(","revision":99})", 400, 11,
           "etcdserver: mvcc: required revision is a future revision");
     error("/v3/kv/put", R"({"value":")" + B("v") + R"("})", 400, 3, "put: key is not provided");
-    error("/v3/kv/txn", R"({"success":[{"request_txn":{}}]})", 501, 12,
-          "etcdserver: nested transactions are not supported yet");
+    error("/v3/kv/txn", R"({"success":[{"request_range":{"key":")" + B("k") + R"(","sort_order":"DESCEND"}}]})",
+          501, 12, "etcdserver: sorting and revision filters are not supported in a txn");
+    error("/v3/kv/txn", R"({"success":[{"request_put":{"key":")" + B("k") + R"("}},)"
+          R"({"request_txn":{"success":[{"request_put":{"key":")" + B("k") + R"("}}]}}]})",
+          400, 3, "etcdserver: duplicate key given in txn request");
     error("/v3/kv/put", R"({"key":"!!"})", 400, 3, "bad request: illegal base64 data in key");
     error("/v3/kv/range", "{nope", 400, 3, "bad request: bad JSON object key");
     error("/v3/kv/compaction", "{}", 404, 5, "Not Found");

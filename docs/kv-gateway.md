@@ -19,7 +19,7 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/kv/range` | `RangeRequest` | `serializable: true` reads the node's own state; otherwise linearizable |
 | `POST /v3/kv/put` | `PutRequest` | One-put transaction: `prev_kv`, `lease`, `ignore_value`, `ignore_lease` |
 | `POST /v3/kv/deleterange` | `DeleteRangeRequest` | `prev_kv` |
-| `POST /v3/kv/txn` | `TxnRequest` | Compares on value, version, create, mod and lease; range, put and delete operations |
+| `POST /v3/kv/txn` | `TxnRequest` | Compares on value, version, create, mod and lease; range, put, delete and nested txn operations |
 | `GET /version` | | `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}` |
 | `GET /health` | | A linearizable read; `?serializable=true` for the node alone. 503 without a leader |
 
@@ -30,8 +30,9 @@ Ranges sort (`sort_order`, `sort_target`) and filter (`min_mod_revision`,
 `max_mod_revision`, `min_create_revision`, `max_create_revision`) in the
 gateway: such a range reads the whole range from the node, then filters,
 sorts and applies `limit`, so it costs as much as the range without a limit.
-Inside a transaction these options are refused. A nested `request_txn`
-answers code 12 (unimplemented) for now.
+Inside a transaction these options are refused (code 12). Transactions nest
+through `request_txn`, answered as `response_txn`, up to 8 levels
+([nested transactions](kv-revisions.md#extended-operations)).
 
 ## JSON form
 
