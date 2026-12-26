@@ -364,3 +364,7 @@ neither leader nor target, transfers to the current leader, is refused a non-vot
 through the leader and a follower, and moves it back through the gateway of a third
 node, writing after each move. `test_kv_mutual_tls` checks that clients without an
 administrator certificate are refused.
+
+`sql --server` takes the same request, and `kv --admin transfer` works against it as
+the other admin calls do: `test_sql_membership_admin`, `_mutual_tls` and `_hardened`
+transfer leadership after the move and check the status names the new leader.
