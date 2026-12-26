@@ -1,5 +1,7 @@
 #include "kv_gateway.h"
 
+#include <openssl/sha.h>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -613,6 +615,37 @@ std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteV3(std::string_vi
                 .Number("hash_revision", node.Revision)
                 .Done()};
         }, .Hash = true};
+    }
+    if (path == "/maintenance/snapshot") {
+        // etcd's Snapshot as its gateway streams it: one {"result":...} line
+        // per piece of the blob, the last with remaining_bytes 0. The blob
+        // is the node's kv image at its applied index followed, as etcd's,
+        // by the image's SHA-256 (docs/kv-gateway.md, "Snapshots").
+        return TInfoCall{.Answer = [options](const TNodeInfo& node) {
+            if (node.Image.empty() && node.ImageBytes > MaxGatewaySnapshotBytes)
+                return Error(8, "etcdserver: snapshot of " + std::to_string(node.ImageBytes) +
+                    " bytes is larger than the gateway sends (" + std::to_string(MaxGatewaySnapshotBytes) + ")");
+            if (node.Image.empty()) return Error(12, "etcdserver: this node has no kv store to snapshot");
+            std::string blob = node.Image;
+            unsigned char digest[SHA256_DIGEST_LENGTH];
+            SHA256(reinterpret_cast<const unsigned char*>(blob.data()), blob.size(), digest);
+            blob.append(reinterpret_cast<const char*>(digest), sizeof(digest));
+            constexpr size_t Piece = 64 * 1024;
+            std::string lines;
+            for (size_t offset = 0; offset < blob.size() || offset == 0; offset += Piece) {
+                const auto piece = std::string_view(blob).substr(offset, Piece);
+                const auto remaining = blob.size() - std::min(blob.size(), offset + Piece);
+                lines += StreamLine(TReply{200, TObjectWriter()
+                    .Raw("header", Header(options, node.Revision, node.Term))
+                    .Number("remaining_bytes", remaining)
+                    .Raw("blob", NJson::Quote(NJson::Base64(std::string(piece))))
+                    .Number("applied_index", node.AppliedIndex)
+                    .Done()});
+                lines += "\n";
+                if (!remaining) break;
+            }
+            return TReply{200, std::move(lines)};
+        }, .Image = true};
     }
     if (path == "/maintenance/transfer-leadership") {
         // etcd's MoveLeader: answered once the target leads, as kv --admin

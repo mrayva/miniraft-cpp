@@ -146,6 +146,9 @@ set_tests_properties(test_kv_restart_missing_peer PROPERTIES TIMEOUT 240)
 add_test(NAME test_kv_transfer COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_transfer.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_transfer PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_snapshot COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_snapshot.py $<TARGET_FILE:kv>)
+set_tests_properties(test_kv_snapshot PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_gateway_tls_cli COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_gateway_tls.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_gateway_tls_cli PROPERTIES TIMEOUT 120)

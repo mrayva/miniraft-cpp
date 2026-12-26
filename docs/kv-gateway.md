@@ -30,6 +30,7 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/watch` | `WatchRequest` | A chunked stream; see below |
 | `POST /v3/cluster/member/list` | `linearizable` | Voters and learners; see below |
 | `POST /v3/maintenance/hashkv` | `revision` | A hash of the node's own keys with their values, revisions, versions and leases at its current revision (`hash_revision`; also `compact_revision`, as no older one is kept). Replicas at the same revision give the same hash. Not etcd's hash, so compare it between kv nodes only. Only the current revision or 0 can be asked for; others are code 11. It walks the whole store on the Raft worker |
+| `POST /v3/maintenance/snapshot` | | A backup of the node's kv store, as `{"result":...}` lines; see [Snapshots](#snapshots) |
 | `POST /v3/maintenance/transfer-leadership` | `targetID` | etcd's MoveLeader: answered once the target leads ([handing leadership to a voter](membership-admin-api-design.md#handing-leadership-to-a-voter)). Code 9 for an id that is no voter, 14 if it does not take over in two election timeouts. Not limited to administrators: any gateway client may call it, as any may write keys |
 | `POST /v3/maintenance/status` | | `version`, `leader`, `raftIndex` (commit index), `raftTerm`, `raftAppliedIndex`, `isLearner` |
 | `POST /v3/auth/authenticate` | `name`, `password` | Code 9 `etcdserver: authentication is not enabled`: the kv store has no users |
@@ -128,13 +129,44 @@ What an etcd v3 client may expect that the gateway does not offer (as of
   absent; use `kv --admin add`, `remove` and `move`
   ([membership admin](membership-admin-api-design.md)). The member list is
   read only.
-- **Maintenance.** Only `status`, `hashkv` and `transfer-leadership`. No
-  `alarm`, `defragment`, `hash`, `snapshot` or `downgrade`.
+- **Maintenance.** Only `status`, `hashkv`, `snapshot` and
+  `transfer-leadership`. No `alarm`, `defragment`, `hash` or `downgrade`.
+  A snapshot restores only by replay: see [Snapshots](#snapshots).
 - **Transactions.** Range sorting and revision filters are refused inside a
   transaction (code 12).
 
 Failover takes about 1 to 1.7 s at kv's default timing
 ([timing](timing.md#failover-time)).
+
+## Snapshots
+
+`POST /v3/maintenance/snapshot` backs up the store as etcd's gateway streams
+its Snapshot call: one `{"result":...}` line per piece of up to 64 KiB, each
+with `header`, `remaining_bytes` (left out when 0, on the last line) and
+`blob` in base64, plus `applied_index`, the node's applied index. The blob is
+the node's kv snapshot image (the format of
+[kv revisions](kv-revisions.md#compatibility)) followed, as etcd's, by its
+SHA-256. The image is built in memory on the Raft worker, so the call is
+refused with code 8 when the store's image would exceed 64 MiB. A follower
+answers from its own state, which may trail the leader's.
+
+```
+curl -s localhost:2379/v3/maintenance/snapshot -d '{}' |
+  python3 -c 'import sys, json, base64; sys.stdout.buffer.write(b"".join(
+    base64.b64decode(json.loads(l)["result"]["blob"]) for l in sys.stdin if l.strip()))' > backup.db
+kv --admin 10.0.0.9:7001 load-image backup.db
+```
+
+`kv --admin ip:port load-image <file>` restores by replay: it checks the
+SHA-256, reads the keys from the image and writes them into a running cluster
+as ordinary puts, up to 128 a transaction, retrying through elections until
+`--admin-timeout`. It refuses a cluster that already has keys. Restored keys
+get new create and mod revisions and version 1, and leases are not restored,
+so leased keys come back without one. Clients that compare revisions must
+read them again after a restore; this is untested with Patroni. The puts need
+no administrator rights. etcd's own restore (`etcdutl snapshot restore`) keeps revisions by
+seeding a new data directory; miniraft's durable storage cannot yet start at
+a snapshot.
 
 ## JSON form
 
@@ -255,6 +287,11 @@ gateway to localhost or a private network.
   reload (also with a bad key file), the expiry report of a short-lived
   certificate on a node without peer TLS, and a clean stop while a
   raw connection never sends its handshake.
+- `test/smoke_kv_snapshot.py` takes a snapshot of a three-node cluster
+  through a follower's gateway, checks the pieces, `remaining_bytes` and the
+  SHA-256, and restores it into a fresh node with `kv --admin load-image`:
+  the same keys and values (binary ones included), no leases. A file whose
+  checksum fails and a second load into the non-empty node are refused.
 - `test/smoke_kv_gateway.py` drives a follower's gateway on a three-node
   cluster with `http.client`: keep-alive read-your-writes, Patroni's
   create-if-absent transaction, errors, and writes after the leader dies,
