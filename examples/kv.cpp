@@ -852,7 +852,7 @@ void usage(const char* prog) {
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
         "[--tls-expiry-report-seconds n (86400)] [--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
         "[--gateway-listen ip:port (etcd v3 JSON over HTTP, docs/kv-gateway.md) [--gateway-member id=url ...] "
-        "[--gateway-tls-cert pem --gateway-tls-key pem [--gateway-tls-ca pem] (HTTPS; the CA verifies client certificates)]] "
+        "[--gateway-tls-cert pem --gateway-tls-key pem [--gateway-tls-ca pem] (HTTPS; the CA verifies client certificates; reloaded on SIGHUP)]] "
         "[--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
@@ -1649,14 +1649,19 @@ int main(int argc, char** argv) {
     }
     // The gateway's own TLS, independent of the peers': built before the
     // server starts so a bad file stops startup.
+    // SIGHUP builds a fresh one and swaps it in: new connections use it,
+    // established ones keep theirs.
+    const auto makeGatewayTlsContext = [&] {
+        const auto log = [](const char* message) { std::cerr << message << "\n"; };
+        return gatewayTlsCa.empty()
+            ? NNet::TSslContext::Server(gatewayTlsCert.c_str(), gatewayTlsKey.c_str(), log)
+            : NNet::TSslContext::MutualTlsServer(gatewayTlsCert.c_str(), gatewayTlsKey.c_str(),
+                                                 gatewayTlsCa.c_str(), log);
+    };
     std::shared_ptr<NNet::TSslContext> gatewayTlsContext;
     if (!gatewayTlsCert.empty()) {
         try {
-            const auto log = [](const char* message) { std::cerr << message << "\n"; };
-            gatewayTlsContext = std::make_shared<NNet::TSslContext>(gatewayTlsCa.empty()
-                ? NNet::TSslContext::Server(gatewayTlsCert.c_str(), gatewayTlsKey.c_str(), log)
-                : NNet::TSslContext::MutualTlsServer(gatewayTlsCert.c_str(), gatewayTlsKey.c_str(),
-                                                     gatewayTlsCa.c_str(), log));
+            gatewayTlsContext = std::make_shared<NNet::TSslContext>(makeGatewayTlsContext());
         } catch (const std::exception& error) {
             std::cerr << "Cannot set up gateway TLS: " << error.what() << "\n"; return 1;
         }
@@ -1883,7 +1888,7 @@ int main(int argc, char** argv) {
             }
             TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
     #ifdef __linux__
-            if (!peerConfig.empty() || reloadTls) {
+            if (!peerConfig.empty() || reloadTls || gatewayTlsContext) {
                 struct sigaction action{};
                 action.sa_handler = RequestPeerConfigReload;
                 sigemptyset(&action.sa_mask);
@@ -1978,7 +1983,7 @@ int main(int argc, char** argv) {
             std::cout << "ready node " << myHost.Id << " listening on " << myHost.Address << ":"
                       << myHost.Port << std::endl;
     #ifdef __linux__
-            if (!peerConfig.empty() || reloadTls) {
+            if (!peerConfig.empty() || reloadTls || gatewayTlsContext) {
                 auto nextExpiryReport = std::chrono::steady_clock::now() +
                     std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
                 while (!StopRequested) {
@@ -2000,6 +2005,16 @@ int main(int argc, char** argv) {
                             tlsOptions.ReportCertificateExpiry();
                         } catch (const std::exception& error) {
                             std::cerr << "TLS reload failed, keeping the current certificates: "
+                                << error.what() << "\n";
+                        }
+                    }
+                    if (gatewayTlsContext) {
+                        try {
+                            auto fresh = makeGatewayTlsContext();
+                            std::swap(gatewayTlsContext->Ctx, fresh.Ctx);
+                            std::cerr << "Gateway TLS certificates reloaded\n";
+                        } catch (const std::exception& error) {
+                            std::cerr << "Gateway TLS reload failed, keeping the current certificates: "
                                 << error.what() << "\n";
                         }
                     }

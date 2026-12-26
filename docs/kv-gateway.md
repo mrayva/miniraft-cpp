@@ -177,8 +177,10 @@ serves the gateway over HTTPS, independent of the peers' `--tls-*`. With
 etcd's `--client-cert-auth`); without it any client may connect, so bind the
 listener to a network you trust. The node's own `clientURLs` entry becomes
 `https://`; give `--gateway-member` `https://` URLs too. Bad files stop
-startup. The gateway's certificates are read at startup only: SIGHUP reloads
-the peers' TLS files, not these.
+startup. SIGHUP reads the three files again, with the peers' TLS files: new
+connections get the new certificate, open ones keep theirs, and if a file is
+bad the current certificates stay and the log says `Gateway TLS reload
+failed`.
 
 Each TLS connection is terminated by the gateway and piped through a socket
 pair to the same HTTP code as plain connections, so keep-alive, watches and
@@ -207,7 +209,8 @@ gateway to localhost or a private network.
   ```
 - `test/smoke_kv_gateway_tls.py` runs the gateways over mutual TLS: keep-alive
   requests (also after an idle pause), a watch, `https` member URLs, refusal
-  of a client without a certificate and of plaintext, and a clean stop while a
+  of a client without a certificate and of plaintext, a SIGHUP certificate
+  reload (also with a bad key file), and a clean stop while a
   raw connection never sends its handshake.
 - `test/smoke_kv_gateway.py` drives a follower's gateway on a three-node
   cluster with `http.client`: keep-alive read-your-writes, Patroni's
