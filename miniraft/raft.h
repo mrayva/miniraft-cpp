@@ -1536,6 +1536,8 @@ public:
     void OnPeerDisconnected(const std::shared_ptr<INode>& peer);
     // Keep command forwarding aligned with runtime peer endpoint changes.
     void AddPeerEndpoint(uint32_t id, std::shared_ptr<INode> peer);
+    // The endpoint requests for peer id are routed to, or null.
+    std::shared_ptr<INode> PeerEndpoint(uint32_t id) const;
     bool ReplacePeerEndpoint(uint32_t id, const std::shared_ptr<INode>& oldPeer,
                              const std::shared_ptr<INode>& newPeer) noexcept;
     void RemovePeerEndpoint(uint32_t id, const std::shared_ptr<INode>& peer) noexcept;

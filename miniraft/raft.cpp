@@ -7616,6 +7616,11 @@ void TRequestProcessor::AddPeerEndpoint(uint32_t id, std::shared_ptr<INode> peer
         throw std::invalid_argument("Duplicate request-routing peer ID");
 }
 
+std::shared_ptr<INode> TRequestProcessor::PeerEndpoint(uint32_t id) const {
+    const auto peer = Nodes.find(id);
+    return peer == Nodes.end() ? std::shared_ptr<INode>{} : peer->second;
+}
+
 bool TRequestProcessor::ReplacePeerEndpoint(uint32_t id, const std::shared_ptr<INode>& oldPeer,
         const std::shared_ptr<INode>& newPeer) noexcept {
     if (!id || !oldPeer || !newPeer) return false;

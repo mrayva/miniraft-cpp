@@ -195,6 +195,16 @@ code:
   a restarted node keeps the target and its endpoints even when its own
   snapshot covers every copy. The KV example uses
   `state.membership-target.<id>`.
+- A node restarted with a peer list that lacks a voter of its recovered
+  configuration (one added by a request after the list was written) starts
+  with a stand-in for that voter: kv's `TUnreachableNode`, which is not a
+  network node. Registering the target's endpoint for that voter replaces the
+  stand-in in Raft and request routing (`ReplaceStandInPeerTarget`, 2026-12-26).
+  Before that it failed as a duplicate peer ID on every pass, so the node
+  never reached the voter: `test_kv_restart_missing_peer` adds node 4,
+  restarts node 1 with `--node` entries for 1-3, removes 3, and writes through
+  node 4 with only 1 and 4 left. A registration that fails is logged once per
+  address.
 
 Slice 4 (2026-12-02):
 - a target's `Retire` ids: every replica's `TRaftServer` drops their endpoints

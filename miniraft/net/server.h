@@ -1720,6 +1720,7 @@ private:
     void ApplyCommitted();
     std::string LastApplicationWriteError;
     void RegisterPeerTargetImpl(uint32_t id, std::shared_ptr<TNode<TSocket>> node, bool stageLearner);
+    void ReplaceStandInPeerTarget(uint32_t id, std::shared_ptr<TNode<TSocket>> node, std::shared_ptr<INode> standIn);
     std::shared_ptr<TNode<TSocket>> UnregisterPeerTargetImpl(uint32_t id, bool requireLeader);
     void ValidatePeerIdentity(uint32_t id, const std::shared_ptr<TNode<TSocket>>& node) const {
         if (ResolvePeerIdentity) node->ValidateExpectedPeerIdentity(id, *ResolvePeerIdentity);
