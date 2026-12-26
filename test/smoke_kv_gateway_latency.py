@@ -1,6 +1,7 @@
-"""A write through a follower's kv gateway, with kv's default timing.
+"""A write through a follower's kv gateway, with the library's default timing.
 
-With the default 5000 ms election timeout and 2500 ms heartbeat, a put sent to a
+With a 5000 ms election timeout and 2500 ms heartbeat (the library's defaults;
+kv's own are etcd's 1000/100 ms, where the wait would hide), a put sent to a
 follower answers once that follower has applied it. The leader tells followers
 about a new commit index as soon as it moves, so this takes about one round
 trip; were it left to the next heartbeat it would take up to 2.5 s. Five puts
@@ -30,8 +31,9 @@ def main():
         for i in (1, 2, 3):
             cwd = root / f"node{i}"
             cwd.mkdir()
-            # No timing options: kv's defaults.
+            # The library's slow defaults, so a heartbeat's wait would show.
             servers.append(Server([binary, "--server", "--id", str(i), *nodes, "--durable",
+                                   "--election-timeout-ms", "5000",
                                    "--gateway-listen", f"127.0.0.1:{gateways[i - 1]}",
                                    *initialize_if_new(cwd, i)], cwd))
 
@@ -71,7 +73,7 @@ def main():
             time.sleep(0.3)
         summary = ", ".join(f"{t * 1000:.0f}" for t in took)
         assert max(took) < LIMIT_S, f"follower puts took {summary} ms"
-        print(f"kv gateway follower writes at default timing: {summary} ms OK")
+        print(f"kv gateway follower writes at a 2500 ms heartbeat: {summary} ms OK")
     finally:
         for server in servers:
             server.stop()

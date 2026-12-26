@@ -30,4 +30,7 @@ not changed by these settings.
 The KV example accepts `--election-timeout-ms`, `--heartbeat-ms`,
 `--rpc-timeout-ms` and `--leadership-expiration-ms`. Given only an election
 timeout, it uses half of it for the heartbeat, twice it for the RPC timeout and
-twice it for leadership expiration.
+twice it for leadership expiration. Without one it uses etcd's timing rather
+than the library's: a 1000 ms election timeout, a 100 ms heartbeat, and 2 s for
+the RPC timeout and leadership expiration. With the library's defaults a
+failover took about 7 s; with these, about 1.5 s.
