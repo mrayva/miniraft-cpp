@@ -204,7 +204,10 @@ gateway to localhost or a private network.
   delete, config, failover, history and sync keys with revision checks, the
   watch waking the other node, lease expiry, and `authentication is not
   enabled`. Then it kills that follower and checks that Patroni goes on
-  through another member's `clientURLs`. It needs Patroni and psycopg in the
+  through another member's `clientURLs`. With `--tls`
+  (`test_kv_gateway_patroni_tls`) the gateways serve mutual TLS and Patroni
+  connects with `protocol: https`, `cacert`, `cert` and `key`, under the
+  strict certificate checks of current Python and urllib3. It needs Patroni and psycopg in the
   Python that runs it and is skipped otherwise:
 
   ```

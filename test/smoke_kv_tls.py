@@ -38,7 +38,9 @@ class Authority:
         self.root, self.name = root, name
         run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
             "-keyout", str(root / f"{name}.key"), "-out", str(root / f"{name}.crt"), "-subj", f"/CN={name}",
-            "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE")
+            "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE",
+            # Strict verifiers (Python 3.13's ssl, urllib3 2) require key usage on a CA.
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
         self.cert = root / f"{name}.crt"
         # The state `openssl ca` keeps for revocation lists.
         self.config = root / f"{name}-ca.cnf"
