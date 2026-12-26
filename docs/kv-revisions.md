@@ -37,6 +37,20 @@ which the gateway waits for before it answers.
 
 Legacy `set` and `del` keep working and update the metadata the same way.
 
+## Compaction
+
+etcd's `Compact(revision)` drops the history before `revision`. The kv store
+keeps none: ranges are answered at the current revision only, and a watch
+replays at most each node's window of recent changes. Every revision up to
+the current one is therefore already compacted, so the gateway's
+`POST /v3/kv/compaction` accepts any such revision, `physical` or not, and
+changes nothing; nothing is written to the log. A revision past the current
+one is refused with etcd's "required revision is a future revision" (code
+11), checked against the current revision from a linearizable read.
+A client that compacts on a timer keeps working. Accepting a revision at or before an earlier compaction differs
+from etcd, which answers "required revision has been compacted"; the kv
+store keeps no compaction point to compare against.
+
 ## Extended operations
 
 `examples/kv_ops.h` defines the operations and their encoding. An extended

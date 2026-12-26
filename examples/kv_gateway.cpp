@@ -652,6 +652,22 @@ std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteV3(std::string_vi
             return RangeBody(options, HeaderRevision(result.Revision, index), result);
         });
     }
+    if (path == "/kv/compaction") {
+        // No history is kept, so every revision up to the current one is
+        // already compacted: accept those and do nothing (`physical` too),
+        // refuse a future one. A linearizable count of one key gives the
+        // current revision.
+        const auto revision = Unsigned(body, "revision");
+        return TCall{.Request = MakeRangeRequest(TRangeOp{.Key = std::string(1, '\0'), .CountOnly = true},
+                                                 TCommandRequest::EConsistent),
+            .Answer = [revision, options](uint32_t errorCode, uint64_t index, std::string_view data) {
+                if (errorCode != TCommandResponse::Success) return CallError(errorCode, data);
+                const auto current = HeaderRevision(DecodeRangeResult(data).Revision, index);
+                if (revision > current)
+                    return Error(11, "etcdserver: mvcc: required revision is a future revision");
+                return TReply{200, TObjectWriter().Raw("header", Header(options, current)).Done()};
+            }};
+    }
     if (path == "/kv/put") {
         return TxnCall(TTxn{.Success = {ParsePut(body)}}, [options](uint64_t index, const TTxnResult& result) {
             return PutBody(options, index, std::get<TPutResult>(result.Results.at(0)));
