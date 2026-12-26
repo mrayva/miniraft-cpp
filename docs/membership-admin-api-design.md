@@ -351,6 +351,12 @@ Over plain TCP, `--membership-admin-from` must also list the other nodes' addres
 for forwarded admin requests to be accepted, as for membership changes; over TLS a
 peer's certificate authorizes them.
 
+Removing the leader needs no transfer first: once the joint configuration commits,
+the leader hands leadership to the most caught-up voter of the new set
+(`ReconcileMembershipStep`) before finalizing. Writes through a staying node paused
+for at most 3 ms in `test_kv_transfer`, which fails if they pause for 0.5 s or the
+removed node still leads.
+
 Older nodes do not know the request: upgrade every replica before using it.
 
 Tests: `test_kv_transfer` moves leadership with `kv --admin` through a node that is

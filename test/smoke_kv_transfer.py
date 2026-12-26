@@ -3,7 +3,8 @@
 Three nodes with membership admin from 127.0.0.1. A transfer asked of a node
 that is neither leader nor target is forwarded, and answers once the target
 leads; the status then names it. A transfer to the current leader answers at
-once, and one to an id that is no voter is refused. The gateway's
+once, and one to an id that is no voter is refused. Removing the leader then
+leaves no gap in writes through a staying node longer than 0.5 s. The gateway's
 /v3/maintenance/transfer-leadership does the same, and a write still works
 after each move.
 """
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from smoke_kv_gateway import Server, Gateway, b64, port
@@ -93,8 +95,43 @@ def main():
         status, body = Gateway(gateways[0]).post("/v3/maintenance/transfer-leadership", {})
         assert status != 200 and "bad leader transferee" in body["error"], (status, body)
         put("after-gateway")
+
+        # Removing the leader: the configuration change hands leadership to a
+        # remaining voter (TimeoutNow), so writes through a staying node do not
+        # wait for an election timeout.
+        removed = leader()
+        staying = next(n for n in (1, 2, 3) if n != removed)
+        stop = threading.Event()
+        times = []
+
+        def write():
+            gateway, n = Gateway(gateways[staying - 1]), 0
+            while not stop.is_set():
+                try:
+                    status, _ = gateway.post("/v3/kv/put", {"key": b64("gap"), "value": b64(str(n))})
+                    n += 1
+                    if status == 200:
+                        times.append(time.monotonic())
+                except OSError:
+                    gateway = Gateway(gateways[staying - 1])
+
+        writer = threading.Thread(target=write)
+        writer.start()
+        try:
+            time.sleep(0.5)
+            gone = admin(staying, "remove", str(removed))
+            assert gone.returncode == 0 and "accepted target" in gone.stdout, gone
+            time.sleep(2)
+        finally:
+            stop.set()
+            writer.join()
+        gap = max(b - a for a, b in zip(times, times[1:]))
+        new_leader = leader()
+        assert new_leader not in (0, removed), new_leader
+        assert gap < 0.5, f"writes stopped for {gap:.2f} s while the leader was removed"
         print(f"kv leadership transfer: {old} -> {target} by kv --admin via node {via}, "
-              f"{target} -> {next_target} by node {asked}'s gateway: ok")
+              f"{target} -> {next_target} by node {asked}'s gateway, removing leader {removed} "
+              f"(longest write gap {gap * 1000:.0f} ms): ok")
     finally:
         for server in servers:
             server.stop()
