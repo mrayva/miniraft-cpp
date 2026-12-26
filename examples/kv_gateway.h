@@ -37,6 +37,9 @@ struct TOptions {
 struct TReply {
     int Status = 200;
     std::string Body;
+    // For an error: its gRPC code and message, as a stream line needs them.
+    int Code = 0;
+    std::string Message;
 };
 
 // etcd's error body and the HTTP status for a gRPC code.
@@ -51,9 +54,19 @@ struct TCall {
     std::function<TReply(uint32_t errorCode, uint64_t index, std::string_view data)> Answer;
 };
 
-// What a request needs: an answer now, or a call to the node.
-std::variant<TReply, TCall> Route(std::string_view method, std::string_view target, std::string_view body,
-                                  const TOptions& options);
+// A streaming call (lease keepalive): one item for each JSON object of the
+// request body, answered in order as lines of one response, each
+// {"result":...} or {"error":{...}} as etcd's gateway writes them.
+struct TStream {
+    std::vector<std::variant<TReply, TCall>> Items;
+};
+
+// The line of a stream for one item's reply.
+std::string StreamLine(const TReply& reply);
+
+// What a request needs: an answer now, a call to the node, or several.
+std::variant<TReply, TCall, TStream> Route(std::string_view method, std::string_view target, std::string_view body,
+                                           const TOptions& options);
 
 // Gateway coroutines still running; the kv server waits for them on stop.
 inline std::atomic<int> ActiveTasks = 0;
@@ -81,6 +94,33 @@ EParse ParseHead(std::string_view buffer, const TOptions& options, TRequest& req
 std::string Response(const TReply& reply, bool keepAlive);
 
 } // namespace NDetail
+
+// Sends one call through connection and makes its answer. A write is
+// answered once this node has applied it (TOptions::Rsm).
+template<typename TServer, typename TPoller, typename TConnection>
+NNet::TValueTask<TReply> RunCall(TServer& server, TPoller& poller, const TConnection& connection, TCall& call,
+                                 uint32_t cookie, const TOptions& options, const std::function<bool()>& stopping) {
+    call.Request->Cookie = cookie;
+    try {
+        co_await server.SendLocal(connection, call.Request);
+        while (true) {
+            auto frame = co_await server.ReceiveLocal(connection);
+            if (frame->Cookie != cookie) continue;
+            if (call.Write && frame->ErrorCode == TCommandResponse::Success && options.Rsm) {
+                const auto index = frame->Index;
+                const auto until = std::chrono::steady_clock::now() + options.ApplyWait;
+                auto rsm = options.Rsm;
+                while (std::chrono::steady_clock::now() < until && !stopping() &&
+                        co_await server.RunSerializedRaftTask([rsm](TRaft&) { return rsm->LastAppliedIndex; }) < index)
+                    co_await poller.Sleep(std::chrono::milliseconds(1));
+            }
+            co_return call.Answer(frame->ErrorCode, frame->Index,
+                std::string_view(frame->Data, frame->Len - sizeof(TCommandResponse)));
+        }
+    } catch (const TMessageError& error) {
+        co_return Error(CodeForText(error.what()), error.what());
+    }
+}
 
 template<typename TServer, typename TSocket, typename TPoller>
 NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller, TOptions options,
@@ -128,29 +168,15 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
             auto routed = Route(request.Method, request.Target, request.Body, options);
             if (auto* immediate = std::get_if<TReply>(&routed)) {
                 reply = std::move(*immediate);
+            } else if (auto* call = std::get_if<TCall>(&routed)) {
+                reply = co_await RunCall(server, poller, connection, *call, ++cookie, options, stopping);
             } else {
-                auto& call = std::get<TCall>(routed);
-                call.Request->Cookie = ++cookie;
-                try {
-                    co_await server.SendLocal(connection, call.Request);
-                    while (true) {
-                        auto frame = co_await server.ReceiveLocal(connection);
-                        if (frame->Cookie != cookie) continue;
-                        if (call.Write && frame->ErrorCode == TCommandResponse::Success && options.Rsm) {
-                            const auto index = frame->Index;
-                            const auto until = std::chrono::steady_clock::now() + options.ApplyWait;
-                            auto rsm = options.Rsm;
-                            while (std::chrono::steady_clock::now() < until && !stopping() &&
-                                    co_await server.RunSerializedRaftTask([rsm](TRaft&) {
-                                        return rsm->LastAppliedIndex; }) < index)
-                                co_await poller.Sleep(std::chrono::milliseconds(1));
-                        }
-                        reply = call.Answer(frame->ErrorCode, frame->Index,
-                            std::string_view(frame->Data, frame->Len - sizeof(TCommandResponse)));
-                        break;
-                    }
-                } catch (const TMessageError& error) {
-                    reply = Error(CodeForText(error.what()), error.what());
+                for (auto& item : std::get<TStream>(routed).Items) {
+                    TReply line = std::holds_alternative<TReply>(item) ? std::get<TReply>(item)
+                        : co_await RunCall(server, poller, connection, std::get<TCall>(item), ++cookie, options,
+                                           stopping);
+                    reply.Body += StreamLine(line);
+                    reply.Body += '\n';
                 }
             }
             co_await write(NDetail::Response(reply, request.KeepAlive));

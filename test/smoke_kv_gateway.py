@@ -155,6 +155,37 @@ def main():
         status, error = gw.post("/v3/kv/range", {"key": b64("g/x"), "revision": "999999"})
         assert status == 400 and error["code"] == 11, error
 
+        # Leases through the follower: keep-alive and time to live are
+        # forwarded to the leader, whose clock decides expiry.
+        status, grant = gw.post("/v3/lease/grant", {"TTL": "30"})
+        assert status == 200 and grant["TTL"] == "30", grant
+        lease = grant["ID"]
+        status, put = gw.post("/v3/kv/put", {"key": b64("g/leased"), "value": b64("x"), "lease": lease})
+        assert status == 200, put
+        gw.connection.request("POST", "/v3/lease/keepalive", body=json.dumps({"ID": lease}))
+        response = gw.connection.getresponse()
+        line = json.loads(response.read())
+        assert response.status == 200 and line["result"]["TTL"] == "30", line
+        status, ttl = gw.post("/v3/lease/timetolive", {"ID": lease, "keys": True})
+        assert status == 200 and [unb64(k) for k in ttl["keys"]] == ["g/leased"], ttl
+        assert 0 < int(ttl["TTL"]) <= 30 and ttl["grantedTTL"] == "30", ttl
+        status, leases = gw.post("/v3/lease/leases", {})
+        assert {"ID": lease} in leases["leases"], leases
+        status, _ = gw.post("/v3/lease/revoke", {"ID": lease})
+        assert status == 200
+        status, gone = gw.post("/v3/kv/range", {"key": b64("g/leased"), "serializable": True})
+        assert "kvs" not in gone, gone
+        # A lease nobody keeps alive expires and takes its key.
+        status, short = gw.post("/v3/lease/grant", {"TTL": 1})
+        gw.post("/v3/kv/put", {"key": b64("g/short"), "value": b64("x"), "lease": short["ID"]})
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            status, got = gw.post("/v3/kv/range", {"key": b64("g/short")})
+            if "kvs" not in got:
+                break
+            time.sleep(0.2)
+        assert "kvs" not in got, "the short lease did not expire"
+
         # The leader dies; the follower's gateway answers once a new one is up.
         servers[old].process.kill()
         servers[old].process.wait()
@@ -171,7 +202,7 @@ def main():
         assert done, "no write through the gateway after failover"
         status, got = Gateway(gateways[follower]).post("/v3/kv/range", {"key": b64("g/after")})
         assert status == 200 and unb64(got["kvs"][0]["value"]) == "ok", got
-        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, errors, read-your-writes and failover OK")
+        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, errors, read-your-writes and failover OK")
     finally:
         for server in servers:
             server.stop()

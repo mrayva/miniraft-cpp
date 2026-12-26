@@ -2,8 +2,8 @@
 
 `kv --server --gateway-listen ip:port` also answers HTTP/1.1 requests in the
 JSON form of etcd's gRPC gateway, so etcd v3 clients that speak JSON (Patroni's
-etcd3 client, `curl`) can use the kv store. This first part covers the KV
-calls; leases, watches, cluster, maintenance and auth calls follow (see
+etcd3 client, `curl`) can use the kv store. It covers the KV and lease
+calls; watches, cluster, maintenance and auth calls follow (see
 [Plan](kv-revisions.md#plan)).
 
 ```
@@ -20,6 +20,11 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/kv/put` | `PutRequest` | One-put transaction: `prev_kv`, `lease`, `ignore_value`, `ignore_lease` |
 | `POST /v3/kv/deleterange` | `DeleteRangeRequest` | `prev_kv` |
 | `POST /v3/kv/txn` | `TxnRequest` | Compares on value, version, create, mod and lease; range, put, delete and nested txn operations |
+| `POST /v3/lease/grant` | `ID`, `TTL` | `ID` 0 lets the node pick one ([KV leases](kv-leases.md)) |
+| `POST /v3/lease/revoke` | `ID` | Deletes the lease's keys. Also at `/v3/kv/lease/revoke` |
+| `POST /v3/lease/keepalive` | `ID` | A stream; see below |
+| `POST /v3/lease/timetolive` | `ID`, `keys` | `TTL` -1 for an unknown lease. Also at `/v3/kv/lease/timetolive` |
+| `POST /v3/lease/leases` | | Also at `/v3/kv/lease/leases` |
 | `GET /version` | | `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}` |
 | `GET /health` | | A linearizable read; `?serializable=true` for the node alone. 503 without a leader |
 
@@ -33,6 +38,22 @@ sorts and applies `limit`, so it costs as much as the range without a limit.
 Inside a transaction these options are refused (code 12). Transactions nest
 through `request_txn`, answered as `response_txn`, up to 8 levels
 ([nested transactions](kv-revisions.md#extended-operations)).
+
+### Lease keep-alive
+
+In etcd keep-alive is a bidirectional stream, and its gateway answers each
+request message with one line, `{"result":{...}}`, or `{"error":{"grpc_code",
+"http_code","message","http_status"}}` for a request that fails. Here the
+request body may hold up to 1024 JSON objects, one keep-alive each, and the
+response has one line for each, in order, once all are answered. A client that
+keeps a lease alive sends one request per renewal, as Patroni does. A
+keep-alive of an unknown lease answers time to live 0 (left out of the JSON),
+as in etcd.
+
+Keep-alive and time to live are answered by the leader, whose clock decides
+expiry: on a follower they go to the leader like any default read. A grant
+with `TTL` 0 or less is refused with code 3, where etcd would raise it to
+its minimum.
 
 ## JSON form
 

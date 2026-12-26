@@ -12,6 +12,9 @@ using namespace NKvOps;
 
 namespace {
 
+// Keep-alives in one request body.
+constexpr size_t MaxStreamItems = 1024;
+
 // ---- Reading etcd's gateway JSON: snake_case or camelCase names, 64-bit
 // numbers as numbers or strings, enums as names or numbers, bytes in base64.
 
@@ -384,7 +387,107 @@ TCall TxnCall(const TTxn& txn, std::function<std::string(uint64_t, const TTxnRes
     return call;
 }
 
-std::variant<TReply, TCall> RouteV3(std::string_view path, const TJson& body, const TOptions& options) {
+// ---- Leases.
+
+int64_t LeaseId(const TJson& body) {
+    if (Field(body, "ID")) return Signed(body, "ID");
+    return Signed(body, "id");
+}
+
+int64_t LeaseTtl(const TJson& body) {
+    if (Field(body, "TTL")) return Signed(body, "TTL");
+    return Signed(body, "ttl");
+}
+
+TCall LeaseCall(const TLeaseRequest& request, std::function<std::string(uint64_t, const TLeaseResult&)> body) {
+    // Keep-alive and time to live are the leader's; a plain read is forwarded there.
+    auto call = MakeCall(MakeLeaseRequest(request), [body](uint64_t index, std::string_view data) {
+        return body(index, DecodeLeaseResult(data));
+    });
+    call.Write = request.Kind == EKind::LeaseGrant || request.Kind == EKind::LeaseRevoke;
+    return call;
+}
+
+TCall KeepAliveCall(const TJson& body, const TOptions& options) {
+    return LeaseCall({.Kind = EKind::LeaseKeepAlive, .Id = LeaseId(body)},
+        [options](uint64_t index, const TLeaseResult& result) {
+            return TObjectWriter().Raw("header", Header(options, index))
+                .SignedNumber("ID", result.Id).SignedNumber("TTL", result.Ttl).Done();
+        });
+}
+
+std::variant<TReply, TCall, TStream> RouteLease(std::string_view path, std::string_view text, const TJson& body,
+                                                const TOptions& options) {
+    if (path == "/lease/grant") {
+        return LeaseCall({.Kind = EKind::LeaseGrant, .Id = LeaseId(body), .Ttl = LeaseTtl(body)},
+            [options](uint64_t index, const TLeaseResult& result) {
+                return TObjectWriter().Raw("header", Header(options, index))
+                    .SignedNumber("ID", result.Id).SignedNumber("TTL", result.Ttl).Done();
+            });
+    }
+    if (path == "/lease/revoke" || path == "/kv/lease/revoke") {
+        return LeaseCall({.Kind = EKind::LeaseRevoke, .Id = LeaseId(body)}, [options](uint64_t index,
+                const TLeaseResult&) {
+            return TObjectWriter().Raw("header", Header(options, index)).Done();
+        });
+    }
+    if (path == "/lease/timetolive" || path == "/kv/lease/timetolive") {
+        return LeaseCall({.Kind = EKind::LeaseTimeToLive, .Id = LeaseId(body), .Keys = Flag(body, "keys")},
+            [options](uint64_t index, const TLeaseResult& result) {
+                TObjectWriter out;
+                out.Raw("header", Header(options, index)).SignedNumber("ID", result.Id)
+                    .SignedNumber("TTL", result.Ttl).SignedNumber("grantedTTL", result.GrantedTtl);
+                if (!result.Keys.empty()) {
+                    std::string keys = "[";
+                    for (const auto& key : result.Keys) {
+                        if (keys.size() > 1) keys += ',';
+                        keys += NJson::Quote(NJson::Base64(key));
+                    }
+                    out.Raw("keys", keys + "]");
+                }
+                return out.Done();
+            });
+    }
+    if (path == "/lease/leases" || path == "/kv/lease/leases") {
+        return LeaseCall({.Kind = EKind::LeaseLeases}, [options](uint64_t index, const TLeaseResult& result) {
+            TObjectWriter out;
+            out.Raw("header", Header(options, index));
+            if (!result.Leases.empty()) {
+                std::string leases = "[";
+                for (const auto id : result.Leases) {
+                    if (leases.size() > 1) leases += ',';
+                    leases += TObjectWriter().SignedNumber("ID", id).Done();
+                }
+                out.Raw("leases", leases + "]");
+            }
+            return out.Done();
+        });
+    }
+    if (path == "/lease/keepalive") {
+        // A stream in etcd: each JSON object of the body is one keep-alive,
+        // and each gets a line.
+        TStream stream;
+        NJson::TJsonParser parser(text);
+        while (!parser.AtEnd()) {
+            if (stream.Items.size() >= MaxStreamItems) throw TBadRequest("too many keep-alives in one request");
+            const auto item = parser.ParseNext();
+            try {
+                stream.Items.emplace_back(KeepAliveCall(item, options));
+            } catch (const TMessageError& error) {
+                stream.Items.emplace_back(Error(CodeForText(error.what()), error.what()));
+            } catch (const std::exception& error) {
+                stream.Items.emplace_back(Error(3, std::string("bad request: ") + error.what()));
+            }
+        }
+        if (stream.Items.empty()) throw TBadRequest("a keep-alive needs an ID");
+        return stream;
+    }
+    return Error(5, "Not Found");
+}
+
+std::variant<TReply, TCall, TStream> RouteV3(std::string_view path, std::string_view text, const TJson& body,
+                                             const TOptions& options) {
+    if (path.starts_with("/lease/") || path.starts_with("/kv/lease/")) return RouteLease(path, text, body, options);
     if (path == "/kv/range") {
         auto request = ParseRange(body);
         const bool countOnly = Flag(body, "count_only");
@@ -462,10 +565,17 @@ TReply Error(int grpcCode, std::string_view message) {
     const int status = grpcCode >= 0 && grpcCode <= 16 ? Status[grpcCode] : 500;
     const auto quoted = NJson::Quote(message);
     return TReply{status, "{\"error\":" + quoted + ",\"code\":" + std::to_string(grpcCode) +
-                          ",\"message\":" + quoted + "}"};
+                          ",\"message\":" + quoted + "}", grpcCode, std::string(message)};
 }
 
-std::variant<TReply, TCall> Route(std::string_view method, std::string_view target, std::string_view body,
+std::string StreamLine(const TReply& reply) {
+    if (reply.Status == 200) return "{\"result\":" + reply.Body + "}";
+    return "{\"error\":{\"grpc_code\":" + std::to_string(reply.Code) + ",\"http_code\":" +
+           std::to_string(reply.Status) + ",\"message\":" + NJson::Quote(reply.Message) + ",\"http_status\":" +
+           NJson::Quote(Reason(reply.Status)) + "}}";
+}
+
+std::variant<TReply, TCall, TStream> Route(std::string_view method, std::string_view target, std::string_view body,
                                   const TOptions& options) {
     std::string_view path = target.substr(0, target.find('?'));
     const std::string_view query = target.size() > path.size() ? target.substr(path.size() + 1) : "";
@@ -481,10 +591,13 @@ std::variant<TReply, TCall> Route(std::string_view method, std::string_view targ
         for (const std::string_view prefix : {"/v3beta/", "/v3alpha/", "/v3/"}) {
             if (path.substr(0, prefix.size()) != prefix) continue;
             if (method != "POST") return Error(5, "Not Found");
+            const auto rest = path.substr(prefix.size() - 1);
             TJson json{TJsonObject{}};
-            if (body.find_first_not_of(" \t\r\n") != std::string_view::npos) json = NJson::TJsonParser(body).Parse();
+            // A keep-alive body may hold several objects; RouteLease reads them.
+            if (rest != "/lease/keepalive" && body.find_first_not_of(" \t\r\n") != std::string_view::npos)
+                json = NJson::TJsonParser(body).Parse();
             if (!json.IsObject()) throw TBadRequest("the body must be a JSON object");
-            return RouteV3(path.substr(prefix.size() - 1), json, options);
+            return RouteV3(rest, body, json, options);
         }
         return Error(5, "Not Found");
     } catch (const TMessageError& error) {
