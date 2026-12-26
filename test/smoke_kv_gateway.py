@@ -80,6 +80,8 @@ def main():
             servers.append(Server([binary, "--server", "--id", str(i), *nodes, "--durable",
                                    "--election-timeout-ms", str(ELECTION_MS),
                                    "--gateway-listen", f"127.0.0.1:{gateways[i - 1]}",
+                                   *[arg for j, g in enumerate(gateways, 1)
+                                     for arg in ("--gateway-member", f"{j}=http://127.0.0.1:{g}")],
                                    *initialize_if_new(cwd, i)], cwd))
 
         def leader():
@@ -109,6 +111,17 @@ def main():
         gw = Gateway(gateways[follower])
         status, health = gw.call("GET", "/health")
         assert status == 200 and health["health"] == "true", health
+
+        # What Patroni asks first: the members' client URLs, the status, and a
+        # login that tells it authentication is off.
+        status, members = gw.post("/v3/cluster/member/list", {"linearizable": True})
+        assert status == 200, members
+        urls = sorted(m["clientURLs"][0] for m in members["members"])
+        assert urls == sorted(f"http://127.0.0.1:{g}" for g in gateways), members
+        status, info = gw.post("/v3/maintenance/status", {})
+        assert status == 200 and info["leader"] == str(old + 1) and int(info["raftIndex"]) > 0, info
+        status, auth = gw.post("/v3/auth/authenticate", {"name": "patroni", "password": "x"})
+        assert status == 400 and auth["code"] == 9, auth
 
         # Read-your-writes through the follower on one keep-alive connection.
         for n in range(20):
@@ -236,7 +249,7 @@ def main():
         assert done, "no write through the gateway after failover"
         status, got = Gateway(gateways[follower]).post("/v3/kv/range", {"key": b64("g/after")})
         assert status == 200 and unb64(got["kvs"][0]["value"]) == "ok", got
-        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, errors, read-your-writes and failover OK")
+        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, members, status, auth, errors, read-your-writes and failover OK")
     finally:
         for server in servers:
             server.stop()

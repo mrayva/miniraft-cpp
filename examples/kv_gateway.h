@@ -35,6 +35,10 @@ struct TOptions {
     // applied it, so a client that stays with one node sees its own writes.
     std::shared_ptr<IRsm> Rsm;
     std::chrono::milliseconds ApplyWait = std::chrono::milliseconds(5000);
+    // For /v3/cluster/member/list: each member's Raft address and gateway
+    // URL, by node id. A member without a gateway URL has no clientURLs.
+    std::map<uint32_t, std::string> PeerUrls;
+    std::map<uint32_t, std::string> ClientUrls;
 };
 
 struct TReply {
@@ -43,6 +47,22 @@ struct TReply {
     // For an error: its gRPC code and message, as a stream line needs them.
     int Code = 0;
     std::string Message;
+};
+
+// What the node knows of itself and the cluster, read on the Raft worker.
+struct TNodeInfo {
+    uint32_t Id = 0;
+    uint32_t LeaderId = 0;
+    uint64_t Term = 0;
+    uint64_t CommitIndex = 0;
+    uint64_t AppliedIndex = 0;
+    std::vector<uint32_t> Voters;
+    std::vector<uint32_t> Learners;
+};
+
+// A request answered from TNodeInfo (member list, status).
+struct TInfoCall {
+    std::function<TReply(const TNodeInfo&)> Answer;
 };
 
 // etcd's error body and the HTTP status for a gRPC code.
@@ -83,8 +103,9 @@ struct TWatches {
 std::string WatchLine(const TOptions& options, int64_t watchId, uint32_t errorCode, std::string_view data,
                       bool& last);
 
-// What a request needs: an answer now, a call to the node, several, or watches.
-std::variant<TReply, TCall, TStream, TWatches> Route(std::string_view method, std::string_view target, std::string_view body,
+// What a request needs: an answer now, a call to the node, several, watches,
+// or the node's own facts.
+std::variant<TReply, TCall, TStream, TWatches, TInfoCall> Route(std::string_view method, std::string_view target, std::string_view body,
                                            const TOptions& options);
 
 // Gateway coroutines still running; the kv server waits for them on stop.
@@ -260,6 +281,20 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
                 reply = std::move(*immediate);
             } else if (auto* call = std::get_if<TCall>(&routed)) {
                 reply = co_await RunCall(server, poller, connection, *call, ++cookie, options, stopping);
+            } else if (auto* info = std::get_if<TInfoCall>(&routed)) {
+                auto rsm = options.Rsm;
+                const auto facts = co_await server.RunSerializedRaftTask([rsm](TRaft& raft) {
+                    TNodeInfo node;
+                    node.Id = raft.GetId();
+                    node.LeaderId = raft.GetLeaderId();
+                    node.Term = raft.GetState()->CurrentTerm;
+                    node.CommitIndex = raft.GetVolatileState()->CommitIndex;
+                    node.AppliedIndex = rsm ? rsm->LastAppliedIndex : 0;
+                    node.Voters = raft.GetVoterIds();
+                    node.Learners = raft.GetLearnerIds();
+                    return node;
+                });
+                reply = info->Answer(facts);
             } else if (auto* watches = std::get_if<TWatches>(&routed)) {
                 co_await write(NDetail::ChunkedHead(request.KeepAlive));
                 const bool finished = co_await ServeWatches(socket, server, poller, connection, *watches, cookie,
