@@ -174,10 +174,12 @@ kv --server ... --gateway-listen 10.0.0.1:2379 \
 
 serves the gateway over HTTPS, independent of the peers' `--tls-*`. With
 `--gateway-tls-ca` a client must present a certificate from that CA (as
-etcd's `--client-cert-auth`); without it any client may connect, so bind the
+etcd's `--client-cert-auth`), and `--gateway-tls-crl pem` refuses the client
+certificates its revocation lists name (keep them current: once a list is past
+its next update, every client is refused; the expiry report warns first); without it any client may connect, so bind the
 listener to a network you trust. The node's own `clientURLs` entry becomes
 `https://`; give `--gateway-member` `https://` URLs too. Bad files stop
-startup. SIGHUP reads the three files again, with the peers' TLS files: new
+startup. SIGHUP reads the files again, the revocation list included, with the peers' TLS files: new
 connections get the new certificate, open ones keep theirs, and if a file is
 bad the current certificates stay and the log says `Gateway TLS reload
 failed`. The log reports the gateway certificate's expiry as it does the
@@ -216,7 +218,8 @@ gateway to localhost or a private network.
   ```
 - `test/smoke_kv_gateway_tls.py` runs the gateways over mutual TLS: keep-alive
   requests (also after an idle pause), a watch, `https` member URLs, refusal
-  of a client without a certificate and of plaintext, a SIGHUP certificate
+  of a client without a certificate and of plaintext, a revoked client
+  certificate refused once SIGHUP reloads the revocation list, a SIGHUP certificate
   reload (also with a bad key file), the expiry report of a short-lived
   certificate on a node without peer TLS, and a clean stop while a
   raw connection never sends its handshake.

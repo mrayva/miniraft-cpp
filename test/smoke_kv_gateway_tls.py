@@ -3,7 +3,8 @@
 A three-node cluster whose gateways serve HTTPS and verify client
 certificates against their own CA: requests on a keep-alive connection,
 also after it was idle, a watch stream, https client URLs in the member list,
-refusal of a client without a certificate and of plaintext, a SIGHUP reload
+refusal of a client without a certificate and of plaintext, a revoked client
+certificate refused after a SIGHUP reloads the revocation list, a SIGHUP reload
 of the certificate (new connections get it, an open one goes on; a bad file
 changes nothing), a clean stop
 while a client holds a connection that never finished its handshake, and the expiry report of a short-lived gateway
@@ -101,6 +102,8 @@ def main():
         ca = Authority(root, "gatewayca")
         server_identity = ca.issue("gateway", "IP:127.0.0.1")
         client_identity = ca.issue("client", None)
+        crl = root / "gateway.crl"
+        ca.write_crl(crl)
         ports = [free_port() for _ in range(3)]
         gateways = [free_port() for _ in range(3)]
         nodes = [arg for i, p in enumerate(ports, 1) for arg in ("--node", f"127.0.0.1:{p}:{i}")]
@@ -113,7 +116,7 @@ def main():
                                    "--gateway-listen", f"127.0.0.1:{gateways[i - 1]}", *members,
                                    "--gateway-tls-cert", str(server_identity[0]),
                                    "--gateway-tls-key", str(server_identity[1]),
-                                   "--gateway-tls-ca", str(ca.cert)], cwd))
+                                   "--gateway-tls-ca", str(ca.cert), "--gateway-tls-crl", str(crl)], cwd))
 
         context = tls_client(ca.cert, client_identity)
         port = gateways[1]
@@ -178,6 +181,32 @@ def main():
         except (ConnectionError, http.client.HTTPException, OSError, ValueError):
             pass
 
+        def wait_log(text, count):
+            deadline = time.monotonic() + 10
+            while servers[1].stderr().count(text) < count:
+                assert time.monotonic() < deadline, f"no {text!r} in the log"
+                time.sleep(0.1)
+
+        # SIGHUP reloads the revocation list: a revoked client is refused.
+        revoked_identity = ca.issue("revoked", None)
+
+        def served_to(identity):
+            try:
+                probe = http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=tls_client(ca.cert, identity))
+                status, _ = call(probe, "GET", "/version")
+                probe.close()
+                return status == 200
+            except (ssl.SSLError, ConnectionError, http.client.HTTPException, OSError):
+                return False
+
+        assert served_to(revoked_identity), "a client not yet revoked was refused"
+        ca.revoke(revoked_identity[0])
+        ca.write_crl(crl)
+        servers[1].process.send_signal(signal.SIGHUP)
+        wait_log("Gateway TLS certificates reloaded", 1)
+        assert not served_to(revoked_identity), "a revoked client certificate was served"
+        assert served_to(client_identity), "the revocation list refused a client that was not revoked"
+
         # SIGHUP reloads the gateway's certificate: a new one in the same files.
         def served_cert():
             probe = connect()
@@ -189,12 +218,6 @@ def main():
         def file_cert():
             return ssl.PEM_cert_to_DER_cert(server_identity[0].read_text())
 
-        def wait_log(text, count):
-            deadline = time.monotonic() + 10
-            while servers[1].stderr().count(text) < count:
-                assert time.monotonic() < deadline, f"no {text!r} in the log"
-                time.sleep(0.1)
-
         assert served_cert() == file_cert()
         held = connect()
         assert call(held, "GET", "/version")[0] == 200
@@ -202,7 +225,7 @@ def main():
         ca.issue("gateway", "IP:127.0.0.1")
         assert file_cert() != old
         servers[1].process.send_signal(signal.SIGHUP)
-        wait_log("Gateway TLS certificates reloaded", 1)
+        wait_log("Gateway TLS certificates reloaded", 2)
         assert served_cert() == file_cert(), "a new connection still gets the old certificate"
         assert call(held, "GET", "/version")[0] == 200, "the open connection broke on reload"
         assert held.sock.getpeercert(binary_form=True) == old
@@ -226,7 +249,7 @@ def main():
         assert code == 0 and "Stopped" in servers[1].stderr(), (code, servers[1].stderr()[-2000:])
         assert took < 8, f"the stop took {took:.1f} s"
         expiry_report(binary, root, ca)
-        print("kv gateway TLS: mutual TLS, keep-alive, watch, https members, refusals, reload, clean stop and expiry report OK")
+        print("kv gateway TLS: mutual TLS, keep-alive, watch, https members, refusals, revocation, reload, clean stop and expiry report OK")
     finally:
         for server in servers:
             server.stop()
