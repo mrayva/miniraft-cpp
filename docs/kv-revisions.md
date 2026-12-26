@@ -135,9 +135,10 @@ The rest of the etcd-style store, in order; each step is useful on its own:
 1. **Leases.** Done: [KV leases](kv-leases.md).
 2. **Watches.** Done: [server-pushed streams](streams.md) and
    [KV watches](kv-watches.md).
-3. **etcd v3 JSON gateway.** Started: the KV calls, [KV etcd v3 JSON
+3. **etcd v3 JSON gateway.** Done: the KV calls, [KV etcd v3 JSON
    gateway](kv-gateway.md), with nested transactions, the lease calls, watches, the member list,
-   status and login. Next the Patroni compatibility test. The gRPC gateway JSON form of etcd's KV, lease,
+   status and login; Patroni's etcd3 client passes against it
+   (`test/patroni_kv_gateway.py`). The gRPC gateway JSON form of etcd's KV, lease,
    watch, cluster, maintenance and auth calls, with base64 keys and values,
    etcd 3.5 error texts and codes, and linearizable reads by default. A
    Patroni compatibility test drives Patroni's own etcd3 client against it.

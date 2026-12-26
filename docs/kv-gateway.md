@@ -4,7 +4,8 @@
 JSON form of etcd's gRPC gateway, so etcd v3 clients that speak JSON (Patroni's
 etcd3 client, `curl`) can use the kv store. It covers the KV, lease and
 watch calls, the member list, the status and the login call that Patroni
-makes; a Patroni compatibility test follows (see [Plan](kv-revisions.md#plan)).
+makes, and Patroni's own etcd3 client passes against it (see
+[Tests](#tests)).
 
 ```
 kv --server --id 1 --node ... --durable --gateway-listen 127.0.0.1:2379
@@ -170,6 +171,20 @@ localhost or a private network.
 - `test/test_kv_gateway.cpp` runs routed calls against a `TKv`: the JSON form,
   sorting and filters, transactions, error codes and statuses, the HTTP parser,
   JSON and base64 corner cases, and `TLocalConnection`'s bounds.
+- `test/patroni_kv_gateway.py` makes every call of Patroni's own etcd3
+  client (the steps of pgraft's `test/etcd/patroni_calls.py`) through a
+  follower's gateway on a three-node cluster: initialize, members with
+  leases, leader acquire, update (with its nested transactions), take and
+  delete, config, failover, history and sync keys with revision checks, the
+  watch waking the other node, lease expiry, and `authentication is not
+  enabled`. Then it kills that follower and checks that Patroni goes on
+  through another member's `clientURLs`. It needs Patroni and psycopg in the
+  Python that runs it and is skipped otherwise:
+
+  ```
+  python3 -m venv venv && venv/bin/pip install 'patroni[etcd3]' 'psycopg[binary]'
+  cmake -DMINIRAFT_PATRONI_PYTHON=$PWD/venv/bin/python ..   # or run the script directly
+  ```
 - `test/smoke_kv_gateway.py` drives a follower's gateway on a three-node
   cluster with `http.client`: keep-alive read-your-writes, Patroni's
   create-if-absent transaction, errors, and writes after the leader dies.
