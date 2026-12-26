@@ -21,6 +21,7 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/kv/put` | `PutRequest` | One-put transaction: `prev_kv`, `lease`, `ignore_value`, `ignore_lease` |
 | `POST /v3/kv/deleterange` | `DeleteRangeRequest` | `prev_kv` |
 | `POST /v3/kv/txn` | `TxnRequest` | Compares on value, version, create, mod and lease; range, put, delete and nested txn operations |
+| `POST /v3/kv/compaction` | `revision`, `physical` | Accepts any revision up to the current one and changes nothing, since no history is kept; a future revision is code 11 ([kv revisions](kv-revisions.md#compaction)) |
 | `POST /v3/lease/grant` | `ID`, `TTL` | `ID` 0 lets the node pick one ([KV leases](kv-leases.md)) |
 | `POST /v3/lease/revoke` | `ID` | Deletes the lease's keys. Also at `/v3/kv/lease/revoke` |
 | `POST /v3/lease/keepalive` | `ID` | A stream; see below |
@@ -115,7 +116,7 @@ What an etcd v3 client may expect that the gateway does not offer (as of
 - **gRPC.** Only the JSON gateway over HTTP/1.1. etcdctl and Go's
   `clientv3`, which speak gRPC over HTTP/2, cannot connect.
 - **History.** The kv store keeps no old revisions: a range at a past
-  revision is "compacted", and `/v3/kv/compaction` is absent. A watch can
+  revision is "compacted", and `/v3/kv/compaction` has nothing to drop. A watch can
   start a little in the past, from each node's window of recent changes,
   but not before it ([kv watches](kv-watches.md)). Revisions are log
   indexes, so they jump ([kv revisions](kv-revisions.md)).

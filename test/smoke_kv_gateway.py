@@ -233,6 +233,20 @@ def main():
             time.sleep(0.2)
         assert "kvs" not in got, "the short lease did not expire"
 
+        # Compaction keeps nothing it could drop: any revision up to the
+        # current one is accepted and changes nothing; a future one is refused.
+        status, now = gw.post("/v3/kv/range", {"key": b64("g/none")})
+        current = int(now["header"]["revision"])
+        for revision in (0, 1, current):
+            status, body = gw.post("/v3/kv/compaction", {"revision": str(revision), "physical": True})
+            assert status == 200 and int(body["header"]["revision"]) == current, (revision, status, body)
+        status, body = Gateway(gateways[1]).post("/v3/kv/compaction", {"revision": current})
+        assert status == 200 and int(body["header"]["revision"]) == current, (status, body)
+        status, body = gw.post("/v3/kv/compaction", {"revision": current + 1})
+        assert status == 400 and body["code"] == 11 and "future revision" in body["error"], (status, body)
+        status, again = gw.post("/v3/kv/range", {"key": b64("g/none")})
+        assert int(again["header"]["revision"]) == current, again
+
         # The header revision is the last change's index: it stays put
         # across a leader change, whose own log entry changes no key.
         status, before = gw.post("/v3/kv/range", {"key": b64("g/none")})
