@@ -2,9 +2,9 @@
 
 `kv --server --gateway-listen ip:port` also answers HTTP/1.1 requests in the
 JSON form of etcd's gRPC gateway, so etcd v3 clients that speak JSON (Patroni's
-etcd3 client, `curl`) can use the kv store. It covers the KV and lease
-calls and watches; cluster, maintenance and auth calls follow (see
-[Plan](kv-revisions.md#plan)).
+etcd3 client, `curl`) can use the kv store. It covers the KV, lease and
+watch calls, the member list, the status and the login call that Patroni
+makes; a Patroni compatibility test follows (see [Plan](kv-revisions.md#plan)).
 
 ```
 kv --server --id 1 --node ... --durable --gateway-listen 127.0.0.1:2379
@@ -26,6 +26,9 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/lease/timetolive` | `ID`, `keys` | `TTL` -1 for an unknown lease. Also at `/v3/kv/lease/timetolive` |
 | `POST /v3/lease/leases` | | Also at `/v3/kv/lease/leases` |
 | `POST /v3/watch` | `WatchRequest` | A chunked stream; see below |
+| `POST /v3/cluster/member/list` | `linearizable` | Voters and learners; see below |
+| `POST /v3/maintenance/status` | | `version`, `leader`, `raftIndex` (commit index), `raftTerm`, `raftAppliedIndex`, `isLearner` |
+| `POST /v3/auth/authenticate` | `name`, `password` | Code 9 `etcdserver: authentication is not enabled`: the kv store has no users |
 | `GET /version` | | `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}` |
 | `GET /health` | | A linearizable read; `?serializable=true` for the node alone. 503 without a leader |
 
@@ -39,6 +42,25 @@ sorts and applies `limit`, so it costs as much as the range without a limit.
 Inside a transaction these options are refused (code 12). Transactions nest
 through `request_txn`, answered as `response_txn`, up to 8 levels
 ([nested transactions](kv-revisions.md#extended-operations)).
+
+### Members
+
+The member list has every voter and learner of the node's configuration with
+`ID`, `name` (`node<ID>`), `peerURLs` (its `--node` address) and
+`clientURLs`. Clients such as Patroni connect to the `clientURLs`, and a node
+knows only its own gateway address, so give every node the same list as in
+etcd's static configuration:
+
+```
+kv --server --id 1 --node ... --gateway-listen 10.0.0.1:2379 \
+   --gateway-member 1=http://10.0.0.1:2379 --gateway-member 2=http://10.0.0.2:2379 \
+   --gateway-member 3=http://10.0.0.3:2379
+```
+
+A member that is not listed has no `clientURLs` (the node's own is
+`http://` and its `--gateway-listen` address). The list and the status come
+from the node's own Raft state; `linearizable` is accepted and has no effect.
+Header `raft_term` is the node's term.
 
 ### Lease keep-alive
 

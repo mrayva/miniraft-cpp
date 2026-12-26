@@ -374,6 +374,46 @@ TEST(KvGateway, chunked_responses) {
     ASSERT_NE(ChunkedHead(false).find("Connection: close\r\n"), std::string::npos);
 }
 
+TEST(KvGateway, member_list_status_and_authenticate) {
+    TOptions options{.MemberId = 2, .PeerUrls = {{1, "http://10.0.0.1:2380"}, {2, "http://10.0.0.2:2380"},
+                                                 {4, "http://10.0.0.4:2380"}},
+                     .ClientUrls = {{1, "http://10.0.0.1:2379"}, {2, "http://10.0.0.2:2379"}}};
+    const TNodeInfo node{.Id = 2, .LeaderId = 1, .Term = 7, .CommitIndex = 40, .AppliedIndex = 39,
+                         .Voters = {2, 1}, .Learners = {4}};
+    const auto info = [&](std::string_view path) {
+        auto routed = Route("POST", path, "{}", options);
+        const auto reply = std::get<TInfoCall>(routed).Answer(node);
+        EXPECT_EQ(reply.Status, 200);
+        return TJsonParser(reply.Body).Parse();
+    };
+    auto list = info("/v3/cluster/member/list");
+    ASSERT_EQ(list.At("header").At("raft_term").Str(), "7");
+    const auto& members = list.At("members").Arr();
+    ASSERT_EQ(members.size(), 3u);
+    ASSERT_EQ(members[0].At("ID").Str(), "1");
+    ASSERT_EQ(members[0].At("name").Str(), "node1");
+    ASSERT_EQ(members[0].At("peerURLs").Arr().at(0).Str(), "http://10.0.0.1:2380");
+    ASSERT_EQ(members[0].At("clientURLs").Arr().at(0).Str(), "http://10.0.0.1:2379");
+    ASSERT_FALSE(members[0].Find("isLearner"));
+    ASSERT_EQ(members[2].At("ID").Str(), "4");
+    ASSERT_TRUE(members[2].At("isLearner").Bool());
+    ASSERT_FALSE(members[2].Find("clientURLs"));  // No gateway URL known.
+
+    auto status = info("/v3/maintenance/status");
+    ASSERT_EQ(status.At("version").Str(), "3.5.0");
+    ASSERT_EQ(status.At("leader").Str(), "1");
+    ASSERT_EQ(status.At("raftIndex").Str(), "40");
+    ASSERT_EQ(status.At("raftTerm").Str(), "7");
+    ASSERT_EQ(status.At("raftAppliedIndex").Str(), "39");
+    ASSERT_FALSE(status.Find("isLearner"));
+
+    auto routed = Route("POST", "/v3/auth/authenticate", R"({"name":"patroni","password":"x"})", options);
+    const auto& auth = std::get<TReply>(routed);
+    ASSERT_EQ(auth.Status, 400);
+    ASSERT_EQ(auth.Code, 9);
+    ASSERT_EQ(auth.Message, "etcdserver: authentication is not enabled");
+}
+
 TEST(KvGateway, local_connections_queue_bound_and_close) {
     int signals = 0;
     TLocalConnection connection([&] { ++signals; });

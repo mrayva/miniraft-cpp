@@ -141,11 +141,12 @@ private:
     std::string Out = "{";
 };
 
-std::string Header(const TOptions& options, uint64_t revision) {
+std::string Header(const TOptions& options, uint64_t revision, uint64_t term = 0) {
     return TObjectWriter()
         .Number("cluster_id", options.ClusterId)
         .Number("member_id", options.MemberId)
         .Number("revision", revision)
+        .Number("raft_term", term)
         .Done();
 }
 
@@ -417,7 +418,7 @@ TCall KeepAliveCall(const TJson& body, const TOptions& options) {
         });
 }
 
-std::variant<TReply, TCall, TStream, TWatches> RouteLease(std::string_view path, std::string_view text, const TJson& body,
+std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteLease(std::string_view path, std::string_view text, const TJson& body,
                                                 const TOptions& options) {
     if (path == "/lease/grant") {
         return LeaseCall({.Kind = EKind::LeaseGrant, .Id = LeaseId(body), .Ttl = LeaseTtl(body)},
@@ -486,6 +487,45 @@ std::variant<TReply, TCall, TStream, TWatches> RouteLease(std::string_view path,
     return Error(5, "Not Found");
 }
 
+// ---- The cluster and the node.
+
+std::string UrlList(const std::map<uint32_t, std::string>& urls, uint32_t id) {
+    const auto it = urls.find(id);
+    return it == urls.end() ? "" : "[" + NJson::Quote(it->second) + "]";
+}
+
+TReply MemberList(const TOptions& options, const TNodeInfo& node) {
+    std::vector<std::pair<uint32_t, bool>> members;
+    for (const auto id : node.Voters) members.emplace_back(id, false);
+    for (const auto id : node.Learners) members.emplace_back(id, true);
+    std::sort(members.begin(), members.end());
+    std::string list = "[";
+    for (const auto& [id, learner] : members) {
+        if (list.size() > 1) list += ',';
+        TObjectWriter member;
+        member.Number("ID", id).String("name", "node" + std::to_string(id));
+        if (const auto peers = UrlList(options.PeerUrls, id); !peers.empty()) member.Raw("peerURLs", peers);
+        if (const auto clients = UrlList(options.ClientUrls, id); !clients.empty()) member.Raw("clientURLs", clients);
+        list += member.Bool("isLearner", learner).Done();
+    }
+    list += "]";
+    return TReply{200, TObjectWriter().Raw("header", Header(options, node.AppliedIndex, node.Term))
+                          .Raw("members", list).Done()};
+}
+
+TReply Status(const TOptions& options, const TNodeInfo& node) {
+    const bool learner = std::find(node.Learners.begin(), node.Learners.end(), node.Id) != node.Learners.end();
+    return TReply{200, TObjectWriter()
+        .Raw("header", Header(options, node.AppliedIndex, node.Term))
+        .String("version", "3.5.0")
+        .Number("leader", node.LeaderId)
+        .Number("raftIndex", node.CommitIndex)
+        .Number("raftTerm", node.Term)
+        .Number("raftAppliedIndex", node.AppliedIndex)
+        .Bool("isLearner", learner)
+        .Done()};
+}
+
 // ---- Watches.
 
 constexpr size_t MaxWatchesPerRequest = 64;
@@ -542,9 +582,20 @@ TWatches RouteWatch(std::string_view text) {
     return watches;
 }
 
-std::variant<TReply, TCall, TStream, TWatches> RouteV3(std::string_view path, std::string_view text,
+std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteV3(std::string_view path, std::string_view text,
                                                        const TJson& body, const TOptions& options) {
     if (path == "/watch") return RouteWatch(text);
+    if (path == "/cluster/member/list") {
+        return TInfoCall{[options](const TNodeInfo& node) { return MemberList(options, node); }};
+    }
+    if (path == "/maintenance/status") {
+        return TInfoCall{[options](const TNodeInfo& node) { return Status(options, node); }};
+    }
+    if (path == "/auth/authenticate") {
+        // The kv store has no users: etcd's answer when auth is off, which
+        // clients such as Patroni take as "go on without a token".
+        return Error(9, "etcdserver: authentication is not enabled");
+    }
     if (path.starts_with("/lease/") || path.starts_with("/kv/lease/")) return RouteLease(path, text, body, options);
     if (path == "/kv/range") {
         auto request = ParseRange(body);
@@ -669,7 +720,7 @@ std::string StreamLine(const TReply& reply) {
            NJson::Quote(Reason(reply.Status)) + "}}";
 }
 
-std::variant<TReply, TCall, TStream, TWatches> Route(std::string_view method, std::string_view target, std::string_view body,
+std::variant<TReply, TCall, TStream, TWatches, TInfoCall> Route(std::string_view method, std::string_view target, std::string_view body,
                                   const TOptions& options) {
     std::string_view path = target.substr(0, target.find('?'));
     const std::string_view query = target.size() > path.size() ? target.substr(path.size() + 1) : "";

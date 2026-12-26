@@ -851,7 +851,7 @@ void usage(const char* prog) {
         "[--tls-cert pem --tls-key pem --tls-ca pem [--tls-cluster-id name | --tls-identity cn] "
         "[--tls-expiry-warn-days n (7; 0: no early warning)] "
         "[--tls-expiry-report-seconds n (86400)] [--tls-crl pem (revocation lists, checked for peers and clients; reloaded on SIGHUP)] "
-        "[--gateway-listen ip:port (etcd v3 JSON over HTTP, docs/kv-gateway.md)] "
+        "[--gateway-listen ip:port (etcd v3 JSON over HTTP, docs/kv-gateway.md) [--gateway-member id=url ...]] "
         "[--client-listen ip:port --client-tls-ca pem [--client-tls-cert pem --client-tls-key pem] [--peers-only-main-port] (a client-only listener verified against its own CA)]] "
         "[--snapshot-transfer-window ranges (1 sends one at a time)] "
         "[--large-snapshot-image-bytes n (large-image mode; needs the staging options)] "
@@ -1290,6 +1290,7 @@ int main(int argc, char** argv) {
     auto& tlsCa = tlsOptions.Ca;
     std::string clientListen, clientTlsCa, clientTlsCert, clientTlsKey;
     std::string gatewayListen;
+    std::map<uint32_t, std::string> gatewayMembers;
     bool peersOnly = false;
     auto& tlsClusterId = tlsOptions.ClusterId;
     auto& tlsIdentity = tlsOptions.Identity;
@@ -1325,6 +1326,19 @@ int main(int argc, char** argv) {
                 std::cerr << argv[i] << " requires one value\n"; return 1;
             }
             gatewayListen = argv[++i];
+        } else if (!strcmp(argv[i], "--gateway-member")) {
+            // id=url: a member's gateway URL for /v3/cluster/member/list.
+            const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
+            const auto equals = value.find('=');
+            uint32_t id = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + std::min(equals, value.size()), id);
+            if (equals == std::string_view::npos || parsed.ec != std::errc{} ||
+                    parsed.ptr != value.data() + equals || !id || equals + 1 == value.size() ||
+                    gatewayMembers.contains(id)) {
+                std::cerr << "--gateway-member requires id=url, once per id\n"; return 1;
+            }
+            gatewayMembers.emplace(id, std::string(value.substr(equals + 1)));
+            ++i;
         } else if (!strcmp(argv[i], "--client-listen") || !strcmp(argv[i], "--client-tls-ca") ||
                    !strcmp(argv[i], "--client-tls-cert") || !strcmp(argv[i], "--client-tls-key")) {
             std::string& target = !strcmp(argv[i], "--client-listen") ? clientListen
@@ -1615,6 +1629,9 @@ int main(int argc, char** argv) {
     if (clientTlsCert.empty() != clientTlsKey.empty() || (!clientTlsCert.empty() && clientListen.empty())) {
         std::cerr << "--client-tls-cert and --client-tls-key go together and need --client-listen\n"; return 1;
     }
+    if (!gatewayMembers.empty() && gatewayListen.empty()) {
+        std::cerr << "--gateway-member needs --gateway-listen\n"; return 1;
+    }
     if (!gatewayListen.empty()) {
         if (!server || idempotent) { std::cerr << "--gateway-listen needs --server, without --idempotent\n"; return 1; }
         try { THost{gatewayListen + ":1"}; }
@@ -1880,8 +1897,16 @@ int main(int argc, char** argv) {
                 TPoller::TSocket gatewaySocket(NNet::TAddress{gatewayHost.Address, gatewayHost.Port}, loop.Poller());
                 gatewaySocket.Bind();
                 gatewaySocket.Listen();
-                NKvGateway::Serve(std::move(gatewaySocket), server, loop.Poller(),
-                    NKvGateway::TOptions{.MemberId = myHost.Id, .Rsm = rsm}, [] { return StopRequested != 0; });
+                NKvGateway::TOptions gatewayOptions{.MemberId = myHost.Id, .Rsm = rsm};
+                for (const auto& host : hosts) {
+                    const bool v6 = host.Address.find(':') != std::string::npos;
+                    gatewayOptions.PeerUrls[host.Id] = "http://" + (v6 ? "[" + host.Address + "]" : host.Address) +
+                                                       ":" + std::to_string(host.Port);
+                }
+                gatewayOptions.ClientUrls = gatewayMembers;
+                gatewayOptions.ClientUrls.try_emplace(myHost.Id, "http://" + gatewayListen);
+                NKvGateway::Serve(std::move(gatewaySocket), server, loop.Poller(), std::move(gatewayOptions),
+                    [] { return StopRequested != 0; });
             }
             if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
                 logLimits.TrustLocalSnapshotImages, std::dynamic_pointer_cast<TDurableState>(state));
