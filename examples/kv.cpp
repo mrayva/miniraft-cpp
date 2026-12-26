@@ -1630,7 +1630,9 @@ int main(int argc, char** argv) {
         std::cerr << "--client-state is only valid in client mode\n"; return 1;
     }
     if (hosts.empty()) { std::cerr << "No node endpoints configured\n"; return 1; }
-    const bool tls = tlsOptions.Enabled();
+    // --tls-expiry-* alone, with gateway TLS, set the gateway certificate's
+    // expiry report and leave the peers without TLS.
+    const bool tls = tlsOptions.Enabled() && !(server && !gatewayTlsCert.empty() && tlsOptions.OnlyExpiryOptions());
     NPeerIdentity::TPolicy tlsPolicy;
     if (clientListen.empty() != clientTlsCa.empty()) {
         std::cerr << "--client-listen and --client-tls-ca go together\n"; return 1;
@@ -1659,12 +1661,20 @@ int main(int argc, char** argv) {
                                                  gatewayTlsCa.c_str(), log);
     };
     std::shared_ptr<NNet::TSslContext> gatewayTlsContext;
+    // As the peers' certificate is: at startup, after a reload, and every
+    // --tls-expiry-report-seconds.
+    const auto reportGatewayExpiry = [&] {
+        if (const auto notice = NPeerIdentity::CertificateExpiryNotice(gatewayTlsCert, tlsOptions.ExpiryWarnDays);
+                !notice.empty())
+            std::cerr << "Gateway " << notice << "\n";
+    };
     if (!gatewayTlsCert.empty()) {
         try {
             gatewayTlsContext = std::make_shared<NNet::TSslContext>(makeGatewayTlsContext());
         } catch (const std::exception& error) {
             std::cerr << "Cannot set up gateway TLS: " << error.what() << "\n"; return 1;
         }
+        reportGatewayExpiry();
     }
     if (!gatewayListen.empty()) {
         if (!server || idempotent) { std::cerr << "--gateway-listen needs --server, without --idempotent\n"; return 1; }
@@ -1761,7 +1771,7 @@ int main(int argc, char** argv) {
             if (!myHost) {
                 std::cerr << "Host not found\n"; return 1;
             }
-            tlsOptions.WarnIfUnauthenticated(myHost.Address);
+            TTlsOptions::WarnIfUnauthenticated(myHost.Address, tls);
 
             std::shared_ptr<IRsm> rsm = idempotent
                 ? std::static_pointer_cast<IRsm>(std::make_shared<TIdempotentKvRsm>())
@@ -1988,7 +1998,12 @@ int main(int argc, char** argv) {
                     std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
                 while (!StopRequested) {
                     loop.Step();
-                    if (tls) tlsOptions.ReportExpiryIfDue(nextExpiryReport);
+                    if (std::chrono::steady_clock::now() >= nextExpiryReport) {
+                        nextExpiryReport = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
+                        if (tls) tlsOptions.ReportCertificateExpiry();
+                        if (gatewayTlsContext) reportGatewayExpiry();
+                    }
                     if (!PeerConfigReloadRequested) continue;
                     PeerConfigReloadRequested = 0;
                     if (!peerConfig.empty()) {
@@ -2013,6 +2028,7 @@ int main(int argc, char** argv) {
                             auto fresh = makeGatewayTlsContext();
                             std::swap(gatewayTlsContext->Ctx, fresh.Ctx);
                             std::cerr << "Gateway TLS certificates reloaded\n";
+                            reportGatewayExpiry();
                         } catch (const std::exception& error) {
                             std::cerr << "Gateway TLS reload failed, keeping the current certificates: "
                                 << error.what() << "\n";
