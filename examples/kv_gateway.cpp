@@ -597,6 +597,23 @@ std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteV3(std::string_vi
     if (path == "/maintenance/status") {
         return TInfoCall{[options](const TNodeInfo& node) { return Status(options, node); }};
     }
+    if (path == "/maintenance/hashkv") {
+        // The node's own keys, hashed at its current revision; no history is
+        // kept, so only that revision (or 0) can be asked for. Not etcd's
+        // hash: compare it between kv nodes only.
+        const auto revision = Unsigned(body, "revision");
+        return TInfoCall{.Answer = [options, revision](const TNodeInfo& node) {
+            if (revision > node.Revision) return Error(11, "etcdserver: mvcc: required revision is a future revision");
+            if (revision && revision < node.Revision)
+                return Error(11, "etcdserver: mvcc: required revision has been compacted");
+            return TReply{200, TObjectWriter()
+                .Raw("header", Header(options, node.Revision, node.Term))
+                .Number("hash", node.Hash)
+                .Number("compact_revision", node.Revision)
+                .Number("hash_revision", node.Revision)
+                .Done()};
+        }, .Hash = true};
+    }
     if (path == "/maintenance/transfer-leadership") {
         // etcd's MoveLeader: answered once the target leads, as kv --admin
         // transfer (TCommandRequest::ELeadershipTransfer).

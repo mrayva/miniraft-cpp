@@ -254,6 +254,52 @@ TEST(KvRevisions, the_revision_moves_only_when_keys_change) {
     EXPECT_EQ(again.CurrentRevision(), 10u);
 }
 
+TEST(KvRevisions, the_key_hash_covers_every_field_and_survives_a_snapshot) {
+    TKv kv;
+    EXPECT_EQ(kv.HashKeys(), TKv().HashKeys());
+    Apply(kv, "a", "1", 1);
+    Apply(kv, "b", "2", 2);
+    const auto hash = kv.HashKeys();
+    TKv restored;
+    restored.LoadSnapshot(kv.SaveSnapshot(), 2);
+    EXPECT_EQ(restored.HashKeys(), hash);
+
+    // The same keys and values written at other indexes: other revisions.
+    TKv later;
+    Apply(later, "a", "1", 1);
+    Apply(later, "b", "2", 3);
+    EXPECT_NE(later.HashKeys(), hash);
+    // Another value, another version, a lease, a split between key and value.
+    TKv other;
+    Apply(other, "a", "1", 1);
+    Apply(other, "b", "3", 2);
+    EXPECT_NE(other.HashKeys(), hash);
+    // An ignore_value put: the same value at mod revision 3 as a plain write
+    // at 3 would give, but with create revision 2 and version 2, not 3 and 1.
+    TKv bumped;
+    Apply(bumped, "a", "1", 1);
+    Apply(bumped, "b", "2", 2);
+    EXPECT_EQ(bumped.HashKeys(), hash);
+    Txn(bumped, {.Success = {TPutOp{.Key = "b", .IgnoreValue = true}}}, 3);
+    TKv rewritten;
+    Apply(rewritten, "a", "1", 1);
+    Apply(rewritten, "b", "2", 3);
+    EXPECT_NE(bumped.HashKeys(), rewritten.HashKeys());
+    // A lease alone changes it.
+    TKv leased, plain;
+    for (auto* store : {&leased, &plain}) {
+        store->ApplyLease({.Kind = EKind::LeaseGrant, .Id = 7, .Ttl = 10}, 1);
+        store->LastAppliedIndex = 1;
+    }
+    Txn(leased, {.Success = {TPutOp{.Key = "a", .Value = "1", .Lease = 7}}}, 2);
+    Txn(plain, {.Success = {TPutOp{.Key = "a", .Value = "1"}}}, 2);
+    EXPECT_NE(leased.HashKeys(), plain.HashKeys());
+    TKv split1, split2;
+    Apply(split1, "ab", "c", 1);
+    Apply(split2, "a", "bc", 1);
+    EXPECT_NE(split1.HashKeys(), split2.HashKeys());
+}
+
 TEST(KvRevisions, a_rejected_txn_changes_nothing_and_consumes_its_index) {
     TKv kv;
     Apply(kv, "a", "1", 1);
