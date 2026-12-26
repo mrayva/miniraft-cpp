@@ -180,7 +180,11 @@ listener to a network you trust. The node's own `clientURLs` entry becomes
 startup. SIGHUP reads the three files again, with the peers' TLS files: new
 connections get the new certificate, open ones keep theirs, and if a file is
 bad the current certificates stay and the log says `Gateway TLS reload
-failed`.
+failed`. The log reports the gateway certificate's expiry as it does the
+peers' (`Gateway TLS certificate … expires soon`): at startup, after a reload
+and every `--tls-expiry-report-seconds`, when fewer than
+`--tls-expiry-warn-days` are left. These two options alone, with
+`--gateway-tls-cert`, leave the peers without TLS.
 
 Each TLS connection is terminated by the gateway and piped through a socket
 pair to the same HTTP code as plain connections, so keep-alive, watches and
@@ -210,7 +214,8 @@ gateway to localhost or a private network.
 - `test/smoke_kv_gateway_tls.py` runs the gateways over mutual TLS: keep-alive
   requests (also after an idle pause), a watch, `https` member URLs, refusal
   of a client without a certificate and of plaintext, a SIGHUP certificate
-  reload (also with a bad key file), and a clean stop while a
+  reload (also with a bad key file), the expiry report of a short-lived
+  certificate on a node without peer TLS, and a clean stop while a
   raw connection never sends its handshake.
 - `test/smoke_kv_gateway.py` drives a follower's gateway on a three-node
   cluster with `http.client`: keep-alive read-your-writes, Patroni's

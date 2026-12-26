@@ -50,6 +50,13 @@ struct TTlsOptions {
     int ExpiryReportSeconds = 86400;
     bool ExpiryReportSecondsGiven = false;
 
+    // Only the expiry report options: they also apply to the kv gateway's own
+    // certificate, without TLS between the peers.
+    bool OnlyExpiryOptions() const {
+        return Cert.empty() && Key.empty() && Ca.empty() && ClusterId.empty() && Identity.empty() && Crl.empty() &&
+            !ExpectNode && (ExpiryWarnDaysGiven || ExpiryReportSecondsGiven);
+    }
+
     bool Enabled() const {
         return !Cert.empty() || !Key.empty() || !Ca.empty() || !ClusterId.empty() || !Identity.empty() ||
             !Crl.empty() || ExpiryWarnDaysGiven || ExpiryReportSecondsGiven || ExpectNode;
@@ -126,7 +133,12 @@ struct TTlsOptions {
     // connection by the IDs it claims and sends everything in the clear. Say so
     // once at startup.
     void WarnIfUnauthenticated(const std::string& listenAddress) const {
-        if (Enabled() || IsLoopbackAddress(listenAddress)) return;
+        WarnIfUnauthenticated(listenAddress, Enabled());
+    }
+
+    // The same, for a server that decides itself whether its peers use TLS.
+    static void WarnIfUnauthenticated(const std::string& listenAddress, bool peerTls) {
+        if (peerTls || IsLoopbackAddress(listenAddress)) return;
         std::cerr << "WARNING: listening on " << listenAddress << " without TLS: peers and clients are not "
             "authenticated and traffic is not encrypted. Use --tls-cert, --tls-key and --tls-ca "
             "(docs/peer-authentication-design.md).\n";

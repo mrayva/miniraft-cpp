@@ -5,8 +5,10 @@ certificates against their own CA: requests on a keep-alive connection,
 also after it was idle, a watch stream, https client URLs in the member list,
 refusal of a client without a certificate and of plaintext, a SIGHUP reload
 of the certificate (new connections get it, an open one goes on; a bad file
-changes nothing), and a clean stop
-while a client holds a connection that never finished its handshake.
+changes nothing), a clean stop
+while a client holds a connection that never finished its handshake, and the expiry report of a short-lived gateway
+certificate on a node without peer TLS: at startup, every
+--tls-expiry-report-seconds and after a reload.
 Needs the openssl command line tool."""
 from smoke_kv_tls import Authority, tls_client
 from smoke_ports import free_port
@@ -47,6 +49,48 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+
+
+def expiry_report(binary, root, ca):
+    """A gateway certificate valid for a day, with --tls-expiry-* but no peer TLS."""
+    cert, key = ca.issue("short", "IP:127.0.0.1", validity=("-days", "1"))
+    cwd = root / "expiry"
+    cwd.mkdir()
+    port, gateway = free_port(), free_port()
+    server = Server([binary, "--server", "--id", "1", "--node", f"127.0.0.1:{port}:1", "--durable", "--initialize",
+                     "--gateway-listen", f"127.0.0.1:{gateway}", "--gateway-tls-cert", str(cert),
+                     "--gateway-tls-key", str(key), "--tls-expiry-warn-days", "3",
+                     "--tls-expiry-report-seconds", "1"], cwd)
+    notice = f"Gateway TLS certificate {cert} expires soon (in "
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.load_verify_locations(str(ca.cert))
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                connection = http.client.HTTPSConnection("127.0.0.1", gateway, timeout=5, context=context)
+                connection.request("GET", "/health")
+                if connection.getresponse().status == 200:
+                    break
+            except (OSError, ssl.SSLError):
+                pass
+            assert server.process.poll() is None, server.stderr()[-2000:]
+            assert time.monotonic() < deadline, "the gateway without peer TLS did not become healthy"
+            time.sleep(0.2)
+        assert "TLS requires" not in server.stderr(), server.stderr()[-2000:]
+        first = server.stderr().count(notice)
+        assert first >= 1, server.stderr()[-2000:]
+        time.sleep(2.5)
+        periodic = server.stderr().count(notice)
+        assert periodic >= first + 2, f"the report did not repeat ({first} then {periodic})"
+        server.process.send_signal(signal.SIGHUP)
+        deadline = time.monotonic() + 10
+        while "Gateway TLS certificates reloaded\n" + notice not in server.stderr():  # reported after it
+            assert time.monotonic() < deadline, server.stderr()[-2000:]
+            time.sleep(0.1)
+    finally:
+        server.stop()
 
 
 def main():
@@ -181,7 +225,8 @@ def main():
         stalled.close()
         assert code == 0 and "Stopped" in servers[1].stderr(), (code, servers[1].stderr()[-2000:])
         assert took < 8, f"the stop took {took:.1f} s"
-        print("kv gateway TLS: mutual TLS, keep-alive, watch, https members, refusals, reload and clean stop OK")
+        expiry_report(binary, root, ca)
+        print("kv gateway TLS: mutual TLS, keep-alive, watch, https members, refusals, reload, clean stop and expiry report OK")
     finally:
         for server in servers:
             server.stop()
