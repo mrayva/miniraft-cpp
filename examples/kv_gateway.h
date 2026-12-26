@@ -7,6 +7,9 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
+#include <sys/socket.h>
+#include <cerrno>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -64,8 +67,24 @@ struct TStream {
 // The line of a stream for one item's reply.
 std::string StreamLine(const TReply& reply);
 
-// What a request needs: an answer now, a call to the node, or several.
-std::variant<TReply, TCall, TStream> Route(std::string_view method, std::string_view target, std::string_view body,
+// A watch request (POST /v3/watch): each create_request of the body opens
+// one kv watch (an EStream request); the response is chunked, one line for
+// each frame, until every watch ends or the client goes away.
+struct TWatchItem {
+    TMessageHolder<TCommandRequest> Request;
+    int64_t WatchId = 0;
+};
+
+struct TWatches {
+    std::vector<std::variant<TReply, TWatchItem>> Items;
+};
+
+// The line for one watch frame; last is set for the watch's final frame.
+std::string WatchLine(const TOptions& options, int64_t watchId, uint32_t errorCode, std::string_view data,
+                      bool& last);
+
+// What a request needs: an answer now, a call to the node, several, or watches.
+std::variant<TReply, TCall, TStream, TWatches> Route(std::string_view method, std::string_view target, std::string_view body,
                                            const TOptions& options);
 
 // Gateway coroutines still running; the kv server waits for them on stop.
@@ -92,6 +111,9 @@ enum class EParse { Incomplete, Done, Bad, TooLarge, LengthRequired };
 EParse ParseHead(std::string_view buffer, const TOptions& options, TRequest& request);
 
 std::string Response(const TReply& reply, bool keepAlive);
+// The head of a chunked response, and one chunk.
+std::string ChunkedHead(bool keepAlive);
+std::string Chunk(std::string_view data);
 
 } // namespace NDetail
 
@@ -122,6 +144,68 @@ NNet::TValueTask<TReply> RunCall(TServer& server, TPoller& poller, const TConnec
     }
 }
 
+// Without blocking: moves bytes the client sent (a pipelined request) to
+// buffer, and tells whether it closed its side or the socket failed.
+inline bool PeerClosed(int fd, std::string& buffer) {
+    char chunk[4096];
+    while (true) {
+        const auto size = ::recv(fd, chunk, sizeof(chunk), MSG_DONTWAIT);
+        if (size > 0) {
+            buffer.append(chunk, size_t(size));
+            continue;
+        }
+        if (size == 0) return true;
+        return errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+    }
+}
+
+// How often an idle watch looks for its client having gone.
+inline constexpr auto WatchIdleCheck = std::chrono::milliseconds(20);
+
+// Opens the watches and writes their frames as chunks. True when every
+// watch ended and the connection can serve another request.
+template<typename TServer, typename TSocket, typename TPoller, typename TConnection, typename TWrite>
+NNet::TValueTask<bool> ServeWatches(TSocket& socket, TServer& server, TPoller& poller,
+                                    const TConnection& connection, TWatches& watches, uint32_t& cookie,
+                                    std::string& buffer, const TOptions& options,
+                                    const std::function<bool()>& stopping, TWrite& write) {
+    std::map<uint32_t, int64_t> open;
+    for (auto& item : watches.Items) {
+        if (auto* reply = std::get_if<TReply>(&item)) {
+            co_await write(NDetail::Chunk(StreamLine(*reply) + "\n"));
+            continue;
+        }
+        auto& watch = std::get<TWatchItem>(item);
+        watch.Request->Cookie = ++cookie;
+        open.emplace(cookie, watch.WatchId);
+        co_await server.SendLocal(connection, watch.Request);
+    }
+    if (open.empty()) co_return true;
+    bool finished = false;
+    try {
+        while (!open.empty() && !stopping()) {
+            if (!connection->Ready()) {
+                // A client that went away ends its watches at once, even idle ones.
+                if (PeerClosed(socket.Fd(), buffer)) break;
+                co_await poller.Sleep(WatchIdleCheck);
+                continue;
+            }
+            auto frame = co_await server.ReceiveLocal(connection);
+            const auto it = open.find(frame->Cookie);
+            if (it == open.end()) continue;
+            bool last = false;
+            const auto line = WatchLine(options, it->second, frame->ErrorCode,
+                std::string_view(frame->Data, frame->Len - sizeof(TCommandResponse)), last);
+            co_await write(NDetail::Chunk(line + "\n"));
+            if (last) open.erase(it);
+        }
+        finished = open.empty();
+    } catch (const std::exception&) {
+        // The local connection failed (overflowed) or the server stops.
+    }
+    co_return finished;
+}
+
 template<typename TServer, typename TSocket, typename TPoller>
 NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller, TOptions options,
                                 std::function<bool()> stopping) {
@@ -145,8 +229,14 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
                     co_await write("HTTP/1.1 100 Continue\r\n\r\n");
                     continued = true;
                 }
-                const auto size = co_await socket.ReadSome(chunk, sizeof(chunk),
-                    NNet::TClock::now() + std::chrono::milliseconds(200));
+                ssize_t size = -1;
+                try {
+                    size = co_await socket.ReadSome(chunk, sizeof(chunk),
+                        NNet::TClock::now() + std::chrono::milliseconds(200));
+                } catch (const std::system_error& error) {
+                    // A read that timed out: look at stopping and the idle time.
+                    if (error.code() != std::errc::timed_out) throw;
+                }
                 if (size == 0) break;
                 if (size < 0) {
                     if (buffer.empty() && std::chrono::steady_clock::now() - idleSince > options.IdleTimeout) break;
@@ -170,6 +260,14 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
                 reply = std::move(*immediate);
             } else if (auto* call = std::get_if<TCall>(&routed)) {
                 reply = co_await RunCall(server, poller, connection, *call, ++cookie, options, stopping);
+            } else if (auto* watches = std::get_if<TWatches>(&routed)) {
+                co_await write(NDetail::ChunkedHead(request.KeepAlive));
+                const bool finished = co_await ServeWatches(socket, server, poller, connection, *watches, cookie,
+                                                            buffer, options, stopping, write);
+                co_await write(NDetail::Chunk(""));
+                if (!finished || !request.KeepAlive) break;
+                idleSince = std::chrono::steady_clock::now();
+                continue;
             } else {
                 for (auto& item : std::get<TStream>(routed).Items) {
                     TReply line = std::holds_alternative<TReply>(item) ? std::get<TReply>(item)

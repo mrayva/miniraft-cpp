@@ -3,7 +3,7 @@
 `kv --server --gateway-listen ip:port` also answers HTTP/1.1 requests in the
 JSON form of etcd's gRPC gateway, so etcd v3 clients that speak JSON (Patroni's
 etcd3 client, `curl`) can use the kv store. It covers the KV and lease
-calls; watches, cluster, maintenance and auth calls follow (see
+calls and watches; cluster, maintenance and auth calls follow (see
 [Plan](kv-revisions.md#plan)).
 
 ```
@@ -25,6 +25,7 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/lease/keepalive` | `ID` | A stream; see below |
 | `POST /v3/lease/timetolive` | `ID`, `keys` | `TTL` -1 for an unknown lease. Also at `/v3/kv/lease/timetolive` |
 | `POST /v3/lease/leases` | | Also at `/v3/kv/lease/leases` |
+| `POST /v3/watch` | `WatchRequest` | A chunked stream; see below |
 | `GET /version` | | `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}` |
 | `GET /health` | | A linearizable read; `?serializable=true` for the node alone. 503 without a leader |
 
@@ -54,6 +55,33 @@ Keep-alive and time to live are answered by the leader, whose clock decides
 expiry: on a follower they go to the leader like any default read. A grant
 with `TTL` 0 or less is refused with code 3, where etcd would raise it to
 its minimum.
+
+### Watches
+
+`POST /v3/watch` with `{"create_request":{...}}` opens a [kv
+watch](kv-watches.md) on the node the gateway runs on: `key`, `range_end`,
+`start_revision`, `prev_kv`, `progress_notify`, `filters` (`NOPUT`,
+`NODELETE` or 0, 1) and `watch_id` (otherwise the lowest unused id, from 0).
+The response is chunked, one line per watch frame as etcd's gateway writes
+it, until the watch ends or the client goes away:
+
+```
+{"result":{"header":{"member_id":"2","revision":"5"},"created":true}}
+{"result":{"header":{"member_id":"2","revision":"6"},"events":[{"kv":{"key":"dy9h","create_revision":"6","mod_revision":"6","version":"1","value":"MQ=="}}]}}
+{"result":{"header":{"member_id":"2","revision":"7"},"events":[{"type":"DELETE","kv":{"key":"dy9h","mod_revision":"7"}}]}}
+```
+
+PUT, etcd's default event type, has no `type` field. A canceled watch has
+`canceled`, `cancel_reason` and, when its start revision is no longer in the
+history, `compact_revision`. A watch that fails (its frames overflowed the
+connection) ends with a stream error line. A body may hold up to 64 create
+requests, each its own watch on one response. `cancel_request` and
+`progress_request` answer code 12: the whole body arrives before the
+watches start, so there is nothing for them to act on; a client ends a watch
+by closing the connection.
+
+While a watch is idle the gateway checks every 20 ms whether its client has
+closed the connection, so the node's watch goes at once.
 
 ## JSON form
 
@@ -110,7 +138,8 @@ client that stays with one node reads its own writes even with
 
 HTTP: requests need `Content-Length` (chunked bodies answer 411); headers are
 bounded at 64 KiB and bodies at 16 MiB (413); keep-alive is the default for
-HTTP/1.1, and `Expect: 100-continue` is answered. A connection idle for 5
+HTTP/1.1, and `Expect: 100-continue` is answered. Watch responses are
+chunked. A connection idle for 5
 minutes is closed. There is no TLS on the gateway listener yet: bind it to
 localhost or a private network.
 
