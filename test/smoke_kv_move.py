@@ -139,7 +139,11 @@ def main():
             # And it keeps following: a write after the move reaches it.
             wait_for(lambda: put(via, b"later", b"three", 3), 30, "a write after the move")
             wait_for(lambda: get(new_port, b"later") == b"three", 30, "node 3 to get the later write")
-            assert f"peer {moved} moved to" in (root / f"node{via}" / "output.log").read_text()
+            # Node {via} logs the move when its own reconciliation pass applies the
+            # committed address, which can come after the leader has already
+            # replicated to the moved node (CI sanitizers job, run 52008800741).
+            wait_for(lambda: f"peer {moved} moved to" in (root / f"node{via}" / "output.log").read_text(),
+                     30, f"node {via} to log the move")
             # A second target, about another node, replaces the first as the newest. It must
             # still carry the moved node's address, which a restarted node learns from it.
             saved = root / f"node{restarted}" / f"state.membership-target.{restarted}"

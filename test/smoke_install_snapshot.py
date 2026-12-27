@@ -171,9 +171,8 @@ def main():
             if learner_mode:
                 # Durable manifest staging leaves its lock sentinel for safe
                 # reuse after restart; completed transfer files must be gone.
-                assert list(staging_dir.iterdir()) == [
-                    staging_dir / "miniraft-incoming-v2-smoke-learner-3.lock"
-                ]
+                staged = sorted((path.name, path.stat().st_size) for path in staging_dir.iterdir())
+                assert [name for name, _ in staged] == ["miniraft-incoming-v2-smoke-learner-3.lock"], staged
             else:
                 assert not any(staging_dir.iterdir()), "temporary snapshot files must stay anonymous"
             wait_for(lambda: call(0, b"tail", b"after install")[0] > last[0], 15)

@@ -79,6 +79,12 @@ Since the diagnostics merged (#120, 2026-12-21 20:12 UTC), and through
 2026-12-24, the three variants passed in 57 `sanitizers` jobs of the
 correctness workflow and in 36 C/C++ CI runs, with no failure and no rerun
 (one more correctness run, on a flake-hunt branch, was cancelled).
+From 2026-12-25 through 2026-12-26 they passed in all 113 more `sanitizers`
+jobs. Six of those jobs failed on other tests: a unit test that used
+compaction as its unknown-path example (fixed in #168), the race in the next
+section (fixed in #171), `test_kv_move` and `test_learner_cli` (below), and
+one job on `kv-nested-txn` (run 51870162173) whose log shows every test and
+the simulation passing although GitHub records its ctest step as failed.
 The cause is still unknown; the next failure's output should show it.
 
 ### Null reference in a joint snapshot install (2026-12-26)
@@ -108,6 +114,17 @@ It came while node 4 installed the joint snapshot from leader 2.
   UBSan report names its caller.
 
 ### Other failures a rerun passed
+
+- 2026-12-26: `test_kv_move` (run 52008800741) checked node `via`'s log for
+  "peer 3 moved to" as soon as the moved node had a later write. A node
+  that does not lead logs the move only when its own reconciliation pass
+  applies the committed address, which can come later. The test now waits
+  up to 30 seconds for the line.
+- 2026-12-26: `test_learner_cli` on `master` after #168 (run 52013051462)
+  found more than the lock file in node 3's staging directory after the
+  snapshot install. It did not reproduce in 60 local runs against the ASan
+  build, 4 at a time. The assertion now prints each staged file's name and
+  size, so a repeat shows what was left.
 
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package
