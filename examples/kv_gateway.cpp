@@ -880,6 +880,17 @@ TRouted RouteV3(std::string_view path, std::string_view text,
     if (path == "/maintenance/status") {
         return TInfoCall{[options](const TNodeInfo& node) { return Status(options, node); }};
     }
+    if (path == "/maintenance/hash") {
+        // etcd's older whole-store Hash. The store keeps no history, so it is
+        // HashKV's hash at the node's current revision. Not etcd's hash:
+        // compare it between kv nodes only.
+        return TInfoCall{.Answer = [options](const TNodeInfo& node) {
+            return TReply{200, TObjectWriter()
+                .Raw("header", Header(options, node.Revision, node.Term))
+                .Number("hash", node.Hash)
+                .Done()};
+        }, .Hash = true};
+    }
     if (path == "/maintenance/hashkv") {
         // The node's own keys, hashed at its current revision; no history is
         // kept, so only that revision (or 0) can be asked for. Not etcd's
