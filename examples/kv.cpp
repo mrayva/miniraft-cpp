@@ -1998,6 +1998,12 @@ int main(int argc, char** argv) {
                 clientSocket->Bind();
                 clientSocket->Listen();
             }
+            // A new leader gives every lease an election timeout on top of its
+            // time to live, as etcd does. Set before the server starts its
+            // Raft worker, which calls TKv::OnLeadershipStarted (a data race
+            // under ThreadSanitizer when it was set afterwards).
+            if (auto kv = std::dynamic_pointer_cast<TKv>(rsm))
+                kv->SetLeaseClock(std::make_shared<TTimeSource>(), logLimits.ElectionTimeout);
             // Raft's process memory budget: kv's own in large-image mode.
             TRaftServer server(loop.Poller(), makeListener(std::move(socket)), raft, rsm, nodes, timeSource,
                 {}, {}, {}, resolver, {}, {}, raft->ProcessMemoryBudget(),
@@ -2056,12 +2062,7 @@ int main(int argc, char** argv) {
             }
             if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
                 logLimits.TrustLocalSnapshotImages, std::dynamic_pointer_cast<TDurableState>(state));
-            if (auto kv = std::dynamic_pointer_cast<TKv>(rsm)) {
-                // A new leader gives every lease an election timeout on top of
-                // its time to live, as etcd does.
-                kv->SetLeaseClock(std::make_shared<TTimeSource>(), logLimits.ElectionTimeout);
-                LeaseExpiryLoop(loop.Poller(), server, kv);
-            }
+            if (auto kv = std::dynamic_pointer_cast<TKv>(rsm)) LeaseExpiryLoop(loop.Poller(), server, kv);
     #ifdef __linux__
             if (!membershipFile.empty()) {
                 struct sigaction action{};
