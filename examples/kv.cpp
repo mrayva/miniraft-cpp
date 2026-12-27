@@ -607,6 +607,8 @@ NNet::TVoidTask CheckpointLoop(TPoller& poller, TRaftServer<TSocket>& server,
                 co_await poller.Sleep(std::chrono::milliseconds(20));
             exported.get();
             saved = snapshot->Index;
+            // Stopping: the server is waiting for this loop to end.
+            if (StopRequested) co_return;
             if (durable && co_await server.RunSerializedRaftTask([&](TRaft&) { return durable->HasPendingCompaction(); })) {
                 pendingIndex = snapshot->Index;
                 pendingSince = exportBegan;
@@ -2136,16 +2138,23 @@ int main(int argc, char** argv) {
     #endif
             while (!StopRequested) loop.Step();
             std::cerr << "Received " << (StopRequested == SIGINT ? "SIGINT" : "SIGTERM") << ", stopping\n";
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             // Let a checkpoint in progress finish first; it needs the server.
-            while (RunningBackgroundLoops && std::chrono::steady_clock::now() < deadline) loop.Step();
+            // Exporting a large image can take longer than the server's own
+            // stop (16 s for 357 MiB on a CI runner), so it has its own
+            // deadline, inside systemd's default stop timeout of 90 s.
+            const auto checkpointDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (RunningBackgroundLoops && std::chrono::steady_clock::now() < checkpointDeadline) loop.Step();
+            const auto deadline = std::chrono::steady_clock::now() +
+                (RunningBackgroundLoops ? std::chrono::seconds(0) : std::chrono::seconds(10));
             bool stopped = false;
             if (!RunningBackgroundLoops) StopServerAndMark(server, stopped);
             while (!stopped && std::chrono::steady_clock::now() < deadline) loop.Step();
             // Gateway connections waiting on the server give up once it stops.
             while (NKvGateway::ActiveTasks && std::chrono::steady_clock::now() < deadline) loop.Step();
             if (!stopped) {
-                std::cerr << "The server did not stop within 10 s; exiting without a clean stop\n";
+                std::cerr << (RunningBackgroundLoops
+                    ? "A checkpoint did not finish within 60 s; exiting without a clean stop\n"
+                    : "The server did not stop within 10 s; exiting without a clean stop\n");
                 std::cerr.flush();
                 _exit(1);
             }

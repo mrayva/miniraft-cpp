@@ -123,8 +123,10 @@ listeners accept connections, a server prints `ready node <id> listening on
 <address>:<port>` on stdout, the only line it writes there; its logs go to
 stderr. On SIGTERM or SIGINT it stops accepting
 requests, closes its peer and client connections, flushes storage, prints
-`Stopped` on stderr and exits with status 0. If the stop takes more than 10 s,
-or a second signal arrives while it runs, the server exits at once with status 1.
+`Stopped` on stderr and exits with status 0. A checkpoint being written
+finishes first, for up to 60 s. If it does not, if the rest of the stop
+takes more than 10 s, or if a second signal arrives, the server exits at
+once with status 1.
 Durable storage survives that, as it survives a kill.
 
 Options can also come from a file, `--config node.conf`, one per line: `name
