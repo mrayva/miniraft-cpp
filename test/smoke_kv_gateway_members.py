@@ -102,6 +102,14 @@ def main():
         assert sorted(int(m["ID"]) for m in added["members"]) == [1, 2, 3, 4], added
         joining(4)
         wait_for(lambda: settled("1,2,3,4"), 60, "voters 1,2,3,4")
+
+        def peer_url(node, member):
+            status, listed = call(node, "/v3/cluster/member/list", {})
+            return next((m.get("peerURLs") for m in listed["members"] if m["ID"] == str(member)), None)
+        # Every node lists the new member with its address from the target.
+        for node in (1, 2, 3, 4):
+            wait_for(lambda node=node: peer_url(node, 4) == [f"http://127.0.0.1:{ports[4]}"], 30,
+                     f"node {node} to list member 4's address")
         wait_for(lambda: put("after-add", "two") and has(4, "after-add", "two"), 30, "node 4 to follow")
 
         # Add a learner, then promote it.
@@ -127,6 +135,7 @@ def main():
         assert status == 200, (status, updated)
         url = next(m["peerURLs"] for m in updated["members"] if m["ID"] == "5")
         assert url == [f"http://127.0.0.1:{new_port}"], updated
+        wait_for(lambda: peer_url(3, 5) == [f"http://127.0.0.1:{new_port}"], 30, "the new address in the list")
         servers[5].stop()
         ports[5] = new_port
         joining(5)

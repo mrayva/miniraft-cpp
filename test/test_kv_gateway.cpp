@@ -535,6 +535,19 @@ TEST(KvGateway, member_list_status_and_authenticate) {
     ASSERT_TRUE(members[2].At("isLearner").Bool());
     ASSERT_FALSE(members[2].Find("clientURLs"));  // No gateway URL known.
 
+    // An address from the newest membership target wins over --node, and
+    // gives one to a member --node never named.
+    TNodeInfo moved = node;
+    moved.Voters = {1, 2, 5};
+    moved.TargetAddresses = {{1, "10.0.1.1:2380"}, {5, "10.0.0.5:2380"}};
+    auto routedList = Route("POST", "/v3/cluster/member/list", "{}", options);
+    const auto movedList = TJsonParser(std::get<TInfoCall>(routedList).Answer(moved).Body).Parse();
+    const auto& movedMembers = movedList.At("members").Arr();
+    ASSERT_EQ(movedMembers[0].At("peerURLs").Arr().at(0).Str(), "http://10.0.1.1:2380");
+    ASSERT_EQ(movedMembers[1].At("peerURLs").Arr().at(0).Str(), "http://10.0.0.2:2380");
+    ASSERT_EQ(movedMembers[3].At("ID").Str(), "5");
+    ASSERT_EQ(movedMembers[3].At("peerURLs").Arr().at(0).Str(), "http://10.0.0.5:2380");
+
     auto status = info("/v3/maintenance/status");
     ASSERT_EQ(status.At("version").Str(), "3.5.0");
     ASSERT_EQ(status.At("leader").Str(), "1");

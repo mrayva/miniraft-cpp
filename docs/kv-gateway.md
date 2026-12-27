@@ -57,8 +57,10 @@ through `request_txn`, answered as `response_txn`, up to 8 levels
 ### Members
 
 The member list has every voter and learner of the node's configuration with
-`ID`, `name` (`node<ID>`), `peerURLs` (its `--node` address) and
-`clientURLs`. Clients such as Patroni connect to the `clientURLs`, and a node
+`ID`, `name` (`node<ID>`), `peerURLs` and `clientURLs`. `peerURLs` is the
+member's address in the newest committed membership target, which a member
+added or moved by `kv --admin` or the gateway has, else its `--node`
+address. Clients such as Patroni connect to the `clientURLs`, and a node
 knows only its own gateway address, so give every node the same list as in
 etcd's static configuration:
 
@@ -107,10 +109,6 @@ and `--gateway-tls-ca` to verify it). Anyone else gets code 7, "permission
 denied". On a follower the change is forwarded to the leader over the peer
 connection, which the leader checks too: over plain TCP the peers' address
 must be in the leader's `--membership-admin-from`.
-
-`peerURLs` in later member lists still come from `--node`; a member added or
-moved through the gateway has its new address only in the reply to the
-change.
 
 ### Lease keep-alive
 
