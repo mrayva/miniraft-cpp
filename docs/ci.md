@@ -163,6 +163,8 @@ It came while node 4 installed the joint snapshot from leader 2.
 - kv now waits up to 60 s for a checkpoint and then gives the server's stop
   its own 10 s. The harness still sends SIGKILL after 10 s, which it
   accepts.
+- After this fix (#181), three copies of seed 46121 passed on master
+  (run 52120682083, 2026-12-27), and no server exited unexpectedly.
 
 ### Other failures a rerun passed
 
