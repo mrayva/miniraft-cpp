@@ -324,7 +324,12 @@ def main():
         for revision, reason in ((rehashed_at - 1, "compacted"), (rehashed_at + 1, "future revision")):
             status, body = gw_live.post("/v3/maintenance/hashkv", {"revision": revision})
             assert status == 400 and body["code"] == 11 and reason in body["error"], (revision, body)
-        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, members, status, auth, errors, read-your-writes, failover and hashkv OK")
+        # etcd health tooling: no alarms, and defragmenting succeeds.
+        status, body = gw_live.post("/v3/maintenance/alarm", {"action": "GET"})
+        assert status == 200 and "alarms" not in body and "header" in body, body
+        status, body = gw_live.post("/v3/maintenance/defragment", {})
+        assert status == 200 and "header" in body, body
+        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, members, status, auth, errors, read-your-writes, failover, hashkv, alarm and defragment OK")
     finally:
         for server in servers:
             server.stop()

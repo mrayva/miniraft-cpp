@@ -860,6 +860,23 @@ TRouted RouteV3(std::string_view path, std::string_view text,
     if (path == "/cluster/member/list") {
         return TInfoCall{[options](const TNodeInfo& node) { return MemberList(options, node); }};
     }
+    if (path == "/maintenance/alarm") {
+        // The kv store raises no alarms (no space quota, no corruption
+        // check), so the list is always empty, as etcd's without alarms.
+        // Deactivating one finds nothing; activating one, which in etcd makes
+        // the cluster refuse writes, is not supported.
+        const auto action = Enum(body, "action", {"GET", "ACTIVATE", "DEACTIVATE"});
+        if (action == 1) return Error(12, "etcdserver: activating an alarm is not supported");
+        return TInfoCall{[options](const TNodeInfo& node) {
+            return TReply{200, TObjectWriter().Raw("header", Header(options, node.Revision, node.Term)).Done()};
+        }};
+    }
+    if (path == "/maintenance/defragment") {
+        // Nothing to defragment: the store is in memory and keeps no history.
+        return TInfoCall{[options](const TNodeInfo& node) {
+            return TReply{200, TObjectWriter().Raw("header", Header(options, node.Revision, node.Term)).Done()};
+        }};
+    }
     if (path == "/maintenance/status") {
         return TInfoCall{[options](const TNodeInfo& node) { return Status(options, node); }};
     }

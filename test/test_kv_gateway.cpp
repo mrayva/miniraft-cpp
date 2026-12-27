@@ -231,7 +231,7 @@ TEST(KvGateway, errors_have_etcds_form_codes_and_statuses) {
           400, 3, "etcdserver: duplicate key given in txn request");
     error("/v3/kv/put", R"({"key":"!!"})", 400, 3, "bad request: illegal base64 data in key");
     error("/v3/kv/range", "{nope", 400, 3, "bad request: bad JSON object key");
-    error("/v3/maintenance/defragment", "{}", 404, 5, "Not Found");
+    error("/v3/maintenance/downgrade", "{}", 404, 5, "Not Found");
     ASSERT_EQ(fixture.Call("GET", "/v3/kv/range").Status, 404);
 }
 
@@ -547,6 +547,18 @@ TEST(KvGateway, member_list_status_and_authenticate) {
     ASSERT_EQ(movedMembers[1].At("peerURLs").Arr().at(0).Str(), "http://10.0.0.2:2380");
     ASSERT_EQ(movedMembers[3].At("ID").Str(), "5");
     ASSERT_EQ(movedMembers[3].At("peerURLs").Arr().at(0).Str(), "http://10.0.0.5:2380");
+
+    // No alarms are ever raised, and defragmenting has nothing to do.
+    for (const auto* body : {"{}", R"({"action":"GET"})", R"({"action":"DEACTIVATE","alarm":"NOSPACE"})"}) {
+        auto routed = Route("POST", "/v3/maintenance/alarm", body, options);
+        const auto alarms = TJsonParser(std::get<TInfoCall>(routed).Answer(node).Body).Parse();
+        ASSERT_EQ(alarms.At("header").At("raft_term").Str(), "7") << body;
+        ASSERT_FALSE(alarms.Find("alarms")) << body;
+    }
+    auto activate = Route("POST", "/v3/maintenance/alarm", R"({"action":"ACTIVATE","alarm":"NOSPACE"})", options);
+    ASSERT_EQ(std::get<TReply>(activate).Code, 12);
+    auto defragment = info("/v3/maintenance/defragment");
+    ASSERT_EQ(defragment.At("header").At("member_id").Str(), "2");
 
     auto status = info("/v3/maintenance/status");
     ASSERT_EQ(status.At("version").Str(), "3.5.0");
