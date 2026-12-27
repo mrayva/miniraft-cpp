@@ -148,6 +148,22 @@ It came while node 4 installed the joint snapshot from leader 2.
   Giving large-image mounts a bigger cache, so it never fills, would test
   the cache explanation.
 
+### Servers that exited 1 at the end of a large-image run (2026-12-27)
+
+- The nightly `kv-faults-power-loss (1, 1, large-image)` job failed in run
+  52094590253 (seed 46121). The history checked as linearizable, and no
+  server lost data.
+- When the harness sent SIGTERM at the end, n2, n3 and n4 each logged "The
+  server did not stop within 10 s; exiting without a clean stop" and exited
+  with status 1, which the harness counts as a crash.
+- kv used to give a checkpoint in progress and the server's own stop a
+  single 10 s deadline between them. Exports of 357 MiB images took 11 to
+  17 s on that runner (n3's log), so the deadline passed while a checkpoint
+  was still being written.
+- kv now waits up to 60 s for a checkpoint and then gives the server's stop
+  its own 10 s. The harness still sends SIGKILL after 10 s, which it
+  accepts.
+
 ### Other failures a rerun passed
 
 - 2026-12-26: `test_kv_move` (run 52008800741) checked node `via`'s log for
