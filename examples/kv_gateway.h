@@ -80,6 +80,10 @@ struct TNodeInfo {
     uint64_t ImageBytes = 0;
     std::vector<uint32_t> Voters;
     std::vector<uint32_t> Learners;
+    // Raft addresses ("ip:port") from the newest committed membership
+    // target, which carries forward those of the members it keeps: members
+    // added or moved by kv --admin or the gateway.
+    std::map<uint32_t, std::string> TargetAddresses;
 };
 
 // The leader's membership status (TCommandRequest::EMembershipStatus), as
@@ -235,6 +239,11 @@ NNet::TValueTask<TNodeInfo> ReadNodeInfo(TServer& server, const TOptions& option
         }
         node.Voters = raft.GetVoterIds();
         node.Learners = raft.GetLearnerIds();
+        if (const auto target = raft.GetCommittedMembershipTarget()) {
+            for (const auto& endpoint : target->second.Endpoints)
+                if (!std::binary_search(target->second.Retire.begin(), target->second.Retire.end(), endpoint.Id))
+                    node.TargetAddresses[endpoint.Id] = endpoint.Address;
+        }
         return node;
     });
 }

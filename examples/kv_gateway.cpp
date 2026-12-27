@@ -546,6 +546,14 @@ std::string UrlList(const std::map<uint32_t, std::string>& urls, uint32_t id) {
     return it == urls.end() ? "" : "[" + NJson::Quote(it->second) + "]";
 }
 
+// A member's peer URL: its address in the newest membership target, else
+// its --node address.
+std::string PeerUrlList(const TOptions& options, const TNodeInfo& node, uint32_t id) {
+    if (const auto it = node.TargetAddresses.find(id); it != node.TargetAddresses.end())
+        return "[" + NJson::Quote("http://" + it->second) + "]";
+    return UrlList(options.PeerUrls, id);
+}
+
 TReply MemberList(const TOptions& options, const TNodeInfo& node) {
     std::vector<std::pair<uint32_t, bool>> members;
     for (const auto id : node.Voters) members.emplace_back(id, false);
@@ -556,7 +564,7 @@ TReply MemberList(const TOptions& options, const TNodeInfo& node) {
         if (list.size() > 1) list += ',';
         TObjectWriter member;
         member.Number("ID", id).String("name", "node" + std::to_string(id));
-        if (const auto peers = UrlList(options.PeerUrls, id); !peers.empty()) member.Raw("peerURLs", peers);
+        if (const auto peers = PeerUrlList(options, node, id); !peers.empty()) member.Raw("peerURLs", peers);
         if (const auto clients = UrlList(options.ClientUrls, id); !clients.empty()) member.Raw("clientURLs", clients);
         list += member.Bool("isLearner", learner).Done();
     }
@@ -669,13 +677,14 @@ std::string PeerAddress(const TJson& body) {
 
 // One member after a change; a peer URL the target gives wins over the
 // configured one.
-std::string MemberAfter(const TOptions& options, const TMembershipTarget& target, uint32_t id, bool learner) {
+std::string MemberAfter(const TOptions& options, const TMembershipTarget& target, const TNodeInfo& node,
+                        uint32_t id, bool learner) {
     TObjectWriter member;
     member.Number("ID", id).String("name", "node" + std::to_string(id));
     std::string peers;
     for (const auto& endpoint : target.Endpoints)
         if (endpoint.Id == id) peers = "[" + NJson::Quote("http://" + endpoint.Address) + "]";
-    if (peers.empty()) peers = UrlList(options.PeerUrls, id);
+    if (peers.empty()) peers = PeerUrlList(options, node, id);
     if (!peers.empty()) member.Raw("peerURLs", peers);
     if (const auto clients = UrlList(options.ClientUrls, id); !clients.empty()) member.Raw("clientURLs", clients);
     return member.Bool("isLearner", learner).Done();
@@ -694,12 +703,12 @@ TReply MemberChangeReply(const TOptions& options, const TMembershipTarget& targe
     std::string list = "[";
     for (const auto& [id, learner] : members) {
         if (list.size() > 1) list += ',';
-        list += MemberAfter(options, target, id, learner);
+        list += MemberAfter(options, target, node, id, learner);
     }
     list += "]";
     TObjectWriter out;
     out.Raw("header", Header(options, index, node.Term));
-    if (added) out.Raw("member", MemberAfter(options, target, *added, members[*added]));
+    if (added) out.Raw("member", MemberAfter(options, target, node, *added, members[*added]));
     return TReply{200, out.Raw("members", list).Done()};
 }
 
