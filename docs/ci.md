@@ -113,6 +113,41 @@ It came while node 4 installed the joint snapshot from leader 2.
 - The `sanitizers` job now sets `UBSAN_OPTIONS=print_stacktrace=1`, so a
   UBSan report names its caller.
 
+### Zeroed log bytes after a power loss in LazyFS (2026-12-26)
+
+- The nightly `kv-faults-power-loss (1, 1, large-image-staged)` job failed
+  in run 51932758748 (seed 66111, flags `--large-image 300
+  --snapshot-heap-mib 256 --latency`). The history checked as linearizable.
+  The failure was that n4 lost power at 62.0 s and would not restart:
+  "Cannot open Raft storage: External durable log length/checksum mismatch".
+- n4's uploaded manifest names log generation 3 with 12043032 bytes and
+  1164 records (indexes 5849-7012). The log file has exactly that length,
+  and all 1164 records parse. Comparing each record with the same index in
+  n1's and n5's logs, only entry 6991 differs, and only in two bytes. At
+  file offset 12042240 n4 has zeros, where n1 and n5 have `77` (key
+  `e2k1c7-77`). The 21 records written after entry 6991 match.
+- 12042240 is 2940 × 4096, so the zeros start a page. The first 6 bytes of
+  that page came from the append that ended entry 6991, and the rest came
+  from later appends.
+- kv computes the manifest's log checksum from the same in-memory bytes it
+  writes, and publishes the manifest only after syncing the log. It passed
+  `77` to `write()`, and the bytes were synced. The loss happened in the
+  filesystem below kv, which here was LazyFS.
+- A likely cause is LazyFS's page cache, but this is not confirmed.
+  - The harness gives each mount 1 GiB with eviction off. In this run n4
+    wrote two snapshot payloads (351 and 363 MB), a 363 MB kv snapshot and
+    the log, which is more than that. When the cache is full, LazyFS writes
+    uncached blocks straight to the backing file.
+  - LazyFS's sync writes each dirty cached block from the start of its page
+    (`readable_to + 1` bytes) and ignores where the valid data starts. So if
+    a block is ever cached without first reading the page back, its sync
+    zeroes the start of the page on disk.
+- Two local runs of the same seed against LazyFS 3edad01 passed.
+- If this recurs, compare the failed node's log with another node's using
+  the uploaded durable files, as above, before suspecting kv's log code.
+  Giving large-image mounts a bigger cache, so it never fills, would test
+  the cache explanation.
+
 ### Other failures a rerun passed
 
 - 2026-12-26: `test_kv_move` (run 52008800741) checked node `via`'s log for
