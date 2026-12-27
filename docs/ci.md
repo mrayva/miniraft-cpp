@@ -123,8 +123,15 @@ It came while node 4 installed the joint snapshot from leader 2.
 - 2026-12-26: `test_learner_cli` on `master` after #168 (run 52013051462)
   found more than the lock file in node 3's staging directory after the
   snapshot install. It did not reproduce in 60 local runs against the ASan
-  build, 4 at a time. The assertion now prints each staged file's name and
-  size, so a repeat shows what was left.
+  build, 4 at a time. Most likely it was a second transfer in progress, not
+  a leak: nodes 1 and 2 run with `--snapshots 1`, so each new term's no-op
+  after the restart is compacted at once, and node 3 may need another
+  snapshot, while the test's wait only required the first. A completed or
+  retried install leaves no stage (`TRaft::OnInstallSnapshot` removes the
+  payload before it replies, and a request at or below the commit index
+  creates none). The test now waits up to 15 seconds for the staging
+  directory to hold only the lock, and fails with each staged file's name
+  and size if it does not.
 
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package
