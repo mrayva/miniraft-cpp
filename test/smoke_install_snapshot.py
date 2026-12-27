@@ -171,8 +171,19 @@ def main():
             if learner_mode:
                 # Durable manifest staging leaves its lock sentinel for safe
                 # reuse after restart; completed transfer files must be gone.
-                staged = sorted((path.name, path.stat().st_size) for path in staging_dir.iterdir())
-                assert [name for name, _ in staged] == ["miniraft-incoming-v2-smoke-learner-3.lock"], staged
+                # Nodes 1 and 2 compact after every entry, so each new term's
+                # no-op can need a second transfer to node 3 after the first
+                # one installed: wait for any such transfer to finish (CI
+                # sanitizers job, run 52013051462). A stage left behind fails.
+                lock = "miniraft-incoming-v2-smoke-learner-3.lock"
+                staged = []
+                def staging_settled():
+                    staged[:] = sorted((path.name, path.stat().st_size) for path in staging_dir.iterdir())
+                    return [name for name, _ in staged] == [lock]
+                try:
+                    wait_for(staging_settled, 15)
+                except AssertionError:
+                    raise AssertionError(f"staging files left after the install: {staged}")
             else:
                 assert not any(staging_dir.iterdir()), "temporary snapshot files must stay anonymous"
             wait_for(lambda: call(0, b"tail", b"after install")[0] > last[0], 15)
