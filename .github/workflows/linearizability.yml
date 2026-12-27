@@ -245,10 +245,31 @@ jobs:
           echo "fault schedule seed: $SEED (ThreadSanitizer, idempotent writes)"
           python3 tools/faults/kv_linearizability.py --binary build-tsan/examples/kv --idempotent \
             --seconds 30 --seed "$SEED" --workdir "$RUNNER_TEMP/kv-faults-tsan"
-      - name: No ThreadSanitizer reports in any server log
+      # Startup, TLS, gateway and membership paths the fault run does not reach:
+      # a race between kv's main thread and its Raft worker at startup showed
+      # only here (#178). The smoke tests keep server output to themselves, so
+      # TSan writes its reports to files (log_path, one per process).
+      - name: kv smoke tests under ThreadSanitizer
+        if: success() || failure()
+        env:
+          TSAN_OPTIONS: halt_on_error=0 log_path=${{ runner.temp }}/smoke-tsan/kv
         run: |
-          if grep -l "WARNING: ThreadSanitizer" "$RUNNER_TEMP"/kv-faults-tsan/*/server.log; then
-            echo "ThreadSanitizer reported races in the servers above"
+          mkdir -p "$RUNNER_TEMP/smoke-tsan"
+          # An absolute path: some tests start servers in their own directories.
+          failed=""
+          for test in smoke_kv_tls smoke_kv_gateway_tls smoke_kv_gateway_members smoke_kv_leases; do
+            echo "::group::$test"
+            python3 "test/$test.py" "$PWD/build-tsan/examples/kv" || failed="$failed $test"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+      - name: No ThreadSanitizer reports in any server log
+        if: success() || failure()
+        run: |
+          shopt -s nullglob
+          if grep -l "WARNING: ThreadSanitizer" "$RUNNER_TEMP"/kv-faults-tsan/*/server.log \
+              "$RUNNER_TEMP"/smoke-tsan/kv.* < /dev/null; then
+            echo "ThreadSanitizer reported races in the logs above"
             exit 1
           fi
       - name: Upload server logs
@@ -256,7 +277,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: kv-faults-tsan
-          path: ${{ runner.temp }}/kv-faults-tsan/*/server.log
+          path: |
+            ${{ runner.temp }}/kv-faults-tsan/*/server.log
+            ${{ runner.temp }}/smoke-tsan/kv.*
           if-no-files-found: ignore
   # The power-loss matrix: every storage variant (the extra repeats of the
   # once-a-night ones are excluded below), or with power_loss_only, one

@@ -68,6 +68,13 @@ CI found one more path to the same race: request-processor state on the worker
 to a connection's `TNode`. The server now gives every connection node a
 deleter that defers its destruction to the poller thread (`TNodeGraveyard`,
 drained in `DrainNodes`).
+Since 2026-12-27 the job also runs the TLS, gateway TLS, gateway membership
+and lease smoke tests (`smoke_kv_tls.py`, `smoke_kv_gateway_tls.py`,
+`smoke_kv_gateway_members.py`, `smoke_kv_leases.py`) against the same binary,
+with TSan writing its reports to files (`log_path`), and fails on any of them.
+They reach startup and admin paths the harness does not: a race between
+kv's main thread and the Raft worker over the lease clock showed only there
+(#178).
 
 ## Long soaks
 
