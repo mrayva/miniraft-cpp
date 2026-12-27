@@ -2796,6 +2796,28 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
     // follower behind (CI sanitizers job, stage 14). Cover a whole RPC timeout
     // and two heartbeats.
     constexpr unsigned maxTicks = (TTimeout::Rpc + 2 * TTimeout::Heartbeat) / std::chrono::seconds(1);
+    // Each server runs Raft on its own worker thread, so this thread reads and
+    // drives the nodes' Raft, storage and application only while every server
+    // is held (TRaftServer::WithSerializedRaft): an unserialized read once copied
+    // a configuration history the worker was reassigning (CI sanitizers job,
+    // UBSan "reference binding to null pointer", PR #170; docs/ci.md).
+    std::function<void(uint32_t, const std::function<void()>&)> holdFrom =
+        [&](uint32_t id, const std::function<void()>& body) {
+            if (id >= servers.size()) return body();
+            if (!servers[id]) return holdFrom(id + 1, body);
+            servers[id]->WithSerializedRaft([&](TRaft&) { holdFrom(id + 1, body); });
+        };
+    auto serialized = [&](auto&& body) {
+        using TResult = decltype(body());
+        if constexpr (std::is_void_v<TResult>) {
+            holdFrom(1, [&] { body(); });
+        } else {
+            std::optional<TResult> result;
+            holdFrom(1, [&] { result.emplace(body()); });
+            return std::move(*result);
+        }
+    };
+    auto guarded = [&](auto predicate) { return [&serialized, predicate] { return serialized(predicate); }; };
     auto pumpUntil = [&](const auto& ready, size_t maxSteps) {
         for (size_t step = 0; step < maxSteps && !ready(); ++step) {
             drainPeers();
@@ -2826,21 +2848,21 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
     };
     if (!pumpUntil(capabilitiesReady, 500)) return 4;
 
-    rafts[1]->Become(EState::LEADER);
+    serialized([&] { rafts[1]->Become(EState::LEADER); });
     auto tickLeader = [&] {
         timeSource->Current += std::chrono::seconds(1);
-        rafts[1]->ProcessTimeout(timeSource->Now());
+        serialized([&] { rafts[1]->ProcessTimeout(timeSource->Now()); });
         drainPeers();
     };
-    const auto learnerReady = [&] {
+    const auto learnerReady = guarded([&] {
         return rafts[1]->IsLearnerCommitAcknowledged(3) &&
             servers[1]->CheckJointConfigurationReadiness(newVoters).Ready();
-    };
+    });
     for (unsigned retry = 0; retry < maxTicks && !learnerReady(); ++retry) {
         tickLeader();
         if (pumpUntil(learnerReady, 500)) break;
     }
-    if (!learnerReady()) {
+    if (!learnerReady()) serialized([&] {
         const auto readiness = servers[1]->CheckJointConfigurationReadiness(newVoters);
         const auto* volatileState = rafts[1]->GetVolatileState();
         std::cerr << "socket membership: commit=" << volatileState->CommitIndex
@@ -2870,45 +2892,51 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
         printMissing("application snapshot install support",
             readiness.ProposedVotersWithoutApplicationSnapshotInstallSupport);
         printMissing("joint support", readiness.VotersWithoutJointConsensusSupport);
-        return 5;
-    }
+    });
+    if (!learnerReady()) return 5;
 
     const auto jointIndex = servers[1]->ProposeJointConfiguration(newVoters);
     tickLeader();
-    const auto jointCommitted = [&] { return rafts[1]->GetVolatileState()->CommitIndex >= jointIndex; };
+    const auto jointCommitted = guarded([&] { return rafts[1]->GetVolatileState()->CommitIndex >= jointIndex; });
     if (!pumpUntil(jointCommitted, 500)) return 6;
 
     // Send the newly committed index over the same sockets and ensure every
     // follower applies the joint voter union from its received AppendEntries.
-    const auto jointPropagated = [&] {
+    const auto jointPropagated = guarded([&] {
         for (uint32_t id = 1; id <= 3; ++id)
             if (states[id]->CommitIndex < jointIndex ||
                 rafts[id]->GetVoterIds() != std::vector<uint32_t>({1, 2, 3})) return false;
         return true;
-    };
+    });
     for (unsigned retry = 0; retry < maxTicks && !jointPropagated(); ++retry) {
         tickLeader();
         if (pumpUntil(jointPropagated, 500)) break;
     }
     if (!jointPropagated()) {
-        std::cerr << "socket membership: leader commit=" << rafts[1]->GetVolatileState()->CommitIndex
-            << " joint index=" << jointIndex << '\n';
-        for (uint32_t id = 1; id <= 3; ++id)
-            std::cerr << "node " << id << " durable commit=" << states[id]->CommitIndex
-                << " last=" << states[id]->LastLogIndex << " voters="
-                << rafts[id]->GetVoterIds().size() << '\n';
+        serialized([&] {
+            std::cerr << "socket membership: leader commit=" << rafts[1]->GetVolatileState()->CommitIndex
+                << " joint index=" << jointIndex << '\n';
+            for (uint32_t id = 1; id <= 3; ++id)
+                std::cerr << "node " << id << " durable commit=" << states[id]->CommitIndex
+                    << " last=" << states[id]->LastLogIndex << " voters="
+                    << rafts[id]->GetVoterIds().size() << '\n';
+        });
         return 7;
     }
-    for (uint32_t id = 1; id <= 3; ++id)
-        if (states[id]->GetBoundVoters() != oldVoters) return 8;
+    if (serialized([&] {
+            for (uint32_t id = 1; id <= 3; ++id)
+                if (states[id]->GetBoundVoters() != oldVoters) return true;
+            return false;
+        }))
+        return 8;
 
-    const auto transferReady = [&] {
+    const auto transferReady = guarded([&] {
         const auto* leaderState = rafts[1]->GetVolatileState();
         return leaderState->MatchIndex.contains(2) &&
             leaderState->MatchIndex.at(2) >= states[1]->LastLogIndex &&
             leaderState->CommitAckIndex.contains(2) &&
             leaderState->CommitAckIndex.at(2) >= leaderState->CommitIndex;
-    };
+    });
     for (unsigned retry = 0; retry < maxTicks && !transferReady(); ++retry) {
         tickLeader();
         if (pumpUntil(transferReady, 500)) break;
@@ -2917,15 +2945,15 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
 
     servers[1]->TransferLeadership(2);
     drainPeers();
-    if (!pumpUntil([&] { return rafts[2]->CurrentStateName() == EState::LEADER; }, 2000)) return 10;
+    if (!pumpUntil(guarded([&] { return rafts[2]->CurrentStateName() == EState::LEADER; }), 2000)) return 10;
 
-    const auto currentTermEntryCommitted = [&] {
+    const auto currentTermEntryCommitted = guarded([&] {
         return rafts[2]->GetVolatileState()->CommitIndex > jointIndex &&
             states[2]->LogTerm(rafts[2]->GetVolatileState()->CommitIndex) == states[2]->CurrentTerm;
-    };
+    });
     for (unsigned retry = 0; retry < maxTicks && !currentTermEntryCommitted(); ++retry) {
         timeSource->Current += std::chrono::seconds(1);
-        rafts[2]->ProcessTimeout(timeSource->Now());
+        serialized([&] { rafts[2]->ProcessTimeout(timeSource->Now()); });
         drainPeers();
         if (pumpUntil(currentTermEntryCommitted, 500)) break;
     }
@@ -2933,22 +2961,22 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
 
     auto tickNewLeader = [&] {
         timeSource->Current += std::chrono::seconds(1);
-        rafts[2]->ProcessTimeout(timeSource->Now());
+        serialized([&] { rafts[2]->ProcessTimeout(timeSource->Now()); });
         drainPeers();
     };
-    const auto payloadIndex = rafts[2]->Append(MakeEntry("joint-snapshot-payload"));
-    const auto payloadApplied = [&] {
+    const auto payloadIndex = serialized([&] { return rafts[2]->Append(MakeEntry("joint-snapshot-payload")); });
+    const auto payloadApplied = guarded([&] {
         if (rafts[2]->GetVolatileState()->CommitIndex < payloadIndex) return false;
         for (uint32_t id = 1; id <= 3; ++id)
             if (states[id]->CommitIndex < payloadIndex ||
                 applications[id]->LastAppliedIndex < payloadIndex) return false;
         return true;
-    };
+    });
     for (unsigned retry = 0; retry < maxTicks && !payloadApplied(); ++retry) {
         tickNewLeader();
         if (pumpUntil(payloadApplied, 1000)) break;
     }
-    if (!payloadApplied()) {
+    if (!payloadApplied()) serialized([&] {
         const auto* leaderState = rafts[2]->GetVolatileState();
         std::cerr << "socket membership: payload index=" << payloadIndex << " leader commit="
             << leaderState->CommitIndex << " term=" << states[2]->CurrentTerm << '\n';
@@ -2965,8 +2993,8 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
                     << " connected=" << (transports[2][id] && transports[2][id]->IsConnected());
             std::cerr << '\n';
         }
-        return 14;
-    }
+    });
+    if (!payloadApplied()) return 14;
 
     const auto compactionReady = [&] {
         const auto readiness = servers[2]->CheckCompactionMembershipReadiness();
@@ -2982,7 +3010,7 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
     }
     if (!compactionReady()) return 15;
 
-    const auto jointSnapshot = rafts[2]->CompactShared();
+    const auto jointSnapshot = serialized([&] { return rafts[2]->CompactShared(); });
     if (!jointSnapshot->IsJoint() || jointSnapshot->Index != payloadIndex ||
         jointSnapshot->Data.size() <= TInstallSnapshotRequest::MaxChunkBytes) return 16;
 
@@ -3014,19 +3042,19 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
     };
     if (!pumpUntil(learnerTransportsReady, 2000)) return 17;
 
-    const auto learnerInstalledJointSnapshot = [&] {
+    const auto learnerInstalledJointSnapshot = guarded([&] {
         const auto snapshot = states[4]->GetSnapshot();
         return applications[4]->Loads == 1 && snapshot && snapshot->Index == jointSnapshot->Index &&
             snapshot->IsJoint() && applications[4]->Value == applications[2]->Value &&
             applications[4]->LastAppliedIndex == jointSnapshot->Index &&
             rafts[4]->GetVoterIds() == std::vector<uint32_t>({1, 2, 3}) &&
             rafts[4]->GetConfigurationState().Committed.IsJoint();
-    };
+    });
     for (unsigned retry = 0; retry < maxTicks && !learnerInstalledJointSnapshot(); ++retry) {
         tickNewLeader();
         if (pumpUntil(learnerInstalledJointSnapshot, 1000)) break;
     }
-    if (!learnerInstalledJointSnapshot()) {
+    if (!learnerInstalledJointSnapshot()) serialized([&] {
         std::cerr << "joint snapshot socket install: learner->leader connected="
             << learnerToLeader->IsConnected() << " leader->learner connected="
             << leaderToLearner->IsConnected() << " loads=" << applications[4]->Loads
@@ -3047,35 +3075,40 @@ int RunSocketJointSnapshotMembershipTest(const std::filesystem::path& dir) {
                 << " snapshot-seq=" << rpc.Seqno;
         }
         std::cerr << '\n';
-        return 18;
-    }
+    });
+    if (!learnerInstalledJointSnapshot()) return 18;
 
     const auto stableIndex = servers[2]->FinalizeConfiguration();
-    const auto stablePropagated = [&] {
+    const auto stablePropagated = guarded([&] {
         for (uint32_t id = 1; id <= 3; ++id)
             if (states[id]->CommitIndex < stableIndex || rafts[id]->GetVoterIds() != newVoters ||
                 rafts[id]->IsVoter(id) != (id != 1)) return false;
         return true;
-    };
+    });
     for (unsigned retry = 0; retry < maxTicks && !stablePropagated(); ++retry) {
         tickNewLeader();
         if (pumpUntil(stablePropagated, 500)) break;
     }
     if (!stablePropagated()) return 12;
-    for (uint32_t id = 1; id <= 3; ++id)
-        if (states[id]->GetBoundVoters() != oldVoters) return 13;
-    const auto learnerAppliedStableConfiguration = [&] {
+    if (serialized([&] {
+            for (uint32_t id = 1; id <= 3; ++id)
+                if (states[id]->GetBoundVoters() != oldVoters) return true;
+            return false;
+        }))
+        return 13;
+    const auto learnerAppliedStableConfiguration = guarded([&] {
         return states[4]->CommitIndex >= stableIndex && applications[4]->LastAppliedIndex >= stableIndex &&
             rafts[4]->GetVoterIds() == newVoters &&
             !rafts[4]->GetConfigurationState().Committed.IsJoint();
-    };
+    });
     for (unsigned retry = 0; retry < maxTicks && !learnerAppliedStableConfiguration(); ++retry) {
         tickNewLeader();
         if (pumpUntil(learnerAppliedStableConfiguration, 1000)) break;
     }
-    if (!learnerAppliedStableConfiguration() || applications[4]->Loads != 1 ||
-        applications[4]->Value != applications[2]->Value ||
-        states[4]->GetBoundVoters() != jointBootstrapVoters)
+    if (!learnerAppliedStableConfiguration() || serialized([&] {
+            return applications[4]->Loads != 1 || applications[4]->Value != applications[2]->Value ||
+                states[4]->GetBoundVoters() != jointBootstrapVoters;
+        }))
         return 19;
     return 0;
 }
