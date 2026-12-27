@@ -36,6 +36,8 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/maintenance/hashkv` | `revision` | A hash of the node's own keys with their values, revisions, versions and leases at its current revision (`hash_revision`; also `compact_revision`, as no older one is kept). Replicas at the same revision give the same hash. Not etcd's hash, so compare it between kv nodes only. Only the current revision or 0 can be asked for; others are code 11. It walks the whole store on the Raft worker |
 | `POST /v3/maintenance/snapshot` | | A backup of the node's kv store, as `{"result":...}` lines; see [Snapshots](#snapshots) |
 | `POST /v3/maintenance/transfer-leadership` | `targetID` | etcd's MoveLeader: answered once the target leads ([handing leadership to a voter](membership-admin-api-design.md#handing-leadership-to-a-voter)). Code 9 for an id that is no voter, 14 if it does not take over in two election timeouts. Not limited to administrators: any gateway client may call it, as any may write keys |
+| `POST /v3/maintenance/alarm` | `action`, `memberID`, `alarm` | No alarms are ever raised (no space quota or corruption check), so `GET` and `DEACTIVATE` answer an empty list; `ACTIVATE` is code 12 |
+| `POST /v3/maintenance/defragment` | | Does nothing and succeeds: the store is in memory and keeps no history |
 | `POST /v3/maintenance/status` | | `version`, `leader`, `raftIndex` (commit index), `raftTerm`, `raftAppliedIndex`, `isLearner` |
 | `POST /v3/auth/authenticate` | `name`, `password` | Code 9 `etcdserver: authentication is not enabled`: the kv store has no users |
 | `GET /version` | | `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}` |
@@ -168,8 +170,8 @@ What an etcd v3 client may expect that the gateway does not offer (as of
 - **Auth.** No users or roles; `/v3/auth/authenticate` answers code 9
   "authentication is not enabled", which Patroni accepts. Use the
   [TLS](#tls) client certificates to restrict access.
-- **Maintenance.** Only `status`, `hashkv`, `snapshot` and
-  `transfer-leadership`. No `alarm`, `defragment`, `hash` or `downgrade`.
+- **Maintenance.** No `hash` or `downgrade`. `alarm` and `defragment`
+  answer as for a cluster with nothing to report or do.
   A snapshot restores only by replay: see [Snapshots](#snapshots).
 
 Failover takes about 1 to 1.7 s at kv's default timing
