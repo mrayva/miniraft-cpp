@@ -122,6 +122,56 @@ TEST(KvGateway, ranges_sort_filter_and_limit) {
     ASSERT_EQ(countOnly.At("count").Str(), "3");
 }
 
+TEST(KvGateway, transaction_ranges_sort_filter_and_limit_in_the_branch_that_ran) {
+    TFixture fixture;
+    for (const auto* key : {"p/c", "p/a", "p/b"}) {
+        fixture.Post("/v3/kv/put", R"({"key":")" + B(key) + R"(","value":")" + B(std::string("v") + key) + R"("})");
+    }
+    const auto keys = [](const TJson& response) {
+        std::vector<std::string> out;
+        if (const auto* kvs = response.At("response_range").Find("kvs"))
+            for (const auto& kv : kvs->Arr()) out.push_back(NJson::Unbase64(kv.At("key").Str()));
+        return out;
+    };
+    const auto range = [](std::string_view options) {
+        return R"({"request_range":{"key":")" + B("p/") + R"(","range_end":")" + B("p0") + "\"" +
+            std::string(options) + "}}";
+    };
+    const auto byCreate = range(R"(,"sort_order":"DESCEND","sort_target":"CREATE")");
+    const auto filtered = range(R"(,"min_mod_revision":"2","sort_order":1,"limit":1)");
+    const auto byValue = range(R"(,"sort_order":"DESCEND","sort_target":"VALUE","keys_only":true)");
+    const auto counted = range(R"(,"sort_order":"DESCEND","count_only":true)");
+    const auto plain = range(R"(,"limit":1)");
+    // The comparison holds: the success branch runs, including a nested txn
+    // whose own failure branch sorts.
+    auto succeeded = fixture.Post("/v3/kv/txn", R"({"compare":[{"key":")" + B("p/a") +
+        R"(","target":"VERSION","result":"EQUAL","version":"1"}],"success":[)" + byCreate + "," + filtered + "," +
+        byValue + "," + counted + "," + plain + R"(,{"request_txn":{"compare":[{"key":")" + B("p/a") +
+        R"(","target":"VERSION","result":"EQUAL","version":"9"}],"failure":[)" + byCreate + R"(]}}],"failure":[)" +
+        plain + "]}");
+    ASSERT_TRUE(succeeded.At("succeeded").Bool());
+    const auto& responses = succeeded.At("responses").Arr();
+    ASSERT_EQ(responses.size(), 6u);
+    ASSERT_EQ(keys(responses[0]), (std::vector<std::string>{"p/b", "p/a", "p/c"}));
+    ASSERT_EQ(keys(responses[1]), (std::vector<std::string>{"p/a"}));
+    ASSERT_TRUE(responses[1].At("response_range").At("more").Bool());
+    ASSERT_EQ(responses[1].At("response_range").At("count").Str(), "3");
+    ASSERT_EQ(keys(responses[2]), (std::vector<std::string>{"p/c", "p/b", "p/a"}));
+    ASSERT_FALSE(responses[2].At("response_range").At("kvs").Arr().at(0).Find("value"));
+    ASSERT_FALSE(responses[3].At("response_range").Find("kvs"));
+    ASSERT_EQ(responses[3].At("response_range").At("count").Str(), "3");
+    ASSERT_EQ(keys(responses[4]), (std::vector<std::string>{"p/a"}));
+    const auto& nested = responses[5].At("response_txn");
+    ASSERT_FALSE(nested.Find("succeeded"));
+    ASSERT_EQ(keys(nested.At("responses").Arr().at(0)), (std::vector<std::string>{"p/b", "p/a", "p/c"}));
+    // The comparison fails: only the failure branch's options apply.
+    auto failed = fixture.Post("/v3/kv/txn", R"({"compare":[{"key":")" + B("p/a") +
+        R"(","target":"VERSION","result":"EQUAL","version":"9"}],"success":[)" + plain + R"(],"failure":[)" +
+        byCreate + "]}");
+    ASSERT_FALSE(failed.Find("succeeded"));
+    ASSERT_EQ(keys(failed.At("responses").Arr().at(0)), (std::vector<std::string>{"p/b", "p/a", "p/c"}));
+}
+
 TEST(KvGateway, transactions_compare_and_answer_each_operation) {
     TFixture fixture;
     fixture.Post("/v3/kv/put", R"({"key":")" + B("leader") + R"(","value":")" + B("a") + R"("})");
@@ -176,8 +226,6 @@ TEST(KvGateway, errors_have_etcds_form_codes_and_statuses) {
     error("/v3/kv/range", R"({"key":")" + B("k") + R"(","revision":99})", 400, 11,
           "etcdserver: mvcc: required revision is a future revision");
     error("/v3/kv/put", R"({"value":")" + B("v") + R"("})", 400, 3, "put: key is not provided");
-    error("/v3/kv/txn", R"({"success":[{"request_range":{"key":")" + B("k") + R"(","sort_order":"DESCEND"}}]})",
-          501, 12, "etcdserver: sorting and revision filters are not supported in a txn");
     error("/v3/kv/txn", R"({"success":[{"request_put":{"key":")" + B("k") + R"("}},)"
           R"({"request_txn":{"success":[{"request_put":{"key":")" + B("k") + R"("}}]}}]})",
           400, 3, "etcdserver: duplicate key given in txn request");

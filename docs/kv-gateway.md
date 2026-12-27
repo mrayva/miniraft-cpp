@@ -44,7 +44,9 @@ Ranges sort (`sort_order`, `sort_target`) and filter (`min_mod_revision`,
 `max_mod_revision`, `min_create_revision`, `max_create_revision`) in the
 gateway: such a range reads the whole range from the node, then filters,
 sorts and applies `limit`, so it costs as much as the range without a limit.
-Inside a transaction these options are refused (code 12). Transactions nest
+Ranges inside a transaction take the same options, applied in the gateway to
+the results of the branch that ran, nested transactions included; the store
+reads such a range whole within the transaction. Transactions nest
 through `request_txn`, answered as `response_txn`, up to 8 levels
 ([nested transactions](kv-revisions.md#extended-operations)).
 
@@ -132,8 +134,6 @@ What an etcd v3 client may expect that the gateway does not offer (as of
 - **Maintenance.** Only `status`, `hashkv`, `snapshot` and
   `transfer-leadership`. No `alarm`, `defragment`, `hash` or `downgrade`.
   A snapshot restores only by replay: see [Snapshots](#snapshots).
-- **Transactions.** Range sorting and revision filters are refused inside a
-  transaction (code 12).
 
 Failover takes about 1 to 1.7 s at kv's default timing
 ([timing](timing.md#failover-time)).

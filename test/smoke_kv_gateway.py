@@ -157,6 +157,18 @@ def main():
 
         status, prefix = gw.post("/v3/kv/range", {"key": b64("g/"), "range_end": b64("g0"), "keys_only": True})
         assert [unb64(kv["key"]) for kv in prefix["kvs"]] == ["g/counter", "g/initialize"], prefix
+        # Inside a txn, ranges sort and filter in the gateway as plain ones do.
+        sorted_range = {"key": b64("g/"), "range_end": b64("g0"), "keys_only": True,
+                        "sort_order": "DESCEND", "sort_target": "MOD"}
+        status, txn = gw.post("/v3/kv/txn", {"success": [
+            {"request_range": sorted_range},
+            {"request_range": dict(sorted_range, limit=1)},
+            {"request_txn": {"success": [{"request_range": dict(sorted_range, sort_order="ASCEND")}]}}]})
+        ranges = [r["response_range"] for r in txn["responses"][:2]]
+        ranges.append(txn["responses"][2]["response_txn"]["responses"][0]["response_range"])
+        assert status == 200 and [[unb64(kv["key"]) for kv in r["kvs"]] for r in ranges] == [
+            ["g/initialize", "g/counter"], ["g/initialize"], ["g/counter", "g/initialize"]], txn
+        assert ranges[1]["more"] and ranges[1]["count"] == "2", txn
 
         status, removed = gw.post("/v3/kv/deleterange", {"key": b64("g/counter"), "prev_kv": True})
         assert status == 200 and removed["deleted"] == "1", removed
