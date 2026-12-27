@@ -470,7 +470,7 @@ TCall KeepAliveCall(const TJson& body, const TOptions& options) {
         });
 }
 
-std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteLease(std::string_view path, std::string_view text, const TJson& body,
+TRouted RouteLease(std::string_view path, std::string_view text, const TJson& body,
                                                 const TOptions& options) {
     if (path == "/lease/grant") {
         return LeaseCall({.Kind = EKind::LeaseGrant, .Id = LeaseId(body), .Ttl = LeaseTtl(body)},
@@ -565,6 +565,214 @@ TReply MemberList(const TOptions& options, const TNodeInfo& node) {
                           .Raw("members", list).Done()};
 }
 
+// ---- Membership changes (POST /v3/cluster/member/add, remove, update,
+// promote), through the node's membership targets as kv --admin makes them
+// (docs/membership-admin-api-design.md).
+
+std::vector<uint32_t> ParseIdList(std::string_view list) {
+    std::vector<uint32_t> ids;
+    while (!list.empty()) {
+        const auto comma = list.find(',');
+        const auto item = list.substr(0, comma);
+        uint32_t id = 0;
+        const auto parsed = std::from_chars(item.data(), item.data() + item.size(), id);
+        if (parsed.ec != std::errc{} || parsed.ptr != item.data() + item.size())
+            throw std::runtime_error("bad id in a membership status");
+        ids.push_back(id);
+        if (comma == std::string_view::npos) break;
+        list.remove_prefix(comma + 1);
+    }
+    return ids;
+}
+
+} // namespace
+
+TMembershipStatus ParseMembershipStatus(std::string_view report) {
+    TMembershipStatus status;
+    bool found = false;
+    const auto fields = [](std::string_view line) {
+        std::vector<std::string_view> out;
+        while (!line.empty()) {
+            const auto space = line.find(' ');
+            if (space) out.push_back(line.substr(0, space));
+            if (space == std::string_view::npos) break;
+            line.remove_prefix(space + 1);
+        }
+        return out;
+    };
+    const auto number = [](std::string_view text) {
+        uint64_t value = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+            throw std::runtime_error("bad index in a membership status");
+        return value;
+    };
+    while (!report.empty()) {
+        const auto newline = report.find('\n');
+        const auto line = report.substr(0, newline);
+        report = newline == std::string_view::npos ? std::string_view() : report.substr(newline + 1);
+        const auto parts = fields(line);
+        if (parts.size() >= 3 && parts[0] == "configuration") {
+            status.Index = number(parts[1]);
+            const auto arrow = parts[2].find("->");
+            status.Settled = arrow == std::string_view::npos && parts.size() == 3;
+            status.Voters = ParseIdList(parts[2].substr(0, arrow));
+            found = true;
+        } else if (parts.size() >= 3 && parts[0] == "target") {
+            status.TargetIndex = number(parts[1]);
+            status.TargetVoters = ParseIdList(parts[2]);
+        }
+    }
+    if (!found) throw std::runtime_error("status report without a configuration");
+    return status;
+}
+
+TMessageHolder<TCommandRequest> MembershipRequest(uint32_t flag, std::string_view payload) {
+    auto request = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + payload.size());
+    request->Flags = flag;
+    if (!payload.empty()) memcpy(request->Data, payload.data(), payload.size());
+    return request;
+}
+
+namespace {
+
+bool Contains(const std::vector<uint32_t>& ids, uint32_t id) {
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+// The member a request names ("ID", etcd's uint64 as a string or number).
+uint32_t MemberId(const TJson& body) {
+    const auto id = Unsigned(body, "ID");
+    if (!id || id > UINT32_MAX) throw TMessageError("etcdserver: member not found");
+    return uint32_t(id);
+}
+
+// "ip:port" from etcd's peerURLs: one http or https URL, as kv nodes have
+// one Raft address. Checked as kv --admin checks it.
+std::string PeerAddress(const TJson& body) {
+    const auto* urls = Field(body, "peerURLs");
+    if (!urls || !urls->IsArray() || urls->Arr().size() != 1)
+        throw TBadRequest("peerURLs needs exactly one URL");
+    const auto& url = urls->Arr().front().Str();
+    std::string_view address(url);
+    for (const std::string_view scheme : {"http://", "https://"})
+        if (address.starts_with(scheme)) address.remove_prefix(scheme.size());
+    if (address.size() == url.size()) throw TBadRequest("a peer URL needs http:// or https://");
+    if (!address.empty() && address.back() == '/') address.remove_suffix(1);
+    try {
+        (void)THost(std::string(address) + ":1");
+    } catch (const std::exception& error) {
+        throw TBadRequest("bad peer URL " + url + ": " + error.what());
+    }
+    return std::string(address);
+}
+
+// One member after a change; a peer URL the target gives wins over the
+// configured one.
+std::string MemberAfter(const TOptions& options, const TMembershipTarget& target, uint32_t id, bool learner) {
+    TObjectWriter member;
+    member.Number("ID", id).String("name", "node" + std::to_string(id));
+    std::string peers;
+    for (const auto& endpoint : target.Endpoints)
+        if (endpoint.Id == id) peers = "[" + NJson::Quote("http://" + endpoint.Address) + "]";
+    if (peers.empty()) peers = UrlList(options.PeerUrls, id);
+    if (!peers.empty()) member.Raw("peerURLs", peers);
+    if (const auto clients = UrlList(options.ClientUrls, id); !clients.empty()) member.Raw("clientURLs", clients);
+    return member.Bool("isLearner", learner).Done();
+}
+
+// etcd's reply to a change: the member list as the target describes it, its
+// voters and the learners this node knows that it neither promotes nor
+// retires; for an add, the new member too.
+TReply MemberChangeReply(const TOptions& options, const TMembershipTarget& target, uint64_t index,
+                         const TNodeInfo& node, std::optional<uint32_t> added = std::nullopt) {
+    std::map<uint32_t, bool> members;
+    for (const auto id : node.Learners) members[id] = true;
+    for (const auto& endpoint : target.Endpoints) members[endpoint.Id] = true;
+    for (const auto id : target.Retire) members.erase(id);
+    for (const auto id : target.Voters) members[id] = false;
+    std::string list = "[";
+    for (const auto& [id, learner] : members) {
+        if (list.size() > 1) list += ',';
+        list += MemberAfter(options, target, id, learner);
+    }
+    list += "]";
+    TObjectWriter out;
+    out.Raw("header", Header(options, index, node.Term));
+    if (added) out.Raw("member", MemberAfter(options, target, *added, members[*added]));
+    return TReply{200, out.Raw("members", list).Done()};
+}
+
+TRouted RouteMemberChange(std::string_view path, const TJson& body, const TOptions& options) {
+    if (!options.Admin) return Error(7, "etcdserver: permission denied");
+    if (path == "/cluster/member/add") {
+        const auto address = PeerAddress(body);
+        const bool learner = Flag(body, "isLearner");
+        return TMemberChange{
+            .Plan = [address, learner](const TMembershipStatus& status, const TNodeInfo& node)
+                    -> std::variant<TReply, TMembershipTarget> {
+                // kv nodes are started with their id: the next one free, which
+                // the reply's member.ID tells the operator.
+                uint32_t id = 0;
+                for (const auto* ids : {&status.Voters, &status.TargetVoters, &node.Voters, &node.Learners})
+                    for (const auto known : *ids) id = std::max(id, known);
+                if (id == UINT32_MAX) return Error(8, "etcdserver: no member id is free");
+                TMembershipTarget target{.Voters = status.Voters, .Endpoints = {{id + 1, address}}};
+                if (!learner) {
+                    target.Voters.push_back(id + 1);
+                    std::sort(target.Voters.begin(), target.Voters.end());
+                }
+                return target;
+            },
+            .Answer = [options](const TMembershipTarget& target, uint64_t index, const TNodeInfo& node) {
+                return MemberChangeReply(options, target, index, node, target.Endpoints.front().Id);
+            }};
+    }
+    const auto id = MemberId(body);
+    const auto answer = [options](const TMembershipTarget& target, uint64_t index, const TNodeInfo& node) {
+        return MemberChangeReply(options, target, index, node);
+    };
+    if (path == "/cluster/member/remove") {
+        // Removed for good, as in etcd: its endpoint is retired too (kv
+        // --admin remove leaves a learner).
+        return TMemberChange{
+            .Plan = [id](const TMembershipStatus& status, const TNodeInfo& node)
+                    -> std::variant<TReply, TMembershipTarget> {
+                if (!Contains(status.Voters, id) && !Contains(node.Learners, id))
+                    return Error(5, "etcdserver: member not found");
+                TMembershipTarget target{.Voters = status.Voters, .Retire = {id}};
+                std::erase(target.Voters, id);
+                if (target.Voters.empty()) return Error(9, "etcdserver: cannot remove the last voter");
+                return target;
+            },
+            .Answer = answer};
+    }
+    if (path == "/cluster/member/update") {
+        // A new Raft address for the member, as kv --admin move.
+        const auto address = PeerAddress(body);
+        return TMemberChange{
+            .Plan = [id, address](const TMembershipStatus& status, const TNodeInfo& node)
+                    -> std::variant<TReply, TMembershipTarget> {
+                if (!Contains(status.Voters, id) && !Contains(node.Learners, id))
+                    return Error(5, "etcdserver: member not found");
+                return TMembershipTarget{.Voters = status.Voters, .Endpoints = {{id, address}}};
+            },
+            .Answer = answer};
+    }
+    // promote: a learner this node knows becomes a voter.
+    return TMemberChange{
+        .Plan = [id](const TMembershipStatus& status, const TNodeInfo& node)
+                -> std::variant<TReply, TMembershipTarget> {
+            if (Contains(status.Voters, id)) return Error(9, "etcdserver: can only promote a learner member");
+            if (!Contains(node.Learners, id)) return Error(5, "etcdserver: member not found");
+            TMembershipTarget target{.Voters = status.Voters};
+            target.Voters.push_back(id);
+            std::sort(target.Voters.begin(), target.Voters.end());
+            return target;
+        },
+        .Answer = answer};
+}
+
 TReply Status(const TOptions& options, const TNodeInfo& node) {
     const bool learner = std::find(node.Learners.begin(), node.Learners.end(), node.Id) != node.Learners.end();
     return TReply{200, TObjectWriter()
@@ -634,9 +842,12 @@ TWatches RouteWatch(std::string_view text) {
     return watches;
 }
 
-std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteV3(std::string_view path, std::string_view text,
+TRouted RouteV3(std::string_view path, std::string_view text,
                                                        const TJson& body, const TOptions& options) {
     if (path == "/watch") return RouteWatch(text);
+    if (path == "/cluster/member/add" || path == "/cluster/member/remove" ||
+            path == "/cluster/member/update" || path == "/cluster/member/promote")
+        return RouteMemberChange(path, body, options);
     if (path == "/cluster/member/list") {
         return TInfoCall{[options](const TNodeInfo& node) { return MemberList(options, node); }};
     }
@@ -806,7 +1017,7 @@ const char* Reason(int status) {
 }
 
 int CodeForText(std::string_view message) {
-    if (message == "etcdserver: requested lease not found") return 5;
+    if (message == "etcdserver: requested lease not found" || message == "etcdserver: member not found") return 5;
     if (message == "etcdserver: lease already exists") return 9;
     if (message.find("required revision") != std::string_view::npos) return 11;
     if (message.find("not supported") != std::string_view::npos) return 12;
@@ -865,7 +1076,7 @@ std::string StreamLine(const TReply& reply) {
            NJson::Quote(Reason(reply.Status)) + "}}";
 }
 
-std::variant<TReply, TCall, TStream, TWatches, TInfoCall> Route(std::string_view method, std::string_view target, std::string_view body,
+TRouted Route(std::string_view method, std::string_view target, std::string_view body,
                                   const TOptions& options) {
     std::string_view path = target.substr(0, target.find('?'));
     const std::string_view query = target.size() > path.size() ? target.substr(path.size() + 1) : "";

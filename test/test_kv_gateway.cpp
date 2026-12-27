@@ -422,6 +422,94 @@ TEST(KvGateway, chunked_responses) {
     ASSERT_NE(ChunkedHead(false).find("Connection: close\r\n"), std::string::npos);
 }
 
+TEST(KvGateway, membership_status_parses_as_kv_admin_reads_it) {
+    auto status = ParseMembershipStatus("leader 2\nconfiguration 14 1,2,3\ntarget 12 1,2,3\n");
+    ASSERT_EQ(status.Index, 14u);
+    ASSERT_TRUE(status.Settled);
+    ASSERT_EQ(status.Voters, (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_EQ(status.TargetIndex, 12u);
+    ASSERT_EQ(status.TargetVoters, (std::vector<uint32_t>{1, 2, 3}));
+    auto joint = ParseMembershipStatus("leader 1\nconfiguration 20 1,2,3->1,2,3,4\n");
+    ASSERT_FALSE(joint.Settled);
+    ASSERT_EQ(joint.Voters, (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_FALSE(ParseMembershipStatus("leader 1\nconfiguration 21 1,2,3 pending\n").Settled);
+    ASSERT_THROW(ParseMembershipStatus("leader 1\n"), std::runtime_error);
+}
+
+TEST(KvGateway, member_changes_need_an_admin_and_build_kv_admin_targets) {
+    TOptions options{.MemberId = 1, .PeerUrls = {{1, "http://10.0.0.1:2380"}, {2, "http://10.0.0.2:2380"},
+                                                 {3, "http://10.0.0.3:2380"}}};
+    const auto refused = Route("POST", "/v3/cluster/member/remove", R"({"ID":"3"})", options);
+    ASSERT_EQ(std::get<TReply>(refused).Status, 403);
+    ASSERT_EQ(TJsonParser(std::get<TReply>(refused).Body).Parse().At("code").Int(), 7);
+
+    options.Admin = true;
+    const TMembershipStatus status{.Index = 9, .Settled = true, .Voters = {1, 2, 3}};
+    const TNodeInfo node{.Id = 1, .Term = 4, .Voters = {1, 2, 3}, .Learners = {5}};
+    const auto plan = [&](std::string_view path, std::string_view body) {
+        auto routed = Route("POST", path, body, options);
+        auto& change = std::get<TMemberChange>(routed);
+        return std::pair{change.Plan(status, node), change};
+    };
+    const auto refusal = [](const std::variant<TReply, TMembershipTarget>& planned) {
+        return TJsonParser(std::get<TReply>(planned).Body).Parse().At("code").Int();
+    };
+
+    // add: the next free id (above the learner 5), as a voter with its address.
+    auto [added, add] = plan("/v3/cluster/member/add", R"({"peerURLs":["http://10.0.0.6:2380"]})");
+    const auto& addTarget = std::get<TMembershipTarget>(added);
+    ASSERT_EQ(addTarget.Voters, (std::vector<uint32_t>{1, 2, 3, 6}));
+    ASSERT_EQ(addTarget.Endpoints, (std::vector<TMembershipEndpoint>{{6, "10.0.0.6:2380"}}));
+    auto reply = TJsonParser(add.Answer(addTarget, 15, node).Body).Parse();
+    ASSERT_EQ(reply.At("member").At("ID").Str(), "6");
+    ASSERT_EQ(reply.At("member").At("peerURLs").Arr().at(0).Str(), "http://10.0.0.6:2380");
+    ASSERT_FALSE(reply.At("member").Find("isLearner"));
+    ASSERT_EQ(reply.At("members").Arr().size(), 5u);
+    ASSERT_EQ(reply.At("header").At("revision").Str(), "15");
+
+    // add as a learner: the voters stay, the endpoint makes it a learner.
+    auto [learner, addLearner] = plan("/v3/cluster/member/add",
+                                      R"({"peerURLs":["https://[::1]:2380/"],"isLearner":true})");
+    const auto& learnerTarget = std::get<TMembershipTarget>(learner);
+    ASSERT_EQ(learnerTarget.Voters, (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_EQ(learnerTarget.Endpoints, (std::vector<TMembershipEndpoint>{{6, "[::1]:2380"}}));
+    ASSERT_TRUE(TJsonParser(addLearner.Answer(learnerTarget, 15, node).Body).Parse()
+                    .At("member").At("isLearner").Bool());
+
+    // remove: out of the voters and retired; a learner can go too.
+    auto [removed, remove] = plan("/v3/cluster/member/remove", R"({"ID":"3"})");
+    const auto& removeTarget = std::get<TMembershipTarget>(removed);
+    ASSERT_EQ(removeTarget.Voters, (std::vector<uint32_t>{1, 2}));
+    ASSERT_EQ(removeTarget.Retire, (std::vector<uint32_t>{3}));
+    ASSERT_EQ(TJsonParser(remove.Answer(removeTarget, 16, node).Body).Parse().At("members").Arr().size(), 3u);
+    ASSERT_EQ(std::get<TMembershipTarget>(plan("/v3/cluster/member/remove", R"({"ID":5})").first).Retire,
+              (std::vector<uint32_t>{5}));
+    ASSERT_EQ(refusal(plan("/v3/cluster/member/remove", R"({"ID":"9"})").first), 5);
+
+    // update: a new address for the same voters.
+    auto [updated, update] = plan("/v3/cluster/member/update", R"({"ID":"2","peerURLs":["http://10.0.0.7:2380"]})");
+    const auto& updateTarget = std::get<TMembershipTarget>(updated);
+    ASSERT_EQ(updateTarget.Voters, (std::vector<uint32_t>{1, 2, 3}));
+    ASSERT_EQ(updateTarget.Endpoints, (std::vector<TMembershipEndpoint>{{2, "10.0.0.7:2380"}}));
+    ASSERT_EQ(TJsonParser(update.Answer(updateTarget, 17, node).Body).Parse().At("members").Arr().at(1)
+                  .At("peerURLs").Arr().at(0).Str(), "http://10.0.0.7:2380");
+
+    // promote: only a learner.
+    ASSERT_EQ(std::get<TMembershipTarget>(plan("/v3/cluster/member/promote", R"({"ID":"5"})").first).Voters,
+              (std::vector<uint32_t>{1, 2, 3, 5}));
+    ASSERT_EQ(refusal(plan("/v3/cluster/member/promote", R"({"ID":"2"})").first), 9);
+    ASSERT_EQ(refusal(plan("/v3/cluster/member/promote", R"({"ID":"8"})").first), 5);
+
+    // Malformed requests are refused before anything is sent.
+    for (const auto* body : {R"({"peerURLs":[]})", R"({"peerURLs":["10.0.0.6:2380"]})",
+                             R"({"peerURLs":["http://nope"]})"}) {
+        auto routed = Route("POST", "/v3/cluster/member/add", body, options);
+        ASSERT_EQ(TJsonParser(std::get<TReply>(routed).Body).Parse().At("code").Int(), 3) << body;
+    }
+    auto noId = Route("POST", "/v3/cluster/member/remove", "{}", options);
+    ASSERT_EQ(TJsonParser(std::get<TReply>(noId).Body).Parse().At("code").Int(), 5);
+}
+
 TEST(KvGateway, member_list_status_and_authenticate) {
     TOptions options{.MemberId = 2, .PeerUrls = {{1, "http://10.0.0.1:2380"}, {2, "http://10.0.0.2:2380"},
                                                  {4, "http://10.0.0.4:2380"}},

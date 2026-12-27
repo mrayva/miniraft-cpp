@@ -29,6 +29,10 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/lease/leases` | | Also at `/v3/kv/lease/leases` |
 | `POST /v3/watch` | `WatchRequest` | A chunked stream; see below |
 | `POST /v3/cluster/member/list` | `linearizable` | Voters and learners; see below |
+| `POST /v3/cluster/member/add` | `peerURLs`, `isLearner` | Administrators only; see [Member changes](#member-changes) |
+| `POST /v3/cluster/member/remove` | `ID` | Administrators only |
+| `POST /v3/cluster/member/update` | `ID`, `peerURLs` | Administrators only |
+| `POST /v3/cluster/member/promote` | `ID` | Administrators only |
 | `POST /v3/maintenance/hashkv` | `revision` | A hash of the node's own keys with their values, revisions, versions and leases at its current revision (`hash_revision`; also `compact_revision`, as no older one is kept). Replicas at the same revision give the same hash. Not etcd's hash, so compare it between kv nodes only. Only the current revision or 0 can be asked for; others are code 11. It walks the whole store on the Raft worker |
 | `POST /v3/maintenance/snapshot` | | A backup of the node's kv store, as `{"result":...}` lines; see [Snapshots](#snapshots) |
 | `POST /v3/maintenance/transfer-leadership` | `targetID` | etcd's MoveLeader: answered once the target leads ([handing leadership to a voter](membership-admin-api-design.md#handing-leadership-to-a-voter)). Code 9 for an id that is no voter, 14 if it does not take over in two election timeouts. Not limited to administrators: any gateway client may call it, as any may write keys |
@@ -68,6 +72,45 @@ A member that is not listed has no `clientURLs` (the node's own is
 `http://` and its `--gateway-listen` address). The list and the status come
 from the node's own Raft state; `linearizable` is accepted and has no effect.
 Header `raft_term` is the node's term.
+
+### Member changes
+
+`member/add`, `remove`, `update` and `promote` commit membership targets as
+`kv --admin` does ([membership admin](membership-admin-api-design.md)): each
+reads the leader's status, builds the target, and sends it with the
+configuration index it read, so two changes cannot overwrite each other. A
+change in flight, a leader election or a busy leader is retried for up to 10
+seconds, then answered with code 14. The reply comes once the target commits;
+the configuration change itself (learner staging, the joint configuration)
+follows, as after `kv --admin add`.
+
+| Route | Target | Errors |
+|---|---|---|
+| `add` | The voters plus a new id, with its address. The id is the next free one, one more than the largest member id; the reply's `member.ID` gives it, and the new node must be started with that `--id` | Code 3 for `peerURLs` that is not one `http://` or `https://` URL of an `ip:port` |
+| `add` with `isLearner` | The same voters, with the new id's address: the replicas add it as a learner | |
+| `remove` | The voters without the id, which is retired, so it leaves as in etcd (`kv --admin remove` keeps it as a learner). Works for a learner too | Code 5 for an unknown id |
+| `update` | The same voters, with a new address for the id, as `kv --admin move` | Code 5 for an unknown id |
+| `promote` | The voters plus a learner the node knows | Code 9 for a voter, 5 for an unknown id |
+
+A target the leader refuses (removing the last voter, a voter without the
+needed support) is code 9 with its reason. A new node bootstraps like the
+cluster did: with the original voters in its `--peer-config` and itself as a
+learner (as in `test/smoke_kv_gateway_members.py`); it learns later members'
+addresses from the committed targets.
+
+The routes need an administrator, decided as for `kv --admin`: the node must
+run with `--membership-admin`, and the client must connect from an address in
+`--membership-admin-from` (plain gateway) or present a gateway client
+certificate named by `--membership-admin-cert-name`
+(`miniraft://<cluster>/admin/<name>`, which needs peer TLS for the cluster id
+and `--gateway-tls-ca` to verify it). Anyone else gets code 7, "permission
+denied". On a follower the change is forwarded to the leader over the peer
+connection, which the leader checks too: over plain TCP the peers' address
+must be in the leader's `--membership-admin-from`.
+
+`peerURLs` in later member lists still come from `--node`; a member added or
+moved through the gateway has its new address only in the reply to the
+change.
 
 ### Lease keep-alive
 
@@ -127,10 +170,6 @@ What an etcd v3 client may expect that the gateway does not offer (as of
 - **Auth.** No users or roles; `/v3/auth/authenticate` answers code 9
   "authentication is not enabled", which Patroni accepts. Use the
   [TLS](#tls) client certificates to restrict access.
-- **Member changes.** `member/add`, `remove`, `update` and `promote` are
-  absent; use `kv --admin add`, `remove` and `move`
-  ([membership admin](membership-admin-api-design.md)). The member list is
-  read only.
 - **Maintenance.** Only `status`, `hashkv`, `snapshot` and
   `transfer-leadership`. No `alarm`, `defragment`, `hash` or `downgrade`.
   A snapshot restores only by replay: see [Snapshots](#snapshots).

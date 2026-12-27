@@ -1032,41 +1032,9 @@ TReply Exchange(const std::string& server, uint32_t flags, const std::string& da
 
 // The committed configuration from a status report: its index, voters, and
 // whether it is settled (stable, nothing pending).
-struct TStatus {
-    uint64_t Index = 0; std::vector<uint32_t> Voters; bool Settled = false;
-    uint64_t TargetIndex = 0; std::vector<uint32_t> TargetVoters;  // The committed target, if any.
-};
+using TStatus = NKvGateway::TMembershipStatus;
 
-std::vector<uint32_t> ParseIds(const std::string& list) {
-    std::vector<uint32_t> ids;
-    std::istringstream stream(list);
-    for (std::string id; std::getline(stream, id, ',');) ids.push_back(uint32_t(std::stoul(id)));
-    return ids;
-}
-
-TStatus ParseStatus(const std::string& report) {
-    std::istringstream lines(report);
-    std::string line;
-    TStatus status;
-    bool found = false;
-    while (std::getline(lines, line)) {
-        if (line.rfind("configuration ", 0) == 0) {
-            std::istringstream fields(line.substr(14));
-            std::string voters, pending;
-            fields >> status.Index >> voters >> pending;
-            status.Settled = voters.find("->") == std::string::npos && pending.empty();
-            status.Voters = ParseIds(voters.substr(0, voters.find("->")));
-            found = true;
-        } else if (line.rfind("target ", 0) == 0) {
-            std::istringstream fields(line.substr(7));
-            std::string voters;
-            fields >> status.TargetIndex >> voters;
-            status.TargetVoters = ParseIds(voters);
-        }
-    }
-    if (!found) throw std::runtime_error("status report without a configuration");
-    return status;
-}
+TStatus ParseStatus(const std::string& report) { return NKvGateway::ParseMembershipStatus(report); }
 
 // The change was sent and no reply came. Asks once more, with a short fresh budget, whether a
 // newer target with the requested voters is committed (the report names the voters, not the
@@ -2063,12 +2031,27 @@ int main(int argc, char** argv) {
                 gatewayOptions.ClientUrls = gatewayMembers;
                 gatewayOptions.ClientUrls.try_emplace(myHost.Id,
                     (gatewayTlsContext ? "https://" : "http://") + gatewayListen);
+                // Member changes through the gateway pass the same check as kv
+                // --admin: a client address in --membership-admin-from, or over
+                // gateway TLS a certificate named by --membership-admin-cert-name.
+                const bool gatewayAdmin = membershipAdmin &&
+                    (!membershipAdminFrom.empty() || !membershipAdminCertNames.empty());
                 if (gatewayTlsContext) {
-                    NKvGateway::ServeTls(NNet::TSslSocket<TPoller::TSocket>(std::move(gatewaySocket), *gatewayTlsContext),
-                        server, loop.Poller(), std::move(gatewayOptions), [] { return StopRequested != 0; });
+                    using TGatewayTls = NNet::TSslSocket<TPoller::TSocket>;
+                    std::function<bool(const TGatewayTls&)> admin = [](const TGatewayTls&) { return false; };
+                    if (gatewayAdmin)
+                        admin = MakeMembershipAdminAuthorizer<TGatewayTls>(membershipAdminFrom,
+                            membershipAdminCertNames, tlsPolicy.ClusterId);
+                    NKvGateway::ServeTls(TGatewayTls(std::move(gatewaySocket), *gatewayTlsContext),
+                        server, loop.Poller(), std::move(gatewayOptions), [] { return StopRequested != 0; },
+                        std::move(admin));
                 } else {
+                    std::function<bool(const TPoller::TSocket&)> admin;
+                    if (gatewayAdmin)
+                        admin = MakeMembershipAdminAuthorizer<TPoller::TSocket>(membershipAdminFrom,
+                            membershipAdminCertNames, tlsPolicy.ClusterId);
                     NKvGateway::Serve(std::move(gatewaySocket), server, loop.Poller(), std::move(gatewayOptions),
-                        [] { return StopRequested != 0; });
+                        [] { return StopRequested != 0; }, std::move(admin));
                 }
             }
             if (snapshots) CheckpointLoop(loop.Poller(), server, rsm, snapshots, snapshotInterval, savedSnapshot,
