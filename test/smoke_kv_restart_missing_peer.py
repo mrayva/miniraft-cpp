@@ -12,6 +12,7 @@ registration error every tick.
 from smoke_kv_gateway import Gateway, Server, b64, unb64
 from smoke_ports import free_port
 from smoke_storage import initialize_if_new
+import http.client
 import pathlib
 import shutil
 import subprocess
@@ -91,6 +92,19 @@ def main():
         errors = sum("cannot register peer" in line for line in servers[1].stderr)
         assert errors <= 1, f"node 1 logged its registration error {errors} times"
         print("kv restart with a peer list lacking an added member: endpoint replaced, writes go on OK")
+    except BaseException:
+        # Who led, in which term, and whether node 1 ever reached node 4.
+        for i, server in sorted(servers.items()):
+            print(f"--- node {i} ({'running' if server.alive() else 'stopped'})", file=sys.stderr)
+            try:
+                print(Gateway(gateways[i]).post("/v3/maintenance/status", {}), file=sys.stderr)
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                print(f"status: {error!r}", file=sys.stderr)
+            lines = server.stdout + server.stderr
+            states = [line for line in lines if ", Term: " in line]
+            for line in states[-5:] + [line for line in lines if ", Term: " not in line][-150:]:
+                print(line, file=sys.stderr)
+        raise
     finally:
         for server in servers.values():
             server.stop()

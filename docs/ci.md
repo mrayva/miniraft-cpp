@@ -185,6 +185,15 @@ It came while node 4 installed the joint snapshot from leader 2.
   creates none). The test now waits up to 15 seconds for the staging
   directory to hold only the lock, and fails with each staged file's name
   and size if it does not.
+- 2026-12-27: `test_kv_restart_missing_peer` in the sanitizers job of #182
+  (run 52123712938) timed out at its last step. Voters 1, 2 and 4 remained
+  and node 2 was stopped, so a write through node 4's gateway needed nodes 1
+  and 4 to reach each other. No write succeeded within 30 s. The test had
+  not failed in CI before, and 40 local runs passed: 20 against the ASan
+  build and 20 against the regular one. The test kept no server logs, so it
+  is not known whether node 1 ever connected to node 4. On failure it now
+  prints each node's gateway status, its last Raft state lines and the tail
+  of its log.
 
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package
