@@ -287,40 +287,84 @@ TDeleteOp ParseDelete(const TJson& json) {
     return TDeleteOp{.Key = Bytes(json, "key"), .RangeEnd = Bytes(json, "range_end"), .PrevKv = Flag(json, "prev_kv")};
 }
 
-TTxn ParseTxn(const TJson& body);
+// What the gateway does to a txn's results after the store answers: the
+// sorting, revision filters and limits of its ranges, which the store does
+// not apply, as for a plain range. Mirrors the txn's operations.
+struct TTxnPost;
 
-std::vector<TOp> ParseOps(const TJson& body, std::string_view name) {
+struct TOpPost {
+    std::optional<TRangeRequest> Range;  // A range to post-process.
+    bool CountOnly = false;
+    std::shared_ptr<TTxnPost> Nested;    // A nested txn with such ranges.
+};
+
+struct TTxnPost {
+    std::vector<TOpPost> Success, Failure;
+    bool Needed() const {
+        for (const auto* ops : {&Success, &Failure})
+            for (const auto& op : *ops)
+                if (op.Range || op.Nested) return true;
+        return false;
+    }
+};
+
+TTxn ParseTxn(const TJson& body, TTxnPost* post = nullptr);
+
+std::vector<TOp> ParseOps(const TJson& body, std::string_view name, std::vector<TOpPost>* post) {
     std::vector<TOp> ops;
     const auto* list = Field(body, name);
     if (!list || std::holds_alternative<std::nullptr_t>(list->Value)) return ops;
     if (!list->IsArray()) throw TBadRequest(std::string(name) + " must be an array");
     for (const auto& item : list->Arr()) {
+        TOpPost opPost;
         if (const auto* range = Field(item, "request_range")) {
             auto parsed = ParseRange(*range);
-            if (parsed.PostProcessed())
-                throw TMessageError("etcdserver: sorting and revision filters are not supported in a txn");
+            if (parsed.PostProcessed()) {
+                opPost.Range = parsed;
+                opPost.CountOnly = Flag(*range, "count_only");
+            }
             ops.push_back(parsed.Op);
         } else if (const auto* put = Field(item, "request_put")) {
             ops.push_back(ParsePut(*put));
         } else if (const auto* remove = Field(item, "request_delete_range")) {
             ops.push_back(ParseDelete(*remove));
         } else if (const auto* nested = Field(item, "request_txn")) {
-            ops.push_back(TTxnOp{std::make_shared<const TTxn>(ParseTxn(*nested))});
+            auto nestedPost = std::make_shared<TTxnPost>();
+            ops.push_back(TTxnOp{std::make_shared<const TTxn>(ParseTxn(*nested, nestedPost.get()))});
+            if (nestedPost->Needed()) opPost.Nested = std::move(nestedPost);
         } else {
             throw TBadRequest("an operation needs request_range, request_put, request_delete_range or request_txn");
         }
+        if (post) post->push_back(std::move(opPost));
     }
     return ops;
 }
 
-TTxn ParseTxn(const TJson& body) {
+TTxn ParseTxn(const TJson& body, TTxnPost* post) {
     TTxn txn;
     if (const auto* compares = Field(body, "compare"); compares && compares->IsArray()) {
         for (const auto& compare : compares->Arr()) txn.Compares.push_back(ParseCompare(compare));
     }
-    txn.Success = ParseOps(body, "success");
-    txn.Failure = ParseOps(body, "failure");
+    txn.Success = ParseOps(body, "success", post ? &post->Success : nullptr);
+    txn.Failure = ParseOps(body, "failure", post ? &post->Failure : nullptr);
     return txn;
+}
+
+// Applies a txn's range options to the results of the branch that ran.
+void PostProcessTxn(const TTxnPost& post, TTxnResult& result) {
+    const auto& ops = result.Succeeded ? post.Success : post.Failure;
+    for (size_t i = 0; i < ops.size() && i < result.Results.size(); ++i) {
+        auto& item = result.Results[i];
+        if (ops[i].Range) {
+            if (auto* range = std::get_if<TRangeResult>(&item)) PostProcess(*ops[i].Range, *range, ops[i].CountOnly);
+        } else if (ops[i].Nested) {
+            if (auto* nested = std::get_if<TTxnOpResult>(&item); nested && nested->Result) {
+                auto copy = *nested->Result;
+                PostProcessTxn(*ops[i].Nested, copy);
+                nested->Result = std::make_shared<const TTxnResult>(std::move(copy));
+            }
+        }
+    }
 }
 
 std::string PutBody(const TOptions& options, uint64_t revision, const TPutResult& result) {
@@ -712,7 +756,16 @@ std::variant<TReply, TCall, TStream, TWatches, TInfoCall> RouteV3(std::string_vi
         });
     }
     if (path == "/kv/txn") {
-        return TxnCall(ParseTxn(body), [options](uint64_t index, const TTxnResult& result) {
+        auto post = std::make_shared<TTxnPost>();
+        auto txn = ParseTxn(body, post.get());
+        if (!post->Needed()) post.reset();
+        return TxnCall(txn, [options, post](uint64_t index, const TTxnResult& stored) {
+            TTxnResult processed;
+            if (post) {
+                processed = stored;
+                PostProcessTxn(*post, processed);
+            }
+            const auto& result = post ? processed : stored;
             return TxnBody(options, index, result);
         });
     }
