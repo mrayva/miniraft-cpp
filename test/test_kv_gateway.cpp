@@ -560,6 +560,16 @@ TEST(KvGateway, member_list_status_and_authenticate) {
     auto defragment = info("/v3/maintenance/defragment");
     ASSERT_EQ(defragment.At("header").At("member_id").Str(), "2");
 
+    // The whole-store hash is the key hash: no history is kept.
+    auto routedHash = Route("POST", "/v3/maintenance/hash", "{}", options);
+    ASSERT_TRUE(std::get<TInfoCall>(routedHash).Hash);
+    TNodeInfo hashed = node;
+    hashed.Hash = 3735928559u;
+    const auto hash = TJsonParser(std::get<TInfoCall>(routedHash).Answer(hashed).Body).Parse();
+    ASSERT_EQ(hash.At("hash").Str(), "3735928559");
+    ASSERT_EQ(hash.At("header").At("raft_term").Str(), "7");
+    ASSERT_FALSE(hash.Find("hash_revision"));
+
     auto status = info("/v3/maintenance/status");
     ASSERT_EQ(status.At("version").Str(), "3.5.0");
     ASSERT_EQ(status.At("leader").Str(), "1");

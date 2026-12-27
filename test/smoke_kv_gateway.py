@@ -329,7 +329,10 @@ def main():
         assert status == 200 and "alarms" not in body and "header" in body, body
         status, body = gw_live.post("/v3/maintenance/defragment", {})
         assert status == 200 and "header" in body, body
-        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, members, status, auth, errors, read-your-writes, failover, hashkv, alarm and defragment OK")
+        # The older whole-store hash equals HashKV's at the same revision.
+        status, body = gw_live.post("/v3/maintenance/hash", {})
+        assert status == 200 and int(body["hash"]) == second, (second, body)
+        print("kv gateway: etcd JSON put/range/txn/nested txn/delete, leases, watches, members, status, auth, errors, read-your-writes, failover, hash, hashkv, alarm and defragment OK")
     finally:
         for server in servers:
             server.stop()
