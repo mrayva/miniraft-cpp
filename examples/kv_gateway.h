@@ -13,12 +13,15 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 #include <coroio/all.hpp>
 #include <coroio/ssl.hpp>
+#include <miniraft/membership_target.h>
 #include <miniraft/net/server.h>
 
 #include "json.h"
@@ -42,6 +45,13 @@ struct TOptions {
     // URL, by node id. A member without a gateway URL has no clientURLs.
     std::map<uint32_t, std::string> PeerUrls;
     std::map<uint32_t, std::string> ClientUrls;
+    // Per connection: the client passed the node's membership admin check
+    // (--membership-admin-from, --membership-admin-cert-name), which
+    // /v3/cluster/member/add, remove, update and promote require.
+    bool Admin = false;
+    // How long a member change retries a change in flight, a leader
+    // election or a busy leader, as kv --admin does.
+    std::chrono::milliseconds MemberChangeWait = std::chrono::milliseconds(10000);
 };
 
 struct TReply {
@@ -70,6 +80,27 @@ struct TNodeInfo {
     uint64_t ImageBytes = 0;
     std::vector<uint32_t> Voters;
     std::vector<uint32_t> Learners;
+};
+
+// The leader's membership status (TCommandRequest::EMembershipStatus), as
+// kv --admin reads it.
+struct TMembershipStatus {
+    uint64_t Index = 0;                // The committed configuration entry.
+    bool Settled = false;              // Stable, with nothing uncommitted.
+    std::vector<uint32_t> Voters;      // The committed (old, if joint) voters.
+    uint64_t TargetIndex = 0;          // The newest committed target, if any.
+    std::vector<uint32_t> TargetVoters;
+};
+
+TMembershipStatus ParseMembershipStatus(std::string_view report);
+
+// A membership change (POST /v3/cluster/member/add, remove, update and
+// promote): Plan builds the target from the leader's status and this node's
+// facts, or answers at once; the target is sent with the status's index as
+// its expected configuration, and Answer makes the reply once it commits.
+struct TMemberChange {
+    std::function<std::variant<TReply, TMembershipTarget>(const TMembershipStatus&, const TNodeInfo&)> Plan;
+    std::function<TReply(const TMembershipTarget&, uint64_t index, const TNodeInfo&)> Answer;
 };
 
 // A request answered from TNodeInfo (member list, status).
@@ -122,9 +153,9 @@ std::string WatchLine(const TOptions& options, int64_t watchId, uint32_t errorCo
                       bool& last);
 
 // What a request needs: an answer now, a call to the node, several, watches,
-// or the node's own facts.
-std::variant<TReply, TCall, TStream, TWatches, TInfoCall> Route(std::string_view method, std::string_view target, std::string_view body,
-                                           const TOptions& options);
+// the node's own facts, or a membership change.
+using TRouted = std::variant<TReply, TCall, TStream, TWatches, TInfoCall, TMemberChange>;
+TRouted Route(std::string_view method, std::string_view target, std::string_view body, const TOptions& options);
 
 // Gateway coroutines still running; the kv server waits for them on stop.
 inline std::atomic<int> ActiveTasks = 0;
@@ -181,6 +212,104 @@ NNet::TValueTask<TReply> RunCall(TServer& server, TPoller& poller, const TConnec
     } catch (const TMessageError& error) {
         co_return Error(CodeForText(error.what()), error.what());
     }
+}
+
+// The node's facts (TNodeInfo), read on the Raft worker.
+template<typename TServer>
+NNet::TValueTask<TNodeInfo> ReadNodeInfo(TServer& server, const TOptions& options, bool hash = false,
+                                         bool image = false) {
+    auto rsm = options.Rsm;
+    co_return co_await server.RunSerializedRaftTask([rsm, hash, image](TRaft& raft) {
+        TNodeInfo node;
+        node.Id = raft.GetId();
+        node.LeaderId = raft.GetLeaderId();
+        node.Term = raft.GetState()->CurrentTerm;
+        node.CommitIndex = raft.GetVolatileState()->CommitIndex;
+        node.AppliedIndex = rsm ? rsm->LastAppliedIndex : 0;
+        const auto kv = std::dynamic_pointer_cast<TKv>(rsm);
+        node.Revision = kv ? kv->CurrentRevision() : node.AppliedIndex;
+        if (hash && kv) node.Hash = kv->HashKeys();
+        if (image && kv) {
+            node.ImageBytes = kv->SnapshotSizeUpperBound().value_or(0);
+            if (node.ImageBytes <= MaxGatewaySnapshotBytes) node.Image = kv->SaveSnapshot();
+        }
+        node.Voters = raft.GetVoterIds();
+        node.Learners = raft.GetLearnerIds();
+        return node;
+    });
+}
+
+// One request through connection and its reply.
+struct TExchanged {
+    uint32_t ErrorCode = 0;
+    uint64_t Index = 0;
+    std::string Data;
+};
+
+template<typename TServer, typename TConnection>
+NNet::TValueTask<TExchanged> Exchange(TServer& server, const TConnection& connection,
+                                      TMessageHolder<TCommandRequest> request, uint32_t cookie) {
+    request->Cookie = cookie;
+    co_await server.SendLocal(connection, request);
+    while (true) {
+        auto frame = co_await server.ReceiveLocal(connection);
+        if (frame->Cookie != cookie) continue;
+        co_return TExchanged{frame->ErrorCode, frame->Index,
+                             std::string(frame->Data, frame->Len - sizeof(TCommandResponse))};
+    }
+}
+
+TMessageHolder<TCommandRequest> MembershipRequest(uint32_t flag, std::string_view payload);
+
+// Carries out a membership change as kv --admin does: reads the leader's
+// status, builds the target, and sends it with the status's configuration
+// index; a change in flight, a leader election or a busy leader is retried
+// until TOptions::MemberChangeWait runs out.
+template<typename TServer, typename TPoller, typename TConnection>
+NNet::TValueTask<TReply> RunMemberChange(TServer& server, TPoller& poller, const TConnection& connection,
+                                         const TMemberChange& change, uint32_t& cookie, const TOptions& options,
+                                         const std::function<bool()>& stopping) {
+    const auto deadline = std::chrono::steady_clock::now() + options.MemberChangeWait;
+    std::string reason = "no attempt completed";
+    try {
+        for (int attempt = 0; !stopping(); ++attempt) {
+            if (attempt) {
+                if (std::chrono::steady_clock::now() >= deadline) break;
+                co_await poller.Sleep(std::chrono::milliseconds(200));
+            }
+            const auto status = co_await Exchange(server, connection,
+                MembershipRequest(TCommandRequest::EMembershipStatus, ""), ++cookie);
+            if (status.ErrorCode == TCommandResponse::Failed || status.ErrorCode == TCommandResponse::Overloaded) {
+                reason = status.Data.empty() ? "no leader answered" : status.Data;
+                continue;
+            }
+            if (status.ErrorCode != TCommandResponse::Success)
+                co_return Error(9, "etcdserver: " + (status.Data.empty() ? std::string("membership changes are not "
+                    "enabled (--membership-admin)") : status.Data));
+            const auto parsed = ParseMembershipStatus(status.Data);
+            if (!parsed.Settled) { reason = "a membership change is already in progress"; continue; }
+            const auto node = co_await ReadNodeInfo(server, options);
+            auto plan = change.Plan(parsed, node);
+            if (auto* reply = std::get_if<TReply>(&plan)) co_return *reply;
+            auto target = std::get<TMembershipTarget>(std::move(plan));
+            target.ExpectedConfigurationIndex = parsed.Index;
+            const auto result = co_await Exchange(server, connection,
+                MembershipRequest(TCommandRequest::EMembership, EncodeMembershipTarget(target)), ++cookie);
+            if (result.ErrorCode == TCommandResponse::Success) co_return change.Answer(target, result.Index, node);
+            if (!result.Data.empty()) reason = result.Data;
+            else reason = result.ErrorCode == TCommandResponse::Overloaded ? "the leader is overloaded"
+                                                                           : "no leader answered";
+            // Another change committed first, or is still in flight: read the status again.
+            if (result.Data.find("not the expected") != std::string::npos ||
+                    result.Data.find("in progress") != std::string::npos)
+                continue;
+            if (result.ErrorCode != TCommandResponse::Failed && result.ErrorCode != TCommandResponse::Overloaded)
+                co_return Error(9, "etcdserver: " + result.Data);
+        }
+    } catch (const TMessageError& error) {
+        co_return Error(CodeForText(error.what()), error.what());
+    }
+    co_return Error(14, "etcdserver: request timed out: " + reason);
 }
 
 // Without blocking: moves bytes the client sent (a pipelined request) to
@@ -300,27 +429,9 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
             } else if (auto* call = std::get_if<TCall>(&routed)) {
                 reply = co_await RunCall(server, poller, connection, *call, ++cookie, options, stopping);
             } else if (auto* info = std::get_if<TInfoCall>(&routed)) {
-                auto rsm = options.Rsm;
-                const bool hash = info->Hash, image = info->Image;
-                const auto facts = co_await server.RunSerializedRaftTask([rsm, hash, image](TRaft& raft) {
-                    TNodeInfo node;
-                    node.Id = raft.GetId();
-                    node.LeaderId = raft.GetLeaderId();
-                    node.Term = raft.GetState()->CurrentTerm;
-                    node.CommitIndex = raft.GetVolatileState()->CommitIndex;
-                    node.AppliedIndex = rsm ? rsm->LastAppliedIndex : 0;
-                    const auto kv = std::dynamic_pointer_cast<TKv>(rsm);
-                    node.Revision = kv ? kv->CurrentRevision() : node.AppliedIndex;
-                    if (hash && kv) node.Hash = kv->HashKeys();
-                    if (image && kv) {
-                        node.ImageBytes = kv->SnapshotSizeUpperBound().value_or(0);
-                        if (node.ImageBytes <= MaxGatewaySnapshotBytes) node.Image = kv->SaveSnapshot();
-                    }
-                    node.Voters = raft.GetVoterIds();
-                    node.Learners = raft.GetLearnerIds();
-                    return node;
-                });
-                reply = info->Answer(facts);
+                reply = info->Answer(co_await ReadNodeInfo(server, options, info->Hash, info->Image));
+            } else if (auto* change = std::get_if<TMemberChange>(&routed)) {
+                reply = co_await RunMemberChange(server, poller, connection, *change, cookie, options, stopping);
             } else if (auto* watches = std::get_if<TWatches>(&routed)) {
                 co_await write(NDetail::ChunkedHead(request.KeepAlive));
                 const bool finished = co_await ServeWatches(socket, server, poller, connection, *watches, cookie,
@@ -353,14 +464,18 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
 
 // Accepts on listener (a plain TCP socket of the server's poller) until
 // stopping() returns true.
+// admin, if set, decides from an accepted socket whether its client may
+// change membership (TOptions::Admin).
 template<typename TServer, typename TSocket, typename TPoller>
 NNet::TVoidTask Serve(TSocket listener, TServer& server, TPoller& poller, TOptions options,
-                      std::function<bool()> stopping) {
+                      std::function<bool()> stopping, std::function<bool(const TSocket&)> admin = {}) {
     TTaskCount task;
     while (!stopping()) {
         try {
             auto client = co_await listener.Accept(NNet::TClock::now() + std::chrono::milliseconds(200));
-            ServeConnection(std::move(client), server, poller, options, stopping);
+            auto connectionOptions = options;
+            connectionOptions.Admin = admin && admin(client);
+            ServeConnection(std::move(client), server, poller, std::move(connectionOptions), stopping);
         } catch (const std::system_error& error) {
             if (error.code() != std::errc::timed_out) std::cerr << "Gateway accept: " << error.what() << "\n";
         } catch (const std::exception& error) {
@@ -422,9 +537,9 @@ NNet::TVoidTask HandshakeWatchdog(TPoller& poller, int fd, std::shared_ptr<int> 
 
 } // namespace NDetail
 
-template<typename TServer, typename TTls, typename TPoller>
+template<typename TServer, typename TTls, typename TPoller, typename TAdmin>
 NNet::TVoidTask ServeTlsConnection(TTls tls, TServer& server, TPoller& poller, TOptions options,
-                                   std::function<bool()> stopping) {
+                                   std::function<bool()> stopping, TAdmin admin) {
     using TSocket = typename TPoller::TSocket;
     TTaskCount task;
     int fds[2];
@@ -433,7 +548,9 @@ NNet::TVoidTask ServeTlsConnection(TTls tls, TServer& server, TPoller& poller, T
         co_return;
     }
     TSocket outer(NDetail::PairAddress(), fds[1], poller);
-    ServeConnection(TSocket(NDetail::PairAddress(), fds[0], poller), server, poller, options, stopping);
+    // Served once the handshake gives the client's certificate, which the
+    // admin check reads; closed with this frame if it never completes.
+    std::optional<TSocket> inner(std::in_place, NDetail::PairAddress(), fds[0], poller);
     const int tlsFd = tls.Fd();
     auto done = std::make_shared<bool>(false);
     bool pumping = false;
@@ -447,6 +564,9 @@ NNet::TVoidTask ServeTlsConnection(TTls tls, TServer& server, TPoller& poller, T
             throw;
         }
         *handshake = 1;
+        options.Admin = admin(std::as_const(tls));
+        ServeConnection(std::move(*inner), server, poller, options, stopping);
+        inner.reset();
         NDetail::PumpDown(tls, outer, tlsFd, done);
         pumping = true;
         char buffer[16384];
@@ -467,14 +587,16 @@ NNet::TVoidTask ServeTlsConnection(TTls tls, TServer& server, TPoller& poller, T
 
 // Accepts TLS connections on listener (a TSslSocket over a plain listening
 // socket of the server's poller) until stopping() returns true.
-template<typename TServer, typename TTlsListener, typename TPoller>
+// admin(const TSslSocket&) decides whether a client, once its handshake is
+// done, may change membership (TOptions::Admin).
+template<typename TServer, typename TTlsListener, typename TPoller, typename TAdmin>
 NNet::TVoidTask ServeTls(TTlsListener listener, TServer& server, TPoller& poller, TOptions options,
-                         std::function<bool()> stopping) {
+                         std::function<bool()> stopping, TAdmin admin) {
     TTaskCount task;
     while (!stopping()) {
         try {
             auto client = co_await listener.Accept(NNet::TClock::now() + std::chrono::milliseconds(200));
-            ServeTlsConnection(std::move(client), server, poller, options, stopping);
+            ServeTlsConnection(std::move(client), server, poller, options, stopping, admin);
         } catch (const std::system_error& error) {
             if (error.code() != std::errc::timed_out) std::cerr << "Gateway accept: " << error.what() << "\n";
         } catch (const std::exception& error) {

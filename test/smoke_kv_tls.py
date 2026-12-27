@@ -292,6 +292,13 @@ def main():
 
         ports = {n: free_port() for n in (1, 2, 3)}
         client_ports = {n: free_port() for n in (1, 2, 3)}
+        # Node 1 also serves the etcd gateway over TLS, verifying clients with
+        # the cluster CA, so an administrator's certificate is recognized there.
+        gateway_port = free_port()
+        gateway_identity = ca.issue("gateway", "IP:127.0.0.1")
+        gateway_args = ["--gateway-listen", f"127.0.0.1:{gateway_port}", "--gateway-tls-cert",
+                        str(gateway_identity[0]), "--gateway-tls-key", str(gateway_identity[1]),
+                        "--gateway-tls-ca", str(ca.cert)]
         nodes = [arg for n in ports for arg in ("--node", f"127.0.0.1:{ports[n]}:{n}")]
         children = {}
         with (root / "output.log").open("w+") as log:
@@ -307,7 +314,7 @@ def main():
                          "--client-listen", f"127.0.0.1:{client_ports[n]}", "--client-tls-ca", str(client_ca.cert),
                          "--client-tls-cert", str(front_cert if n == 1 else frontend[0]),
                          "--client-tls-key", str(front_key if n == 1 else frontend[1]),
-                         *(["--peers-only-main-port"] if n == 3 else [])],
+                         *(["--peers-only-main-port"] if n == 3 else []), *(gateway_args if n == 1 else [])],
                         cwd=root, stdout=log, stderr=log, preexec_fn=no_core)
                 client = tls_client(ca.cert, client_identity)
 
@@ -538,6 +545,22 @@ def main():
                     # A leadership transfer needs the same rights.
                     refusal = admin(identity, "transfer", "1")
                     assert refusal.returncode == 1 and "not authorized" in refusal.stderr, refusal
+                # The gateway's member changes need the same rights: a client
+                # certificate is refused (code 7); the administrator's gets as
+                # far as the change itself (a voter cannot be promoted).
+                def gateway_promote(identity):
+                    import http.client
+                    import json
+                    connection = http.client.HTTPSConnection("127.0.0.1", gateway_port, timeout=30,
+                                                             context=tls_client(ca.cert, identity))
+                    connection.request("POST", "/v3/cluster/member/promote", body=json.dumps({"ID": "2"}),
+                                       headers={"Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    return response.status, json.loads(response.read())
+                status_code, body = gateway_promote(client_identity)
+                assert status_code == 403 and body["code"] == 7, (status_code, body)
+                status_code, body = gateway_promote(admin_identity)
+                assert body["code"] == 9 and "only promote a learner" in body["error"], (status_code, body)
                 accepted = admin(admin_identity, "add", "4", f"127.0.0.1:{free_port()}")
                 assert accepted.returncode == 0 and "accepted target 1 2 3 4" in accepted.stdout, accepted
                 # kv --admin checks revocation too, and refuses a list it cannot use.
