@@ -363,8 +363,9 @@ int main(int argc, char** argv)
             const auto savedSnapshot = state->SnapshotIndex;
             TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
     #ifdef __linux__
-            if (reloadTls || !peerConfig.empty()) {
-                // Installed before listening: the default action of SIGHUP ends the process.
+            // Always, and before listening: the default action of SIGHUP
+            // ends the process, even one with nothing to reload.
+            {
                 struct sigaction action{};
                 action.sa_handler = RequestTlsReload;
                 sigemptyset(&action.sa_mask);
@@ -400,7 +401,7 @@ int main(int argc, char** argv)
             server.Serve();
             if (snapshotInterval) CompactLoop(loop.Poller(), server, rsm, snapshotInterval, savedSnapshot);
     #ifdef __linux__
-            if (reloadTls || !peerConfig.empty()) {
+            {
                 auto nextExpiryReport = std::chrono::steady_clock::now() +
                     std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
                 for (;;) {
@@ -408,6 +409,7 @@ int main(int argc, char** argv)
                     if (reloadTls) tlsOptions.ReportExpiryIfDue(nextExpiryReport);
                     if (!TlsReloadRequested) continue;
                     TlsReloadRequested = 0;
+                    if (!reloadTls && peerConfig.empty()) std::cerr << "SIGHUP: nothing to reload\n";
                     if (!peerConfig.empty()) {
                         try {
                             ReloadPeerConfig(peerConfig, myHost.Id, hosts, learners, server, makeEndpoint);

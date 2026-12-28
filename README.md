@@ -128,6 +128,9 @@ finishes first, for up to 60 s. If it does not, if the rest of the stop
 takes more than 10 s, or if a second signal arrives, the server exits at
 once with status 1.
 Durable storage survives that, as it survives a kill.
+SIGHUP rereads the peer config and TLS files that were given and is
+harmless without them (the server logs "SIGHUP: nothing to reload"), so a
+supervisor may send it on every reload.
 
 Options can also come from a file, `--config node.conf`, one per line: `name
 value`, `name=value` or a bare `name` for a switch, with or without the leading

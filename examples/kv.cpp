@@ -1984,7 +1984,10 @@ int main(int argc, char** argv) {
             }
             TPoller::TSocket socket(NNet::TAddress{myHost.Address, myHost.Port}, loop.Poller());
     #ifdef __linux__
-            if (!peerConfig.empty() || reloadTls || gatewayTlsContext) {
+            // Always, so that SIGHUP from a supervisor (systemd's ExecReload,
+            // a wrapper forwarding its own reload) never ends a server that
+            // has nothing to reload: its default action would.
+            {
                 struct sigaction action{};
                 action.sa_handler = RequestPeerConfigReload;
                 sigemptyset(&action.sa_mask);
@@ -2095,7 +2098,7 @@ int main(int argc, char** argv) {
             std::cout << "ready node " << myHost.Id << " listening on " << myHost.Address << ":"
                       << myHost.Port << std::endl;
     #ifdef __linux__
-            if (!peerConfig.empty() || reloadTls || gatewayTlsContext) {
+            {
                 auto nextExpiryReport = std::chrono::steady_clock::now() +
                     std::chrono::seconds(tlsOptions.ExpiryReportSeconds);
                 while (!StopRequested) {
@@ -2108,6 +2111,8 @@ int main(int argc, char** argv) {
                     }
                     if (!PeerConfigReloadRequested) continue;
                     PeerConfigReloadRequested = 0;
+                    if (peerConfig.empty() && !reloadTls && !gatewayTlsContext)
+                        std::cerr << "SIGHUP: nothing to reload\n";
                     if (!peerConfig.empty()) {
                         try {
                             ReloadPeerConfig(peerConfig, myHost.Id, hosts, learners, server, makeEndpoint);

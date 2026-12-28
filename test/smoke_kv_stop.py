@@ -146,6 +146,20 @@ def main():
             write_somewhere(addresses, b"key%d" % n, b"value%d" % n)
         write_somewhere(addresses, b"stop-key", b"before-stop")
 
+        # SIGHUP with nothing to reload (no peer config, no TLS) must not end
+        # a server, as its default action would: supervisors send it on reload.
+        for process in processes:
+            process.process.send_signal(signal.SIGHUP)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and \
+                not all("SIGHUP: nothing to reload\n" in "".join(p.stderr) for p in processes):
+            time.sleep(0.1)
+        for process in processes:
+            assert process.poll() is None, ("SIGHUP ended a server", "".join(process.stderr)[-2000:])
+            assert "SIGHUP: nothing to reload\n" in "".join(process.stderr), "".join(process.stderr)[-2000:]
+        write_somewhere(addresses, b"after-hup", b"still-serving")
+        assert read_somewhere(addresses, b"after-hup") == b"still-serving"
+
         # An idle client connection must not hold the stop up.
         idle = socket.create_connection(addresses[0], timeout=5)
         try:
