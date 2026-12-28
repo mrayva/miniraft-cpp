@@ -13,7 +13,7 @@ algorithm Porcupine uses.
         [--power-loss --lazyfs PATH [--torn-writes|--reorder-writes]
                                     [--lying-fsync N [--lying-fsync-target all|log|snapshot]|
                                      --disk-rollback N|--forced-rollback]]
-        [--clock-skew|--clock-drift [--faketime LIB]]
+        [--clock-skew|--clock-drift [--faketime LIB]] [--lease-check]
         [--netem] [--storage-faults] [--slow-disk] [--corruption] [--snapshot-transfer-window N] [--value-bytes N] [--large-image MIB]
         [--workdir DIR] [--keep]
 
@@ -38,6 +38,19 @@ n<i>/faketime.spec. Because libfaketime applies a rate from the process start,
 the harness shifts the offset with each change, so the clock never steps back
 (it may step forward by up to 0.05 s times the rate change). A restarted
 server begins at offset 0 with its current rate.
+
+--lease-check gives every server a gateway (--gateway-listen) and polls each
+running server's /v3/maintenance/status every 20 ms. A reported
+leaderLeaseRemainingMs promises that no other node leads until the harness
+time read before the request plus that many milliseconds
+(docs/leader-lease.md). The run fails if another server names itself leader
+of a newer term before such a promise ends, or if no lease was ever reported.
+The nemesis also asks the leader to transfer leadership through its gateway,
+which must wait for its reported lease. With --clock-skew or --clock-drift the
+promise rests on clock rates the faults break, so overlaps are reported, not
+failed: they show the margin a client needs. The closest handover (the time
+from the end of the last lease of an earlier term to the first sighting of a
+new leader) is reported either way.
 
 --netem runs the whole cluster in a private network namespace (the harness
 re-executes itself under `unshare -rn`, which needs no root where unprivileged
@@ -192,6 +205,7 @@ import bisect
 import os
 import random
 import glob
+import json
 import resource
 import re
 import shutil
@@ -453,6 +467,9 @@ class Cluster:
         self.start_offsets = {}
         self.pending_reload = set()
         self.crashes = []
+        # --lease-check: each server's gateway port, and the lease records.
+        self.gateway_ports = {}
+        self.leases = None
 
     def args(self, i):
         nodes = []
@@ -482,7 +499,8 @@ class Cluster:
                   if self.pipeline_hold_ms is not None else []),
                 *(["--leadership-expiration-ms", str(self.leadership_expiration_ms)]
                   if self.leadership_expiration_ms is not None else []),
-                *(["--idempotent"] if self.idempotent else [])]
+                *(["--idempotent"] if self.idempotent else []),
+                *(["--gateway-listen", f"127.0.0.1:{self.gateway_ports[i]}"] if i in self.gateway_ports else [])]
 
     def leader_snapshot_bytes(self):
         """Size of the current leader's newest durable snapshot, or 0."""
@@ -1671,6 +1689,88 @@ async def verify_reads(cluster, keys, until, log):
 
 
 # ---------------------------------------------------------------- nemesis
+# ---------------------------------------------------------------- leases
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+async def gateway_post(port, path, body, timeout):
+    """POST a JSON body to a gateway; (HTTP status, parsed reply)."""
+    async def exchange():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            data = json.dumps(body).encode()
+            writer.write(f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+            await writer.drain()
+            head = (await reader.readuntil(b"\r\n\r\n")).decode(errors="replace")
+            length = re.search(r"(?im)^content-length:\s*(\d+)", head)
+            payload = await reader.readexactly(int(length.group(1))) if length else b""
+            return int(head.split()[1]), json.loads(payload or b"{}")
+        finally:
+            writer.close()
+    return await asyncio.wait_for(exchange(), timeout)
+
+
+class LeaseWatch:
+    """--lease-check: what each server's status said, on the harness clock."""
+
+    def __init__(self):
+        self.ends = {}        # (server, term) -> latest promised end of its lease
+        self.first_led = {}   # (server, term) -> first time it named itself leader
+        self.overlaps = {}    # (old, old term, new, new term) -> longest overlap, s
+        self.samples = 0
+        self.leased = 0
+        self.transfers = []   # (from, to, outcome, seconds)
+
+    def record(self, i, sent, received, info):
+        self.samples += 1
+        term = int(info.get("raftTerm", "0"))
+        remaining = int(info.get("leaderLeaseRemainingMs", "0"))
+        if remaining:
+            self.leased += 1
+            # The server measured from a moment after `sent`, so this end is
+            # no later than the one it promised.
+            self.ends[(i, term)] = max(self.ends.get((i, term), 0), sent + remaining / 1000)
+        if int(info.get("leader", "0")) != i:
+            return
+        # i led term at some moment no later than `received`.
+        self.first_led.setdefault((i, term), received)
+        for (old, old_term), end in self.ends.items():
+            if old != i and old_term < term and end > received:
+                key = (old, old_term, i, term)
+                self.overlaps[key] = max(self.overlaps.get(key, 0), end - received)
+
+    def closest_handover(self):
+        """Seconds from the end of the latest earlier-term lease to the first
+        sighting of the next leader, at its smallest, or None."""
+        gaps = []
+        for (i, term), seen in self.first_led.items():
+            ends = [end for (old, old_term), end in self.ends.items() if old != i and old_term < term]
+            if ends:
+                gaps.append(seen - max(ends))
+        return min(gaps) if gaps else None
+
+
+async def lease_watcher(cluster, deadline):
+    """Poll every running, unpaused server's status, one loop per server."""
+    async def watch(i):
+        while time.monotonic() < deadline:
+            proc = cluster.procs.get(i)
+            if proc is not None and proc.poll() is None and i not in cluster.paused and i not in cluster.retired:
+                sent = time.monotonic()
+                try:
+                    status, info = await gateway_post(cluster.gateway_ports[i], "/v3/maintenance/status", {}, 0.5)
+                except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, IndexError):
+                    status = None
+                if status == 200:
+                    cluster.leases.record(i, sent, time.monotonic(), info)
+            await asyncio.sleep(0.02)
+    await asyncio.gather(*(watch(i) for i in cluster.ports))
+
+
 async def clock_drifter(cluster, stats, deadline, rng, log):
     """Every 3-8 s, give one server a different clock rate. A server that is
     down gets the rate when it restarts."""
@@ -1874,7 +1974,8 @@ async def nemesis(cluster, stats, deadline, rng, log):
         await asyncio.sleep(rng.uniform(2, 4))
         fault = rng.choice(["kill", "pause", "pause-leader", "partition", "partition", "kill-two"] +
                            ["storage-fault"] * (3 if cluster.storage_fault_lib else 0) +
-                           ["corrupt"] * (3 if cluster.corruption else 0))
+                           ["corrupt"] * (3 if cluster.corruption else 0) +
+                           ["transfer"] * (2 if cluster.leases is not None else 0))
         # Every storage-fault run stops at least one server: from halfway
         # through, until one has, each fault is a storage fault on the
         # leader's Raft log that fires on its next append (random ones can
@@ -1903,6 +2004,28 @@ async def nemesis(cluster, stats, deadline, rng, log):
                 fault = "disk-rollback"
         stats.faults[fault] = stats.faults.get(fault, 0) + 1
         nodes = cluster.active()
+        if fault == "transfer":
+            # Through the leader's gateway, as etcd's MoveLeader: it must wait
+            # for the lease it reported before the target campaigns.
+            leader = cluster.leader()
+            targets = [i for i in nodes if i != leader and i not in cluster.paused and
+                       i in cluster.procs and cluster.procs[i].poll() is None]
+            if leader is None or not targets:
+                continue
+            target = rng.choice(targets)
+            began = time.monotonic()
+            try:
+                status, reply = await gateway_post(cluster.gateway_ports[leader],
+                                                   "/v3/maintenance/transfer-leadership",
+                                                   {"targetID": target}, 5)
+                outcome = "ok" if status == 200 else f"code {reply.get('code')}"
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, IndexError):
+                outcome = "no answer"
+            seconds = time.monotonic() - began
+            log(f"transfer n{leader} -> n{target}: {outcome} in {seconds:.2f}s")
+            cluster.leases.transfers.append((leader, target, outcome, seconds))
+            stats.faults[f"transfer {outcome}"] = stats.faults.get(f"transfer {outcome}", 0) + 1
+            continue
         if fault == "corrupt":
             running = [i for i in nodes if i not in cluster.paused and i not in cluster.held and
                        cluster.procs[i].poll() is None]
@@ -2268,6 +2391,9 @@ async def run(args):
         rates = [0.5, 0.75, 1, 1.5, 2]
         random.Random(args.seed * 7919 + 1).shuffle(rates)
         cluster.clock_rates = dict(zip(sorted(cluster.ports), rates))
+    if args.lease_check:
+        cluster.leases = LeaseWatch()
+        cluster.gateway_ports = {i: free_port() for i in cluster.ports}
     cluster.membership_admin = not args.membership_file_target
     if args.membership and not cluster.membership_admin:
         with open(cluster.membership_file, "w") as handle:
@@ -2375,6 +2501,8 @@ async def run(args):
         tasks.append(asyncio.create_task(kill_lazyfs()))
     if cluster.slow_disk:
         tasks.append(asyncio.create_task(slow_disks(cluster, stats, deadline, random.Random(args.seed * 37 + 11), log)))
+    if cluster.leases is not None:
+        tasks.append(asyncio.create_task(lease_watcher(cluster, deadline)))
     if cluster.clock_drift:
         tasks.append(asyncio.create_task(clock_drifter(cluster, stats, deadline, random.Random(args.seed * 31 + 7), log)))
     final_voters = None
@@ -2793,6 +2921,28 @@ async def run(args):
         log(f"disk rollbacks applied: {stats.faults.get('disk-rollback applied', 0)}")
         if not stats.faults.get("disk-rollback applied"):
             modes_ok = False
+    if cluster.leases is not None:
+        watch = cluster.leases
+        closest = watch.closest_handover()
+        answered = [seconds for _, _, outcome, seconds in watch.transfers if outcome == "ok"]
+        log(f"leases: {watch.leased} of {watch.samples} status samples carried one; "
+            f"{len(watch.first_led)} leaderships seen; closest handover "
+            + ("none" if closest is None else f"{closest * 1000:+.0f} ms") +
+            f"; transfers {len(answered)} answered of {len(watch.transfers)}"
+            + (f", {min(answered):.2f}-{max(answered):.2f} s" if answered else ""))
+        for (old, old_term, new, new_term), overlap in sorted(watch.overlaps.items()):
+            print(f"  n{new} led term {new_term} {overlap * 1000:.0f} ms before n{old}'s lease "
+                  f"of term {old_term} ended")
+        if not watch.leased:
+            log("no status sample carried a lease")
+            modes_ok = False
+        if watch.overlaps:
+            if cluster.clock_rates:
+                log(f"lease overlaps under skewed clocks: {len(watch.overlaps)}, longest "
+                    f"{max(watch.overlaps.values()) * 1000:.0f} ms (reported, not failed)")
+            else:
+                log(f"LEASE BROKEN: {len(watch.overlaps)} leaderships began inside another server's lease")
+                modes_ok = False
     ok = not bad and not cluster.crashes and not sanitizer and not checkpoint_failures and \
         membership_done and modes_ok and \
         (not args.idempotent or (not stats.info and not stats.protocol_errors))
@@ -2976,6 +3126,7 @@ def main():
                         help="stop a server, damage one of its storage files and restart it")
     parser.add_argument("--clock-skew", action="store_true")
     parser.add_argument("--clock-drift", action="store_true")
+    parser.add_argument("--lease-check", action="store_true")
     parser.add_argument("--netem", action="store_true")
     parser.add_argument("--faketime", default="/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1")
     parser.add_argument("--lazyfs", help="LazyFS binary (lazyfs/build/lazyfs in its source tree)")

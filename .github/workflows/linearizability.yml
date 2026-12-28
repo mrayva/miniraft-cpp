@@ -74,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [default, idempotent, membership, membership-replay, clock-skew, clock-drift, netem, netem-pipeline, netem-large-snapshot, netem-large-image, membership-long, sync-storage, storage-faults, storage-faults-sync, slow-disk, slow-disk-sync, slow-disk-tight-expiration, corruption, corruption-sync]
+        mode: [default, idempotent, membership, membership-replay, clock-skew, clock-drift, netem, netem-pipeline, netem-large-snapshot, netem-large-image, membership-long, sync-storage, storage-faults, storage-faults-sync, slow-disk, slow-disk-sync, slow-disk-tight-expiration, corruption, corruption-sync, lease-check, lease-check-netem, lease-check-clock-drift]
         # Repeat each mode with a different seed to find rare failures.
         repeat: ${{ fromJSON(github.event_name == 'schedule' && '[1,2,3]' || inputs.repeats == '3' && '[1,2,3]' || inputs.repeats == '2' && '[1,2]' || '[1]') }}
         # Each entry matches a mode and adds its flags and seed offset to
@@ -168,6 +168,19 @@ jobs:
           - mode: corruption-sync
             flags: --corruption --sync-storage
             offset: 3500000
+          # Every server's gateway is polled for its leader lease, and the
+          # nemesis also transfers leadership: no server may lead a newer
+          # term before an earlier lease ends (docs/leader-lease.md). Under
+          # clock drift overlaps are reported, not failed.
+          - mode: lease-check
+            flags: --lease-check
+            offset: 3900000
+          - mode: lease-check-netem
+            flags: --lease-check --netem
+            offset: 4100000
+          - mode: lease-check-clock-drift
+            flags: --lease-check --clock-drift
+            offset: 4300000
     steps:
       - uses: actions/checkout@v7
         with:

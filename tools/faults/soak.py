@@ -51,6 +51,9 @@ MODES = {
     "large-values": (["--value-bytes", "60000"], 90),
     "clock-skew": (["--clock-skew"], 90),
     "clock-drift": (["--clock-drift"], 90),
+    # The leader lease checked through the gateway, with transfers.
+    "lease-check": (["--lease-check"], 90),
+    "lease-check-clock-drift": (["--lease-check", "--clock-drift"], 90),
     "netem": (["--netem"], 90),
     "netem-pipeline": (["--netem", "--max-inflight-appends", "4", "--pipeline-hold-ms", "0"], 90),
     "netem-large-snapshot": (["--netem", "--value-bytes", "60000"], 90),
@@ -64,6 +67,7 @@ GROUPS = {
     "storage": ["storage-faults", "storage-faults-sync", "slow-disk", "slow-disk-sync",
                 "slow-disk-tight-expiration", "corruption", "corruption-sync"],
     "clock": ["clock-skew", "clock-drift"],
+    "lease": ["lease-check", "lease-check-clock-drift"],
     "netem": ["netem", "netem-pipeline", "netem-large-snapshot"],
 }
 FAKETIME = "/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1"

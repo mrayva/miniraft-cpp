@@ -75,6 +75,13 @@ running:
 
 ## Checked from outside
 
+The fault harness's `--lease-check` polls every server's lease through the
+gateway under kills, pauses, partitions and transfers. It fails if a server
+leads a newer term before an earlier lease ends
+([kv linearizability](kv-linearizability.md#leader-leases)). It runs nightly
+with and without netem, and under clock drift, where overlaps are reported,
+not failed.
+
 On 2026-12-28 pg_miniraft (main 5004e42) used the gateway field against kv
 from this repository's b114e47: three embedded nodes, a 1000 ms election
 timeout, a 100 ms heartbeat. It sampled both nodes' status about every 5 ms

@@ -86,6 +86,7 @@ consecutive seeds from `--seed-base`:
 tools/faults/soak.py --hours 3                       # the twelve modes below
 tools/faults/soak.py --hours 1 --modes storage       # storage-faults, slow-disk, corruption (each also -sync), slow-disk-tight-expiration
 tools/faults/soak.py --hours 2 --modes clock --seed-base 7000000
+tools/faults/soak.py --hours 1 --modes lease         # lease-check, with and without clock drift
 ```
 
 The `all` group is default, idempotent, membership, membership-long,
@@ -739,6 +740,43 @@ every server.
 
 The `kv-faults` job's `clock-skew` and `clock-drift` matrix entries run these
 modes nightly with libfaketime from Ubuntu's `libfaketime` package.
+
+## Leader leases
+
+`--lease-check` gives every server a gateway and polls each running server's
+`/v3/maintenance/status` every 20 ms, recording the harness time just before
+each request. A sample with `leaderLeaseRemainingMs` promises that no other
+server leads until that time plus the lease ([leader lease](leader-lease.md)).
+The server measured from a moment after the request was sent, so the recorded
+end is no later than the promised one. A sample in which a server names
+itself leader of a newer term shows it led no later than when the answer
+arrived. The run fails if that arrival comes before an earlier-term lease of
+another server ends, or if no sample carried a lease. The nemesis adds
+leadership transfers through the leader's gateway (`transfer-leadership`),
+which must wait for the lease the leader reported. The run reports how many
+samples carried a lease, the transfers and their durations, and the closest
+handover: the smallest time from the end of the latest earlier-term lease to
+the first sighting of the next leader.
+
+The lease counts on every node's clock measuring an election timeout alike.
+With `--clock-skew` or `--clock-drift` (rates 0.5 to 2), overlaps are
+expected, so they are reported with their length, not failed.
+
+Results (2026-12-28, 60 s each, a 300 ms election timeout):
+- Seed 11 without clock faults passed. 2,707 of 13,423 samples carried a
+  lease, 7 leaderships were seen, and both transfers answered in 0.28-0.29 s.
+  The closest handover came 16 ms after a lease ended.
+- Seed 12 with `--clock-drift` passed with one reported overlap: n5 led term
+  13 84 ms before n2's lease of term 12 ended. It came from a transfer that
+  answered in 0.19 s, less than the election timeout, so n2's clock ran fast
+  and it waited out its lease early.
+
+A client needs a margin at least as large as the clocks' rate difference
+times the lease. That is parts per million on real hardware, but these runs
+use rates up to four times apart.
+
+The `kv-faults` job's `lease-check`, `lease-check-netem` and
+`lease-check-clock-drift` matrix entries run these modes nightly.
 
 ## Network delay, loss and reordering
 
