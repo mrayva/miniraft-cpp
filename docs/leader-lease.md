@@ -28,6 +28,12 @@ on a follower, during a leadership transfer, and without the option.
 The time a request spent in flight is not credited, so the lease is shorter
 than the followers' refusal by at least the one-way delay.
 
+Votes do not count. A voter that grants a vote only postpones its own
+election; it promises nothing about pre-votes. A new leader therefore reports
+no lease until a quorum has answered its first AppendEntries, the no-op it
+sends to every peer on winning: about one round trip after it first names
+itself leader. Answers from an earlier term never count.
+
 ## What the option changes
 
 Without it, three paths would let a new leader appear while a lease is still
@@ -66,6 +72,23 @@ running:
 - A node that learns of a higher term steps down at once. That term can
   only come from a candidate that collected pre-votes, which the lease rules
   out, or from a transfer, which waits for it.
+
+## Checked from outside
+
+On 2026-12-28 pg_miniraft (main 5004e42) used the gateway field against kv
+from this repository's b114e47: three embedded nodes, a 1000 ms election
+timeout, a 100 ms heartbeat. It sampled both nodes' status about every 5 ms
+through four `transfer-leadership` calls. In every run:
+
+- the field disappeared 1 to 4 ms after the call, while status still named
+  the old leader;
+- the target first named itself leader 17 to 18 ms after the end of the last
+  lease the old leader reported, never earlier;
+- the call was answered in 932 to 970 ms, about one election timeout, almost
+  all of it the wait for that lease;
+- the new leader reported a lease in its first sample as leader, since on
+  loopback its first AppendEntries round was answered before the status call
+  was served.
 
 Tests: `test_leader_lease_refuses_pre_votes_for_one_election_timeout_after_start`,
 `test_leader_lease_counts_from_the_quorum_send_time`,
