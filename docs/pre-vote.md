@@ -38,4 +38,5 @@ Deterministic tests cover non-persistent grants, suppression after recent
 leader contact, stale campaign replies, high-term isolated candidates, and
 joint-quorum election paths. Pre-vote reduces term disruption from isolated
 nodes; it is not a lease and does not replace leadership expiration or
-strong-read quorum checks.
+strong-read quorum checks. `TLogLimits::LeaderLease` builds a lease on it
+([leader lease](leader-lease.md)).

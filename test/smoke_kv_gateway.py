@@ -120,6 +120,15 @@ def main():
         assert urls == sorted(f"http://127.0.0.1:{g}" for g in gateways), members
         status, info = gw.post("/v3/maintenance/status", {})
         assert status == 200 and info["leader"] == str(old + 1) and int(info["raftIndex"]) > 0, info
+        # Only the leader reports a lease (zero is left out, as etcd does).
+        assert "leaderLeaseRemainingMs" not in info, info
+        lease_ms = 0
+        deadline = time.monotonic() + 10
+        while lease_ms == 0 and time.monotonic() < deadline:
+            status, leader_info = Gateway(gateways[old]).post("/v3/maintenance/status", {})
+            assert status == 200, leader_info
+            lease_ms = int(leader_info.get("leaderLeaseRemainingMs", "0"))
+        assert 0 < lease_ms <= 1000, leader_info
         status, auth = gw.post("/v3/auth/authenticate", {"name": "patroni", "password": "x"})
         assert status == 400 and auth["code"] == 9, auth
 

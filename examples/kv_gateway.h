@@ -84,6 +84,9 @@ struct TNodeInfo {
     // target, which carries forward those of the members it keeps: members
     // added or moved by kv --admin or the gateway.
     std::map<uint32_t, std::string> TargetAddresses;
+    // TRaft::IssueLeaderLease, filled only for a TInfoCall that asks for it:
+    // a leader transfer waits until a lease reported here has expired.
+    uint64_t LeaseMs = 0;
 };
 
 // The leader's membership status (TCommandRequest::EMembershipStatus), as
@@ -112,6 +115,7 @@ struct TInfoCall {
     std::function<TReply(const TNodeInfo&)> Answer;
     bool Hash = false;  // Fill TNodeInfo::Hash (walks the whole store).
     bool Image = false;  // Fill TNodeInfo::Image (copies the whole store).
+    bool Lease = false;  // Fill TNodeInfo::LeaseMs (TRaft::IssueLeaderLease).
 };
 
 // The largest image /v3/maintenance/snapshot sends: it is built in memory on
@@ -221,10 +225,13 @@ NNet::TValueTask<TReply> RunCall(TServer& server, TPoller& poller, const TConnec
 // The node's facts (TNodeInfo), read on the Raft worker.
 template<typename TServer>
 NNet::TValueTask<TNodeInfo> ReadNodeInfo(TServer& server, const TOptions& options, bool hash = false,
-                                         bool image = false) {
+                                         bool image = false, bool lease = false) {
     auto rsm = options.Rsm;
-    co_return co_await server.RunSerializedRaftTask([rsm, hash, image](TRaft& raft) {
+    co_return co_await server.RunSerializedRaftTask([rsm, hash, image, lease](TRaft& raft) {
         TNodeInfo node;
+        // The current time, not the worker's cached one: an earlier time
+        // would report a longer lease.
+        if (lease) node.LeaseMs = uint64_t(raft.IssueLeaderLease(std::chrono::steady_clock::now()).count());
         node.Id = raft.GetId();
         node.LeaderId = raft.GetLeaderId();
         node.Term = raft.GetState()->CurrentTerm;
@@ -438,7 +445,7 @@ NNet::TVoidTask ServeConnection(TSocket socket, TServer& server, TPoller& poller
             } else if (auto* call = std::get_if<TCall>(&routed)) {
                 reply = co_await RunCall(server, poller, connection, *call, ++cookie, options, stopping);
             } else if (auto* info = std::get_if<TInfoCall>(&routed)) {
-                reply = info->Answer(co_await ReadNodeInfo(server, options, info->Hash, info->Image));
+                reply = info->Answer(co_await ReadNodeInfo(server, options, info->Hash, info->Image, info->Lease));
             } else if (auto* change = std::get_if<TMemberChange>(&routed)) {
                 reply = co_await RunMemberChange(server, poller, connection, *change, cookie, options, stopping);
             } else if (auto* watches = std::get_if<TWatches>(&routed)) {

@@ -31,7 +31,7 @@ services.
 
 | Area | What you get |
 |---|---|
-| Consensus | Leader election with [pre-vote](docs/pre-vote.md), [leadership expiration](docs/leadership-expiration.md) and [leadership transfer](docs/leadership-transfer.md); configurable [timing](docs/timing.md) |
+| Consensus | Leader election with [pre-vote](docs/pre-vote.md), [leadership expiration](docs/leadership-expiration.md), [leadership transfer](docs/leadership-transfer.md) and an optional [leader lease](docs/leader-lease.md); configurable [timing](docs/timing.md) |
 | Reads | Linearizable [strong reads](docs/strong-reads.md) confirmed by a fresh majority |
 | Storage | Checksummed, atomically published [durable state](docs/durable-state.md) (Linux), optionally written [off the event loop](docs/storage-off-event-loop-design.md) |
 | Snapshots | [Log compaction](docs/compaction.md), [streamed](docs/snapshot-streaming-design.md) InstallSnapshot, and a [large-image mode](docs/large-snapshot-design.md) for images above 256 MiB |
@@ -185,7 +185,7 @@ grouped by topic.
 
 **Consensus and replication**
 - [Consensus validation](docs/consensus-validation.md), [proposal admission](docs/proposal-admission.md), [legacy log terms](docs/legacy-log-terms.md)
-- [Pre-vote](docs/pre-vote.md), [leadership expiration](docs/leadership-expiration.md), [leadership transfer](docs/leadership-transfer.md), [timing](docs/timing.md)
+- [Pre-vote](docs/pre-vote.md), [leadership expiration](docs/leadership-expiration.md), [leadership transfer](docs/leadership-transfer.md), [leader lease](docs/leader-lease.md), [timing](docs/timing.md)
 - [Strong reads](docs/strong-reads.md), [replication pipeline](docs/replication-pipeline-design.md)
 - [Memory log ownership](docs/memory-log-ownership.md), [term lookups](docs/term-lookups.md)
 

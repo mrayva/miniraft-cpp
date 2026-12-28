@@ -577,6 +577,14 @@ TEST(KvGateway, member_list_status_and_authenticate) {
     ASSERT_EQ(status.At("raftTerm").Str(), "7");
     ASSERT_EQ(status.At("raftAppliedIndex").Str(), "39");
     ASSERT_FALSE(status.Find("isLearner"));
+    ASSERT_FALSE(status.Find("leaderLeaseRemainingMs"));  // Zero, so left out.
+    auto routedStatus = Route("POST", "/v3/maintenance/status", "{}", options);
+    ASSERT_TRUE(std::get<TInfoCall>(routedStatus).Lease);
+    ASSERT_FALSE(std::get<TInfoCall>(Route("POST", "/v3/cluster/member/list", "{}", options)).Lease);
+    TNodeInfo leased = node;
+    leased.LeaseMs = 870;
+    const auto withLease = TJsonParser(std::get<TInfoCall>(routedStatus).Answer(leased).Body).Parse();
+    ASSERT_EQ(withLease.At("leaderLeaseRemainingMs").Str(), "870");
 
     auto routed = Route("POST", "/v3/auth/authenticate", R"({"name":"patroni","password":"x"})", options);
     const auto& auth = std::get<TReply>(routed);

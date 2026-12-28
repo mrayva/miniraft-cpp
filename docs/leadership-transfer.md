@@ -57,6 +57,8 @@ one election timeout, the leader gives up and accepts writes again; calling
 `IsDrainingForTransfer()` reports the wait. Before this, a leader under steady
 writes never transferred: each write moved the log past what the target had
 acknowledged (`test_transfer_drains_writes_until_target_catches_up`).
+With `TLogLimits::LeaderLease`, the leader also waits until every lease it
+reported has expired before it hands over ([leader lease](leader-lease.md)).
 
 The old leader steps down before sending a `TIMEOUT_NOW_REQUEST`. The target
 accepts it only from its recognized current leader, in the same term, while its

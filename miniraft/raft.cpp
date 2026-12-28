@@ -2517,6 +2517,13 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
     if (request == requests.end() ||
         (message->Success && message->MatchIndex != request->LastIndex)) return;
     RecordLeadershipResponse(now, nodeId);
+    // Any answer in this term, success or not, comes after the follower took
+    // the request as leader contact (OnAppendEntries), so it refuses
+    // pre-votes until one election timeout after it received it.
+    if (LogLimits.LeaderLease && IsVoter(nodeId)) {
+        auto& sent = VolatileState->LeaseAckSent[nodeId];
+        sent = std::max(sent, request->SentAt);
+    }
     auto& capabilities = VolatileState->PeerCapabilities[nodeId];
     if (message->Seqno >= capabilities.AppendAckSeqno) {
         capabilities.AppendAckSeqno = message->Seqno;
@@ -2711,7 +2718,7 @@ TRaft::TOutgoingAppend TRaft::CreateAppendEntries(uint32_t nodeId, bool snapshot
         for (uint32_t i = 0; i < entries.size(); ++i) mes.Payload[i] = entries[i];
     }
     const TVolatileState::TAppendRpc rpc{mes->Seqno, prevIndex, lastIndex, leaderCommit,
-        entries.empty() ? 0 : bytes};
+        entries.empty() ? 0 : bytes, LastRaftTime};
     return {std::move(mes), rpc};
 }
 
@@ -3164,6 +3171,7 @@ void TRaft::Process(ITimeSource::Time now, TMessageHolder<TMessage> message, con
 
 void TRaft::ProcessImpl(ITimeSource::Time now, TMessageHolder<TMessage> message, const std::shared_ptr<INode>& replyTo) {
     LastRaftTime = now;
+    StartLeaderLease(now);
     std::optional<TSnapshotTransferIdentity> snapshotTransfer;
     if (message && message->Type == uint32_t(EMessageType::INSTALL_SNAPSHOT_RANGE_REQUEST)) {
         auto original = message;
@@ -3761,7 +3769,8 @@ void TRaft::ExpireLeadership(ITimeSource::Time now) {
     Become(EState::FOLLOWER);
     VolatileState->LeaderId = 0;
     VolatileState->ElectionDue = MakeElection(now);
-    VolatileState->LeaderContactDue = now;
+    // A lease this leader reported counted on it refusing pre-votes.
+    VolatileState->LeaderContactDue = std::max(now, VolatileState->LeaseIssuedUntil);
     VolatileState->LeadershipExpiryDue = ITimeSource::Max;
     VolatileState->QuorumResponseTime.clear();
     VolatileState->LeadershipTransfer.reset();
@@ -3999,6 +4008,7 @@ void TRaft::ProcessTimeout(ITimeSource::Time now) {
 
 void TRaft::ProcessTimeoutImpl(ITimeSource::Time now) {
     LastRaftTime = now;
+    StartLeaderLease(now);
     // Learners do not campaign, so their election timeout cannot be used to
     // reclaim an interrupted InstallSnapshot transfer. Expire partial images
     // independently of role and ordinary heartbeat activity.
@@ -4755,20 +4765,61 @@ bool TRaft::IsDrainingForTransfer() const {
     return StateName == EState::LEADER && VolatileState->DrainingTransfer.has_value();
 }
 
+void TRaft::StartLeaderLease(ITimeSource::Time now) {
+    if (!LogLimits.LeaderLease || LeaderLeaseStarted) return;
+    LeaderLeaseStarted = true;
+    // This node may have answered a leader before it restarted, and that
+    // leader may have reported a lease which counts on it refusing
+    // pre-votes. It no longer knows when, so it refuses for one election
+    // timeout from now.
+    if (VolatileState->LeaderContactDue != ITimeSource::Max)
+        VolatileState->LeaderContactDue = std::max(VolatileState->LeaderContactDue, LeaderContactDeadline(now));
+}
+
+std::optional<ITimeSource::Time> TRaft::LeaderLeaseQuorumSent(ITimeSource::Time now) const {
+    // The leader itself refuses pre-votes while it leads, and after
+    // ExpireLeadership until the lease it reported ends.
+    return VotingQuorum->Threshold([&](uint32_t id) -> std::optional<ITimeSource::Time> {
+        if (id == Id) return now;
+        const auto it = VolatileState->LeaseAckSent.find(id);
+        if (it == VolatileState->LeaseAckSent.end() || now < it->second) return std::nullopt;
+        return it->second;
+    });
+}
+
+std::chrono::milliseconds TRaft::IssueLeaderLease(ITimeSource::Time now) {
+    using std::chrono::milliseconds;
+    if (!LogLimits.LeaderLease || StateName != EState::LEADER || !IsVoter(Id) ||
+        VolatileState->DrainingTransfer || VolatileState->LeadershipTransfer)
+        return milliseconds::zero();
+    const auto sent = LeaderLeaseQuorumSent(now);
+    if (!sent) return milliseconds::zero();
+    const auto end = LeaderContactDeadline(*sent);
+    if (end <= now) return milliseconds::zero();
+    // Round down, so the reported lease never outlasts the one counted here.
+    const auto remaining = std::chrono::duration_cast<milliseconds>(end - now);
+    if (remaining <= milliseconds::zero()) return milliseconds::zero();
+    VolatileState->LeaseIssuedUntil = std::max(VolatileState->LeaseIssuedUntil, now + remaining);
+    return remaining;
+}
+
 void TRaft::TransferLeadership(uint32_t target, ITimeSource::Time now) {
     if (StateName == EState::LEADER && VolatileState->DrainingTransfer &&
         VolatileState->DrainingTransfer->TargetId == target)
         return;
-    if (CheckTransferTarget(target)) {
+    const auto leaseEnd = std::max(now, VolatileState->LeaseIssuedUntil);
+    if (CheckTransferTarget(target) && now >= leaseEnd) {
         HandOverLeadership(target, now);
         return;
     }
     // Under steady writes the target never holds the complete log, since
     // each write moves it on (randomized simulation, isolated transfers).
-    // Stop accepting writes and hand over once it catches up.
+    // Stop accepting writes and hand over once it catches up, and once the
+    // leases this leader reported have expired: the target campaigns at
+    // once, without the pre-votes those leases rely on.
     VolatileState->DrainingTransfer = TVolatileState::TDrainingTransfer{
         .TargetId = target,
-        .Deadline = now + LogLimits.ElectionTimeout,
+        .Deadline = leaseEnd + LogLimits.ElectionTimeout,
     };
 }
 
@@ -4783,7 +4834,7 @@ void TRaft::ProgressDrainingTransfer(ITimeSource::Time now) {
         VolatileState->DrainingTransfer.reset();
         return;
     }
-    if (caughtUp) {
+    if (caughtUp && now >= VolatileState->LeaseIssuedUntil) {
         VolatileState->DrainingTransfer.reset();
         HandOverLeadership(target, now);
     } else if (now >= VolatileState->DrainingTransfer->Deadline) {

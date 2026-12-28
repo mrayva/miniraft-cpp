@@ -1685,6 +1685,9 @@ int main(int argc, char** argv) {
         try { logLimits.ValidateTiming(); }
         catch (const std::invalid_argument& error) { std::cerr << error.what() << "\n"; return 1; }
     }
+    // The gateway's status reports the leader's lease
+    // (leaderLeaseRemainingMs), which this keeps valid.
+    if (server) logLimits.LeaderLease = true;
     if (!learners.empty() && (!server || !durable)) {
         std::cerr << "--learner requires --server --durable\n"; return 1;
     }
