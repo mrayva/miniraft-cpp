@@ -192,7 +192,7 @@ jobs:
       # unprivileged user namespace, which Ubuntu's AppArmor policy forbids by
       # default, and needs the netem queueing discipline.
       - name: Allow unprivileged user namespaces and load sch_netem
-        if: startsWith(matrix.mode, 'netem')
+        if: contains(matrix.mode, 'netem')
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo modprobe sch_netem || {
