@@ -39,7 +39,7 @@ curl -s localhost:2379/v3/kv/range -d '{"key":"Zm9v"}'
 | `POST /v3/maintenance/transfer-leadership` | `targetID` | etcd's MoveLeader: answered once the target leads ([handing leadership to a voter](membership-admin-api-design.md#handing-leadership-to-a-voter)). Code 9 for an id that is no voter, 14 if it does not take over in two election timeouts. Not limited to administrators: any gateway client may call it, as any may write keys |
 | `POST /v3/maintenance/alarm` | `action`, `memberID`, `alarm` | No alarms are ever raised (no space quota or corruption check), so `GET` and `DEACTIVATE` answer an empty list; `ACTIVATE` is code 12 |
 | `POST /v3/maintenance/defragment` | | Does nothing and succeeds: the store is in memory and keeps no history |
-| `POST /v3/maintenance/status` | | `version`, `leader`, `raftIndex` (commit index), `raftTerm`, `raftAppliedIndex`, `isLearner` |
+| `POST /v3/maintenance/status` | | `version`, `leader`, `raftIndex` (commit index), `raftTerm`, `raftAppliedIndex`, `isLearner`, and, not etcd's, `leaderLeaseRemainingMs`: on the leader, how long no other node can become leader ([leader lease](leader-lease.md)); a transfer waits until it has expired |
 | `POST /v3/auth/authenticate` | `name`, `password` | Code 9 `etcdserver: authentication is not enabled`: the kv store has no users |
 | `GET /version` | | `{"etcdserver":"3.5.0","etcdcluster":"3.5.0"}` |
 | `GET /health` | | A linearizable read; `?serializable=true` for the node alone. 503 without a leader |

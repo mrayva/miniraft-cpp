@@ -640,7 +640,11 @@ public:
 };
 
 struct TVolatileState {
-    struct TAppendRpc { uint64_t Seqno, PrevIndex, LastIndex, LeaderCommit, Bytes = 0; };
+    struct TAppendRpc {
+        uint64_t Seqno, PrevIndex, LastIndex, LeaderCommit, Bytes = 0;
+        // No later than when it was sent: the Raft time it was built at.
+        ITimeSource::Time SentAt{};
+    };
     static constexpr size_t MaxPendingAppendRpcs = 256;
     // Reads stop adding probes to a peer's window at this size. The rest of the
     // window is left to replication and heartbeats, so that reads cannot evict
@@ -780,6 +784,11 @@ struct TVolatileState {
     ITimeSource::Time LeaderContactDue{};
     ITimeSource::Time LeadershipExpiryDue = ITimeSource::Max;
     std::unordered_map<uint32_t, ITimeSource::Time> QuorumResponseTime;
+    // TLogLimits::LeaderLease: per voter, when the newest AppendEntries it
+    // answered in this term was sent; and the end of the latest lease
+    // IssueLeaderLease reported.
+    std::unordered_map<uint32_t, ITimeSource::Time> LeaseAckSent;
+    ITimeSource::Time LeaseIssuedUntil{};
     // When each peer, voter or learner, last answered AppendEntries successfully.
     std::unordered_map<uint32_t, ITimeSource::Time> AppendSuccessTime;
 
@@ -893,6 +902,13 @@ public:
         // higher-priority voter of a committed stable configuration through
         // TransferLeadership. Priorities must be positive.
         std::map<uint32_t, uint32_t> ElectionPriority;
+        // Keep the leases IssueLeaderLease reports valid. A node refuses
+        // pre-votes for one election timeout after it starts, as it would
+        // after leader contact, and a leader hands leadership over only once
+        // every lease it reported has expired: up to one election timeout
+        // more, with writes refused meanwhile. Every replica must enable it
+        // and use the same election timeout.
+        bool LeaderLease = false;
         // The default budget is shared by Raft instances in this process.
         // A custom budget sets the Raft snapshot-local limit; process-root
         // category limits still apply to its reservations. The advertised
@@ -1072,6 +1088,13 @@ public:
     void TransferLeadership(uint32_t target, ITimeSource::Time now);
     // True while a transfer waits for its target and writes are refused.
     bool IsDrainingForTransfer() const;
+    // With TLogLimits::LeaderLease: how long from now, on this node's steady
+    // clock, no other node can become leader. Measured from when this leader
+    // sent the newest AppendEntries each of a quorum of voters answered, plus
+    // the election timeout for which each of them then refuses pre-votes.
+    // Zero on a follower, during a leadership transfer and without the
+    // option. A transfer waits until the lease reported here expires.
+    std::chrono::milliseconds IssueLeaderLease(ITimeSource::Time now);
     // Send messages held until the state they report is durable (vote grants
     // and requests, AppendEntries successes, snapshot acknowledgements).
     // Process and ProcessTimeout call it; a store that completes publications
@@ -1448,6 +1471,10 @@ private:
     std::shared_ptr<const TSnapshotEncoding> EncodedSnapshotBaseFormat;
     uint64_t EncodedSnapshotBaseFormatIndex = 0;
     ITimeSource::Time LastRaftTime{};
+    // TLogLimits::LeaderLease: the start-up pre-vote refusal is armed.
+    bool LeaderLeaseStarted = false;
+    void StartLeaderLease(ITimeSource::Time now);
+    std::optional<ITimeSource::Time> LeaderLeaseQuorumSent(ITimeSource::Time now) const;
 
     EState StateName;
     uint32_t Seed = 31337;

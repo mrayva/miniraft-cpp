@@ -792,6 +792,9 @@ TReply Status(const TOptions& options, const TNodeInfo& node) {
         .Number("raftTerm", node.Term)
         .Number("raftAppliedIndex", node.AppliedIndex)
         .Bool("isLearner", learner)
+        // Not etcd's: how long from when the leader answered no other node
+        // can become leader (TRaft::IssueLeaderLease); 0 on other nodes.
+        .Number("leaderLeaseRemainingMs", node.LeaseMs)
         .Done()};
 }
 
@@ -878,7 +881,7 @@ TRouted RouteV3(std::string_view path, std::string_view text,
         }};
     }
     if (path == "/maintenance/status") {
-        return TInfoCall{[options](const TNodeInfo& node) { return Status(options, node); }};
+        return TInfoCall{.Answer = [options](const TNodeInfo& node) { return Status(options, node); }, .Lease = true};
     }
     if (path == "/maintenance/hash") {
         // etcd's older whole-store Hash. The store keeps no history, so it is

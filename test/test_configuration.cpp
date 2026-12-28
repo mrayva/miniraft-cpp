@@ -2253,6 +2253,107 @@ TEST(Configuration, transfer_drains_writes_until_target_catches_up) {
     std::filesystem::remove_all(dir, ignored);
 #endif
 }
+namespace {
+
+// Voters 1 and 3 and learner 2 with TLogLimits::LeaderLease, on durable
+// state as transfers need; node 1 leads and has replicated everything.
+struct TLeaseTransferCluster {
+    std::filesystem::path Dir;
+    std::deque<std::pair<uint32_t, TMessageHolder<TMessage>>> Queue;
+    std::unique_ptr<TRaft> Leader, Voter, Learner;
+    ITimeSource::Time Now = ITimeSource::Time{} + std::chrono::seconds(20);
+
+    explicit TLeaseTransferCluster(const std::string& name)
+        : Dir(std::filesystem::temp_directory_path() / (name + "-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())))
+    {
+        std::filesystem::create_directory(Dir);
+        auto endpoint = [this](uint32_t to) {
+            auto result = std::make_shared<TEndpoint>();
+            result->Route = [this, to](auto message) { Queue.emplace_back(to, std::move(message)); };
+            return result;
+        };
+        auto limits = CoarseClockLimits();
+        limits.LeaderLease = true;
+        auto state = [&](uint32_t id) { return std::make_shared<TDurableState>((Dir / "raft").string(), id); };
+        Leader = std::make_unique<TRaft>(state(1), 1u, TNodeDict{{2, endpoint(2)}, {3, endpoint(3)}},
+            std::vector<uint32_t>{2}, limits);
+        Voter = std::make_unique<TRaft>(state(3), 3u, TNodeDict{{1, endpoint(1)}, {2, endpoint(2)}},
+            std::vector<uint32_t>{2}, limits);
+        Learner = std::make_unique<TRaft>(state(2), 2u, TNodeDict{{1, endpoint(1)}, {3, endpoint(3)}},
+            std::vector<uint32_t>{2}, limits);
+        for (auto* raft : {Leader.get(), Voter.get(), Learner.get()})
+            raft->SetLocalApplicationSnapshotInstallSupport(true);
+        // The voter refuses pre-votes for an election timeout after it starts.
+        for (int i = 0; i < 3; ++i) { Leader->ProcessTimeout(Now); DeliverAll(); }
+        Now += 2 * TTimeout::Election;
+        for (int i = 0; i < 3; ++i) { Leader->ProcessTimeout(Now); DeliverAll(); }
+        Tick(Now + std::chrono::seconds(1));
+        Tick(Now + std::chrono::seconds(1));
+    }
+
+    ~TLeaseTransferCluster() {
+        Leader.reset(); Voter.reset(); Learner.reset();
+        std::error_code ignored;
+        std::filesystem::remove_all(Dir, ignored);
+    }
+
+    void DeliverAll() {
+        while (!Queue.empty()) {
+            auto [to, message] = std::move(Queue.front());
+            Queue.pop_front();
+            (to == 1 ? *Leader : to == 2 ? *Learner : *Voter).Process(Now, std::move(message));
+        }
+    }
+
+    void Tick(ITimeSource::Time at) {
+        Now = at;
+        Leader->ProcessTimeout(Now);
+        DeliverAll();
+    }
+};
+
+} // namespace
+
+// A transfer target campaigns at once, without the pre-votes a reported lease
+// relies on, so the leader hands over only once that lease has expired.
+TEST(Configuration, leader_lease_delays_transfer_until_reported_lease_expires) {
+#ifdef __linux__
+    TLeaseTransferCluster cluster("miniraft-lease-transfer");
+    auto& leader = *cluster.Leader;
+    ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
+    const auto lease = leader.IssueLeaderLease(cluster.Now);
+    ASSERT_GT(lease.count(), 0);
+    const auto start = cluster.Now;
+
+    leader.TransferLeadership(3, start);
+    ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
+    ASSERT_TRUE(leader.IsDrainingForTransfer());
+    ASSERT_EQ(leader.IssueLeaderLease(start), std::chrono::milliseconds::zero());
+
+    cluster.Tick(start + lease - std::chrono::milliseconds(1));
+    ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
+    cluster.Tick(start + lease);
+    ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
+    for (int i = 0; i < 3 && cluster.Voter->CurrentStateName() != EState::LEADER; ++i) {
+        cluster.Voter->ProcessTimeout(cluster.Now);
+        cluster.DeliverAll();
+    }
+    ASSERT_TRUE(cluster.Voter->CurrentStateName() == EState::LEADER);
+#endif
+}
+
+// With no lease reported, a transfer to a caught-up voter is immediate.
+TEST(Configuration, leader_lease_transfer_without_reported_lease_is_immediate) {
+#ifdef __linux__
+    TLeaseTransferCluster cluster("miniraft-lease-transfer-immediate");
+    auto& leader = *cluster.Leader;
+    ASSERT_TRUE(leader.CurrentStateName() == EState::LEADER);
+    leader.TransferLeadership(3, cluster.Now);
+    ASSERT_TRUE(leader.CurrentStateName() == EState::FOLLOWER);
+#endif
+}
+
 // Leadership can move between any voters of a committed stable
 // configuration, not only away from a leader that a joint change removes.
 // Under steady writes it drains first, as for removal; learners and the

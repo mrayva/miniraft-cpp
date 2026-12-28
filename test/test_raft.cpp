@@ -835,6 +835,106 @@ TEST(Raft, leader_heartbeat) {
     ASSERT_EQ(req1->Nentries, 0);
 }
 
+namespace {
+
+TRaft::TLogLimits LeaseLimits() {
+    TRaft::TLogLimits limits;
+    limits.LeaderLease = true;
+    return limits;
+}
+
+bool GrantsPreVote(TRaft& raft, ITimeSource::Time at, std::deque<TMessageHolder<TMessage>>& queue) {
+    const auto& state = *raft.GetState();
+    raft.Process(at, NewHoldedMessage(
+        TMessageEx{.Src = 3, .Dst = raft.GetId(), .Term = state.CurrentTerm, .Seqno = 77},
+        TPreVoteRequest{.ProspectiveTerm = state.CurrentTerm + 1,
+            .LastLogIndex = state.LastLogIndex, .LastLogTerm = state.LogTerm(), .CandidateId = 3}));
+    EXPECT_FALSE(queue.empty());
+    if (queue.empty()) return false;
+    auto response = std::move(queue.back());
+    queue.clear();
+    return bool(response.Cast<TPreVoteResponse>()->VoteGranted);
+}
+
+// Three nodes with TLogLimits::LeaderLease; node 1 leads and every message
+// has been delivered.
+struct TLeaseCluster {
+    std::deque<TMessageHolder<TMessage>> Queue;
+    std::map<uint32_t, std::shared_ptr<TRaft>> Rafts;
+    ITimeSource::Time Now = ITimeSource::Time{} + std::chrono::seconds(20);
+
+    TLeaseCluster() {
+        auto send = [this](TMessageHolder<TMessage> message) { Queue.push_back(std::move(message)); };
+        for (uint32_t id : {1u, 2u, 3u}) {
+            TNodeDict peers;
+            for (uint32_t peer : {1u, 2u, 3u})
+                if (peer != id) peers[peer] = std::make_shared<TFakeNode>(send);
+            Rafts[id] = std::make_shared<TRaft>(std::make_shared<TState>(), id, peers,
+                std::vector<uint32_t>{}, LeaseLimits());
+        }
+        // The followers start refusing pre-votes, so the first campaign fails.
+        Rafts[1]->ProcessTimeout(Now);
+        DeliverAll();
+        Now += 3 * TTimeout::Election;
+        for (int i = 0; i < 8; ++i) { Rafts[1]->ProcessTimeout(Now); DeliverAll(); }
+    }
+
+    void DeliverAll() {
+        while (!Queue.empty()) {
+            auto message = std::move(Queue.front());
+            Queue.pop_front();
+            Rafts.at(message.Cast<TMessageEx>()->Dst)->Process(Now, std::move(message));
+        }
+    }
+};
+
+} // namespace
+
+// A restarted node no longer knows when it last heard from a leader, and a
+// lease that leader reported may count on it refusing pre-votes.
+TEST(Raft, leader_lease_refuses_pre_votes_for_one_election_timeout_after_start) {
+    std::deque<TMessageHolder<TMessage>> queue;
+    auto send = [&](TMessageHolder<TMessage> message) { queue.push_back(std::move(message)); };
+    TNodeDict peers{{2, std::make_shared<TFakeNode>(send)}, {3, std::make_shared<TFakeNode>(send)}};
+    const auto start = ITimeSource::Time{} + std::chrono::seconds(20);
+
+    TRaft leased(std::make_shared<TState>(), 1u, peers, {}, LeaseLimits());
+    EXPECT_FALSE(GrantsPreVote(leased, start, queue));
+    EXPECT_FALSE(GrantsPreVote(leased, start + TTimeout::Election - std::chrono::milliseconds(1), queue));
+    EXPECT_TRUE(GrantsPreVote(leased, start + TTimeout::Election, queue));
+
+    TRaft plain(std::make_shared<TState>(), 1u, peers);
+    EXPECT_TRUE(GrantsPreVote(plain, start, queue));
+}
+
+// The lease runs from when the leader sent what a quorum answered, not from
+// when the answers arrived; followers report none.
+TEST(Raft, leader_lease_counts_from_the_quorum_send_time) {
+    TLeaseCluster cluster;
+    auto& leader = *cluster.Rafts[1];
+    ASSERT_EQ(leader.CurrentStateName(), EState::LEADER);
+    const auto election = std::chrono::duration_cast<std::chrono::milliseconds>(TTimeout::Election);
+    EXPECT_EQ(leader.IssueLeaderLease(cluster.Now), election);
+    EXPECT_EQ(cluster.Rafts[2]->IssueLeaderLease(cluster.Now), std::chrono::milliseconds::zero());
+
+    // Answers sent now but delivered 300 ms later still count from now.
+    const auto sent = cluster.Now + std::chrono::milliseconds(100);
+    cluster.Now = sent;
+    leader.ProcessTimeout(sent);
+    cluster.DeliverAll();
+    leader.ApproveRead();
+    std::deque<TMessageHolder<TMessage>> requests;
+    requests.swap(cluster.Queue);
+    cluster.Now = sent + std::chrono::milliseconds(300);
+    for (auto& request : requests)
+        cluster.Rafts.at(request.Cast<TMessageEx>()->Dst)->Process(cluster.Now, std::move(request));
+    cluster.DeliverAll();
+    EXPECT_EQ(leader.IssueLeaderLease(cluster.Now), election - std::chrono::milliseconds(300));
+
+    // With no further answers the lease runs out.
+    EXPECT_EQ(leader.IssueLeaderLease(sent + election), std::chrono::milliseconds::zero());
+}
+
 // A follower learns that an entry committed about one round trip after the
 // commit, not at the next heartbeat: the leader sends the new commit index to
 // an idle follower as soon as it moves. The clock never moves here, so no
