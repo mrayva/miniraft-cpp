@@ -69,6 +69,19 @@ def main():
                 assert time.monotonic() < deadline, f"admin {args}: {out}"
                 time.sleep(0.5)
 
+        def wait_settled(i, voters):
+            # Accepted is not settled: remove goes through a joint
+            # configuration, which also needs a majority of the old voters.
+            deadline = time.monotonic() + 30
+            while True:
+                code, out = admin(i, "status")
+                if code == 0 and any(line.split() and line.split()[0] == "configuration" and
+                                     len(line.split()) == 3 and line.split()[2] == voters
+                                     for line in out.splitlines()):
+                    return
+                assert time.monotonic() < deadline, f"voters {voters} not settled: {out}"
+                time.sleep(0.5)
+
         for i in (1, 2, 3):
             start(i, (1, 2, 3))
         put_through(1, "m/before", "1", 30)
@@ -86,7 +99,11 @@ def main():
         put_through(4, "m/after", "ok", 30)
         status, got = Gateway(gateways[1]).post("/v3/kv/range", {"key": b64("m/after")})
         assert status == 200 and unb64(got["kvs"][0]["value"]) == "ok", got
-        # A stop of node 2 leaves 1 and 4: they must reach each other.
+        # A stop of node 2 leaves 1 and 4: they must reach each other. Until
+        # the stable {1, 2, 4} commits, the joint configuration also needs
+        # three of the old voters 1-4, and 1 and 4 alone could never elect a
+        # leader (CI, 2026-12-27 and 2026-12-29).
+        wait_settled(1, "1,2,4")
         servers[2].stop()
         put_through(4, "m/pair", "ok", 30)
         errors = sum("cannot register peer" in line for line in servers[1].stderr)
@@ -102,7 +119,17 @@ def main():
                 print(f"status: {error!r}", file=sys.stderr)
             lines = server.stdout + server.stderr
             states = [line for line in lines if ", Term: " in line]
-            for line in states[-5:] + [line for line in lines if ", Term: " not in line][-150:]:
+            # From the whole log: how each node learned of the others, node 1's
+            # stand-in for node 4 above all.
+            peers = [line for line in lines if any(mark in line for mark in (
+                "stays unreachable", "Membership", "cannot register", "moved to", "Connecting",
+                "Connected", "Reloaded"))]
+            print(f"  {len(lines)} lines; peer lines:", file=sys.stderr)
+            for line in peers[-60:]:
+                print(f"  {line}", file=sys.stderr)
+            print("  last lines:", file=sys.stderr)
+            for line in states[-5:] + [line for line in lines if ", Term: " not in line and
+                                       "Not connected" not in line][-80:]:
                 print(line, file=sys.stderr)
         raise
     finally:

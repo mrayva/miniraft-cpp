@@ -392,7 +392,10 @@ void TRaftServer<TSocket>::RegisterPeerTargetImpl(
     if (!PeerNodes.contains(id)) {
         auto standIn = RequestProcessor->PeerEndpoint(id);
         if (standIn && !std::dynamic_pointer_cast<TNode<TSocket>>(standIn)) {
+            const auto address = node->AddressText();
             ReplaceStandInPeerTarget(id, std::move(node), std::move(standIn));
+            std::cerr << "Membership: peer " << id << " registered at " << address
+                      << " in place of its unreachable stand-in\n";
             return;
         }
     }

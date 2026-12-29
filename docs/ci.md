@@ -194,6 +194,22 @@ It came while node 4 installed the joint snapshot from leader 2.
   is not known whether node 1 ever connected to node 4. On failure it now
   prints each node's gateway status, its last Raft state lines and the tail
   of its log.
+- 2026-12-29: the same test failed at the same step in the build job of
+  #190 (run 52449130756), and a rerun passed. Nodes 1 and 4 both stayed
+  candidates in term 4. The cause was the test. `remove 3` was accepted,
+  then nodes 3 and 2 were stopped, but the test never waited for the change
+  to finish: from voters 1-4 through the joint configuration to the stable
+  1, 2, 4. Until that stable entry commits, an election also needs three of
+  the old voters 1-4, which nodes 1 and 4 alone never have. Stopping node 2
+  right after node 3 showed it: the status read "configuration 9 1,2,3,4,
+  target 11 1,2,4", and no write got through. Usually the change finished
+  while the test wrote m/after, which is why it rarely failed. The test now
+  waits until the status reports the settled voters 1,2,4 before it stops
+  node 2. On failure it prints every peer and membership line of each
+  node's log, and the server logs "registered ... in place of its
+  unreachable stand-in" when a membership target replaces a stand-in. The
+  first entry's guess, that node 1 never reached node 4, was wrong: node 1
+  connects to node 4 right after its restart.
 
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package
