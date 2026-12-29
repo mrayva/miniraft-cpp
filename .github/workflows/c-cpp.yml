@@ -54,3 +54,52 @@ jobs:
       if: always()
       with:
          files: build/test/xml/*.xml
+
+  # The build above uses Ubuntu's OpenSSL 3. OpenSSL 4.0 made
+  # X509_get_subject_name return a const name and deprecated calls we used
+  # (#189), so build the TLS code against 4.0 too: from source, cached, with
+  # deprecation warnings as errors.
+  openssl4:
+    runs-on: ubuntu-latest
+    env:
+      OPENSSL_VERSION: 4.0.3
+      OPENSSL_SHA256: 325b5c806167c13b40b1ffeadfe0248197c00eccc4cf123ec1e28d2d2fd216d9
+    steps:
+    - uses: actions/checkout@v7
+    - name: Checkout submodules
+      run: git submodule update --init --recursive
+    - name: Install packages
+      run: sudo apt-get update && sudo apt-get install libgtest-dev liburing-dev cmake ninja-build pkg-config
+    - name: Cache OpenSSL
+      id: openssl-cache
+      uses: actions/cache@v6
+      with:
+        path: ~/openssl
+        key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+    - name: Build OpenSSL
+      if: steps.openssl-cache.outputs.cache-hit != 'true'
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+        echo "$OPENSSL_SHA256  openssl-$OPENSSL_VERSION.tar.gz" | sha256sum -c
+        tar -xzf "openssl-$OPENSSL_VERSION.tar.gz"
+        cd "openssl-$OPENSSL_VERSION"
+        ./Configure --prefix="$HOME/openssl" --libdir=lib no-tests no-docs shared
+        make -j"$(nproc)"
+        make install_sw
+    - name: configure
+      run: >-
+        PKG_CONFIG_PATH=$HOME/openssl/lib/pkgconfig
+        cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_CXX_FLAGS=-Werror=deprecated-declarations
+    - name: make
+      run: cmake --build build --target kv test_peer_identity test_read_write
+    - name: test
+      env:
+        LD_LIBRARY_PATH: /home/runner/openssl/lib
+      run: |
+        ldd build/examples/kv | grep -E 'lib(ssl|crypto)\.so\.4'
+        build/test/test_peer_identity
+        build/test/test_read_write
+        python3 test/smoke_kv_tls.py "$PWD/build/examples/kv"
+        python3 test/smoke_kv_gateway_tls.py "$PWD/build/examples/kv"
