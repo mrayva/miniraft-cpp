@@ -24,10 +24,13 @@ using TCertificate = std::unique_ptr<X509, decltype(&X509_free)>;
 TCertificate MakeCertificate(const std::vector<std::string>& commonNames, const std::string& altNames = {}) {
     TCertificate certificate(X509_new(), &X509_free);
     EXPECT_TRUE(certificate.get());
-    X509_NAME* subject = X509_get_subject_name(certificate.get());
+    // Built apart and copied in: OpenSSL 4.0's X509_get_subject_name returns
+    // a const name, which cannot be added to.
+    std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> subject(X509_NAME_new(), &X509_NAME_free);
     for (const auto& name : commonNames)
-        EXPECT_EQ(X509_NAME_add_entry_by_NID(subject, NID_commonName, MBSTRING_ASC,
+        EXPECT_EQ(X509_NAME_add_entry_by_NID(subject.get(), NID_commonName, MBSTRING_ASC,
             reinterpret_cast<const unsigned char*>(name.data()), int(name.size()), -1, 0), 1);
+    EXPECT_EQ(X509_set_subject_name(certificate.get(), subject.get()), 1);
     if (!altNames.empty()) {
         X509V3_CTX context;
         X509V3_set_ctx(&context, certificate.get(), certificate.get(), nullptr, nullptr, 0);

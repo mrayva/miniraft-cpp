@@ -23,6 +23,7 @@
 #include <miniraft/raft.h>
 #include <miniraft/net/server.h>
 #include <miniraft/net/idempotent_client_transport.h>
+#include <miniraft/net/peer_identity.h>
 #include <miniraft/timesource.h>
 #include <coroio/all.hpp>
 #ifdef __linux__
@@ -1268,11 +1269,10 @@ TEST(ReadWrite, server_binds_peer_rpc_source_to_authenticated_identity) {
         identityResolutions.fetch_add(1, std::memory_order_relaxed);
         auto certificate = socket.GetPeerCertificate();
         if (!certificate) return std::nullopt;
-        char commonName[16]{};
-        const auto nameSize = X509_NAME_get_text_by_NID(
-            X509_get_subject_name(certificate.get()), NID_commonName,
-            commonName, sizeof(commonName));
-        if (nameSize != 1 || commonName[0] != '2') return std::nullopt;
+        // Only node 2's certificate names a node here.
+        const auto id = NPeerIdentity::ResolveNodeIdFromCertificate(
+            certificate.get(), NPeerIdentity::TPolicy{NPeerIdentity::ESource::CommonName, {}});
+        if (id != 2u) return std::nullopt;
         return uint32_t{2};
     };
     TRaftServer<TTlsSocket> server(loop.Poller(), TTlsSocket(std::move(rawListener), *serverContext), raft,
@@ -1362,11 +1362,10 @@ TEST(ReadWrite, server_binds_peer_rpc_source_to_authenticated_identity) {
         outboundIdentityResolutions.fetch_add(1, std::memory_order_relaxed);
         auto certificate = socket.GetPeerCertificate();
         if (!certificate) return std::nullopt;
-        char commonName[16]{};
-        const auto nameSize = X509_NAME_get_text_by_NID(
-            X509_get_subject_name(certificate.get()), NID_commonName,
-            commonName, sizeof(commonName));
-        if (nameSize != 1 || commonName[0] != '2') return std::nullopt;
+        // Only node 2's certificate names a node here.
+        const auto id = NPeerIdentity::ResolveNodeIdFromCertificate(
+            certificate.get(), NPeerIdentity::TPolicy{NPeerIdentity::ESource::CommonName, {}});
+        if (id != 2u) return std::nullopt;
         return uint32_t{2};
     };
     TRaftServer<TTlsSocket> outboundServer(loop.Poller(),
