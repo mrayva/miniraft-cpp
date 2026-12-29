@@ -73,7 +73,8 @@ inline std::string_view Text(const ASN1_STRING* value) {
 }
 
 inline std::optional<uint32_t> FromCommonName(const X509* certificate) {
-    X509_NAME* subject = X509_get_subject_name(certificate);
+    // const: OpenSSL 4.0 returns a const name, and 3.x reads one.
+    const X509_NAME* subject = X509_get_subject_name(certificate);
     if (!subject) return std::nullopt;
     const int index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
     if (index < 0 || X509_NAME_get_index_by_NID(subject, NID_commonName, index) >= 0)
@@ -197,7 +198,16 @@ inline void LoadCrl(SSL_CTX* context, const std::string& crlFile) {
     if (!loaded) throw std::runtime_error("No PEM revocation list in " + crlFile);
     // With checking on, a CA that has no list in the store makes every certificate
     // it issued fail verification, so say so now and not at the first handshake.
+#if OPENSSL_VERSION_NUMBER >= 0x30300000L
+    // A copy, which X509_STORE_get0_objects (deprecated in OpenSSL 4.0) is not.
+    std::unique_ptr<STACK_OF(X509_OBJECT), void (*)(STACK_OF(X509_OBJECT)*)> copy(
+        X509_STORE_get1_objects(store),
+        [](STACK_OF(X509_OBJECT)* stack) { sk_X509_OBJECT_pop_free(stack, X509_OBJECT_free); });
+    if (!copy) throw std::runtime_error("Cannot list the TLS certificate store");
+    STACK_OF(X509_OBJECT)* objects = copy.get();
+#else
     STACK_OF(X509_OBJECT)* objects = X509_STORE_get0_objects(store);
+#endif
     for (int i = 0; i < sk_X509_OBJECT_num(objects); ++i) {
         X509* trusted = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(objects, i));
         if (!trusted) continue;
