@@ -1720,7 +1720,6 @@ class LeaseWatch:
     def __init__(self):
         self.ends = {}        # (server, term) -> latest promised end of its lease
         self.first_led = {}   # (server, term) -> first time it named itself leader
-        self.overlaps = {}    # (old, old term, new, new term) -> longest overlap, s
         self.samples = 0
         self.leased = 0
         self.transfers = []   # (from, to, outcome, seconds)
@@ -1738,10 +1737,19 @@ class LeaseWatch:
             return
         # i led term at some moment no later than `received`.
         self.first_led.setdefault((i, term), received)
-        for (old, old_term), end in self.ends.items():
-            if old != i and old_term < term and end > received:
-                key = (old, old_term, i, term)
-                self.overlaps[key] = max(self.overlaps.get(key, 0), end - received)
+
+    @property
+    def overlaps(self):
+        """(old, old term, new, new term) -> seconds the new leadership began
+        before the old lease ended. Worked out from every sample, since an
+        old leader's sample may promise a lease after the newer leader was
+        already seen."""
+        found = {}
+        for (i, term), seen in self.first_led.items():
+            for (old, old_term), end in self.ends.items():
+                if old != i and old_term < term and end > seen:
+                    found[(old, old_term, i, term)] = end - seen
+        return found
 
     def closest_handover(self):
         """Seconds from the end of the latest earlier-term lease to the first
