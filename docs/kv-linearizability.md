@@ -771,6 +771,33 @@ Results (2026-12-28, 60 s each, a 300 ms election timeout):
   answered in 0.19 s, less than the election timeout, so n2's clock ran fast
   and it waited out its lease early.
 
+Nightly results (`kv-faults`, 3 seeds a mode, 60 s each, a 300 ms election
+timeout):
+
+| Night | Mode | Closest handover | Overlaps (longest) | Transfers answered |
+|---|---|---|---|---|
+| 2026-12-29 | `lease-check` | +12 to +15 ms | none | 10 of 10 |
+| 2026-12-29 | `lease-check-netem` | +6 to +84 ms | none | 4 of 6 |
+| 2026-12-29 | `lease-check-clock-drift` | -83 to -128 ms | 6 (128 ms) | 8 of 8 |
+| 2026-12-30 | `lease-check` | +7 to +15 ms | none | 5 of 5 |
+| 2026-12-30 | `lease-check-netem` | +16 to +25 ms | none | 6 of 6 |
+| 2026-12-30 | `lease-check-clock-drift` | -124 to -306 ms | 7 (146 ms) | 11 of 11 |
+
+Every run without clock faults saw each new leader only after the earlier
+leases ended. Two netem transfers got no answer; that
+mode drops and delays packets. Under drift a transfer could finish in 0.06
+s, well under the election timeout, because the old leader's clock ran
+fast.
+
+On 2026-12-30 one drift seed's closest handover, -306 ms, was longer than its
+longest reported overlap, 146 ms. Overlaps were checked only when a sample
+showed a new leader, against lease ends recorded by then. An old leader's
+later sample can promise a lease past a newer leader's first sighting, and
+that case went uncounted. Overlaps are now worked out from all samples when
+the run ends, so a missed overlap can no longer let a run without clock
+faults pass. The 2026-12-30 drift overlaps above are as the run reported
+them, before the change.
+
 A client needs a margin at least as large as the clocks' rate difference
 times the lease. That is parts per million on real hardware, but these runs
 use rates up to four times apart.
