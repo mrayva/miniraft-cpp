@@ -782,10 +782,13 @@ timeout):
 | 2026-12-30 | `lease-check` | +7 to +15 ms | none | 5 of 5 |
 | 2026-12-30 | `lease-check-netem` | +16 to +25 ms | none | 6 of 6 |
 | 2026-12-30 | `lease-check-clock-drift` | -124 to -306 ms | 7 (146 ms) | 11 of 11 |
+| 2026-12-31 | `lease-check` | +11 to +14 ms | none | 7 of 7 |
+| 2026-12-31 | `lease-check-netem` | +8 to +24 ms | none | 11 of 14 |
+| 2026-12-31 | `lease-check-clock-drift` | -89 to -126 ms | 5 (126 ms) | 6 of 7 |
 
 Every run without clock faults saw each new leader only after the earlier
-leases ended. Two netem transfers got no answer; that
-mode drops and delays packets. Under drift a transfer could finish in 0.06
+leases ended. Every transfer that got no answer ran under netem, which drops
+and delays packets, or under clock drift. Under drift a transfer could finish in 0.06
 s, well under the election timeout, because the old leader's clock ran
 fast.
 
@@ -796,7 +799,8 @@ later sample can promise a lease past a newer leader's first sighting, and
 that case went uncounted. Overlaps are now worked out from all samples when
 the run ends, so a missed overlap can no longer let a run without clock
 faults pass. The 2026-12-30 drift overlaps above are as the run reported
-them, before the change.
+them, before the change. From 2026-12-31 on, each drift seed's longest
+overlap equals its closest handover (124, 89 and 126 ms that night).
 
 A client needs a margin at least as large as the clocks' rate difference
 times the lease. That is parts per million on real hardware, but these runs
@@ -829,9 +833,14 @@ per directed link sends both into one band of a `prio` root qdisc, each band
 with its own netem child; unmatched traffic takes a fourth band. A namespace
 check confirmed that dropping 1->2 blocks connections to link (1,2)'s port and
 SYN-ACKs from link (2,1)'s port, while 2->1 stays open. The run sums the
-packets the per-link qdiscs sent or dropped and fails if link episodes ran but
-saw no packets. TCP sees real retransmissions, reordering and duplicated
-segments. Episodes
+packets the per-link qdiscs sent or dropped. It fails if the episodes that
+shaped a link of the leader, as it was at the episode's start or end, saw no
+packets: the leader's links carry its heartbeats. Links between two followers
+can stay idle, because followers send each other nothing. Until 2026-12-31 any
+link episode counted, and the nightly `netem-pipeline` job of that day (run
+52953660076, seed 2401191) failed on its only link episode, 4->2 between two
+followers, with 0 packets. TCP sees real retransmissions, reordering and
+duplicated segments. Episodes
 come from their own random stream; the other faults keep their schedule. The
 mode does not combine with `--power-loss`.
 
