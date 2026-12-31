@@ -97,6 +97,27 @@ redialled 5 s later to probe again. pg_miniraft saw this after a 5 s freeze;
 `test_kv_silent_peer_freeze` stops a node for 12 s and checks for one reset
 and no fallback.
 
+pg_miniraft's one-hour soaks on 2026-12-31 checked this. Each run had three
+nodes, one of them on another host over a 32–67 ms link, a fault every 2–4
+minutes, and seed 20261231:
+- On 47a4c1a (before #199), one freeze of node 1 got the double reset. The
+  probe timeout and a second reset fired in the same millisecond, and the next
+  connection was an unknown-peer legacy fallback for 5 s.
+- On 74dfe96 (#199), node 1 was once frozen for about 22 s. Its replacement
+  connection was reset one timeout after its probe timed out, as #199
+  intends. The connection after that fell back as an unknown peer and was
+  reset again while node 1 stayed stopped.
+- On 4774627 (#199 and #200), 145,326 writes were acknowledged and none lost.
+  The nodes logged six resets in all: one for each of three freezes that
+  stopped a voter for more than 5 s, and one for each of three cuts of node
+  3. None came from a follower, no probe was skipped, and no legacy fallback
+  happened. In one freeze the replacement's probe timed out while node 1 was
+  still stopped. Node 1 answered it 0.6 s later, 5651 ms after it was sent,
+  and the connection stayed up.
+
+None of these freezes exercised #200, which turns an unknown-peer fallback
+like the 22 s one into a known-peer fallback that is reprobed after 0.5 s.
+
 kv sets the timeout with `--peer-silence-ms`. The default is four election
 timeouts, at least 5 s; 0 turns it off. The leader logs
 `Peer N answered nothing for T ms or more while connection G stayed up;
