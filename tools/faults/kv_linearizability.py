@@ -421,6 +421,11 @@ class Cluster:
         self.faketime_checked = set()
         self.clock_drift = False
         self.link_shaped_packets = 0  # Packets through per-link netem profiles.
+        # Per-link episodes that shaped a link of the leader at their start or
+        # end, and the packets through their profiles. Followers send each
+        # other nothing, so an episode of follower links alone can see none.
+        self.leader_link_episodes = 0
+        self.leader_link_packets = 0
         self.clock_offsets = {}
         self.clock_starts = {}
         self.faketime_missing = set()
@@ -1889,9 +1894,11 @@ async def network_shaper(cluster, stats, deadline, rng, log):
     def count(name):
         stats.faults[name] = stats.faults.get(name, 0) + 1
     nodes = sorted(cluster.ports)
+    shaped = []
     while time.monotonic() < deadline - 8:
         await asyncio.sleep(rng.uniform(1, 4))
         kind = rng.choice(["everywhere", "links", "links", "one-way"])
+        leaders = {cluster.leader()}
         if kind == "everywhere":
             spec = random_profile(rng)
             log(f"netem everywhere: {spec}")
@@ -1906,17 +1913,24 @@ async def network_shaper(cluster, stats, deadline, rng, log):
                     if rng.random() < 0.5:
                         directed.add((j, i))
                 links.append((random_profile(rng), sorted(directed)))
+            shaped = [link for _, d in links for link in d]
             log("netem links: " + "; ".join(
                 f"{' '.join(f'{i}->{j}' for i, j in d)}: {spec}" for spec, d in links))
             shape_links(cluster, links=links)
         else:
             i, j = rng.sample(nodes, 2)
+            shaped = [(i, j)]
             log(f"netem one-way: {i}->{j} loss 100%")
             shape_links(cluster, links=[("loss 100%", [(i, j)])])
         count(f"netem {kind}")
         await asyncio.sleep(rng.uniform(3, 8))
         if kind != "everywhere":
-            cluster.link_shaped_packets += link_profile_packets()
+            packets = link_profile_packets()
+            cluster.link_shaped_packets += packets
+            leaders.add(cluster.leader())
+            if any(i in leaders or j in leaders for i, j in shaped):
+                cluster.leader_link_episodes += 1
+                cluster.leader_link_packets += packets
         shape_links(cluster)
     shape_links(cluster)
 
@@ -2859,9 +2873,12 @@ async def run(args):
     link_episodes = stats.faults.get("netem links", 0) + stats.faults.get("netem one-way", 0)
     if args.netem:
         log(f"packets through per-link netem profiles: {cluster.link_shaped_packets} "
-            f"in {link_episodes} episodes")
-        if link_episodes and not cluster.link_shaped_packets:
-            log("per-link netem profiles saw no packets: the link filters match nothing")
+            f"in {link_episodes} episodes; {cluster.leader_link_packets} in the "
+            f"{cluster.leader_link_episodes} that shaped a link of the leader")
+        # A link of the leader carries its heartbeats, so silence there means
+        # the filters match nothing. Links between followers may be idle.
+        if cluster.leader_link_episodes and not cluster.leader_link_packets:
+            log("per-link netem profiles saw no packets on the leader's links: the link filters match nothing")
             torn_ok = False
     modes_ok = torn_ok and not cluster.faketime_missing and \
         cluster.faketime_checked == set(cluster.clock_rates)

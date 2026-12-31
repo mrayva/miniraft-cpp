@@ -233,6 +233,16 @@ It came while node 4 installed the joint snapshot from leader 2.
   now retries its upstream dial, and the test black-holes the link only once
   node 3's newest connection to node 1 has answered its probe. Four
   concurrent local runs then passed, each catching up in 5.2 s.
+- 2026-12-31: the nightly `kv-faults (netem-pipeline, 3)` job failed (run
+  52953660076, seed 2401191) with "per-link netem profiles saw no packets:
+  the link filters match nothing". Linearizability passed, with no anomaly
+  and no crash. The run's only per-link episode shaped 4->2. Neither node led
+  at any point in the run (a local rerun of the seed gave the same schedule),
+  and followers send each other nothing, so that link carried no packets.
+  The check now counts only episodes that shaped a link of the leader, as
+  it was at the episode's start or end
+  ([netem](kv-linearizability.md)). It draws no extra random numbers, so
+  every seed keeps its schedule.
 
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package
