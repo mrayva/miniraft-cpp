@@ -2350,6 +2350,16 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
     }
 
     assert(message->Term == State->CurrentTerm);
+    auto& watch = VolatileState->AnswerWatch;
+    if (watch.Term != message->Term || watch.Leader != message->LeaderId)
+        watch = {.Term = message->Term, .Leader = message->LeaderId};
+    // A leader that heard the acknowledgement sends from at or past it. One
+    // that resends from below for long is not hearing this node. Until the
+    // acknowledged entries are durable the answer is still held here
+    // (SendWhenDurable), so a slow disk does not count.
+    if (message->PrevLogIndex >= watch.AnsweredIndex) watch.BehindSince = ITimeSource::Max;
+    else if (watch.BehindSince == ITimeSource::Max && State->DurableIndex() >= watch.AnsweredIndex)
+        watch.BehindSince = now;
     VolatileState->LeadershipTransfer.reset();
 
     uint64_t matchIndex = 0;
@@ -2463,6 +2473,7 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
             }
 
             matchIndex = index;
+            watch.AnsweredIndex = std::max(watch.AnsweredIndex, matchIndex);
             // Never acknowledge entries which are only staged, for example by
             // this replica's earlier leadership.
             if (State->DurableIndex() < matchIndex) State->Flush();
@@ -4773,6 +4784,15 @@ std::vector<uint32_t> TRaft::SilentVoters(ITimeSource::Time now, ITimeSource::Ti
         if (now >= since && now - since >= silence) silent.push_back(id);
     }
     return silent;
+}
+
+std::optional<uint32_t> TRaft::LeaderMissingAnswers(ITimeSource::Time now, ITimeSource::Time::duration silence) const {
+    const auto& watch = VolatileState->AnswerWatch;
+    if (StateName != EState::FOLLOWER || watch.Term != State->CurrentTerm || !watch.Leader ||
+        watch.Leader != VolatileState->LeaderId || watch.BehindSince == ITimeSource::Max ||
+        now < watch.BehindSince || now - watch.BehindSince < silence)
+        return std::nullopt;
+    return watch.Leader;
 }
 
 bool TRaft::IsDrainingForTransfer() const {

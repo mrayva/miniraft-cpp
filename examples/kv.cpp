@@ -1373,7 +1373,9 @@ int main(int argc, char** argv) {
     // long. Unset: twice the election timeout. Zero: the request timeout.
     std::optional<uint32_t> leaderWaitMs;
     // A leader redials a voter that has answered nothing for this long while
-    // its connection stays up. Unset: four election timeouts, at least 5 s.
+    // its connection stays up, and a follower its leader when the leader has
+    // kept missing its answers this long. Unset: four election timeouts, at
+    // least 5 s.
     std::optional<uint32_t> peerSilenceMs;
     bool pipelineOptions = false;
     std::string clientStatePath;

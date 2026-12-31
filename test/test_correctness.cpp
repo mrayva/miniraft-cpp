@@ -710,6 +710,51 @@ TEST(Correctness, silent_voters_names_a_voter_the_leader_cannot_reach) {
     ASSERT_TRUE(leader->SilentVoters(cluster.Now, silence).empty());
 }
 
+// The reverse: node 3's link to the leader loses everything, so node 3
+// receives entries but the leader never hears it acknowledge them and keeps
+// resending from below what node 3 acknowledged. Node 3 names the leader
+// once that lasts, and the leader still names node 3 as silent. One answer
+// after the link heals clears both.
+TEST(Correctness, follower_names_a_leader_that_keeps_missing_its_answers) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto& leader = cluster.Nodes[0];
+    auto& follower = cluster.Nodes[2];
+    constexpr auto silence = TTimeout::Election * 4;
+    ASSERT_FALSE(follower->LeaderMissingAnswers(cluster.Now, std::chrono::milliseconds(0)));
+    ASSERT_FALSE(leader->LeaderMissingAnswers(cluster.Now, std::chrono::milliseconds(0)));
+
+    cluster.Blocked = {{3, 1}};
+    leader->Append(LogValue("unanswered"));
+    auto tick = [&] {
+        cluster.Now += std::chrono::milliseconds(100);
+        leader->ProcessTimeout(cluster.Now);
+        follower->ProcessTimeout(cluster.Now);
+        cluster.Drain();
+    };
+    // Node 3 has the entry, but the leader resends from below it.
+    std::optional<ITimeSource::Time> behind;
+    for (int i = 0; i < 1000 && !follower->LeaderMissingAnswers(cluster.Now, silence); ++i) {
+        tick();
+        if (!behind && follower->GetVolatileState()->AnswerWatch.BehindSince != ITimeSource::Max)
+            behind = follower->GetVolatileState()->AnswerWatch.BehindSince;
+    }
+    ASSERT_TRUE(behind);
+    ASSERT_EQ(follower->LeaderMissingAnswers(cluster.Now, silence), std::optional<uint32_t>{1});
+    ASSERT_GE(cluster.Now - *behind, silence);
+    ASSERT_LT(cluster.Now - *behind, silence + std::chrono::milliseconds(200));
+    ASSERT_EQ(follower->CurrentStateName(), EState::FOLLOWER);
+    ASSERT_EQ(leader->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(leader->SilentVoters(cluster.Now, silence), std::vector<uint32_t>{3});
+
+    cluster.Blocked.clear();
+    for (int i = 0; i < 300 && (follower->LeaderMissingAnswers(cluster.Now, silence) ||
+            !leader->SilentVoters(cluster.Now, silence).empty()); ++i) tick();
+    ASSERT_FALSE(follower->LeaderMissingAnswers(cluster.Now, silence));
+    ASSERT_TRUE(leader->SilentVoters(cluster.Now, silence).empty());
+}
+
 TEST(Correctness, leader_expiration_uses_configured_timeout) {
     constexpr auto timeout = std::chrono::seconds(4);
     TCluster cluster(3, TRaft::TLogLimits{.LeadershipExpiration = timeout});

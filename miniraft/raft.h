@@ -785,6 +785,15 @@ struct TVolatileState {
     ITimeSource::Time LeadershipExpiryDue = ITimeSource::Max;
     // When this node started leading its term (set only on a leader).
     ITimeSource::Time LeaderSince{};
+    // On a follower: the highest index it acknowledged to Leader in Term,
+    // and since when that leader has kept sending AppendEntries from below
+    // it, as it does when it misses the acknowledgements (Max: it does not).
+    struct TAnswerWatch {
+        uint64_t Term = 0;
+        uint32_t Leader = 0;
+        uint64_t AnsweredIndex = 0;
+        ITimeSource::Time BehindSince = ITimeSource::Max;
+    } AnswerWatch;
     std::unordered_map<uint32_t, ITimeSource::Time> QuorumResponseTime;
     // TLogLimits::LeaderLease: per voter, when the newest AppendEntries it
     // answered in this term was sent; and the end of the latest lease
@@ -1096,6 +1105,11 @@ public:
     // messages, or their answers, looks like this
     // (TRaftServer::SetPeerSilenceTimeout).
     std::vector<uint32_t> SilentVoters(ITimeSource::Time now, ITimeSource::Time::duration silence) const;
+    // On a follower: its leader, when for at least `silence` every
+    // AppendEntries from it started below an index this follower had
+    // already acknowledged. The leader falls back there when the answers do
+    // not reach it, so the follower's connection to it has gone silent.
+    std::optional<uint32_t> LeaderMissingAnswers(ITimeSource::Time now, ITimeSource::Time::duration silence) const;
     // With TLogLimits::LeaderLease: how long from now, on this node's steady
     // clock, no other node can become leader. Measured from when this leader
     // sent the newest AppendEntries each of a quorum of voters answered, plus

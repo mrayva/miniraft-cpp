@@ -97,6 +97,23 @@ voter and turns the open connection into a black hole. With the default the
 voter caught up 5.1 to 5.2 s after the cut (five runs, 2026-12-31, loopback);
 with `--peer-silence-ms 0` it was still behind 30 s later.
 
-Only the leader's direction is covered. If a voter's outbound connection to
-the leader goes silent instead, the leader's own connection is reset to no
-effect, and the voter keeps receiving entries while its answers are lost.
+The follower watches the other direction. If its own connection to the
+leader goes silent, it keeps receiving entries, but the leader never hears
+them acknowledged. Once a batch goes unanswered for the RPC timeout, the
+leader resends from the last index it heard about, which is below what the
+follower acknowledged. A follower that sees every AppendEntries from its
+leader start below an acknowledged index for the same timeout
+(`TRaft::LeaderMissingAnswers`) resets its connection to the leader. It logs
+`Leader N has missed this node's answers for T ms or more while connection G
+stayed up; reconnecting`. While the follower is still waiting for the
+acknowledged entries to become durable, the answer has not been sent, so
+the clock does not start: a slow disk is not taken for a silent link. In the
+same incident the leader also resets its own working connection to that
+follower, which costs one redial.
+
+`test_kv_silent_follower_link` black-holes node 1's connection to the
+leader. Node 1 caught up in 8.1 s in four runs: the 2 s RPC timeout, then
+the 5 s timeout, then the redial. With `--peer-silence-ms 0` it was still
+behind 40 s later. An idle cluster sends no batches, so nothing is resent
+and nothing is detected until the next write, which is when the silence
+starts to matter.
