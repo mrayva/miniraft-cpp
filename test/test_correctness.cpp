@@ -676,6 +676,40 @@ TEST(Correctness, leader_expires_after_losing_fresh_voter_quorum) {
     ASSERT_EQ(leader->GetLeaderId(), 0);
 }
 
+// The leader's link to node 3 loses everything while node 3 itself is fine,
+// as a connection a port proxy keeps open after its far end closed. Node 3
+// answers nothing, so SilentVoters names it once the silence lasts, and only
+// it; one answer after the link heals clears it. TRaftServer then redials it
+// (SetPeerSilenceTimeout).
+TEST(Correctness, silent_voters_names_a_voter_the_leader_cannot_reach) {
+    TCluster cluster(3);
+    cluster.Elect(1);
+    cluster.Replicate(1);
+    auto& leader = cluster.Nodes[0];
+    constexpr auto silence = TTimeout::Election * 4; // kv's default ratio
+    ASSERT_TRUE(leader->SilentVoters(cluster.Now, silence).empty());
+    // Not a leader: nothing to report, however short the silence.
+    ASSERT_TRUE(cluster.Nodes[1]->SilentVoters(cluster.Now, std::chrono::milliseconds(0)).empty());
+
+    cluster.Blocked = {{1, 3}};
+    // Silence counts from node 3's last answer, which may predate the cut.
+    const auto lastAnswer = leader->GetVolatileState()->QuorumResponseTime.at(3);
+    auto tick = [&] {
+        cluster.Now += std::chrono::milliseconds(100);
+        leader->ProcessTimeout(cluster.Now);
+        cluster.Drain();
+    };
+    while (cluster.Now + std::chrono::milliseconds(100) < lastAnswer + silence) tick();
+    ASSERT_TRUE(leader->SilentVoters(cluster.Now, silence).empty());
+    while (cluster.Now < lastAnswer + silence) tick();
+    ASSERT_EQ(leader->CurrentStateName(), EState::LEADER);
+    ASSERT_EQ(leader->SilentVoters(cluster.Now, silence), std::vector<uint32_t>{3});
+
+    cluster.Blocked.clear();
+    for (int i = 0; i < 300 && !leader->SilentVoters(cluster.Now, silence).empty(); ++i) tick();
+    ASSERT_TRUE(leader->SilentVoters(cluster.Now, silence).empty());
+}
+
 TEST(Correctness, leader_expiration_uses_configured_timeout) {
     constexpr auto timeout = std::chrono::seconds(4);
     TCluster cluster(3, TRaft::TLogLimits{.LeadershipExpiration = timeout});

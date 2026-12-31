@@ -4079,6 +4079,7 @@ void TRaft::ProcessTimeoutImpl(ITimeSource::Time now) {
             });
 
             VolatileState = std::move(nextVolatileState);
+            VolatileState->LeaderSince = now;
             StateName = EState::LEADER;
             // Election itself must succeed even if the hard log cap prevents
             // this entry. An operator can raise capacity later to resume commit.
@@ -4759,6 +4760,19 @@ void TRaft::ReleaseDurableMessages() {
         if (const auto node = Nodes.find(message.To); node != Nodes.end())
             (void)node->second->TrySend(std::move(message.Message));
     }
+}
+
+std::vector<uint32_t> TRaft::SilentVoters(ITimeSource::Time now, ITimeSource::Time::duration silence) const {
+    std::vector<uint32_t> silent;
+    if (StateName != EState::LEADER) return silent;
+    for (const auto id : Voters) {
+        if (id == Id || !Nodes.contains(id)) continue;
+        auto since = VolatileState->LeaderSince;
+        if (const auto it = VolatileState->QuorumResponseTime.find(id); it != VolatileState->QuorumResponseTime.end())
+            since = std::max(since, it->second);
+        if (now >= since && now - since >= silence) silent.push_back(id);
+    }
+    return silent;
 }
 
 bool TRaft::IsDrainingForTransfer() const {

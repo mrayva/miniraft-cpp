@@ -223,6 +223,16 @@ It came while node 4 installed the joint snapshot from leader 2.
   left gaps of 2-6 ms in 10 runs. The test now reads the lease the leader
   reports and waits it out before the removal. 15 runs then passed with gaps
   of 2-3 ms.
+- 2026-12-31: the new `test_kv_silent_peer` failed in the sanitizers job of
+  #195 (run 52978593005): node 1 caught up, but node 3 never logged the
+  silent-peer reset. Node 3's first connection to node 1 went through the
+  test's proxy before node 1 listened. The proxy closed it, the probe
+  failed, and the next connection ran in legacy fallback, which is redialled
+  after 5 s ("Legacy fallback to 1 on connection 2 ended"). That redial
+  came just after the black hole and repaired the link by itself. The proxy
+  now retries its upstream dial, and the test black-holes the link only once
+  node 3's newest connection to node 1 has answered its probe. Four
+  concurrent local runs then passed, each catching up in 5.2 s.
 
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package

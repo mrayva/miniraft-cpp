@@ -783,6 +783,8 @@ struct TVolatileState {
     // are refused until it: one election timeout after the contact.
     ITimeSource::Time LeaderContactDue{};
     ITimeSource::Time LeadershipExpiryDue = ITimeSource::Max;
+    // When this node started leading its term (set only on a leader).
+    ITimeSource::Time LeaderSince{};
     std::unordered_map<uint32_t, ITimeSource::Time> QuorumResponseTime;
     // TLogLimits::LeaderLease: per voter, when the newest AppendEntries it
     // answered in this term was sent; and the end of the latest lease
@@ -1088,6 +1090,12 @@ public:
     void TransferLeadership(uint32_t target, ITimeSource::Time now);
     // True while a transfer waits for its target and writes are refused.
     bool IsDrainingForTransfer() const;
+    // On a leader: the voters that have answered nothing in this term for at
+    // least `silence`, counted from when it started leading. Empty on other
+    // nodes. A connection that silently stopped delivering this leader's
+    // messages, or their answers, looks like this
+    // (TRaftServer::SetPeerSilenceTimeout).
+    std::vector<uint32_t> SilentVoters(ITimeSource::Time now, ITimeSource::Time::duration silence) const;
     // With TLogLimits::LeaderLease: how long from now, on this node's steady
     // clock, no other node can become leader. Measured from when this leader
     // sent the newest AppendEntries each of a quorum of voters answered, plus

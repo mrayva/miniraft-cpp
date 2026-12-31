@@ -60,3 +60,43 @@ A node's sequence of randomized deadlines is the same on every run (`TRaft`
 seeds it from the node id), so repeated runs give similar times.
 `TRaftServer` prints its state line at most every 2 s, so its log cannot
 time a failover more finely than that.
+
+## Silent peers
+
+A leader sends to each peer over its own outbound connection, and the peer
+answers over the peer's outbound connection. A leader's outbound connection
+can stay open while it delivers nothing. Nothing notices: the leader's writes
+succeed, and the peer reads no error. A middlebox does this when it keeps its
+side of a connection open after the far end closed, for example a Windows
+`netsh` port proxy in front of WSL whose close was lost in a network cut.
+
+pg_miniraft hit this on 2026-12-30. The two nodes closed each other's idle
+peer connections (the 60 s inbound idle timeout) during an iptables cut, so
+both closes were lost. Node 3 reached node 1 through the port proxy, and node
+3's side stayed open. After a transfer made node 3 leader, its messages to
+node 1 vanished. Node 1 started pre-votes that node 2 refused, because node 2
+still heard node 3, so node 1 stayed behind and leaderless for 64 s. The next
+leader change ended it.
+
+`TRaftServer::SetPeerSilenceTimeout` handles this on the leader. A voter that
+has answered nothing in the leader's term for the timeout makes the server
+shut down that voter's outbound connection, so the connector dials again.
+Silence is counted from the voter's last answer, or from when this node
+started leading. A replacement connection gets the full timeout before it can
+be reset. The timeout is off by default in the library. It must be at least
+two heartbeat intervals, because a healthy voter answers once per heartbeat.
+A peer that is down rather than silent is not connected, so nothing is reset.
+A frozen peer is redialled once per timeout. That costs a connection, and the
+messages it would have queued are resent by the RPC timeout.
+
+kv sets the timeout with `--peer-silence-ms`. The default is four election
+timeouts, at least 5 s; 0 turns it off. The leader logs
+`Peer N answered nothing for T ms or more while connection G stayed up;
+reconnecting`. `test_kv_silent_peer` puts a proxy between the leader and one
+voter and turns the open connection into a black hole. With the default the
+voter caught up 5.1 to 5.2 s after the cut (five runs, 2026-12-31, loopback);
+with `--peer-silence-ms 0` it was still behind 30 s later.
+
+Only the leader's direction is covered. If a voter's outbound connection to
+the leader goes silent instead, the leader's own connection is reset to no
+effect, and the voter keeps receiving entries while its answers are lost.
