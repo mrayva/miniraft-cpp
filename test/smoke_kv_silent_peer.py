@@ -1,21 +1,27 @@
-"""A leader redials a voter whose connection silently stopped delivering.
+"""A node redials a peer connection that silently stopped delivering.
 
-Three servers; node 3 reaches node 1 through a proxy, the others connect
-directly. Once node 3 leads and node 1 has caught up, the proxy turns the
-open connection into a black hole: it closes its side towards node 1 but
-keeps node 3's side open, reading and discarding what node 3 sends. That
-is what a Windows port proxy did after a close was lost in a network cut:
-node 3's writes succeed, node 1 hears nothing, and neither side errors.
+Three servers; one connection between node 3, the leader, and node 1 goes
+through a proxy, the others are direct. Once node 3 leads and node 1 has
+caught up, the proxy turns that open connection into a black hole: it
+closes its side towards the far node but keeps the near side open, reading
+and discarding what arrives. That is what a Windows port proxy did after a
+close was lost in a network cut: writes succeed, nothing arrives, and
+neither side errors.
 
-Node 1 then cannot win an election (node 2 still hears node 3), so before
---peer-silence-ms it stayed behind until the next leader change. Now the
-leader shuts the silent connection down after the peer silence timeout
-(5 s here, the default) and dials again through the proxy, whose new
-connections pass, and node 1 catches up.
+leader (the default): node 3's connection to node 1 goes silent, so node 1
+hears nothing. It cannot win an election (node 2 still hears node 3), so it
+stayed behind until the next leader change. Now node 3 redials it once node
+1 has answered nothing for the peer silence timeout (5 s here, the default).
+
+follower: node 1's connection to node 3 goes silent, so node 1 keeps getting
+entries but its answers are lost and node 3 keeps resending from what it
+last heard. Node 1 now redials once node 3 has resent from below what node 1
+acknowledged for the peer silence timeout.
 """
 from smoke_kv_gateway import Gateway, Server, b64
 from smoke_ports import free_port
 import pathlib
+import re
 import shutil
 import socket
 import sys
@@ -104,24 +110,31 @@ class Proxy:
 
 def main():
     binary = str(pathlib.Path(sys.argv[1]).resolve())
+    direction = sys.argv[2] if len(sys.argv) > 2 else "leader"
+    assert direction in ("leader", "follower"), direction
+    # The node whose outbound connection goes through the proxy, and its peer.
+    near, far = (3, 1) if direction == "leader" else (1, 3)
     root = pathlib.Path(tempfile.mkdtemp(prefix="miniraft-kv-silent-peer-"))
     servers = {}
+    stop = threading.Event()
     try:
         ports = {i: free_port() for i in (1, 2, 3)}
         gateways = {i: free_port() for i in (1, 2, 3)}
-        proxy = Proxy(ports[1])
+        proxy = Proxy(ports[far])
         for i in (1, 2, 3):
             cwd = root / f"node{i}"
             cwd.mkdir()
-            # Only node 3 reaches node 1 through the proxy.
             addresses = {j: ports[j] for j in (1, 2, 3)}
-            if i == 3:
-                addresses[1] = proxy.port
+            if i == near:
+                addresses[far] = proxy.port
             servers[i] = Server([binary, "--server", "--id", str(i), "--durable", "--initialize",
                                  *[a for j in (1, 2, 3) for a in ("--node", f"127.0.0.1:{addresses[j]}:{j}")],
                                  "--election-timeout-ms", "1000", "--heartbeat-ms", "100",
                                  "--gateway-listen", f"127.0.0.1:{gateways[i]}",
                                  "--membership-admin", "--membership-admin-from", "127.0.0.1"], cwd)
+
+        def log(i):
+            return servers[i].stdout + servers[i].stderr
 
         def status(i):
             try:
@@ -144,6 +157,19 @@ def main():
         def index(i):
             return int(status(i).get("raftIndex", 0))
 
+        def leader_match(peer):
+            """Node 3's MatchIndex for peer, from its newest status line."""
+            for line in reversed(log(3)):
+                found = re.search(r"Leader, .*MatchIndex: (.*?) NextIndex", line)
+                if found:
+                    return dict(map(int, pair.split(":")) for pair in found.group(1).split()).get(peer, 0)
+            return 0
+
+        # What node 1 has from node 3's point of view: its own commit index
+        # when node 1 hears nothing; node 3's MatchIndex when node 3 does not
+        # hear node 1, since node 1 then still commits what it receives.
+        progress = (lambda: index(1)) if direction == "leader" else (lambda: leader_match(1))
+
         def wait(what, predicate, seconds):
             deadline = time.monotonic() + seconds
             while not predicate():
@@ -157,36 +183,53 @@ def main():
             assert code == 200, (code, body)
         wait("node 3 did not take over", lambda: int(status(3).get("leader", 0)) == 3, 30)
         put("before")
-        wait("node 1 did not catch up before the black hole", lambda: index(1) >= index(3), 30)
-        # Node 3's newest connection to node 1 must have answered its probe:
-        # one in legacy fallback is redialled after 5 s anyway, which would
-        # hide whether the silence check did it.
+        wait("node 1 did not catch up before the black hole", lambda: progress() >= index(3), 30)
+        # The near node's newest connection to the far one must have answered
+        # its probe: one in legacy fallback is redialled after 5 s anyway,
+        # which would hide whether the silence check did it.
         def probed():
-            events = [line for line in servers[3].stdout + servers[3].stderr
-                      if "probe to 1 " in line or " to 1 skips" in line or "fallback to 1 " in line]
-            return bool(events) and "Capability probe to 1 answered" in events[-1]
-        wait("node 3's connection to node 1 never finished its capability probe", probed, 30)
+            events = [line for line in log(near) if f"probe to {far} " in line or
+                      f" to {far} skips" in line or f"fallback to {far} " in line]
+            return bool(events) and f"Capability probe to {far} answered" in events[-1]
+        wait(f"node {near}'s connection to node {far} never finished its capability probe", probed, 30)
 
         holes = proxy.blackhole()
-        assert holes >= 1, "node 3 had no connection to node 1 through the proxy"
+        assert holes >= 1, f"node {near} had no connection to node {far} through the proxy"
         cut = time.monotonic()
         for n in range(20):
             put(f"during-{n}")
         target = index(3)
-        time.sleep(1.5)
-        assert index(1) < target, "node 1 caught up although node 3's connection to it was black-holed"
 
-        wait("node 1 never caught up: the leader did not redial its silent connection",
-             lambda: index(1) >= target, 30)
+        # Keep writes in flight: a leader resends from what it last heard
+        # only when a batch goes unanswered.
+        def writer():
+            n = 0
+            while not stop.is_set():
+                try:
+                    put(f"later-{n}")
+                except (AssertionError, OSError):
+                    pass
+                n += 1
+                time.sleep(0.2)
+        threading.Thread(target=writer, daemon=True).start()
+        time.sleep(1.5)
+        assert progress() < target, "node 1 caught up although its link was black-holed"
+
+        wait(f"node 1 never caught up: node {near} did not redial its silent connection",
+             lambda: progress() >= target, 40)
         took = time.monotonic() - cut
-        # The timeout is 5 s; allow for the redial, a probe and a slow runner.
-        assert took < 20, f"node 1 caught up only after {took:.1f} s"
-        log = "\n".join(servers[3].stdout + servers[3].stderr)
-        assert "Peer 1 answered nothing for 5000 ms or more" in log, log[-3000:]
+        # The timeout is 5 s, after the leader's 2 s RPC timeout for a
+        # follower; allow for the redial, a probe and a slow runner.
+        assert took < 25, f"node 1 caught up only after {took:.1f} s"
+        expected = ("Peer 1 answered nothing for 5000 ms or more" if direction == "leader"
+                    else "Leader 3 has missed this node's answers for 5000 ms or more")
+        assert expected in "\n".join(log(near)), "\n".join(log(near))[-3000:]
+        stop.set()
         put("after")
-        print(f"kv silent peer: node 1 caught up {took:.1f} s after its connection from node 3 "
-              f"went silent ({holes} black-holed, {proxy.swallowed} bytes swallowed)")
+        print(f"kv silent peer ({direction}): node 1 caught up {took:.1f} s after node {near}'s "
+              f"connection to node {far} went silent ({holes} black-holed, {proxy.swallowed} bytes swallowed)")
     finally:
+        stop.set()
         for server in servers.values():
             server.stop()
         shutil.rmtree(root, ignore_errors=True)

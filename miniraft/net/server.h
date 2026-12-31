@@ -983,14 +983,19 @@ public:
         DropUnsupportedForwardingMessages();
         return true;
     }
-    // Shut down this live outbound connection because its peer has answered
-    // nothing over the cluster for `silent` (TRaftServer::SetPeerSilenceTimeout).
-    // Its reader then fails and the connector dials again, as after any other
-    // failure. Returns whether it did.
-    bool ResetSilentConnection(std::chrono::milliseconds silent) {
+    // Shut down this live outbound connection because it has gone silent for
+    // `silent` (TRaftServer::SetPeerSilenceTimeout): its peer, a voter, has
+    // answered nothing, or, when `toLeader`, this follower's leader keeps
+    // missing its answers. Its reader then fails and the connector dials
+    // again, as after any other failure. Returns whether it did.
+    bool ResetSilentConnection(std::chrono::milliseconds silent, bool toLeader = false) {
         if (!Address || Retired || !Connected) return false;
-        NNet::TLogLine() << "Peer " << Name << " answered nothing for " << silent.count() << " ms or more"
-            << " while connection " << ConnectionGeneration << " stayed up; reconnecting, at "
+        NNet::TLogLine line;
+        if (toLeader)
+            line << "Leader " << Name << " has missed this node's answers for " << silent.count() << " ms or more";
+        else
+            line << "Peer " << Name << " answered nothing for " << silent.count() << " ms or more";
+        line << " while connection " << ConnectionGeneration << " stayed up; reconnecting, at "
             << MonotonicMs() << " ms monotonic\n";
         ShutdownSocket();
         return true;
@@ -1511,9 +1516,12 @@ public:
     void SetMembershipTargetFile(std::string path) { MembershipTargetFile = std::move(path); }
     // On a leader, shut down the outbound connection to a voter that has
     // answered nothing for this long while the connection still looks up, so
-    // the connector dials it again. A middlebox such as a port proxy can keep
-    // a connection open after the far end closed it: writes then succeed and
-    // vanish, and nothing else notices. Each connection gets at least this
+    // the connector dials it again. On a follower, do the same with its
+    // connection to the leader once the leader has resent from below what it
+    // acknowledged for this long (TRaft::LeaderMissingAnswers). A middlebox
+    // such as a port proxy can keep a connection open after the far end
+    // closed it: writes then succeed and vanish, and nothing else notices.
+    // Each connection gets at least this
     // long before it is reset again. Zero (the default) turns it off; any
     // other value must be at least two heartbeat intervals.
     void SetPeerSilenceTimeout(std::chrono::milliseconds timeout) {
