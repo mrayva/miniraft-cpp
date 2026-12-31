@@ -916,11 +916,14 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
             // Covers entries appended outside a connection's job.
             if (staged) ScheduleFlush();
             // A connection that has been up for less than the timeout may be
-            // the replacement: give it the whole time to bring an answer.
+            // the replacement: give it the whole time to bring an answer, and
+            // the whole time again after its capability probe times out. A
+            // probe in flight is its own liveness test.
             auto reset = [&](uint32_t id, bool toLeader) {
                 const auto peer = PeerNodes.find(id);
                 if (peer == PeerNodes.end() || !peer->second->IsConnected() ||
-                    std::chrono::steady_clock::now() - peer->second->GetConnectedAt() < PeerSilenceTimeout)
+                    peer->second->IsCapabilityNegotiating() ||
+                    std::chrono::steady_clock::now() - peer->second->SilenceGraceStart() < PeerSilenceTimeout)
                     return;
                 peer->second->ResetSilentConnection(PeerSilenceTimeout, toLeader);
             };

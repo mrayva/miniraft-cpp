@@ -152,6 +152,9 @@ set_tests_properties(test_kv_silent_peer PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_silent_follower_link COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_silent_peer.py $<TARGET_FILE:kv> follower)
 set_tests_properties(test_kv_silent_follower_link PROPERTIES TIMEOUT 120)
+add_test(NAME test_kv_silent_peer_freeze COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_silent_peer.py $<TARGET_FILE:kv> freeze)
+set_tests_properties(test_kv_silent_peer_freeze PROPERTIES TIMEOUT 120)
 add_test(NAME test_kv_transfer COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/smoke_kv_transfer.py $<TARGET_FILE:kv>)
 set_tests_properties(test_kv_transfer PROPERTIES TIMEOUT 120)

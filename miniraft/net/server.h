@@ -885,6 +885,15 @@ public:
     static constexpr auto KnownPeerProbeMemory = std::chrono::seconds(60);
     // When the current outbound connection completed (DoConnect).
     std::chrono::steady_clock::time_point GetConnectedAt() const { return ConnectedAt; }
+    // Since when the peer silence check gives this connection its full
+    // timeout: its connect, or a later timeout of its capability probe. A
+    // peer that was stopped or is working through a backlog can answer the
+    // probe late, and resetting the connection then would only repeat the
+    // probe; a connection that never answers is reset one timeout after it.
+    std::chrono::steady_clock::time_point SilenceGraceStart() const {
+        return TimedOutCapabilityGeneration && TimedOutCapabilityGeneration == ConnectionGeneration
+            ? std::max(ConnectedAt, ProbeTimedOutAt) : ConnectedAt;
+    }
     static long long MonotonicMs(std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now()) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
     }
@@ -939,6 +948,7 @@ public:
             return false;
 
         TimedOutCapabilityGeneration = ConnectionGeneration;
+        ProbeTimedOutAt = std::chrono::steady_clock::now();
         NNet::TLogLine() << "Capability probe to " << Name << " timed out on connection " << ConnectionGeneration
             << " after " << ElapsedMs(ProbeSentAt) << " ms (" << (Connected ? "connected" : "not connected")
             << "), at " << MonotonicMs() << " ms monotonic\n";
@@ -1114,6 +1124,9 @@ private:
     // legacy-fallback connection began, on the host's monotonic clock, which
     // the peers' logs share.
     std::chrono::steady_clock::time_point ProbeSentAt{};
+    // When the current connection's probe timed out, if it did and has not
+    // been answered since (TimedOutCapabilityGeneration).
+    std::chrono::steady_clock::time_point ProbeTimedOutAt{};
     std::chrono::steady_clock::time_point ConnectedAt{};
     std::chrono::steady_clock::time_point LegacyFallbackSince{};
     uint64_t TimedOutCapabilityGeneration = 0;
