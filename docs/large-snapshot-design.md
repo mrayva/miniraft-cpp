@@ -503,11 +503,18 @@ answers a probe:
 - A failed probe proves nothing, since an outage and an old peer closing the
   connection look the same. So "known" lapses 60 s after its probes start
   failing (`KnownPeerProbeMemory`); a downgraded peer then gets the full
-  legacy fallback. A probe that times out on a live connection (a peer
-  ignoring it) clears it at once.
+  legacy fallback. A probe that times out on a live connection counts as
+  such a failure. Until 2026-12-31 it cleared "known" at once, since the peer
+  could be an old binary ignoring it. But a peer that was stopped, or is
+  working through a backlog after a freeze, also answers late. pg_miniraft
+  saw one answer 0.3 s past the 5 s timeout and then wait out a full 5 s
+  fallback before it was reprobed. A downgraded peer is still found within
+  the 60 s memory.
 
 `test_known_peer_legacy_fallback_is_short` covers the short fallback, the
-pending state, the 60 s bound and the reset after a timeout.
+pending state and the 60 s bound.
+`test_known_peer_whose_probe_times_out_is_forgotten_after_the_memory`
+covers a timeout on a live connection, before and after the memory runs out.
 
 | Run | Legacy share of snapshot frames: format kept / short fallback / known peers wait |
 | --- | ---: |
