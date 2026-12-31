@@ -45,10 +45,17 @@ class Proxy:
                 client, _ = self.listener.accept()
             except OSError:
                 return
-            try:
-                upstream = socket.create_connection(self.target, timeout=5)
-                upstream.settimeout(None)
-            except OSError:
+            # Node 1 may not listen yet: retry rather than close node 3's
+            # connection, whose failed probe would put it in legacy fallback.
+            upstream = None
+            for _ in range(100):
+                try:
+                    upstream = socket.create_connection(self.target, timeout=5)
+                    upstream.settimeout(None)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            if upstream is None:
                 client.close()
                 continue
             state = {"hole": False}
@@ -151,6 +158,14 @@ def main():
         wait("node 3 did not take over", lambda: int(status(3).get("leader", 0)) == 3, 30)
         put("before")
         wait("node 1 did not catch up before the black hole", lambda: index(1) >= index(3), 30)
+        # Node 3's newest connection to node 1 must have answered its probe:
+        # one in legacy fallback is redialled after 5 s anyway, which would
+        # hide whether the silence check did it.
+        def probed():
+            events = [line for line in servers[3].stdout + servers[3].stderr
+                      if "probe to 1 " in line or " to 1 skips" in line or "fallback to 1 " in line]
+            return bool(events) and "Capability probe to 1 answered" in events[-1]
+        wait("node 3's connection to node 1 never finished its capability probe", probed, 30)
 
         holes = proxy.blackhole()
         assert holes >= 1, "node 3 had no connection to node 1 through the proxy"
