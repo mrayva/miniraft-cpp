@@ -865,6 +865,7 @@ void usage(const char* prog) {
         "[--compaction-certificate-max-term-age terms (0 disables)] "
         "[--election-timeout-ms n (1000)] [--heartbeat-ms n (100; half the election timeout when that is given)] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
+        "[--leader-wait-ms n (twice the election timeout; 0 waits for the request timeout)] "
         "[--max-inflight-appends batches (1..128; 1 sends one batch per round trip)] "
         "[--pipeline-hold-ms n (0 sends every write at once)] "
         "[--idempotent [--client-state path]] [--stale] [--consistent] "
@@ -1367,6 +1368,9 @@ int main(int argc, char** argv) {
     logLimits.TrustLocalSnapshotImages = true;
     // Zero keeps the default, or derives it from --election-timeout-ms.
     uint32_t electionMs = 0, heartbeatMs = 0, rpcMs = 0, expirationMs = 0;
+    // A request on a node that knows no leader is answered Failed after this
+    // long. Unset: twice the election timeout. Zero: the request timeout.
+    std::optional<uint32_t> leaderWaitMs;
     bool pipelineOptions = false;
     std::string clientStatePath;
     uint64_t snapshotInterval = 0;
@@ -1540,6 +1544,15 @@ int main(int argc, char** argv) {
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || !target) {
                 std::cerr << name << " requires a positive number of milliseconds\n"; return 1;
             }
+        } else if (!strcmp(argv[i], "--leader-wait-ms")) {
+            const std::string_view value(i + 1 < argc ? argv[++i] : "");
+            uint32_t parsed = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (value.empty() || result.ec != std::errc{} || result.ptr != value.data() + value.size()) {
+                std::cerr << "--leader-wait-ms requires a number of milliseconds (0 waits for the request timeout)\n";
+                return 1;
+            }
+            leaderWaitMs = parsed;
         } else if (!strcmp(argv[i], "--snapshots")) {
             if (i + 1 >= argc) { std::cerr << "--snapshots requires a positive entry interval\n"; return 1; }
             const std::string_view value(argv[++i]);
@@ -1688,6 +1701,14 @@ int main(int argc, char** argv) {
     // The gateway's status reports the leader's lease
     // (leaderLeaseRemainingMs), which this keeps valid.
     if (server) logLimits.LeaderLease = true;
+    if (leaderWaitMs && !server) { std::cerr << "--leader-wait-ms requires --server\n"; return 1; }
+    // A node cut off from a majority never learns a leader; without a bound its
+    // clients would wait out the whole request timeout. Two election timeouts
+    // cover a normal election.
+    TRequestProcessor::TAdmissionLimits admissionLimits;
+    admissionLimits.LeaderWaitTimeout = leaderWaitMs
+        ? std::chrono::duration_cast<ITimeSource::Time::duration>(std::chrono::milliseconds(*leaderWaitMs))
+        : std::chrono::duration_cast<ITimeSource::Time::duration>(logLimits.ElectionTimeout * 2);
     if (!learners.empty() && (!server || !durable)) {
         std::cerr << "--learner requires --server --durable\n"; return 1;
     }
@@ -2014,7 +2035,7 @@ int main(int argc, char** argv) {
                 kv->SetLeaseClock(std::make_shared<TTimeSource>(), logLimits.ElectionTimeout);
             // Raft's process memory budget: kv's own in large-image mode.
             TRaftServer server(loop.Poller(), makeListener(std::move(socket)), raft, rsm, nodes, timeSource,
-                {}, {}, {}, resolver, {}, {}, raft->ProcessMemoryBudget(),
+                admissionLimits, {}, {}, resolver, {}, {}, raft->ProcessMemoryBudget(),
                 tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
             if (clientSocket) server.SetClientListener(makeClientListener(std::move(*clientSocket)));
             if (peersOnly) server.SetPeersOnlyOnMainListener();

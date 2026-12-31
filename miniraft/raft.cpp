@@ -6854,7 +6854,8 @@ void TRequestProcessor::Forward(TMessageHolder<TCommandRequest> command,
     auto leaderId = Raft->GetLeaderId();
     if (stateName == EState::CANDIDATE || leaderId == 0 ||
         leaderId == Raft->GetId() || !Nodes.contains(leaderId)) {
-        WaitingStateChange.emplace(TWaiting{0, 0, std::move(command), replyTo, 0, admissionId});
+        WaitingStateChange.emplace(TWaiting{0, 0, std::move(command), replyTo, 0, admissionId,
+                                            TimeSource->Now()});
         return;
     }
 
@@ -7049,8 +7050,25 @@ void TRequestProcessor::ForcePruneRequests() {
     PruneRequests();
 }
 
+void TRequestProcessor::ExpireLeaderWaits(ITimeSource::Time now) {
+    const auto limit = AdmissionLimits.LeaderWaitTimeout;
+    if (limit <= ITimeSource::Time::duration::zero()) return;
+    // Queued in arrival order, so the oldest waiter is at the front.
+    std::vector<std::pair<std::shared_ptr<INode>, uint32_t>> rejected;
+    while (!WaitingStateChange.empty() && now - WaitingStateChange.front().WaitingSince >= limit) {
+        auto waiting = std::move(WaitingStateChange.front());
+        WaitingStateChange.pop();
+        ReleaseAdmission(waiting.AdmissionId);
+        if (waiting.ReplyTo) rejected.emplace_back(waiting.ReplyTo, waiting.Command->Cookie);
+    }
+    for (auto& [replyTo, cookie] : rejected)
+        replyTo->Send(NewHoldedMessage(TCommandResponse{
+            .Cookie = cookie, .ErrorCode = TCommandResponse::Failed}));
+}
+
 void TRequestProcessor::PruneRequests(const std::shared_ptr<INode>& disconnected) {
     ExpireRequests(TimeSource->Now(), disconnected);
+    if (!disconnected) ExpireLeaderWaits(TimeSource->Now());
     const auto term = Raft->GetState()->CurrentTerm;
     const auto state = Raft->CurrentStateName();
     const bool leader = state == EState::LEADER;

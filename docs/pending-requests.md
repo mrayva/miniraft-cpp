@@ -48,6 +48,17 @@ calling their normal polling methods. Expired requests receive ErrorCode=4
 (`TimedOut`) and release their pending-request and cached-reply reservations.
 Older clients can treat this as any other nonzero error.
 
+A request that arrives while the node knows no leader (a candidate, or a
+follower that has not yet heard from one) waits for one. A node cut off from
+a majority never learns a leader, so by default its clients wait out the
+whole request timeout. `TAdmissionLimits::LeaderWaitTimeout` bounds that
+wait: past it the request receives ErrorCode=1 (`Failed`), which a client
+retries, possibly through another node. Zero, the default, waits until
+`RequestTimeout`. Requests already forwarded are unaffected: they are
+answered by the leader, failed when the node loses its leader or the leader's
+connection, or time out at `RequestTimeout`. The KV example sets the bound
+to twice the election timeout (`--leader-wait-ms`).
+
 Cached local write replies have a separate 64 MiB default limit. If a committed
 write's application reply cannot fit, the request processor drops that cached
 result and returns a small ErrorCode=1 response when completing the waiter; the
