@@ -87,7 +87,15 @@ be reset. The timeout is off by default in the library. It must be at least
 two heartbeat intervals, because a healthy voter answers once per heartbeat.
 A peer that is down rather than silent is not connected, so nothing is reset.
 A frozen peer is redialled once per timeout. That costs a connection, and the
-messages it would have queued are resent by the RPC timeout.
+messages it would have queued are resent by the RPC timeout. A connection
+whose capability probe is in flight is not reset, and one whose probe timed
+out gets the whole timeout again from then. A peer that was stopped, or is
+working through a backlog, can answer that probe late; the connection then
+stays. Until 2026-12-31 the probe timeout and the reset fired in the same
+tick: the next connection skipped its probe as a legacy fallback, and was
+redialled 5 s later to probe again. pg_miniraft saw this after a 5 s freeze;
+`test_kv_silent_peer_freeze` stops a node for 12 s and checks for one reset
+and no fallback.
 
 kv sets the timeout with `--peer-silence-ms`. The default is four election
 timeouts, at least 5 s; 0 turns it off. The leader logs

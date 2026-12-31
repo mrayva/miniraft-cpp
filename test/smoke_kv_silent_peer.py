@@ -17,11 +17,19 @@ follower: node 1's connection to node 3 goes silent, so node 1 keeps getting
 entries but its answers are lost and node 3 keeps resending from what it
 last heard. Node 1 now redials once node 3 has resent from below what node 1
 acknowledged for the peer silence timeout.
+
+freeze: no black hole; node 1 is stopped for 12 s. Node 3 resets its silent
+connection once, and the replacement's probe times out while node 1 is
+still stopped. Node 3 must then wait the whole timeout again, in which node
+1 answers that probe late, rather than reset the connection at once and
+fall back to a connection without a probe.
 """
 from smoke_kv_gateway import Gateway, Server, b64
 from smoke_ports import free_port
+import os
 import pathlib
 import re
+import signal
 import shutil
 import socket
 import sys
@@ -111,12 +119,13 @@ class Proxy:
 def main():
     binary = str(pathlib.Path(sys.argv[1]).resolve())
     direction = sys.argv[2] if len(sys.argv) > 2 else "leader"
-    assert direction in ("leader", "follower"), direction
+    assert direction in ("leader", "follower", "freeze"), direction
     # The node whose outbound connection goes through the proxy, and its peer.
-    near, far = (3, 1) if direction == "leader" else (1, 3)
+    near, far = (1, 3) if direction == "follower" else (3, 1)
     root = pathlib.Path(tempfile.mkdtemp(prefix="miniraft-kv-silent-peer-"))
     servers = {}
     stop = threading.Event()
+    frozen = []
     try:
         ports = {i: free_port() for i in (1, 2, 3)}
         gateways = {i: free_port() for i in (1, 2, 3)}
@@ -168,7 +177,7 @@ def main():
         # What node 1 has from node 3's point of view: its own commit index
         # when node 1 hears nothing; node 3's MatchIndex when node 3 does not
         # hear node 1, since node 1 then still commits what it receives.
-        progress = (lambda: index(1)) if direction == "leader" else (lambda: leader_match(1))
+        progress = (lambda: leader_match(1)) if direction == "follower" else (lambda: index(1))
 
         def wait(what, predicate, seconds):
             deadline = time.monotonic() + seconds
@@ -192,6 +201,36 @@ def main():
                       f" to {far} skips" in line or f"fallback to {far} " in line]
             return bool(events) and f"Capability probe to {far} answered" in events[-1]
         wait(f"node {near}'s connection to node {far} never finished its capability probe", probed, 30)
+
+        if direction == "freeze":
+            # Long enough for node 3 to reset its silent connection to node 1
+            # (5 s) and for the replacement's probe to time out (5 s more)
+            # while node 1 is still stopped. The replacement then gets the
+            # whole timeout again, in which node 1 answers its probe late;
+            # it used to be reset at once, and the next one skipped its probe.
+            before = len(log(3))
+            os.kill(servers[1].process.pid, signal.SIGSTOP)
+            frozen.append(1)
+            time.sleep(12)
+            os.kill(servers[1].process.pid, signal.SIGCONT)
+            frozen.clear()
+            thawed = time.monotonic()
+            for n in range(5):
+                put(f"after-freeze-{n}")
+            target = index(3)
+            wait("node 1 did not catch up after the freeze", lambda: index(1) >= target, 30)
+            took = time.monotonic() - thawed
+            # Room for a wrongly repeated reset and its legacy fallback.
+            time.sleep(6)
+            lines = log(3)[before:]
+            resets = [line for line in lines if "Peer 1 answered nothing" in line]
+            fallback = [line for line in lines if " to 1 skips" in line or "fallback to 1 " in line]
+            assert len(resets) == 1 and not fallback, "\n".join(lines)[-4000:]
+            late = any("Capability probe to 1 answered" in line for line in lines)
+            assert late, "node 1 never answered the replacement connection's probe"
+            print(f"kv silent peer (freeze): node 1 caught up {took:.1f} s after a 12 s freeze ended, "
+                  f"with one reset, its probe answered late and no legacy fallback")
+            return
 
         holes = proxy.blackhole()
         assert holes >= 1, f"node {near} had no connection to node {far} through the proxy"
@@ -230,6 +269,11 @@ def main():
               f"connection to node {far} went silent ({holes} black-holed, {proxy.swallowed} bytes swallowed)")
     finally:
         stop.set()
+        for i in frozen:
+            try:
+                os.kill(servers[i].process.pid, signal.SIGCONT)
+            except OSError:
+                pass
         for server in servers.values():
             server.stop()
         shutil.rmtree(root, ignore_errors=True)
