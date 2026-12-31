@@ -983,6 +983,18 @@ public:
         DropUnsupportedForwardingMessages();
         return true;
     }
+    // Shut down this live outbound connection because its peer has answered
+    // nothing over the cluster for `silent` (TRaftServer::SetPeerSilenceTimeout).
+    // Its reader then fails and the connector dials again, as after any other
+    // failure. Returns whether it did.
+    bool ResetSilentConnection(std::chrono::milliseconds silent) {
+        if (!Address || Retired || !Connected) return false;
+        NNet::TLogLine() << "Peer " << Name << " answered nothing for " << silent.count() << " ms or more"
+            << " while connection " << ConnectionGeneration << " stayed up; reconnecting, at "
+            << MonotonicMs() << " ms monotonic\n";
+        ShutdownSocket();
+        return true;
+    }
     void FailCapabilityNegotiation(uint64_t generation, bool logFailure = true) {
         if (!CapabilityNegotiating || generation != ConnectionGeneration) return;
         if (logFailure)
@@ -1497,6 +1509,21 @@ public:
     // on restart: snapshots do not carry targets, and endpoints registered
     // from one are otherwise lost with the process. Set before Serve().
     void SetMembershipTargetFile(std::string path) { MembershipTargetFile = std::move(path); }
+    // On a leader, shut down the outbound connection to a voter that has
+    // answered nothing for this long while the connection still looks up, so
+    // the connector dials it again. A middlebox such as a port proxy can keep
+    // a connection open after the far end closed it: writes then succeed and
+    // vanish, and nothing else notices. Each connection gets at least this
+    // long before it is reset again. Zero (the default) turns it off; any
+    // other value must be at least two heartbeat intervals.
+    void SetPeerSilenceTimeout(std::chrono::milliseconds timeout) {
+        if (timeout.count() < 0) throw std::invalid_argument("Peer silence timeout cannot be negative");
+        // A healthy voter answers each heartbeat; a shorter timeout would
+        // reset connections between two of them.
+        if (timeout.count() > 0 && timeout < 2 * Raft->HeartbeatInterval())
+            throw std::invalid_argument("Peer silence timeout must be at least two heartbeat intervals");
+        PeerSilenceTimeout = timeout;
+    }
     // Replace a local transport without changing the peer's Raft role. Active
     // response readers are retired before a reader starts for the new endpoint.
     std::shared_ptr<TNode<TSocket>> ReplacePeerTarget(
@@ -1547,6 +1574,7 @@ private:
     static constexpr auto CapabilityNegotiationTimeout = std::chrono::seconds(5);
     static constexpr auto KnownPeerLegacyFallback = std::chrono::milliseconds(500);
     static constexpr auto AcceptPollInterval = std::chrono::milliseconds(100);
+    std::chrono::milliseconds PeerSilenceTimeout{0};
     // A connection reads further command requests while earlier ones are still
     // queued, so that one flush can cover them. It may always have one job; the
     // other limits keep pipelining clients from filling the worker queue, which

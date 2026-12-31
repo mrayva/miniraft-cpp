@@ -866,6 +866,7 @@ void usage(const char* prog) {
         "[--election-timeout-ms n (1000)] [--heartbeat-ms n (100; half the election timeout when that is given)] [--rpc-timeout-ms n] "
         "[--leadership-expiration-ms n] "
         "[--leader-wait-ms n (twice the election timeout; 0 waits for the request timeout)] "
+        "[--peer-silence-ms n (four election timeouts, at least 5000; 0 never reconnects a silent peer)] "
         "[--max-inflight-appends batches (1..128; 1 sends one batch per round trip)] "
         "[--pipeline-hold-ms n (0 sends every write at once)] "
         "[--idempotent [--client-state path]] [--stale] [--consistent] "
@@ -1371,6 +1372,9 @@ int main(int argc, char** argv) {
     // A request on a node that knows no leader is answered Failed after this
     // long. Unset: twice the election timeout. Zero: the request timeout.
     std::optional<uint32_t> leaderWaitMs;
+    // A leader redials a voter that has answered nothing for this long while
+    // its connection stays up. Unset: four election timeouts, at least 5 s.
+    std::optional<uint32_t> peerSilenceMs;
     bool pipelineOptions = false;
     std::string clientStatePath;
     uint64_t snapshotInterval = 0;
@@ -1553,6 +1557,15 @@ int main(int argc, char** argv) {
                 return 1;
             }
             leaderWaitMs = parsed;
+        } else if (!strcmp(argv[i], "--peer-silence-ms")) {
+            const std::string_view value(i + 1 < argc ? argv[++i] : "");
+            uint32_t parsed = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (value.empty() || result.ec != std::errc{} || result.ptr != value.data() + value.size()) {
+                std::cerr << "--peer-silence-ms requires a number of milliseconds (0 turns it off)\n";
+                return 1;
+            }
+            peerSilenceMs = parsed;
         } else if (!strcmp(argv[i], "--snapshots")) {
             if (i + 1 >= argc) { std::cerr << "--snapshots requires a positive entry interval\n"; return 1; }
             const std::string_view value(argv[++i]);
@@ -1702,6 +1715,19 @@ int main(int argc, char** argv) {
     // (leaderLeaseRemainingMs), which this keeps valid.
     if (server) logLimits.LeaderLease = true;
     if (leaderWaitMs && !server) { std::cerr << "--leader-wait-ms requires --server\n"; return 1; }
+    if (peerSilenceMs && !server) { std::cerr << "--peer-silence-ms requires --server\n"; return 1; }
+    // A port proxy can keep a peer connection open after its far end closed:
+    // the leader's messages then vanish and nothing else notices
+    // (docs/timing.md, "Silent peers").
+    const auto peerSilence = peerSilenceMs
+        ? std::chrono::milliseconds(*peerSilenceMs)
+        : std::max(std::chrono::milliseconds(5000),
+            std::chrono::duration_cast<std::chrono::milliseconds>(logLimits.ElectionTimeout * 4));
+    if (peerSilence.count() > 0 && peerSilence < 2 * logLimits.HeartbeatInterval) {
+        std::cerr << "--peer-silence-ms must be 0 or at least two heartbeat intervals ("
+            << (2 * logLimits.HeartbeatInterval).count() << " ms)\n";
+        return 1;
+    }
     // A node cut off from a majority never learns a leader; without a bound its
     // clients would wait out the whole request timeout. Two election timeouts
     // cover a normal election.
@@ -2039,6 +2065,7 @@ int main(int argc, char** argv) {
                 tls ? EPeerAuthMode::Required : EPeerAuthMode::Disabled);
             if (clientSocket) server.SetClientListener(makeClientListener(std::move(*clientSocket)));
             if (peersOnly) server.SetPeersOnlyOnMainListener();
+            server.SetPeerSilenceTimeout(peerSilence);
             if (membershipAdmin) {
                 // Addresses in membership targets are "ip:port".
                 server.SetMembershipEndpointFactory([&](uint32_t id, const std::string& address) {

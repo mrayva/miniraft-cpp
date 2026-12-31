@@ -897,17 +897,30 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
                         KnownPeerLegacyFallback))
                     disconnectedPeers.push_back(node);
             }
-            const bool staged = co_await RunOnRaftWorker([this, now, disconnectedPeers = std::move(disconnectedPeers)] {
+            std::vector<uint32_t> silentVoters;
+            const bool staged = co_await RunOnRaftWorker([this, now, &silentVoters,
+                    disconnectedPeers = std::move(disconnectedPeers)] {
                 for (const auto& peer : disconnectedPeers)
                     RequestProcessor->OnPeerDisconnected(peer);
                 Raft->ProcessTimeout(now);
                 RequestProcessor->CheckStateChange();
                 ApplyCommitted();
                 RequestProcessor->ProcessWaiting();
+                if (PeerSilenceTimeout.count() > 0)
+                    silentVoters = Raft->SilentVoters(now, PeerSilenceTimeout);
                 return Raft->HasStagedEntries();
             });
             // Covers entries appended outside a connection's job.
             if (staged) ScheduleFlush();
+            // A connection that has been up for less than the timeout may be
+            // the replacement: give it the whole time to bring an answer.
+            for (const auto id : silentVoters) {
+                const auto peer = PeerNodes.find(id);
+                if (peer == PeerNodes.end() || !peer->second->IsConnected() ||
+                    std::chrono::steady_clock::now() - peer->second->GetConnectedAt() < PeerSilenceTimeout)
+                    continue;
+                peer->second->ResetSilentConnection(PeerSilenceTimeout);
+            }
         } catch (const std::exception& ex) {
             std::cerr << "Raft tick: " << ex.what() << "\n";
         }
