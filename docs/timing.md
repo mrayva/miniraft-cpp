@@ -117,6 +117,17 @@ minutes, and seed 20261231:
 
 None of these freezes exercised #200, which turns an unknown-peer fallback
 like the 22 s one into a known-peer fallback that is reprobed after 0.5 s.
+A deliberate 20 s freeze of follower node 1 under leader 2 on 4774627 did:
+- the leader reset the connection after 5 s;
+- the replacement's probe timed out 5 s later, and the connection was
+  reset one timeout after that;
+- the next connection skipped its probe as a known-peer fallback, which
+  ended after 504 ms;
+- the reprobe was answered when node 1 resumed, 4436 ms after it was sent.
+The term did not change. In this run the gain over an unknown-peer fallback
+was small: a 5 s fallback would also have ended about when node 1 resumed.
+What it changes is that the leader waits for a probed connection instead of
+sending legacy snapshot chunks over the fallback.
 
 kv sets the timeout with `--peer-silence-ms`. The default is four election
 timeouts, at least 5 s; 0 turns it off. The leader logs
