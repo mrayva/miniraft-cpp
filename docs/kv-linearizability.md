@@ -785,6 +785,9 @@ timeout):
 | 2026-12-31 | `lease-check` | +11 to +14 ms | none | 7 of 7 |
 | 2026-12-31 | `lease-check-netem` | +8 to +24 ms | none | 11 of 14 |
 | 2026-12-31 | `lease-check-clock-drift` | -89 to -126 ms | 5 (126 ms) | 6 of 7 |
+| 2026-12-31, by hand | `lease-check` | +20 ms | none | 3 of 3 |
+| 2026-12-31, by hand | `lease-check-netem` | +14 ms | none | 4 of 5 |
+| 2026-12-31, by hand | `lease-check-clock-drift` | -134 ms | 5 (134 ms) | 5 of 5 |
 
 Every run without clock faults saw each new leader only after the earlier
 leases ended. Every transfer that got no answer ran under netem, which drops
@@ -801,6 +804,11 @@ the run ends, so a missed overlap can no longer let a run without clock
 faults pass. The 2026-12-30 drift overlaps above are as the run reported
 them, before the change. From 2026-12-31 on, each drift seed's longest
 overlap equals its closest handover (124, 89 and 126 ms that night).
+
+The rows marked "by hand" come from a run started by hand on 4ae7232 (run
+52997536563), one seed a mode, after the silent-peer reconnects (#195,
+#196). Every netem job in it saw packets on the leader's links: 1,202 to
+17,220 a run.
 
 A client needs a margin at least as large as the clocks' rate difference
 times the lease. That is parts per million on real hardware, but these runs
