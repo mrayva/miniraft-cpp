@@ -1502,6 +1502,12 @@ public:
         uint64_t MaxPendingReplyBytes = 64 * 1024 * 1024;
         // End-to-end lifetime from admission, including leader discovery and forwarding.
         ITimeSource::Time::duration RequestTimeout = std::chrono::seconds(30);
+        // How long a request may wait on a node that knows no leader (a
+        // candidate, or a follower before it hears from one) before it is
+        // answered Failed, which a client retries. Zero waits until
+        // RequestTimeout. A node cut off from a majority never learns a
+        // leader, so without a bound its clients wait out RequestTimeout.
+        ITimeSource::Time::duration LeaderWaitTimeout = ITimeSource::Time::duration::zero();
         // Streams open at once, over every connection; another is refused
         // with Overloaded. Streams do not count as pending requests.
         size_t MaxStreams = 4096;
@@ -1607,6 +1613,7 @@ private:
                         uint64_t admissionId);
     void OnIdempotentCommandRequestInternal(TMessageHolder<TIdempotentCommandRequest> message,
                                             const std::shared_ptr<INode>& replyTo, bool forwarded);
+    void ExpireLeaderWaits(ITimeSource::Time now);
     void PruneRequests(const std::shared_ptr<INode>& disconnected = {});
     void ForcePruneRequests();
     void ExpireRequests(ITimeSource::Time now, const std::shared_ptr<INode>& disconnected = {});
@@ -1634,6 +1641,8 @@ private:
         // Zero is reserved for requests not owned by a leadership term.
         uint64_t Term = 0;
         uint64_t AdmissionId = 0;
+        // WaitingStateChange only: when the request began waiting for a leader.
+        ITimeSource::Time WaitingSince{};
     };
     std::queue<TWaiting> Waiting;
     std::queue<TWaiting> StrongWaiting;

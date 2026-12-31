@@ -541,6 +541,58 @@ TEST(Forwarding, nonzero_cookie_waits_for_leader_discovery) {
     follower.Reply(0);
     ASSERT_EQ(client.Replies[0].Cookie, 77);
 }
+// A node that knows no leader, such as one cut off from a majority, answers
+// a queued request Failed once LeaderWaitTimeout passes, not at RequestTimeout.
+TEST(Forwarding, leaderless_request_fails_after_leader_wait_timeout) {
+    auto clock = std::make_shared<TManualTimeSource>();
+    TFollower follower(false, TRequestProcessor::TAdmissionLimits{
+        .MaxPendingRequests = 1,
+        .RequestTimeout = std::chrono::seconds(30),
+        .LeaderWaitTimeout = std::chrono::seconds(2),
+    }, clock);
+    TClient client;
+    follower.Request(client, 77);
+    clock->Current += std::chrono::milliseconds(1999);
+    follower.Processor.CheckStateChange();
+    ASSERT_TRUE(client.Replies.empty());
+    clock->Current += std::chrono::milliseconds(1);
+    follower.Processor.CheckStateChange();
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Cookie, 77);
+    ASSERT_EQ(client.Replies[0].Error, TCommandResponse::Failed);
+    ASSERT_TRUE(follower.Sent.empty());
+
+    // The admission slot was released: the next request waits, and a leader
+    // found within the bound gets it forwarded.
+    follower.Request(client, 78);
+    ASSERT_EQ(client.Replies.size(), 1);
+    clock->Current += std::chrono::milliseconds(1500);
+    follower.LearnLeader(1, 3);
+    follower.Processor.CheckStateChange();
+    ASSERT_EQ(follower.Sent.size(), 1);
+    clock->Current += std::chrono::seconds(5);
+    follower.Processor.CheckStateChange();
+    ASSERT_EQ(client.Replies.size(), 1); // Forwarded requests keep RequestTimeout.
+    follower.Reply(0);
+    ASSERT_EQ(client.Replies.size(), 2);
+    ASSERT_EQ(client.Replies[1].Cookie, 78);
+    ASSERT_EQ(client.Replies[1].Error, 0);
+}
+TEST(Forwarding, leaderless_request_waits_for_request_timeout_without_leader_wait_bound) {
+    auto clock = std::make_shared<TManualTimeSource>();
+    TFollower follower(false, TRequestProcessor::TAdmissionLimits{
+        .RequestTimeout = std::chrono::seconds(30),
+    }, clock);
+    TClient client;
+    follower.Request(client, 79);
+    clock->Current += std::chrono::seconds(29);
+    follower.Processor.CheckStateChange();
+    ASSERT_TRUE(client.Replies.empty());
+    clock->Current += std::chrono::seconds(1);
+    follower.Processor.CheckStateChange();
+    ASSERT_EQ(client.Replies.size(), 1);
+    ASSERT_EQ(client.Replies[0].Error, TCommandResponse::TimedOut);
+}
 TEST(Forwarding, response_requires_original_peer_and_preserves_wire_message) {
     TFollower follower;
     TClient client;

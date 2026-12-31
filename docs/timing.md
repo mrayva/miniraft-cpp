@@ -34,6 +34,13 @@ twice it for leadership expiration. Without one it uses etcd's timing rather
 than the library's: a 1000 ms election timeout, a 100 ms heartbeat, and 2 s for
 the RPC timeout and leadership expiration.
 
+`--leader-wait-ms` bounds how long a request waits on a node that knows no
+leader before it fails with "leader changed" (etcd code 14), which clients
+retry. It defaults to twice the election timeout, which covers a normal
+election; 0 waits for the 30 s request timeout. A node cut off from a
+majority keeps starting pre-votes it cannot win and never learns a leader,
+so without the bound its clients would wait out the whole request timeout.
+
 ## Failover time
 
 Killing the leader of three kv nodes, until a write through a survivor's
