@@ -953,8 +953,12 @@ public:
             << " after " << ElapsedMs(ProbeSentAt) << " ms (" << (Connected ? "connected" : "not connected")
             << "), at " << MonotonicMs() << " ms monotonic\n";
         // A live connection whose peer ignores the probe: it may be an old
-        // binary, so its legacy fallback gets the full timeout again.
-        if (Connected) PeerAnsweredProbe = false;
+        // binary, or one that was stopped or is working through a backlog. A
+        // peer that answered a probe before stays known for
+        // KnownPeerProbeMemory after its probes start failing (recorded by
+        // FailCapabilityNegotiation), so its legacy fallback is reprobed
+        // shortly; once that memory runs out it is treated as old, and its
+        // fallback gets the full timeout.
         FailCapabilityNegotiation(ConnectionGeneration, false);
         // A probe write can also be suspended. Interrupt that writer so the
         // connector can retry without a probe; a completed connection can keep

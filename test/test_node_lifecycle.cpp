@@ -442,21 +442,85 @@ TEST(NodeLifecycle, known_peer_legacy_fallback_is_short) {
     ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 600ms, 5s, 500ms));
     ASSERT_EQ(state->Shutdowns, 1);
 
-    // The reprobe times out on a live connection: the peer may be old.
+    // The reprobe times out on a live connection. The peer may be old, or
+    // stopped; it answered before, so it stays known and is reprobed soon
+    // (known_peer_whose_probe_times_out_is_forgotten_after_the_memory).
     reconnect();
     ASSERT_TRUE(node.IsCapabilityNegotiating());
     now = std::chrono::steady_clock::now();
     ASSERT_TRUE(node.ExpireCapabilityNegotiation(now + 6s, 5s, 500ms));
     reconnect();
     ASSERT_FALSE(node.IsCapabilityNegotiating()); // Legacy fallback.
-    ASSERT_FALSE(node.SnapshotTransferCapabilitiesPending()); // Legacy chunks.
+    ASSERT_TRUE(node.SnapshotTransferCapabilitiesPending());
     now = std::chrono::steady_clock::now();
-    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 1s, 5s, 500ms));
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 400ms, 5s, 500ms));
     ASSERT_EQ(state->Shutdowns, 1);
-    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 6s, 5s, 500ms));
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(now + 600ms, 5s, 500ms));
     ASSERT_EQ(state->Shutdowns, 2);
     node.Disconnect();
 }
+// A peer that answered a probe, then lets one time out on a live connection
+// (stopped, busy after a freeze, or replaced by an old binary), stays known
+// for KnownPeerProbeMemory after its probes started failing: its legacy
+// fallback is reprobed after the short fallback. Past the memory it is
+// treated as old, gets legacy snapshot chunks and the full timeout.
+TEST(NodeLifecycle, known_peer_whose_probe_times_out_is_forgotten_after_the_memory) {
+    using namespace std::chrono_literals;
+    TPoller poller;
+    auto state = std::make_shared<TCapabilitySocketState>();
+    state->Owner = &poller;
+    auto clock = std::make_shared<TManualTimeSource>();
+    TNode<TCapabilitySocket> node([&](const auto&) { return TCapabilitySocket{state}; }, "peer",
+        NNet::TAddress("127.0.0.1", 1), clock);
+    auto reconnect = [&] {
+        node.Disconnect(node.GetConnectionGeneration());
+        node.Drain(); poller.Tick();
+    };
+    node.Drain(); poller.Tick();
+    auto response = NewHoldedMessage<TPeerCapabilitiesResponse>();
+    response->Features = TPeerCapabilitiesRequest::SnapshotTransferManifest;
+    response->ConnectionId = node.GetConnectionGeneration();
+    ASSERT_TRUE(node.CompleteCapabilityNegotiation(response, node.GetConnectionGeneration()));
+
+    // A reprobe times out while its connection stays up.
+    reconnect();
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
+    const auto failing = clock->Now() + 5s;
+    clock->Current = failing;
+    ASSERT_TRUE(node.ExpireCapabilityNegotiation(clock->Now(), 5s, 500ms));
+    ASSERT_TRUE(node.IsConnected());
+    ASSERT_TRUE(node.KnownProbingPeer(clock->Now()));
+
+    // Known: the fallback waits for a reprobe, which comes after 500 ms.
+    reconnect();
+    ASSERT_FALSE(node.IsCapabilityNegotiating());
+    ASSERT_TRUE(node.SnapshotTransferCapabilitiesPending());
+    const auto shutdowns = state->Shutdowns;
+    clock->Current += 400ms;
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(clock->Now(), 5s, 500ms));
+    ASSERT_EQ(state->Shutdowns, shutdowns);
+    clock->Current += 200ms;
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(clock->Now(), 5s, 500ms));
+    ASSERT_EQ(state->Shutdowns, shutdowns + 1);
+
+    // The probes keep failing past the memory: the peer is treated as old.
+    reconnect();
+    ASSERT_TRUE(node.IsCapabilityNegotiating());
+    clock->Current = failing + TNode<TCapabilitySocket>::KnownPeerProbeMemory + 1s;
+    ASSERT_TRUE(node.ExpireCapabilityNegotiation(clock->Now(), 5s, 500ms));
+    ASSERT_FALSE(node.KnownProbingPeer(clock->Now()));
+    reconnect();
+    ASSERT_FALSE(node.IsCapabilityNegotiating());
+    ASSERT_FALSE(node.SnapshotTransferCapabilitiesPending()); // Legacy chunks.
+    clock->Current += 1s;
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(clock->Now(), 5s, 500ms));
+    ASSERT_EQ(state->Shutdowns, shutdowns + 1);
+    clock->Current += 5s;
+    ASSERT_FALSE(node.ExpireCapabilityNegotiation(clock->Now(), 5s, 500ms));
+    ASSERT_EQ(state->Shutdowns, shutdowns + 2);
+    node.Disconnect();
+}
+
 TEST(NodeLifecycle, capability_negotiation_timeout_unblocks_queue_and_accepts_late_response) {
     TPoller poller;
     auto state = std::make_shared<TCapabilitySocketState>();
