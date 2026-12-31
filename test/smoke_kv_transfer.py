@@ -4,7 +4,8 @@ Three nodes with membership admin from 127.0.0.1. A transfer asked of a node
 that is neither leader nor target is forwarded, and answers once the target
 leads; the status then names it. A transfer to the current leader answers at
 once, and one to an id that is no voter is refused. Removing the leader then
-leaves no gap in writes through a staying node longer than 0.5 s. The gateway's
+leaves no gap in writes through a staying node longer than 0.5 s, once any
+leader lease a status call issued has ended. The gateway's
 /v3/maintenance/transfer-leadership does the same, and a write still works
 after each move.
 """
@@ -101,6 +102,14 @@ def main():
         # wait for an election timeout.
         removed = leader()
         staying = next(n for n in (1, 2, 3) if n != removed)
+        # A status answered by the leader issues a leader lease, and a handover
+        # waits for it to end (docs/leader-lease.md). leader() asks node 1
+        # first, so when node 1 led, the removal waited out about 0.4 s of
+        # lease. Wait out the lease the leader reports, so the gap measured is
+        # the removal's own.
+        status, info = Gateway(gateways[removed - 1]).post("/v3/maintenance/status", {})
+        assert status == 200, (status, info)
+        time.sleep(int(info.get("leaderLeaseRemainingMs", "0")) / 1000 + 0.05)
         stop = threading.Event()
         times = []
 

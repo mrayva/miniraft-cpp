@@ -210,6 +210,19 @@ It came while node 4 installed the joint snapshot from leader 2.
   unreachable stand-in" when a membership target replaces a stand-in. The
   first entry's guess, that node 1 never reached node 4, was wrong: node 1
   connects to node 4 right after its restart.
+- 2026-12-30: `test_kv_transfer` failed in the sanitizers job of #193 (run
+  52897249278): "writes stopped for 0.50 s while the leader was removed",
+  against a limit of 0.5 s. A rerun passed. Master behaved the same: 15
+  local runs each of master and the PR branch had gaps of about 400 ms in
+  most runs and under 15 ms in the rest. The test found the leader through
+  `/v3/maintenance/status`, asking node 1 first. When node 1 led, that status
+  issued a leader lease of about one election timeout, and the membership
+  reconciler's handover before the removal waits for a reported lease to end
+  ([leader lease](leader-lease.md)). The test removed the leader 0.5 s
+  later, so writes waited out the rest of the lease. Waiting 1.2 s instead
+  left gaps of 2-6 ms in 10 runs. The test now reads the lease the leader
+  reports and waits it out before the removal. 15 runs then passed with gaps
+  of 2-3 ms.
 
 - 2026-12-21: the nightly `kv-faults-power-loss (1, 1, large-image-staged)`
   job failed in `apt-get update` (run 50783185222). The Microsoft package
